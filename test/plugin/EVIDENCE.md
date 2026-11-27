@@ -95,8 +95,8 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 76
-# pass 76
+# tests 77
+# pass 77
 # fail 0
 # duration_ms ~480
 ```
@@ -213,8 +213,8 @@ The 25 failures were the review findings themselves:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 76
-# pass 76
+# tests 77
+# pass 77
 # fail 0
 ```
 
