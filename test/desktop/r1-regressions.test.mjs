@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, rowChange,
@@ -248,4 +248,53 @@ test('R1-9c an undo whose install fails restores the committed portable state', 
   assert.equal(undo.code, 'undo-install-failed')
   assert.equal(await readFile(join(fixture.agentsHome, 'skills', 'sync', 'SKILL.md'), 'utf8'), 'committed\n')
   assert.equal(JSON.parse(await fixture.file('package.json')).dependencies['dsh-new-bundle'], '2.0.0')
+})
+
+
+test('R1-8b explicit portable deletes are journaled, undoable and reject changed or unanchored targets', async () => {
+  const fixture = await makeFixture()
+  await mkdir(join(fixture.agentsHome, 'skills', 'gone'), { recursive: true })
+  await writeFile(join(fixture.agentsHome, 'skills', 'gone', 'SKILL.md'), 'old\n')
+  const digest = digestFile('old\n')
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  const request = requestWith({
+    files: { writes: [], deletes: [{ key: 'file:gone', category: 'skill', root: 'agents-home', path: 'gone/SKILL.md', expectedContentDigest: digest }] },
+    affected: [{ key: 'file:gone', kind: 'file', action: 'delete-local', beforeFingerprint: digest, afterFingerprint: null }],
+  })
+  const result = await tx.apply(request)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  await assert.rejects(readFile(join(fixture.agentsHome, 'skills', 'gone', 'SKILL.md'), 'utf8'))
+  const undo = await tx.undo()
+  assert.equal(undo.status, 'undo-committed')
+  assert.equal(await readFile(join(fixture.agentsHome, 'skills', 'gone', 'SKILL.md'), 'utf8'), 'old\n')
+
+  const changed = await makeFixture()
+  await mkdir(join(changed.agentsHome, 'skills'), { recursive: true })
+  await writeFile(join(changed.agentsHome, 'skills', 'x.md'), 'local-edit\n')
+  const stale = await createTransaction(changed).then((tx2) => tx2.apply(requestWith({
+    files: { writes: [], deletes: [{ key: 'file:x', category: 'skill', root: 'agents-home', path: 'x.md', expectedContentDigest: digestFile('approved\n') }] },
+    affected: [{ key: 'file:x', kind: 'file', action: 'delete-local', beforeFingerprint: digestFile('approved\n'), afterFingerprint: null }],
+  })))
+  assert.equal(stale.ok, false)
+  assert.equal(stale.code, 'local-changed-after-approval')
+  assert.equal(await readFile(join(changed.agentsHome, 'skills', 'x.md'), 'utf8'), 'local-edit\n')
+
+  const missing = await createTransaction(fixture).then((tx3) => tx3.apply(requestWith({
+    files: { writes: [], deletes: [{ key: 'file:missing', category: 'skill', root: 'agents-home', path: 'missing/SKILL.md', expectedContentDigest: digest }] },
+  })))
+  assert.equal(missing.ok, false)
+  assert.equal(missing.code, 'delete-target-missing')
+
+  const linked = await makeFixture()
+  const outside = join(linked.root, 'outside-skill')
+  await mkdir(outside, { recursive: true })
+  await writeFile(join(outside, 'SKILL.md'), 'outside\n')
+  await mkdir(join(linked.agentsHome, 'skills'), { recursive: true })
+  await symlink(outside, join(linked.agentsHome, 'skills', 'linked'))
+  const throughLink = await createTransaction(linked).then((tx4) => tx4.apply(requestWith({
+    files: { writes: [], deletes: [{ key: 'file:linked', category: 'skill', root: 'agents-home', path: 'linked/SKILL.md', expectedContentDigest: digestFile('outside\n') }] },
+  })))
+  assert.equal(throughLink.ok, false)
+  assert.equal(throughLink.code, 'symlink-component')
+  assert.equal(await readFile(join(outside, 'SKILL.md'), 'utf8'), 'outside\n')
 })

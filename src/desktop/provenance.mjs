@@ -6,8 +6,10 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isPlainObject } from './util.mjs'
 
-const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
-const GIT_COMMIT = /^[0-9a-f]{40,64}$/i
+const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const GIT_COMMIT = /^[0-9a-f]{40}$/i
+const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
+const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/]+\/[^/#?]+(?:\/.+)?$/
 const HTTP_USER_INFO = /^(?:git\+)?https?:\/\/[^/]*@/i
 const SAFE_SUBDIRECTORY = /^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/
 
@@ -59,6 +61,9 @@ export function normalizeSource(source, plugin) {
     if (slot !== name && source.alias !== slot) {
       return { ok: false, code: 'unsupported-source', message: `registry alias descriptor must name slot ${slot}` }
     }
+    if (slot !== name && (!NPM_NAME.test(slot) || !NPM_NAME.test(name))) {
+      return { ok: false, code: 'unsupported-source', message: 'registry alias and canonical name must be valid npm package names' }
+    }
     const aliased = slot !== name
     return {
       ok: true, family: 'registry', slot, name, version: source.version,
@@ -76,11 +81,11 @@ export function normalizeSource(source, plugin) {
       return { ok: false, code: 'unsupported-source', message: 'a Git URL must not carry credentials' }
     }
     const withoutGit = source.url.replace(/^git\+/, '')
-    if (!/^https:\/\//i.test(withoutGit)) {
-      return { ok: false, code: 'unsupported-source', message: 'only an HTTPS Git origin is portable; SSH/SCP origins stay device-local' }
+    if (!CANONICAL_HTTPS_GIT.test(withoutGit)) {
+      return { ok: false, code: 'unsupported-source', message: 'only a canonical two-segment HTTPS Git origin is portable (no query, trailing slash or credentials)' }
     }
     if (!GIT_COMMIT.test(source.commit ?? '')) {
-      return { ok: false, code: 'unsupported-source', message: 'a Git source must be pinned to a full 40-64 character commit' }
+      return { ok: false, code: 'unsupported-source', message: 'a Git source must be pinned to exactly one full 40-character commit' }
     }
     const hash = withoutGit.indexOf('#')
     if (hash !== -1 && withoutGit.slice(hash + 1) !== source.commit) {
@@ -89,7 +94,8 @@ export function normalizeSource(source, plugin) {
     const base = (hash === -1 ? withoutGit : withoutGit.slice(0, hash)).replace(/\/+$/, '')
     let subdirectory
     if (source.subdirectory !== undefined) {
-      if (typeof source.subdirectory !== 'string' || !SAFE_SUBDIRECTORY.test(source.subdirectory)) {
+      if (typeof source.subdirectory !== 'string' || !SAFE_SUBDIRECTORY.test(source.subdirectory)
+        || /[&#?]/.test(source.subdirectory)) {
         return { ok: false, code: 'unsupported-source', message: 'a Git subdirectory must be a safe relative path' }
       }
       subdirectory = source.subdirectory
@@ -109,11 +115,16 @@ export function normalizeSource(source, plugin) {
         message: 'a tarball source is portable only with explicit content verification; otherwise it is a mutable source',
       }
     }
-    if (typeof source.url !== 'string' || !/^https:\/\//i.test(source.url) || HTTP_USER_INFO.test(source.url)) {
-      return { ok: false, code: 'unsupported-source', message: 'a tarball URL must be credential-free HTTPS' }
+    const isHttps = typeof source.url === 'string' && /^https:\/\//i.test(source.url) && !HTTP_USER_INFO.test(source.url)
+    const isFile = typeof source.url === 'string' && /^file:\/[^?#]+$/.test(source.url) && !HTTP_USER_INFO.test(source.url)
+    if (!isHttps && !isFile) {
+      return { ok: false, code: 'unsupported-source', message: 'a tarball URL must be credential-free HTTPS (or an absolute file: artifact in an isolated transaction)' }
     }
     if (source.url.includes('?') || source.url.includes('#')) {
       return { ok: false, code: 'unsupported-source', message: 'a tarball URL must not carry a query or fragment' }
+    }
+    if (isHttps && !/\.(?:tgz|tar\.gz)$/i.test(source.url)) {
+      return { ok: false, code: 'unsupported-source', message: 'an HTTPS tarball URL must end in .tgz or .tar.gz' }
     }
     return {
       ok: true, family: 'tarball', slot, name, version: plugin.version,

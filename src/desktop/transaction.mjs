@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
-import { applyPortableWrites, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
+import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
 import { verifyPackageAction } from './provenance.mjs'
@@ -18,7 +18,7 @@ import {
 import {
   beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal, writeRecord,
 } from './journal.mjs'
-import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, writeFileAtomic } from './util.mjs'
+import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, sha256, writeFileAtomic } from './util.mjs'
 
 const DEFAULT_MANAGED_LOCK_WAIT_MS = 120_000
 
@@ -92,9 +92,13 @@ function normalizeRequest(input) {
     if (/[*?]/.test(key)) return { ok: false, message: 'build approvals must name exact packages, not wildcard patterns' }
     if (/https?:\/\/[^/]*@/.test(key)) return { ok: false, message: 'a build approval must not carry credentials' }
   }
-  if (request.files !== undefined && request.files !== null && !Array.isArray(request.files.writes)) {
-    return { ok: false, message: 'files.writes must be an array' }
+  if (request.files !== undefined && request.files !== null) {
+    if (!Array.isArray(request.files.writes)) return { ok: false, message: 'files.writes must be an array' }
+    if (request.files.deletes !== undefined && request.files.deletes !== null && !Array.isArray(request.files.deletes)) {
+      return { ok: false, message: 'files.deletes must be an array' }
+    }
   }
+  if (request.affected !== undefined && !Array.isArray(request.affected)) return { ok: false, message: 'affected must be an array' }
   request.target = isPlainObject(request.target) ? request.target : { installed: [], localMappings: [] }
   return { ok: true, request }
 }
@@ -276,6 +280,20 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
     transactionId,
   })
   if (filePlan.ok === false) return { ok: false, refusals: [refusal(filePlan.code, filePlan.message)] }
+  const deletePlan = await planPortableDeletes({
+    roots,
+    deletes: request.files?.deletes ?? [],
+    affected: request.affected ?? [],
+  })
+  if (deletePlan.ok === false) return { ok: false, refusals: [refusal(deletePlan.code, deletePlan.message)] }
+  const allFileEffects = [...filePlan.effects, ...deletePlan.effects]
+  const destinations = new Set()
+  for (const effect of allFileEffects) {
+    if (destinations.has(effect.abs)) return { ok: false, refusals: [refusal('path-collision', `duplicate portable destination: ${effect.rel}`)] }
+    destinations.add(effect.abs)
+  }
+  const affectedGuard = verifyAffectedFileState(request.affected ?? [], allFileEffects)
+  if (affectedGuard !== undefined) return { ok: false, refusals: [refusal('local-changed-after-approval', affectedGuard)] }
 
   const expectedProof = buildExpectedProof({
     actionPlans,
@@ -289,7 +307,7 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
     ok: true, actionPlans, managedNames, order: request.order, changes,
     control, manifest, patch: { before: control.files['cordis.patch.yml'] ?? '[]\n', after: patchText },
     workspace, rowEffects,
-    fileEffects: filePlan.effects,
+    fileEffects: allFileEffects,
     expectedProof,
     afterFiles: {
       'package.json': manifest.text,
@@ -303,14 +321,47 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
 function serializeFileEffects(effects) {
   return effects.map((effect) => ({
     key: effect.key, root: effect.root, rootAbs: effect.rootAbs, abs: effect.abs, rel: effect.rel,
-    mode: effect.mode, prior: effect.prior, after: effect.after,
+    mode: effect.mode, prior: effect.prior, after: effect.after, operation: effect.operation ?? 'write',
     materialized: effect.materialized ?? [], createdParents: effect.createdParents ?? [],
-    dataBase64: Buffer.from(effect.bytes).toString('base64'),
+    ...(effect.bytes === undefined ? {} : { dataBase64: Buffer.from(effect.bytes).toString('base64') }),
   }))
 }
 
 function hydrateFileEffects(effects) {
-  return effects.map((effect) => ({ ...effect, bytes: Buffer.from(effect.dataBase64 ?? '', 'base64') }))
+  return effects.map((effect) => effect.dataBase64 === undefined
+    ? { ...effect }
+    : { ...effect, bytes: Buffer.from(effect.dataBase64, 'base64') })
+}
+
+function digestOfBase64(base64) {
+  return sha256(Buffer.from(base64 ?? '', 'base64'))
+}
+
+/** Compare the planned file effects with M6's approved affected items before writing. */
+function verifyAffectedFileState(affected, effects) {
+  const byKey = new Map(affected.filter((entry) => typeof entry?.key === 'string').map((entry) => [entry.key, entry]))
+  for (const effect of effects) {
+    const approved = byKey.get(effect.key)
+    if (approved === undefined) continue
+    if (effect.operation === 'delete') {
+      if (effect.prior.kind === 'file' && typeof approved.beforeFingerprint === 'string'
+        && digestOfBase64(effect.prior.base64) !== approved.beforeFingerprint) {
+        return `${effect.rel} no longer matches the approved deletion content`
+      }
+      if (approved.afterFingerprint !== undefined && approved.afterFingerprint !== null) {
+        return `${effect.rel} was approved as present after a delete`
+      }
+      continue
+    }
+    if (typeof approved.beforeFingerprint === 'string' && effect.prior.kind === 'file'
+      && digestOfBase64(effect.prior.base64) !== approved.beforeFingerprint) {
+      return `${effect.rel} changed after the approved preview`
+    }
+    if (typeof approved.afterFingerprint === 'string' && digestOfBase64(effect.bytes?.toString('base64')) !== approved.afterFingerprint) {
+      return `${effect.rel} does not match the approved replacement content`
+    }
+  }
+  return undefined
 }
 
 function planJournalEffects(plan) {
@@ -680,7 +731,7 @@ export function createDesktopTransaction(options = {}) {
         return {
           ok: false, status: 'failed', code: 'install-failed',
           message: `the exact install failed: ${(install.stderr ?? install.stdout ?? '').trim().split('\n').slice(-3).join(' | ')}`,
-          rollback: rolled, evidence,
+          rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence,
         }
       }
       if (testHooks.interruptAfter === 'install') {
@@ -695,7 +746,7 @@ export function createDesktopTransaction(options = {}) {
         if (!filesOk) { verification.ok = false; verification.mismatches.push({ code: 'control-files-mismatch' }) }
         if (verification.ok === false) {
           const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, reason: 'verify-failed' })
-          return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, evidence }
+          return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
         }
         const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification }
         await writeRecord(profileDir, 'committed', committed)

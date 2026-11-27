@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, RELEASE, hashPackageTree,
 } from './helpers.mjs'
-import { createDesktopHostAdapter, createDesktopTransaction, HostAdapterError, PINNED_RELEASE } from '../../src/desktop/index.mjs'
+import { createDesktopHostAdapter, createDesktopTransaction, HostAdapterError, PINNED_RELEASE, hostAdapterFromContext } from '../../src/desktop/index.mjs'
 import { sourceFromDependencySpec } from '../../src/desktop/host-adapter.mjs'
 
 function packageName(moduleName) {
@@ -318,4 +318,34 @@ test('bootId facts are exposed and carried into transaction options', async () =
   const options = adapter.transactionOptions({ stageRoot: fixture.stageRoot, runner: fixture.runner })
   assert.equal(options.bootId, 'boot-process-1')
   assert.throws(() => makeAdapter(fixture, live, { bootId: '' }), (error) => error instanceof HostAdapterError && error.code === 'invalid-facts')
+})
+
+
+test('the context wrapper forwards loader so direct and wrapper adapters agree on raw conditions', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  live.entries[0].options.disabled = '!!js condition'
+  const services = makeAdapterServices(fixture, live)
+  services.loader = { entries() { return [{ id: 'entry:old-plugin', options: { id: 'old-plugin', name: 'dsh-old-bundle', disabled: '!!js condition' } }] } }
+  const direct = createDesktopHostAdapter({
+    services,
+    profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
+      installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    },
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-ctx',
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
+  })
+  const wrapper = hostAdapterFromContext({
+    ctx: { pluginManager: services.pluginManager, configEditor: services.configEditor, pluginInventory: services.pluginInventory, loader: services.loader, profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'), installAnchor: fixture.descriptorPath,
+      packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    }, get(key) { return this[key] } },
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-ctx',
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
+  })
+  const a = await direct.readInventory()
+  const b = await wrapper.readInventory()
+  assert.deepEqual(a.rows, b.rows)
+  assert.equal(b.rows.find((row) => row.id === 'old-plugin').disabledRaw, '!!js condition')
 })

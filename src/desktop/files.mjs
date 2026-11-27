@@ -187,6 +187,71 @@ function digestOf(bytes) {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 }
 
+
+/**
+ * Explicit portable deletion of files the projection approved. The target must
+ * still exist with the approved digest/mode; an absent or already-changed file
+ * is a refusal, not a silent success.
+ */
+export async function planPortableDeletes({ roots, deletes, affected = [] }) {
+  if (deletes === null || deletes === undefined) return { ok: true, effects: [] }
+  if (!Array.isArray(deletes)) return { ok: false, code: 'invalid-request', message: 'files.deletes must be an array' }
+  const effects = []
+  const affectedByKey = new Map((affected ?? []).filter((entry) => typeof entry?.key === 'string').map((entry) => [entry.key, entry]))
+  for (const request of deletes) {
+    if (request === null || typeof request !== 'object') return { ok: false, code: 'invalid-request', message: 'each portable delete must be an object' }
+    const rootAbs = roots?.[request.root]
+    if (typeof rootAbs !== 'string' || rootAbs.length === 0) return { ok: false, code: 'invalid-path', message: `unknown portable root: ${String(request.root)}` }
+    const normalized = normalizeRelative(request.path)
+    if (normalized === undefined) return { ok: false, code: 'invalid-path', message: `invalid portable path: ${String(request.path)}` }
+    const components = normalized.split('/')
+    if (components.some((component) => CREDENTIAL_PATH_NAMES.has(component.toLowerCase()) || component === '.dshsync')) {
+      return { ok: false, code: 'credential-path', message: `credential/excluded path components stay device-local: ${normalized}` }
+    }
+    if (request.category === 'instruction' && normalized !== 'AGENTS.md') {
+      return { ok: false, code: 'invalid-path', message: `instruction files may only be AGENTS.md: ${normalized}` }
+    }
+    if (request.category === 'skill') {
+      const parts = normalized.split('/')
+      const valid = parts.length === 1 ? /^[^/]+\.md$/.test(parts[0])
+        : parts.length >= 2 && parts[0].length > 0 && /^SKILL\.md$/.test(parts[parts.length - 1])
+      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/.../SKILL.md: ${normalized}` }
+    }
+    const abs = resolve(portableBase(request, rootAbs), normalized)
+    if (!within(rootAbs, abs)) return { ok: false, code: 'invalid-path', message: `path escapes its root: ${normalized}` }
+    const chain = await inspectPathChain(rootAbs, abs)
+    if (chain.error !== undefined) {
+      const code = chain.error === 'root-missing' || chain.error === 'root-not-directory' ? 'invalid-path' : chain.error
+      return { ok: false, code, message: `${chain.error}: ${normalized}` }
+    }
+    if ((chain.linkedAncestors ?? []).length > 0) {
+      return { ok: false, code: 'symlink-component', message: `refusing to delete through a linked ancestor: ${normalized}` }
+    }
+    const info = await optionalLstat(abs)
+    if (info === undefined) return { ok: false, code: 'delete-target-missing', message: `the approved deletion target is absent: ${normalized}` }
+    if (info.isDirectory()) return { ok: false, code: 'destination-is-directory', message: `a directory is at ${normalized}` }
+    let prior
+    if (info.isSymbolicLink()) {
+      prior = { kind: 'symlink', target: await readlink(abs) }
+    } else if (info.isFile()) {
+      const bytes = await readFile(abs)
+      prior = { kind: 'file', base64: bytes.toString('base64'), mode: info.mode & 0o777 }
+      const expected = request.expectedContentDigest ?? affectedByKey.get(request.key)?.beforeFingerprint
+      if (typeof expected === 'string' && sha256(bytes) !== expected) {
+        return { ok: false, code: 'local-changed-after-approval', message: `${normalized} no longer matches the approved content; re-preview before deleting` }
+      }
+    } else {
+      return { ok: false, code: 'path-collision', message: `target is not a regular file or symlink: ${normalized}` }
+    }
+    effects.push({
+      operation: 'delete', key: request.key ?? `file:${normalized}`,
+      root: request.root, rootAbs, abs, rel: relative(rootAbs, abs),
+      prior, after: { kind: 'absent' },
+    })
+  }
+  return { ok: true, effects }
+}
+
 /** Apply the planned effects; the caller holds whatever writer lock the mode requires. */
 async function revalidateAnchors(effect, plannedAncestors) {
   const chain = await inspectPathChain(effect.rootAbs, effect.abs)
@@ -209,6 +274,19 @@ export async function applyPortableWrites(effects) {
   for (const effect of effects) {
     await revalidateAnchors(effect, effect.materialized ?? [])
     const currentDestination = await optionalLstat(effect.abs)
+    if (effect.operation === 'delete') {
+      if (currentDestination === undefined) throw new Error(`the deletion target disappeared after planning: ${effect.rel}`)
+      if (effect.prior.kind === 'file') {
+        if (!currentDestination.isFile() || sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))) {
+          throw new Error(`the deletion target changed after planning: ${effect.rel}`)
+        }
+      } else if (!currentDestination.isSymbolicLink()) {
+        throw new Error(`the deletion target changed after planning: ${effect.rel}`)
+      }
+      await rm(effect.abs, { force: true })
+      applied.push({ ...effect, after: { kind: 'absent' }, createdParents: [] })
+      continue
+    }
     if (effect.materialized.length === 0) {
       const plannedKind = effect.prior.kind
       if (plannedKind === 'absent' && currentDestination !== undefined) {
@@ -309,6 +387,10 @@ export async function portableWritesApplied(effects) {
   for (const effect of effects) {
     const info = await optionalLstat(effect.abs)
     if (effect.after === undefined) return false
+    if (effect.operation === 'delete') {
+      if (info !== undefined) return false
+      continue
+    }
     if (info === undefined || !info.isFile()) return false
     if ((info.mode & 0o777) !== effect.after.mode) return false
     if (sha256(await readFile(effect.abs)) !== effect.after.digest) return false
@@ -320,6 +402,17 @@ export async function portableWritesApplied(effects) {
 export async function portableWritesRestored(effects) {
   for (const effect of effects) {
     const materialized = effect.materialized ?? []
+    if (effect.operation === 'delete') {
+      const info = await optionalLstat(effect.abs)
+      if (effect.prior.kind === 'file') {
+        if (info === undefined || !info.isFile()) return false
+        if (sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))) return false
+        if ((info.mode & 0o777) !== effect.prior.mode) return false
+      } else if (effect.prior.kind === 'symlink') {
+        if (info === undefined || !info.isSymbolicLink() || (await readlink(effect.abs)) !== effect.prior.target) return false
+      }
+      continue
+    }
     // A restored linked ancestor makes the logical destination unreachable
     // inside the controlled root; only the link itself is checked.
     if (materialized.length === 0) {
@@ -345,6 +438,7 @@ export async function portableWritesRestored(effects) {
 /** Compare a written file with the effect's recorded after-state before undo. */
 export async function portableWriteUnchanged(effect) {
   const info = await optionalLstat(effect.abs)
+  if (effect.operation === 'delete') return info === undefined
   if (info === undefined || !info.isFile()) return false
   if ((info.mode & 0o777) !== effect.after.mode) return false
   const digest = sha256(await readFile(effect.abs))
@@ -356,6 +450,11 @@ export async function portableWriteUnchanged(effect) {
 export async function restorePortableWritesAfter(effects) {
   for (const effect of effects) {
     if (effect.after === undefined) continue
+    if (effect.operation === 'delete') {
+      const info = await optionalLstat(effect.abs)
+      if (info !== undefined) await rm(effect.abs, { force: true })
+      continue
+    }
     for (const ancestor of effect.materialized ?? []) {
       const info = await optionalLstat(ancestor.abs)
       if (info?.isSymbolicLink() === true) {

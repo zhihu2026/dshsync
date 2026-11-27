@@ -40,7 +40,10 @@ Methods:
           applied:[{ rowId, field, value, changed }] },
   order: { bundles:[package names], rows:[stable patchIds] } | null,
   approvals: { builds:[exact allowBuilds keys] },
-  files: { writes:[{ root, path, data|contentDigest, mode }], blobs?: Map },
+  files: { writes:[{ root, path, data|contentDigest, mode }],
+           deletes:[{ key, category, root, path, expectedContentDigest? }],
+           blobs?: Map },
+  affected:[{ key, kind, action, beforeFingerprint, afterFingerprint }],
   target: { installed:[], localMappings:[] } }
 ```
 

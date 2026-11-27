@@ -48,6 +48,9 @@ export function sourceFromDependencySpec(spec, name, { requiresContentVerificati
   if (/^https:\/\/.*\.(?:tgz|tar\.gz)$/i.test(spec)) {
     return { kind: 'tarball', url: spec, requiresContentVerification: true }
   }
+  if (/^(?:link|file):.*\.(?:tgz|tar\.gz)(?:#.*)?$/i.test(spec)) {
+    return { kind: 'tarball', url: spec, requiresContentVerification: true }
+  }
   if (/^(?:link|file):/.test(spec)) return { kind: 'local' }
   const npmAlias = /^(?:@[^@/]+\/[^@]+|[^@]+)@npm:(@[^@/]+\/[^@]+|[^@]+)@([0-9A-Za-z.-]+)$/.exec(spec)
   if (npmAlias !== null && exactVersion(npmAlias[2]) !== undefined) {
@@ -362,6 +365,7 @@ export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, r
     ...rest,
     services: {
       pluginManager: get('pluginManager'), configEditor: get('configEditor'), pluginInventory: get('pluginInventory'),
+      loader: get('loader'),
     },
     profileContext: get('profileContext'),
     roots: roots ?? { 'dsh-home': get('profileContext')?.home, 'agents-home': agentsHome },

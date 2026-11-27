@@ -33,8 +33,8 @@ Final GREEN:
 
 ```
 node --test test/desktop/*.test.mjs
-# tests 72
-# pass 72
+# tests 74
+# pass 74
 # fail 0
 ```
 
@@ -278,6 +278,30 @@ The Host RPC path itself still needs M7's mounted plugin to drive; M5's live
 adapter tests use real rc.5 service shapes and the actual tags were compared
 (host protocol 4, identical method signatures), but no user DSH profile was
 touched.
+
+### P8 acceptance fixture transaction driver (real bundled pnpm)
+
+`test/desktop/fixture-transaction-driver.mjs` runs one real M5 offline transaction
+against an isolated profile with the installed app CLI and bundled pnpm. Against
+a fresh isolated rc.5 profile and two `npm pack` tarballs of the same fixture
+bundle (1.0.0/2.0.0):
+
+- v1 had no preinstalled fixture; M5 installed it exactly from a verified local
+  tarball artifact (source `tarball` + full staged fingerprint) through bundled
+  pnpm, committed, bundle order `["m5-fixture-driver-bundle"]`.
+- v2 was requested as an exact replacement with `replacesVersion`/fingerprint;
+  the Host-load drift was injected by the driver's verify callback after the
+  target mutation, so M5 rolled back through the real lockfile/bundled pnpm.
+- Output: `status:"rolled-back"`, `targetUntouched:true`, `previousUsable:true`,
+  `oldVersion:"1.0.0"`, enabled order before/after identical, profile digest
+  after == v1 baseline, `remoteWrites:0`, journal `recorded:true/rolled-back`,
+  selected-on-disk proof `{version:"1.0.0",present:true,verification.ok:true}`. This
+  driver is the offline real-pnpm path; `activeFiberProof` is explicitly null and
+  real Host active-fiber/order proof must come from owner `pluginInventory/list`
+  in the M7/M8 mounted assembly.
+- A separate real CLI/pnpm check installed a missing tarball (exit 254) and left
+  `package.json`/`pnpm-lock.yaml` SHA-256 identical with the old package still
+  loadable; an exact replacement to 2.0.0 succeeded.
 
 ## Known limits
 
