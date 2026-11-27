@@ -85,6 +85,7 @@ function peerMac(record, passphrase, keyVaultId = record.vaultId) {
       record.vaultId,
       record.deviceId,
       record.version,
+      record.dshVersion,
       record.updatedAt,
       record.displayName,
     ]))
@@ -104,6 +105,7 @@ function recordFor(deviceId, vaultId = VAULT_ID) {
     vaultId,
     deviceId,
     version: 1,
+    dshVersion: '1.2.3',
     updatedAt: '2026-02-03T04:05:06.000Z',
     displayName: null,
   };
@@ -173,7 +175,7 @@ test('P1.2 peer registration requires a verified conditional-write server on a f
   });
 
   await assert.rejects(
-    registry.register({ identity: createDeviceIdentity({ deviceId: DEVICE }) }),
+    registry.register({ identity: createDeviceIdentity({ deviceId: DEVICE }), dshVersion: '1.2.3' }),
     (error) => error instanceof VaultError && error.code === 'UNSUPPORTED_CONDITIONAL_WRITES',
   );
   assert.deepEqual(server.filePaths().filter((path) => path.includes('/peers/')), []);
@@ -581,7 +583,7 @@ test('P2.7 register and list reject a valid record stored under another device f
   assert.deepEqual(listed.rejected, [{ deviceId: 'device-local-b', reason: 'device-id-mismatch' }]);
 
   await assert.rejects(
-    registryB.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }) }),
+    registryB.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }), dshVersion: '1.2.3' }),
     (error) => error instanceof PeerError && error.code === 'PEER_RECORD_UNTRUSTED',
   );
   assert.equal(JSON.parse(server.read(peerPath).toString('utf8')).deviceId, DEVICE);
@@ -602,7 +604,7 @@ test('P2.7 register and list reject a MAC-valid record whose vault ID is wrong',
   assert.deepEqual(listed.records, []);
   assert.deepEqual(listed.rejected, [{ deviceId: DEVICE, reason: 'vault-id-mismatch' }]);
   await assert.rejects(
-    registry.register({ identity: createDeviceIdentity({ deviceId: DEVICE }) }),
+    registry.register({ identity: createDeviceIdentity({ deviceId: DEVICE }), dshVersion: '1.2.3' }),
     (error) => error instanceof PeerError && error.code === 'PEER_RECORD_UNTRUSTED',
   );
 });

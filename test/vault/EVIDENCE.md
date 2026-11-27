@@ -151,7 +151,12 @@ object names are the SHA-256 of head-generation bytes; repeating the current
 head revision returns `{ status: "unchanged" }` with `historyRecorded`
 verified by reading the corresponding history row.
 
-Peer registry methods: `register`, `list`, `getVersionFloor`.
+Peer registry methods: `register`, `list`, `getVersionFloor`, `getDshVersions`.
+Records require `dshVersion` (exact SemVer 2.0.0, prerelease/build preserved);
+the integer `version` is the record counter, not the DSH version. The HMAC
+payload includes `dshVersion`, so changing it alone invalidates the record.
+`getDshVersions()` returns exact versions only for MAC-valid, vault-bound,
+paired, trusted records; `getVersionFloor()` remains the integer counter floor.
 `register` requires the store's configured local `deviceId`, that identity to
 be paired, and a verified conditional-write server; `list` is read-only. The
 vault-wide HMAC proves vault membership (possession of the passphrase), while
@@ -249,9 +254,50 @@ Round-2 behavior now enforced:
 
 Full scoped suite after round 2: **125 pass / 0 fail**.
 
+## Review round 3 evidence
+
+`test/vault/review-round3.test.mjs` (12 tests: 3 P1 + 3 P2 cases, some
+parameterized) and `test/vault/peer-dsh-version.test.mjs` (5 tests for Tower's
+DSH-version requirement) were run before implementation. R3 started at
+3 pass / 14 fail; the only passes were the well-formed astral-name control and
+the already-implemented repair/peer metadata-size checks after the shared
+metadata limit was added.
+
+Round-3 behavior now enforced:
+
+- `maxMetadataBytes = min(transport.maxResponseBytes, 64 KiB)`. Publish
+  validates head bytes before the revision write; repair validates replacement
+  head bytes before quarantine/CAS; peer writes validate record bytes before
+  the capability probe. Over-limit => `METADATA_TOO_LARGE` with no content
+  mutation.
+- Every terminal retry failure after an ambiguous first PUT (401/412/507/etc.)
+  is reconciled with exact attempted bytes: equal => `applied` with
+  `verified-applied-after-retry` and `retryStatus`; otherwise `unknown` with
+  `reason: retry-terminal`. The more specific recovery is preserved through the
+  outer retry branch.
+- The capability probe verifies bytes and strong ETag after each rejected
+  conditional write. A server that mutates on a stale 412 fails qualification
+  (`stale-if-match-mutated`).
+- Escaped DAV base paths are compared as canonical encoded path segments, so
+  spaces and non-ASCII prefixes no longer break discovery.
+- ZIP writer rejects ill-formed Unicode (unpaired surrogates) before path,
+  allowlist and duplicate checks; valid astral names roundtrip.
+- ZIP reader requires EOCD per-disk and total entry counts to agree.
+- Peer records require exact `dshVersion` SemVer, bind it in the HMAC, and
+  expose `getDshVersions()` for M6. Missing/invalid values are rejected and
+  never ordered as DSH versions.
+
+Full scoped suite after round 3: **142 pass / 0 fail**.
+
 ## Known limits / follow-ups
 
 - ZIP64 and data-descriptor archives are deliberately unsupported.
+- Metadata read/write limits are shared: a transport cap too small for a head
+  or peer record makes those mutations fail `METADATA_TOO_LARGE` rather than
+  writing unreadable metadata.
+- `getVersionFloor()` is the integer peer-record counter floor, not a DSH
+  version ordering. M6 must consume exact `getDshVersions()`/record values and
+  apply its own SemVer policy.
 - A crash after the head CAS but before the history record leaves the revision
   and head correct but no history record for that generation; diagnostics can
   show the count gap. Revisions are still retained.

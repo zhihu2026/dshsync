@@ -371,7 +371,7 @@ test('P2.4 peer registration rejects an identity different from the local store'
   });
 
   await assert.rejects(
-    registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }) }),
+    registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }), dshVersion: '1.2.3' }),
     (error) => error instanceof PeerError && error.code === 'PEER_DEVICE_MISMATCH',
   );
   assert.deepEqual(server.filePaths().filter((path) => path.includes('/peers/')), []);

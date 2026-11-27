@@ -88,6 +88,9 @@ function normalizeEntryPath(rawPath, directory, maxPathBytes) {
   if (typeof rawPath !== 'string' || rawPath.length === 0) {
     throw new ZipError('INVALID_PATH', 'ZIP entry path must be a non-empty string');
   }
+  if (!rawPath.isWellFormed()) {
+    throw new ZipError('INVALID_PATH', 'ZIP entry path contains ill-formed Unicode');
+  }
   if (rawPath.includes('\u0000') || /[\u0000-\u001f\u007f]/.test(rawPath)) {
     throw new ZipError('INVALID_PATH', `ZIP entry path contains control characters: ${JSON.stringify(rawPath)}`);
   }
@@ -371,11 +374,15 @@ export function readZip(input, options = {}) {
 
   const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
   const centralDisk = buffer.readUInt16LE(eocdOffset + 6);
+  const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8);
   const entryCount = buffer.readUInt16LE(eocdOffset + 10);
   const centralSize = buffer.readUInt32LE(eocdOffset + 12);
   const centralOffset = buffer.readUInt32LE(eocdOffset + 16);
   if (diskNumber !== 0 || centralDisk !== 0) {
     throw new ZipError('UNSUPPORTED_FEATURE', 'multi-disk ZIP archives are not supported');
+  }
+  if (entriesOnDisk !== entryCount) {
+    throw new ZipError('BAD_ARCHIVE', 'ZIP end-of-central-directory entry counts disagree');
   }
   if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
     throw new ZipError('UNSUPPORTED_FEATURE', 'ZIP64 archives are not supported');

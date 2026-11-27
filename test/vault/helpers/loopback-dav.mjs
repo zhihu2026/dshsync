@@ -272,8 +272,22 @@ export async function startLoopbackDav(options = {}) {
         finish(409);
         return;
       }
+      if (typeof faults.putStatusEarly === 'function') {
+        const earlyStatus = faults.putStatusEarly({ method: request.method, path, body });
+        if (earlyStatus) {
+          record.status = earlyStatus.status;
+          response.writeHead(earlyStatus.status, { 'Content-Length': '0' });
+          response.end();
+          return;
+        }
+      }
       const existing = files.get(path);
       if (!checkConditions(request.headers, existing, ignoreConditions)) {
+        if (typeof faults.applyRejectedWrite === 'function'
+          && faults.applyRejectedWrite({ method: request.method, path, body, headers: request.headers })) {
+          const rejectedEtag = makeEtag(body);
+          files.set(path, { bytes: Buffer.from(body), etag: rejectedEtag });
+        }
         finish(412);
         return;
       }

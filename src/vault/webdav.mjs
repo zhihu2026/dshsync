@@ -268,6 +268,16 @@ function davChildren(node, local) {
   return node.children.filter((child) => child.local === local && child.ns === 'DAV:');
 }
 
+function canonicalPathname(pathname) {
+  return pathname.split('/').map((segment) => {
+    try {
+      return encodeURIComponent(decodeURIComponent(segment));
+    } catch {
+      throw malformedDiscovery('invalid DAV href encoding');
+    }
+  }).join('/');
+}
+
 function canonicalHref(rawHref, context = {}) {
   let urlPath;
   if (/^https?:\/\//i.test(rawHref)) {
@@ -294,17 +304,12 @@ function canonicalHref(rawHref, context = {}) {
     }
   }
 
-  let decoded;
-  try {
-    decoded = decodeURIComponent(urlPath);
-  } catch {
-    throw malformedDiscovery('invalid DAV href encoding');
-  }
+  const canonical = canonicalPathname(urlPath);
   if (context.expectedPath !== undefined) {
-    if (!decoded.startsWith(context.expectedPath)) {
+    if (!canonical.startsWith(context.expectedPath)) {
       throw malformedDiscovery('DAV href lies outside the requested collection');
     }
-    const remainder = decoded.slice(context.expectedPath.length);
+    const remainder = canonical.slice(context.expectedPath.length);
     if (remainder !== '') {
       const segments = remainder.split('/').filter(Boolean);
       if (segments.length !== 1) {
@@ -312,7 +317,7 @@ function canonicalHref(rawHref, context = {}) {
       }
     }
   }
-  return decoded;
+  return canonical;
 }
 
 function parseMultiStatus(xml, context = {}) {
@@ -631,6 +636,17 @@ export function createVaultStore(options = {}) {
   if (!Number.isSafeInteger(maxRevisionBytes) || maxRevisionBytes <= 0) {
     throw new VaultError('INVALID_OPTION', 'maxRevisionBytes must be a positive integer');
   }
+  const maxMetadataBytes = Math.min(transportLimit, MAX_HEAD_BYTES);
+
+  function assertMetadataSize(kind, bytes) {
+    if (bytes.length > maxMetadataBytes) {
+      throw new VaultError(
+        'METADATA_TOO_LARGE',
+        `${kind} representation exceeds the readable metadata limit of ${maxMetadataBytes} bytes`,
+        { kind, bytes: bytes.length, limit: maxMetadataBytes },
+      );
+    }
+  }
 
   const namespace = `dshsync/v1/${vaultId}`;
   const base = `/${namespace}`;
@@ -729,17 +745,32 @@ export function createVaultStore(options = {}) {
       return { status: 'unknown', reason: 'superseded' };
     };
 
-    const verifyAfterRetryRejection = async () => {
+    const reconcileRetryFailure = async (retryStatus) => {
       let current;
       try {
         current = await readRaw(path);
       } catch {
-        return { status: 'unknown', reason: 'retry-precondition' };
+        return { status: 'unknown', reason: 'retry-terminal', retryStatus };
       }
       if (current !== null && bytesEqual(current.bytes, bytes)) {
-        return { status: 'applied', etag: current.etag, recovery: 'verified-applied-after-retry' };
+        return {
+          status: 'applied',
+          etag: current.etag,
+          recovery: 'verified-applied-after-retry',
+          retryStatus,
+        };
       }
-      return { status: 'unknown', reason: 'retry-precondition' };
+      return { status: 'unknown', reason: 'retry-terminal', retryStatus };
+    };
+
+    const preserveRetryRecovery = (result) => {
+      if (result.status !== 'applied') return result;
+      return {
+        ...result,
+        recovery: result.recovery === 'verified-applied-after-retry'
+          ? result.recovery
+          : 'verified-not-applied-retried',
+      };
     };
 
     const attempt = async () => {
@@ -747,16 +778,17 @@ export function createVaultStore(options = {}) {
       try {
         response = await transport.put(path, bytes, conditionHeaders(conditions));
       } catch (error) {
-        if (!isAmbiguousError(error)) throw error;
+        if (!isAmbiguousError(error)) {
+          if (retried && error instanceof DavError && error.status !== undefined) {
+            return reconcileRetryFailure(error.status);
+          }
+          throw error;
+        }
         const resolved = await resolveAmbiguous(path, bytes, conditions);
         if (resolved.status === 'not-applied') {
           if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
           retried = true;
-          const retry = await attempt();
-          if (retry.status === 'applied') {
-            return { ...retry, recovery: 'verified-not-applied-retried' };
-          }
-          return retry;
+          return preserveRetryRecovery(await attempt());
         }
         return resolved;
       }
@@ -771,7 +803,7 @@ export function createVaultStore(options = {}) {
         return verifyRepresentation('verified-representation', nullReason);
       }
       if (response.status === 412) {
-        if (retried) return verifyAfterRetryRejection();
+        if (retried) return reconcileRetryFailure(412);
         return { status: 'precondition-failed', etag: response.etag ?? null };
       }
       if (isAmbiguousStatus(response.status)) {
@@ -779,14 +811,11 @@ export function createVaultStore(options = {}) {
         if (resolved.status === 'not-applied') {
           if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
           retried = true;
-          const retry = await attempt();
-          if (retry.status === 'applied') {
-            return { ...retry, recovery: 'verified-not-applied-retried' };
-          }
-          return retry;
+          return preserveRetryRecovery(await attempt());
         }
         return resolved;
       }
+      if (retried) return reconcileRetryFailure(response.status);
       throw davStatusError(response, 'PUT', path);
     };
 
@@ -853,7 +882,7 @@ export function createVaultStore(options = {}) {
     if (response.status === 404) return [];
     await requireSuccess(response, 'PROPFIND', path);
     const basePrefix = transport.basePath === '/' ? '' : transport.basePath.replace(/\/$/, '');
-    const expectedPath = `${basePrefix}${path}`;
+    const expectedPath = canonicalPathname(`${basePrefix}${path}`);
     return parseMultiStatus(response.bytes.toString('utf8'), {
       origin: transport.origin,
       expectedPath,
@@ -953,8 +982,10 @@ export function createVaultStore(options = {}) {
     if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
       throw new VaultError('INVALID_OPTION', 'peer records require a conditional write');
     }
+    const peerBytes = Buffer.from(bytes);
+    assertMetadataSize('peer', peerBytes);
     await ensureCapabilities();
-    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, Buffer.from(bytes), conditions);
+    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, peerBytes, conditions);
     if (result.status === 'applied') return { status: 'applied', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
     if (result.status === 'precondition-failed') return { status: 'conflict', etag: result.etag };
     return result;
@@ -995,6 +1026,19 @@ export function createVaultStore(options = {}) {
       stale: Buffer.from('probe-5'),
     };
 
+    const requireUnchanged = async (label, expectedBytes, expectedEtag) => {
+      try {
+        const current = await readRaw(probePath);
+        if (current === null
+          || !bytesEqual(current.bytes, expectedBytes)
+          || current.etag !== expectedEtag) {
+          reasons.push(`${label}-mutated`);
+        }
+      } catch {
+        reasons.push(`${label}-unreadable`);
+      }
+    };
+
     try {
       create = await transport.put(probePath, bodies.create, { 'If-None-Match': '*' });
       if (create.status === 401 || create.status === 403) {
@@ -1012,9 +1056,11 @@ export function createVaultStore(options = {}) {
           const duplicate = await transport.put(probePath, bodies.duplicate, { 'If-None-Match': '*' });
           immutableCreate = duplicate.status === 412;
           if (!immutableCreate) reasons.push(`if-none-match-not-enforced-${duplicate.status}`);
+          await requireUnchanged('if-none-match', bodies.create, firstEtag);
 
           const wrong = await transport.put(probePath, bodies.wrong, { 'If-Match': wrongEtag });
           if (wrong.status !== 412) reasons.push(`if-match-not-enforced-${wrong.status}`);
+          await requireUnchanged('if-match', bodies.create, firstEtag);
 
           const update = await transport.put(probePath, bodies.update, { 'If-Match': firstEtag });
           if (!isSuccess(update.status)) {
@@ -1030,6 +1076,9 @@ export function createVaultStore(options = {}) {
 
             const stale = await transport.put(probePath, bodies.stale, { 'If-Match': firstEtag });
             if (stale.status !== 412) reasons.push(`stale-if-match-not-enforced-${stale.status}`);
+            if (secondEtag !== null) {
+              await requireUnchanged('stale-if-match', bodies.update, secondEtag);
+            }
 
             strongEtags = isStrongEtag(firstEtag) && isStrongEtag(secondEtag);
             if (!strongEtags) reasons.push('weak-etags');
@@ -1078,6 +1127,7 @@ export function createVaultStore(options = {}) {
   }
 
   async function recordHistory(headBytes) {
+    if (headBytes.length > maxMetadataBytes) return false;
     try {
       const result = await putImmutable(`${paths.history}${sha256Hex(headBytes)}.json`, headBytes);
       return result.status === 'created' || result.status === 'exists';
@@ -1162,6 +1212,21 @@ export function createVaultStore(options = {}) {
       };
     }
 
+    const head = {
+      format: HEAD_FORMAT,
+      generation: randomUUID(),
+      revision: revisionId,
+      parent: current.head === null ? null : current.head.revision,
+      deviceId: publisherDeviceId,
+      createdAt: now().toISOString(),
+    };
+    const invalidHead = validateHeadValue(head);
+    if (invalidHead !== null) {
+      throw new VaultError('INVALID_OPTION', `generated head is invalid: ${invalidHead}`);
+    }
+    const headBytes = Buffer.from(JSON.stringify(head), 'utf8');
+    assertMetadataSize('head', headBytes);
+
     await ensureNamespace();
     await ensureCapabilities();
 
@@ -1180,19 +1245,6 @@ export function createVaultStore(options = {}) {
       };
     }
 
-    const head = {
-      format: HEAD_FORMAT,
-      generation: randomUUID(),
-      revision: revisionId,
-      parent: current.head === null ? null : current.head.revision,
-      deviceId: publisherDeviceId,
-      createdAt: now().toISOString(),
-    };
-    const invalidHead = validateHeadValue(head);
-    if (invalidHead !== null) {
-      throw new VaultError('INVALID_OPTION', `generated head is invalid: ${invalidHead}`);
-    }
-    const headBytes = Buffer.from(JSON.stringify(head), 'utf8');
     const conditions = current.etag === null ? { ifNoneMatch: '*' } : { ifMatch: current.etag };
     const headResult = await putWithConditions(paths.head, headBytes, conditions);
 
@@ -1206,6 +1258,7 @@ export function createVaultStore(options = {}) {
         etag: headResult.etag,
         historyRecorded,
         ...(headResult.recovery ? { recovery: headResult.recovery } : {}),
+        ...(headResult.retryStatus !== undefined ? { retryStatus: headResult.retryStatus } : {}),
       };
     }
     if (headResult.status === 'precondition-failed') {
@@ -1309,6 +1362,8 @@ export function createVaultStore(options = {}) {
     if (invalidReason !== null) {
       throw new VaultError('INVALID_OPTION', `repair head is invalid: ${invalidReason}`);
     }
+    const headBytes = Buffer.from(JSON.stringify(newHead), 'utf8');
+    assertMetadataSize('repair-head', headBytes);
     await ensureCapabilities();
 
     const current = await readHead();
@@ -1363,7 +1418,6 @@ export function createVaultStore(options = {}) {
       });
     }
 
-    const headBytes = Buffer.from(JSON.stringify(newHead), 'utf8');
     const result = await putWithConditions(paths.head, headBytes, { ifMatch: invalid.etag });
     if (result.status === 'applied') {
       const historyRecorded = await recordHistory(headBytes);
@@ -1393,6 +1447,7 @@ export function createVaultStore(options = {}) {
     namespace,
     deviceId,
     paths,
+    limits: { maxRevisionBytes, maxMetadataBytes },
     ensureNamespace,
     probeConditionalWrites,
     verifyConnection,

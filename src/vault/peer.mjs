@@ -13,11 +13,13 @@ const RECORD_KEYS = Object.freeze([
   'vaultId',
   'deviceId',
   'version',
+  'dshVersion',
   'updatedAt',
   'displayName',
   'auth',
 ]);
 const AUTH_KEYS = Object.freeze(['algorithm', 'mac']);
+const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 export class PeerError extends Error {
   constructor(code, message, details = {}) {
@@ -77,9 +79,17 @@ function macPayload(record) {
     record.vaultId,
     record.deviceId,
     record.version,
+    record.dshVersion,
     record.updatedAt,
     record.displayName,
   ]);
+}
+
+function validateDshVersion(dshVersion) {
+  if (typeof dshVersion !== 'string' || !SEMVER_PATTERN.test(dshVersion)) {
+    throw new PeerError('INVALID_DSH_VERSION', 'dshVersion must be an exact SemVer 2.0.0 string');
+  }
+  return dshVersion;
 }
 
 function recordSchemaReason(record) {
@@ -94,6 +104,9 @@ function recordSchemaReason(record) {
   if (!Number.isInteger(record.version)
     || record.version < PEER_VERSION_MIN
     || record.version > PEER_VERSION_MAX) {
+    return 'invalid-record';
+  }
+  if (typeof record.dshVersion !== 'string' || !SEMVER_PATTERN.test(record.dshVersion)) {
     return 'invalid-record';
   }
   if (typeof record.updatedAt !== 'string' || !canonicalTimestamp(record.updatedAt)) {
@@ -139,6 +152,7 @@ function signedRecord(record, key) {
   return { ...record, auth: { algorithm: 'HMAC-SHA256', mac } };
 }
 
+// `version` is the peer-record counter/schema generation; DSH releases use `dshVersion`.
 function validateVersion(version) {
   if (!Number.isInteger(version) || version < PEER_VERSION_MIN || version > PEER_VERSION_MAX) {
     throw new PeerError(
@@ -188,6 +202,7 @@ export function createPeerRegistry(options = {}) {
       throw new PeerError('PEER_NOT_PAIRED', 'only a paired local device ID may register a peer record');
     }
     const version = validateVersion(registerOptions.version ?? 1);
+    const dshVersion = validateDshVersion(registerOptions.dshVersion);
     let displayName = registerOptions.displayName;
     if (displayName === undefined) displayName = null;
     if (displayName !== null) {
@@ -202,6 +217,7 @@ export function createPeerRegistry(options = {}) {
       vaultId,
       deviceId,
       version,
+      dshVersion,
       updatedAt: now().toISOString(),
       displayName,
     }, key);
@@ -275,10 +291,19 @@ export function createPeerRegistry(options = {}) {
     return floor;
   }
 
+  async function getDshVersions() {
+    const listed = await list();
+    return listed.records
+      .filter((entry) => entry.trusted)
+      .map((entry) => ({ deviceId: entry.record.deviceId, dshVersion: entry.record.dshVersion }))
+      .sort((left, right) => left.deviceId.localeCompare(right.deviceId));
+  }
+
   return {
     vaultId,
     register,
     list,
     getVersionFloor,
+    getDshVersions,
   };
 }
