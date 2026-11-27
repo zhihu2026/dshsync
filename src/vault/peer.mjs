@@ -99,8 +99,8 @@ function recordSchemaReason(record) {
     return 'invalid-record';
   }
   if (record.format !== PEER_FORMAT) return 'invalid-record';
-  if (!DEVICE_ID_PATTERN.test(record.vaultId)) return 'invalid-record';
-  if (!DEVICE_ID_PATTERN.test(record.deviceId)) return 'invalid-record';
+  if (typeof record.vaultId !== 'string' || !DEVICE_ID_PATTERN.test(record.vaultId)) return 'invalid-record';
+  if (typeof record.deviceId !== 'string' || !DEVICE_ID_PATTERN.test(record.deviceId)) return 'invalid-record';
   if (!Number.isInteger(record.version)
     || record.version < PEER_VERSION_MIN
     || record.version > PEER_VERSION_MAX) {
@@ -245,12 +245,22 @@ export function createPeerRegistry(options = {}) {
       : { ifMatch: existing.etag };
     const result = await store.putPeer(deviceId, bytes, conditions);
     if (result.status === 'applied') {
-      return { status: 'applied', record, etag: result.etag };
+      return {
+        status: 'applied',
+        record,
+        etag: result.etag,
+        ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      };
     }
     if (result.status === 'conflict') {
       return { status: 'conflict', record, etag: result.etag };
     }
-    return { status: 'unknown', record, reason: result.reason };
+    return {
+      status: 'unknown',
+      record,
+      reason: result.reason,
+      ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+    };
   }
 
   async function list() {

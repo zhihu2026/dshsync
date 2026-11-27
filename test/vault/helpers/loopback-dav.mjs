@@ -359,6 +359,18 @@ export async function startLoopbackDav(options = {}) {
         finish(404, { 'Content-Type': 'text/plain' }, request.method === 'HEAD' ? undefined : 'not found');
         return;
       }
+      const override = typeof faults.getResponse === 'function'
+        ? faults.getResponse({ method: request.method, path })
+        : null;
+      if (override) {
+        const headers = { 'Content-Length': String((override.bytes ?? existing.bytes).length) };
+        if (override.etag !== false) headers.ETag = existing.etag;
+        if (override.contentRange) headers['Content-Range'] = override.contentRange;
+        record.status = override.status;
+        response.writeHead(override.status, headers);
+        response.end(request.method === 'HEAD' ? undefined : (override.bytes ?? existing.bytes));
+        return;
+      }
       const headers = {
         'Content-Length': String(existing.bytes.length),
         'Content-Type': 'application/octet-stream',

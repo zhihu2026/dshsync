@@ -412,10 +412,14 @@ export function readZip(input, options = {}) {
     const extraLength = buffer.readUInt16LE(cursor + 30);
     const commentLength = buffer.readUInt16LE(cursor + 32);
     const externalAttributes = buffer.readUInt32LE(cursor + 38);
+    const diskStart = buffer.readUInt16LE(cursor + 34);
     const localOffset = buffer.readUInt32LE(cursor + 42);
     const recordEnd = cursor + 46 + nameLength + extraLength + commentLength;
     if (recordEnd > buffer.length || localOffset + 30 > buffer.length) {
       throw new ZipError('BAD_ARCHIVE', 'truncated ZIP central directory entry');
+    }
+    if (diskStart !== 0) {
+      throw new ZipError('BAD_ARCHIVE', 'ZIP central entry declares a different disk');
     }
 
     const rawName = decodeUtf8(buffer.subarray(cursor + 46, cursor + 46 + nameLength), 'central entry name');

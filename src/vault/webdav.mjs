@@ -270,11 +270,16 @@ function davChildren(node, local) {
 
 function canonicalPathname(pathname) {
   return pathname.split('/').map((segment) => {
+    let decoded;
     try {
-      return encodeURIComponent(decodeURIComponent(segment));
+      decoded = decodeURIComponent(segment);
     } catch {
       throw malformedDiscovery('invalid DAV href encoding');
     }
+    if (decoded === '.' || decoded === '..') {
+      throw malformedDiscovery('non-canonical DAV href');
+    }
+    return encodeURIComponent(decoded);
   }).join('/');
 }
 
@@ -311,8 +316,8 @@ function canonicalHref(rawHref, context = {}) {
     }
     const remainder = canonical.slice(context.expectedPath.length);
     if (remainder !== '') {
-      const segments = remainder.split('/').filter(Boolean);
-      if (segments.length !== 1) {
+      const withoutTrailing = remainder.endsWith('/') ? remainder.slice(0, -1) : remainder;
+      if (withoutTrailing === '' || withoutTrailing.includes('/') || withoutTrailing.startsWith('/')) {
         throw malformedDiscovery('DAV href lies outside the requested depth');
       }
     }
@@ -637,6 +642,12 @@ export function createVaultStore(options = {}) {
     throw new VaultError('INVALID_OPTION', 'maxRevisionBytes must be a positive integer');
   }
   const maxMetadataBytes = Math.min(transportLimit, MAX_HEAD_BYTES);
+  const maxDiscoveryBytes = options.maxDiscoveryBytes === undefined
+    ? 8 * 1024 * 1024
+    : options.maxDiscoveryBytes;
+  if (!Number.isSafeInteger(maxDiscoveryBytes) || maxDiscoveryBytes <= 0) {
+    throw new VaultError('INVALID_OPTION', 'maxDiscoveryBytes must be a positive integer');
+  }
 
   function assertMetadataSize(kind, bytes) {
     if (bytes.length > maxMetadataBytes) {
@@ -692,6 +703,13 @@ export function createVaultStore(options = {}) {
     const response = await transport.get(path);
     if (response.status === 404) return null;
     await requireSuccess(response, 'GET', path);
+    if (response.status !== 200 || response.headers.get('content-range') !== null) {
+      throw new DavError('INCOMPLETE_READ', `GET ${path} did not return a complete representation`, {
+        path,
+        status: response.status,
+        contentRange: response.headers.get('content-range'),
+      });
+    }
     if (!isStrongEtag(response.etag)) {
       throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
         path,
@@ -825,7 +843,12 @@ export function createVaultStore(options = {}) {
   async function putImmutable(path, bytes) {
     const result = await putWithConditions(path, bytes, { ifNoneMatch: '*' });
     if (result.status === 'applied') {
-      return { status: 'created', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
+      return {
+        status: 'created',
+        etag: result.etag,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      };
     }
     if (result.status === 'precondition-failed') {
       let existing;
@@ -878,7 +901,19 @@ export function createVaultStore(options = {}) {
   }
 
   async function listCollection(path) {
-    const response = await transport.propfind(path, '1');
+    let response;
+    try {
+      response = await transport.propfind(path, '1', { maxResponseBytes: maxDiscoveryBytes });
+    } catch (error) {
+      if (error instanceof DavError && error.code === 'RESPONSE_TOO_LARGE') {
+        throw new VaultError(
+          'DAV_DISCOVERY_TOO_LARGE',
+          'DAV discovery response exceeds the configured discovery budget',
+          { limit: maxDiscoveryBytes, path },
+        );
+      }
+      throw error;
+    }
     if (response.status === 404) return [];
     await requireSuccess(response, 'PROPFIND', path);
     const basePrefix = transport.basePath === '/' ? '' : transport.basePath.replace(/\/$/, '');
@@ -892,12 +927,17 @@ export function createVaultStore(options = {}) {
   async function listRevisions() {
     const entries = await listCollection(paths.revisions);
     const revisions = [];
+    const seenIds = new Set();
     for (const entry of entries) {
       if (entry.collection) continue;
       const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
       if (!name.endsWith('.seal')) continue;
       const id = name.slice(0, -5);
       if (!REVISION_ID_PATTERN.test(id)) continue;
+      if (seenIds.has(id)) {
+        throw new VaultError('DAV_DISCOVERY_INVALID', 'DAV listing aliases a revision identity', { id });
+      }
+      seenIds.add(id);
       revisions.push({ id, etag: entry.etag, size: entry.size });
     }
     return revisions.sort((left, right) => left.id.localeCompare(right.id));
@@ -906,12 +946,17 @@ export function createVaultStore(options = {}) {
   async function listHistory() {
     const entries = await listCollection(paths.history);
     const records = [];
+    const seenIds = new Set();
     for (const entry of entries) {
       if (entry.collection) continue;
       const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
       if (!name.endsWith('.json')) continue;
       const id = name.slice(0, -5);
       if (!REVISION_ID_PATTERN.test(id)) continue;
+      if (seenIds.has(id)) {
+        throw new VaultError('DAV_DISCOVERY_INVALID', 'DAV listing aliases a history identity', { id });
+      }
+      seenIds.add(id);
       const record = { id, etag: entry.etag, bytes: null, head: null, invalidReason: null };
       try {
         const raw = await readRaw(`${paths.history}${id}.json`);
@@ -946,12 +991,17 @@ export function createVaultStore(options = {}) {
   async function listPeerIds() {
     const entries = await listCollection(paths.peers);
     const ids = [];
+    const seenIds = new Set();
     for (const entry of entries) {
       if (entry.collection) continue;
       const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
       if (!name.endsWith('.json')) continue;
       const id = name.slice(0, -5);
       if (!DEVICE_ID_PATTERN.test(id)) continue;
+      if (seenIds.has(id)) {
+        throw new VaultError('DAV_DISCOVERY_INVALID', 'DAV listing aliases a peer identity', { id });
+      }
+      seenIds.add(id);
       ids.push(id);
     }
     return ids.sort();
@@ -986,7 +1036,14 @@ export function createVaultStore(options = {}) {
     assertMetadataSize('peer', peerBytes);
     await ensureCapabilities();
     const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, peerBytes, conditions);
-    if (result.status === 'applied') return { status: 'applied', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
+    if (result.status === 'applied') {
+      return {
+        status: 'applied',
+        etag: result.etag,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      };
+    }
     if (result.status === 'precondition-failed') return { status: 'conflict', etag: result.etag };
     return result;
   }
@@ -1242,6 +1299,7 @@ export function createVaultStore(options = {}) {
         reason: revision.reason ?? 'revision-outcome-unknown',
         head: current.head,
         etag: current.etag,
+        ...(revision.retryStatus !== undefined ? { retryStatus: revision.retryStatus } : {}),
       };
     }
 
@@ -1280,6 +1338,7 @@ export function createVaultStore(options = {}) {
       reason: headResult.reason ?? 'head-outcome-unknown',
       head: current.head,
       etag: current.etag,
+      ...(headResult.retryStatus !== undefined ? { retryStatus: headResult.retryStatus } : {}),
     };
   }
 
@@ -1291,7 +1350,9 @@ export function createVaultStore(options = {}) {
       }
       const dav = optionsResponse.headers.get('dav');
       let namespaceReady = false;
-      const propfind = await transport.propfind(paths.root, '0');
+      const propfind = await transport.propfind(paths.root, '0', {
+        maxResponseBytes: maxDiscoveryBytes,
+      });
       if (isSuccess(propfind.status)) namespaceReady = true;
       else if (propfind.status === 404 || propfind.status === 405) namespaceReady = false;
       else throw davStatusError(propfind, 'PROPFIND', paths.root);
@@ -1352,18 +1413,33 @@ export function createVaultStore(options = {}) {
     return status;
   }
 
+  function snapshotHeadCandidate(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new VaultError('INVALID_OPTION', 'repair head must be an object');
+    }
+    const candidate = { ...value, generation: randomUUID() };
+    const reason = validateHeadValue(candidate);
+    if (reason !== null) {
+      throw new VaultError('INVALID_OPTION', `repair head is invalid: ${reason}`);
+    }
+    const bytes = Buffer.from(JSON.stringify(candidate), 'utf8');
+    const reparsed = JSON.parse(bytes.toString('utf8'));
+    const reparsedReason = validateHeadValue(reparsed);
+    if (reparsedReason !== null) {
+      throw new VaultError('INVALID_OPTION', `repair head bytes are invalid: ${reparsedReason}`);
+    }
+    return { head: Object.freeze(reparsed), bytes };
+  }
+
   async function repairHead(repairOptions = {}) {
-    const invalid = repairOptions.invalid;
-    if (!invalid || !Buffer.isBuffer(invalid.bytes) || typeof invalid.etag !== 'string') {
+    const invalidInput = repairOptions.invalid;
+    if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes) || typeof invalidInput.etag !== 'string') {
       throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes and ETag');
     }
-    const newHead = repairOptions.newHead;
-    const invalidReason = validateHeadValue(newHead);
-    if (invalidReason !== null) {
-      throw new VaultError('INVALID_OPTION', `repair head is invalid: ${invalidReason}`);
-    }
-    const headBytes = Buffer.from(JSON.stringify(newHead), 'utf8');
-    assertMetadataSize('repair-head', headBytes);
+    const invalidBytes = Buffer.from(invalidInput.bytes);
+    const invalidEtag = invalidInput.etag;
+    const candidate = snapshotHeadCandidate(repairOptions.newHead);
+    assertMetadataSize('repair-head', candidate.bytes);
     await ensureCapabilities();
 
     const current = await readHead();
@@ -1387,11 +1463,11 @@ export function createVaultStore(options = {}) {
         { reason: current.invalid.reason },
       );
     }
-    if (current.invalid.etag !== invalid.etag || !bytesEqual(current.invalid.bytes, invalid.bytes)) {
+    if (current.invalid.etag !== invalidEtag || !bytesEqual(current.invalid.bytes, invalidBytes)) {
       throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
     }
 
-    const targetRevision = await readRevision(newHead.revision);
+    const targetRevision = await readRevision(candidate.head.revision);
     try {
       const header = inspectSealHeader(targetRevision.bytes);
       if (header.ciphertextLength !== header.plaintextLength) {
@@ -1405,29 +1481,31 @@ export function createVaultStore(options = {}) {
       }
       throw error;
     }
-    if (newHead.parent !== null) await readRevision(newHead.parent);
+    if (candidate.head.parent !== null) await readRevision(candidate.head.parent);
 
-    const quarantinedId = sha256Hex(invalid.bytes);
-    const quarantine = await putImmutable(`${paths.quarantine}${quarantinedId}.json`, invalid.bytes);
+    const quarantinedId = sha256Hex(invalidBytes);
+    const quarantine = await putImmutable(`${paths.quarantine}${quarantinedId}.json`, invalidBytes);
     if (quarantine.status === 'collision') {
       throw new VaultError('QUARANTINE_COLLISION', 'quarantine object already contains different bytes');
     }
     if (quarantine.status === 'unknown') {
       throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'quarantine outcome could not be verified', {
         reason: quarantine.reason,
+        ...(quarantine.retryStatus !== undefined ? { retryStatus: quarantine.retryStatus } : {}),
       });
     }
 
-    const result = await putWithConditions(paths.head, headBytes, { ifMatch: invalid.etag });
+    const result = await putWithConditions(paths.head, candidate.bytes, { ifMatch: invalidEtag });
     if (result.status === 'applied') {
-      const historyRecorded = await recordHistory(headBytes);
+      const historyRecorded = await recordHistory(candidate.bytes);
       return {
         status: 'applied',
-        head: newHead,
+        head: candidate.head,
         etag: result.etag,
         quarantinedId,
         historyRecorded,
         ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
       };
     }
     if (result.status === 'precondition-failed') {
@@ -1439,6 +1517,7 @@ export function createVaultStore(options = {}) {
     }
     throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'repair head outcome could not be verified', {
       reason: result.reason,
+      ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
     });
   }
 
@@ -1447,7 +1526,7 @@ export function createVaultStore(options = {}) {
     namespace,
     deviceId,
     paths,
-    limits: { maxRevisionBytes, maxMetadataBytes },
+    limits: { maxRevisionBytes, maxMetadataBytes, maxDiscoveryBytes },
     ensureNamespace,
     probeConditionalWrites,
     verifyConnection,

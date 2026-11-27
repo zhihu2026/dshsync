@@ -113,7 +113,7 @@ Peers (`src/vault/peer.mjs`)
 - Authentication is HMAC-SHA256 under a key derived from the vault passphrase
   with domain separation:
   `PBKDF2-SHA256(passphrase, SHA-256("dshsync.peer-auth.v1\0" + vaultId), 600000, 32)`.
-  MAC input binds `format, vaultId, deviceId, version, updatedAt, displayName`.
+  MAC input binds `format, vaultId, deviceId, version, dshVersion, updatedAt, displayName`.
 - Registration requires a locally paired device ID. Records from another vault
   directory, a wrong passphrase, or a forged MAC are rejected.
 - `getVersionFloor()` considers only MAC-valid, vault-bound, paired records;
@@ -143,13 +143,18 @@ Store methods: `ensureNamespace`, `probeConditionalWrites`, `verifyConnection`,
 `getStatus`, `readHead`, `listRevisions`, `listHistory`, `listPeerIds`,
 `readRevision`, `readPeer`, `putPeer`, `publish`, `repairHead`.
 Store options: `transport`, `vaultId`, `deviceId`, `maxRevisionBytes` (clamped
-to the transport read limit), `now`.
+to the transport read limit), `maxDiscoveryBytes` (independent DAV listing
+budget, default 8 MiB), `now`.
+`store.limits` exposes `maxRevisionBytes`, `maxMetadataBytes`,
+`maxDiscoveryBytes`.
 `publish` accepts only a valid sealed envelope; a head has
 `format, generation, revision, parent, deviceId, createdAt`, where `generation`
-is a fresh UUID per publication and is stable across write retries. History
-object names are the SHA-256 of head-generation bytes; repeating the current
-head revision returns `{ status: "unchanged" }` with `historyRecorded`
-verified by reading the corresponding history row.
+is a fresh UUID per publication and is stable across write retries. Repair
+always assigns a fresh generation. History object names are the SHA-256 of
+head-generation bytes; repeating the current head revision returns
+`{ status: "unchanged" }` with `historyRecorded` verified by reading the
+corresponding history row. Unknown/retry outcomes carry `retryStatus` when a
+terminal retry response was observed.
 
 Peer registry methods: `register`, `list`, `getVersionFloor`, `getDshVersions`.
 Records require `dshVersion` (exact SemVer 2.0.0, prerelease/build preserved);
@@ -258,10 +263,11 @@ Full scoped suite after round 2: **125 pass / 0 fail**.
 
 `test/vault/review-round3.test.mjs` (12 tests: 3 P1 + 3 P2 cases, some
 parameterized) and `test/vault/peer-dsh-version.test.mjs` (5 tests for Tower's
-DSH-version requirement) were run before implementation. R3 started at
-3 pass / 14 fail; the only passes were the well-formed astral-name control and
-the already-implemented repair/peer metadata-size checks after the shared
-metadata limit was added.
+DSH-version requirement) were run before implementation. The exact-parent
+replay was **1 pass / 16 fail**; the only pass was the well-formed astral-name
+control. The earlier intermediate count of 3 pass / 14 fail included changes
+made while the shared metadata limit was landing and is not the exact-parent
+replay.
 
 Round-3 behavior now enforced:
 
@@ -288,6 +294,40 @@ Round-3 behavior now enforced:
   never ordered as DSH versions.
 
 Full scoped suite after round 3: **142 pass / 0 fail**.
+
+## Review round 4 evidence
+
+`test/vault/review-round4.test.mjs` (12 tests) was run against 1e5ef0d before
+implementation: **0 pass / 12 fail**. The exact-parent replay was 0/12 because
+all round-four cases were new behavior.
+
+Round-4 behavior now enforced:
+
+- Repair snapshots and freezes one candidate (`{...input, generation: fresh
+  UUID}`), revalidates its serialized bytes, copies the invalid head bytes and
+  ETag before the first await, and uses that candidate for target validation,
+  quarantine, CAS, history and the returned head. A caller mutating the
+  original object cannot change what is validated or written.
+- Repair always assigns a fresh generation, even when replaying a previously
+  valid head; history gets a new generation row and a new ETag.
+- `readRaw` (the foundation for head/revision/peer/history reads, CAS recovery
+  and repair) requires a complete `200` response and rejects any Content-Range,
+  including a 206 with a strong ETag. A partial response can no longer make
+  repair replace a valid head.
+- `retryStatus` is preserved in public publish unknown/applied outcomes and
+  propagated through peer registration and repair wrappers, alongside
+  `verified-applied-after-retry` where exact readback proves application.
+- Discovery has an independent `maxDiscoveryBytes` budget (default 8 MiB),
+  exposed in `store.limits`. A small transport cap no longer breaks listing,
+  and aggregate overflow is `DAV_DISCOVERY_TOO_LARGE`.
+- Peer schema rejects non-string vault/device IDs before regex coercion, so a
+  malformed object-valued ID cannot abort enumeration or hide valid peers.
+- DAV depth scope rejects noncanonical slash aliases (for example an extra
+  slash before a revision basename), rejects `.`/`..` segments, and refuses
+  duplicate IDs after basename extraction.
+- ZIP central entries must declare disk 0 in a supported single-disk archive.
+
+Full scoped suite after round 4: **154 pass / 0 fail**.
 
 ## Known limits / follow-ups
 
@@ -318,4 +358,5 @@ Full scoped suite after round 3: **142 pass / 0 fail**.
   that view atomic across both version writers is outside M2; no unrelated lock
   system is added here.
 - Peer records authenticate vault membership; they are not a substitute for the
-  M6 coordination/version policy, which consumes `getVersionFloor()`.
+  M6 coordination/version policy, which consumes exact `dshVersion` values from
+  `getDshVersions()`/`list()` and applies its own SemVer policy.
