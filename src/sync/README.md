@@ -47,6 +47,7 @@ const coordinator = await createSyncCoordinator({
 - `devices()`、`clearLastResult()`、`updateSettings(patch)`、`recover()`、`dispose()`、`syncNow(options)`（preview+apply 一步）。
 - 所有门面 DTO 带 `schemaVersion: 1`；`status` 暴露 `undoAvailable`/`undoRevision`、`restoreAvailable`/`restoreRevision`、`localOverrides`、`writeStrategy` 与 M5 `transaction`，均与 `lastResult` 独立。
 - 分类映射导出：`CATEGORY_SETTING_KEYS = {plugins:'plugin',instructions:'instruction',skills:'skill'}` 与 `categoriesFromSettings(flags)`。
+- 协调器接受的 `categories` 是 canonical 数组 `['plugin','instruction','skill']` 的子集；`[]` 表示不同步任何分类（与省略/`null` 的默认三类不同）。M7 的设备 flags 对象必须先在宿主边界用 `categoriesFromSettings(flags)` 映射成数组，M6 不接受 flags 对象。
 
 ### 预览与确认绑定
 
@@ -208,7 +209,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - no-op：automatic no-op 走 apply 的完整 observation/confirmation/base reducer；不直接读取/写入 pre-preview state。
 - completion：normal/recovered 共用一个 transition，精确消费 releasedKeys/rejoinCategories 并更新 ledger；本地 undo 用 retained blobs 可在远端不可用时恢复。
 - connection：所有 facade 端口产生 connectionId；connect 在 namespace/register 前绑定/校验 pending；vaultId 显式或稳定派生并持久化。
-- 验证：harness 精确归档 M4 4377cbf、M5 3cb4dfa、M10 f727960；81/81；直接运行 61 total / 8 pass / 53 skip。
+- 验证：harness 精确归档 M4 4377cbf、M5 R3 f6dc728、M10 f727960；83/83；直接运行 61 total / 8 pass / 53 skip。
 
 ## 正确性边界（必须明确）
 

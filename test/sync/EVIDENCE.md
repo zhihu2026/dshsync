@@ -9,7 +9,7 @@
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
 | M4 snapshot | wt-4 工作树 | `4377cbf`（review tip） |
-| M5 desktop transaction | wt-5 工作树 | `3cb4dfa` |
+| M5 desktop transaction | wt-5 工作树 | `f6dc728`（R3 契约提交；文档 tip `3e84fa5`） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -24,11 +24,11 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 81
-# pass 81
+# tests 83
+# pass 83
 # fail 0
 # skipped 0
-# duration_ms ~17s
+# duration_ms ~18s
 ```
 
 worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
@@ -40,7 +40,7 @@ node --test test/sync/*.test.mjs
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 81/81 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 83/83 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -212,7 +212,7 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 
 - M4 `4377cbf`
 - M10 `f727960`
-- M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`
+- M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`（R2/R3 历史 pin；当前 R4 pin 为 `f6dc728`）
 
 ### R2 覆盖映射
 
@@ -253,7 +253,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 # tests 80, pass 80, fail 0
 ```
 
-新增真实依赖 pin：M4 `04af7b7`（hostCwd/private-boundary），M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`。harness 显式运行实际 probes（`reviewer-c-probes.harness.mjs`, `review-m4-m5-effects.harness.mjs`）并归档 pinned commit；worktree 直接运行只执行 8 个不依赖上游的测试，其余显式 skip。
+新增真实依赖 pin（R3 当时）：M4 `04af7b7`（hostCwd/private-boundary），M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`；R4 起 M5 为 `f6dc728`。harness 显式运行实际 probes（`reviewer-c-probes.harness.mjs`, `review-m4-m5-effects.harness.mjs`）并归档 pinned commit；worktree 直接运行只执行 8 个不依赖上游的测试，其余显式 skip。
 
 ### R3 覆盖映射
 
@@ -280,8 +280,10 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 对照与验证
 
-- reviewer-d 在 M10 `ac351da` 下指出 78/80（2 个是合法 `writeStrategy:'etag'` 字符串断言）；修复后同一 M6 代码在 M10 main `f727960`、M4 `4377cbf`、M5 `3cb4dfa` 的 harness 为 **81 tests / 81 pass**。
+- reviewer-d 在 M10 `ac351da` 下指出 78/80（2 个是合法 `writeStrategy:'etag'` 字符串断言）；修复后同一 M6 代码在 M10 main `f727960`、M4 `4377cbf`、M5 R3 `f6dc728` 的 harness 为 **83 tests / 83 pass**。
 - 新增 landed-uncertain publish recovery、M10 prepared repair、row/order scope、automatic no-op、connection rebind、validator 泄漏字段检查等回归；reviewer-c 的 15 probes 仍全绿。
+- M5 R3 契约（`f6dc728`）新增真实 M4→M6→M5 leaf unset 回归：同一 row 含可转移 `watch` 与 device-local `dshHome`，远端仅撤 `watch`；M6 请求只含 `rows.unset:[{rowId,field:'watch'}]`、无 `rows.deletes`、`order:null`，M5 写入后 `watch` 移除、`dshHome` 与其他 leaf 保留，engine undo 恢复 `watch` 且设备本地字段仍在。
+- 真实 M4→M6 port 对整行 `plugin-row:` 删除在调用 M5 前返回 `rejected/unsupported-effect`（`row-removal-unsupported`），patch 字节不变；engine preview 对远端整行删除返回同一稳定诊断并保持两侧不动。
 - worktree 直接运行：**61 total，8 pass / 53 explicit skip**（M4/M5 未合 main）。
 
 ### R4 覆盖
@@ -289,7 +291,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - P1.1 landed publish：recovery 先按 `target.revisionId` 识别实际落地的 candidate，再校验 generation/validator/raw/peer/running version；新增 loopback lost-reply 测试（fresh engine 返回 applied，base 指向实际 head）。
 - P1.2 repair identity：prepared M10 candidate 的 `candidateDigest/generation/bytes/original/observedHead` 持久化并在恢复时按实际 bytes/generation 匹配；exact-landed 成功、unchanged-original 明确 not-applied、superseded 清 fence；legacy M2 路径保留本地 quarantine bytes；damaged revision 与 invalid head 两形式均走 WAL。
 - P1.3 CAS：pre-CAS 独立比较 raw head digest 与 opaque validator；raw 变化即 stale；仅 raw 相同（已限定策略的 token 转换）允许 validator 变化；实际 guard 持久化后再 dispatch；post-commit 比较 revision/generation/validator/raw（token 转换按同 raw 允许）。
-- P1.4 Desktop scope：order 只传实际变化的维度；row/order 删除在 preview/所有执行器一致拒绝（`unsupported-effect`），remote-only 与 local-only 不再一个 ready 一个拒绝；真实 M4 order 双键测试只传 bundles，protected row 预拒绝。
+- P1.4 Desktop scope：order 只传实际变化的维度；row/order 删除在 preview、engine execute 与 port 入口一致拒绝（`unsupported-effect`），remote-only 与 local-only 不再一个 ready 一个拒绝；真实 M4 order 双键测试只传 bundles，protected row 预拒绝。M5 R3 只表达 `rows.unset` leaf 删除，M6 不再发送 `rows.deletes`；整行删除要求回 preview/port 的稳定诊断，不做“成功但行仍在”的 committed 报告。
 - P1.5 automatic no-op：统一走 `apply` 的确认/重算/状态 reducer；local edit 或后续 head 变化返回 stale，不再直接 read/write pre-preview state；duplicate audit 由 engine exclusive + facade serial 化。
 - P1.6 release/rejoin completion：operation 持久化 `releasedKeys/rejoinCategories`；正常/恢复/undo 使用同一 transition，release 只消费实际 restore 的 key，rejoin 只清除实际完成分类，recovery 更新 ledger。
 - P1.7 local undo：undo/restoreUndo 的 local proof 可在无远端可用时完成；recovery 在 committed/observed revision 不可读时优先使用 operation retained blobs，不要求远端快照。

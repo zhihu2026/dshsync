@@ -215,13 +215,18 @@ test('same-generation head token replacement after the approval recheck is stale
   assert.deepEqual({status:result.status,remote:(await w.readRemoteItems()).items.find(i=>i.key===field).value},{status:'stale-preview',remote:'blue'});
 });
 
-test('same-origin row deletion from the remote snapshot has a supported follower effect', async(t)=>{
+test('whole patch-row deletion is refused identically at preview and never mutates either side', async(t)=>{
   const w=await setupWorld(t);
   const row=settingItem('plugin-row:row-1#alpha',{name:'alpha',disabled:false});
   await w.publishDirect({items:[row]}); await adopt(w);
   await w.publishDirect({items:[]});
+  const remoteHead=(await w.stores[B].readHead()).head;
   const e=w.engines[B];const p=await e.preview();
   assert.deepEqual({preview:p.status,code:p.code??null}, {preview:'blocked',code:'unsupported-effect'});
+  assert.deepEqual(p.effect,{key:'plugin-row:row-1#alpha',kind:'setting',reason:'row-removal-unsupported'});
+  assert.equal((await w.stores[B].readHead()).head.revision,remoteHead.revision);
+  assert.equal((await w.readRemoteItems()).items.length,0);
+  assert.equal(w.desktops[B].listItems().some((item)=>item.key==='plugin-row:row-1#alpha'),true);
 });
 
 test('explicit restore reapplies the server leaf after a local-only override',async(t)=>{

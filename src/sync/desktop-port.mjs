@@ -188,6 +188,20 @@ export function buildDesktopPort(options = {}) {
         blobs.set(digest, Buffer.from(bytes));
       }
     }
+    const unsupported = (request.actions ?? []).find((action) => action.action === 'delete'
+      && (action.kind === 'order' || (action.kind === 'setting' && action.key.startsWith('plugin-row:'))));
+    if (unsupported) {
+      return {
+        status: 'rejected',
+        code: 'unsupported-effect',
+        reason: '该动作包含 Desktop 事务无法安全表达的行/顺序删除，已拒绝。',
+        effect: {
+          key: unsupported.key,
+          kind: unsupported.kind,
+          reason: unsupported.kind === 'order' ? 'order-removal-unsupported' : 'row-removal-unsupported',
+        },
+      };
+    }
     let resultItems;
     try {
       resultItems = applyActionsToItems(current.items, request.actions ?? [], blobs);

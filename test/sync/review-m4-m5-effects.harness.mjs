@@ -80,3 +80,100 @@ for (const upperCase of [true,false]) test(`real M4 → M6 engine/bridge → rea
   assert.equal(undone.status,'undone',JSON.stringify(undone));
   assert.equal(await readFile(join(roots['agents-home'],'AGENTS.md'),'utf8'),'before\n');
 });
+
+test('real M4 → M6 → M5 leaf unset preserves device-local siblings and undo restores the leaf', { skip: SKIP_REAL }, async (t) => {
+  const fixture = await makeFixture({ patch: [
+    '- id: fs-check',
+    `  name: "${plugin}"`,
+    '  config:',
+    '    watch: true',
+    '    includeDefaultRoots: true',
+    '    dshHome: /fixture-only',
+    '',
+  ].join('\n') });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const tx = await createTransaction(fixture, { verifyNow: fixture.inventory });
+  let request = null;
+  const rawApply = tx.apply;
+  tx.apply = async (body) => { request = body; return rawApply(body); };
+  const liveTarget = async () => {
+    const full = await fixture.inventory();
+    return { roots, installed: [], localMappings: [], rows: full.rows.filter((entry) => entry.id === row.id) };
+  };
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: async () => {
+      const full = await fixture.inventory();
+      const rows = full.rows.filter((entry) => entry.id === row.id);
+      const inventory = { ...full, plugins: [], bundleOrder: [], rowOrder: [row.id], rows };
+      return snapshot.captureSnapshot({ profileDir: fixture.profileDir, dshVersion: version, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], inventory, pluginConfigs: rows });
+    },
+    projectSnapshot: snapshot.projectSnapshot,
+    target: liveTarget,
+    transaction: tx,
+  });
+  const w = await setupWorld(t, { desktopB: port });
+  const watchKey = `plugin-config:${row.id}#${plugin}#watch`;
+  const includeKey = `plugin-config:${row.id}#${plugin}#includeDefaultRoots`;
+  const current = await port.capture();
+  assert.equal(current.items.find((entry) => entry.key === watchKey)?.value, true);
+  assert.equal(current.items.find((entry) => entry.key === includeKey)?.value, true);
+  await w.publishDirect({ items: current.items, blobs: current.blobs });
+  const e = w.engines[B];
+  const first = await e.preview();
+  assert.ok(['ready', 'noop'].includes(first.status), JSON.stringify(first));
+  const adopted = await e.apply({ revision: first.observation.planRevision, confirmFirstPull: true });
+  assert.ok(['applied', 'noop'].includes(adopted.status), JSON.stringify(adopted));
+  await w.publishDirect({ items: current.items.filter((entry) => entry.key !== watchKey), blobs: current.blobs });
+  const p = await e.preview();
+  assert.deepEqual({ status: p.status, code: p.code ?? null }, { status: 'ready', code: null });
+  const r = await e.apply({ revision: p.observation.planRevision });
+  assert.equal(r.status, 'applied', JSON.stringify(r));
+  assert.deepEqual(request.rows.unset, [{ rowId: row.id, field: 'watch' }]);
+  assert.equal(request.rows.deletes, undefined);
+  assert.equal(request.order, null);
+  const appliedText = await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8');
+  assert.equal(appliedText.includes('watch: true'), false);
+  assert.equal(appliedText.includes('includeDefaultRoots: true'), true);
+  assert.equal(appliedText.includes('dshHome: /fixture-only'), true);
+  const undone = await e.undo({ revision: r.undoRevision });
+  assert.equal(undone.status, 'undone', JSON.stringify(undone));
+  const restoredText = await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8');
+  assert.equal(restoredText.includes('watch: true'), true);
+  assert.equal(restoredText.includes('dshHome: /fixture-only'), true);
+});
+
+test('real M4 → M6 port refuses a whole patch-row deletion before any M5 effect', { skip: SKIP_REAL }, async (t) => {
+  const fixture = await makeFixture({ patch: [
+    '- id: fs-check',
+    `  name: "${plugin}"`,
+    '  config:',
+    '    watch: true',
+    '    localDirectory: /fixture-only',
+    '',
+  ].join('\n') });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const tx = await createTransaction(fixture, { verifyNow: fixture.inventory });
+  const targetRow = { ...row, config: { watch: true } };
+  const inventory = { plugins: [], bundleOrder: [], rowOrder: [row.id], rows: [targetRow] };
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: () => snapshot.captureSnapshot({ profileDir: fixture.profileDir, dshVersion: version, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], inventory, pluginConfigs: [targetRow] }),
+    projectSnapshot: snapshot.projectSnapshot,
+    target: { roots, installed: [], localMappings: [], rows: [targetRow] },
+    transaction: tx,
+  });
+  const captured = await port.capture();
+  const rowKey = `plugin-row:${row.id}#${plugin}`;
+  const rowEntry = captured.items.find((entry) => entry.key === rowKey);
+  assert.ok(rowEntry);
+  const before = await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8');
+  const out = await port.apply({ actions: [{ key: rowKey, kind: 'setting', action: 'delete', item: null }], affected: [{ key: rowKey, kind: 'setting', action: 'delete', beforeFingerprint: rowEntry.fingerprint, afterFingerprint: null }] });
+  assert.deepEqual({ status: out.status, code: out.code ?? null }, { status: 'rejected', code: 'unsupported-effect' });
+  assert.equal(out.effect.reason, 'row-removal-unsupported');
+  assert.equal(await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8'), before);
+});
