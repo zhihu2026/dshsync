@@ -95,8 +95,8 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 78
-# pass 78
+# tests 80
+# pass 80
 # fail 0
 # duration_ms ~480
 ```
@@ -213,8 +213,8 @@ The 25 failures were the review findings themselves:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 78
-# pass 78
+# tests 80
+# pass 80
 # fail 0
 ```
 
@@ -429,3 +429,47 @@ updates now both return success and persist both changes.
 This proves the local-only credential/settings seam and device identity; it is not
 a product pass. Actual WebDAV/vault/device pairing and sync effects remain for the
 merged package.
+
+## 12. Host boot identity + loader seam (M5 c71d8fb)
+
+The narrow M7 seam for M5 restart recovery is implemented and verified against
+pinned M5 `c71d8fb` (R1 fixes), M4 `d424762`, M6 `d9454bf`.
+
+Contract from M5:
+- `bootId` = arbitrary non-empty string. M5 stores it in `journal.bootId`, exposes
+  `adapter.facts.bootId` / `adapter.host.bootId`, and includes it in
+  `transactionOptions().bootId`. `recover()` refuses a `restart-pending` journal
+  on the same boot (`restart-not-observed`) and proceeds only on a new boot.
+- `services.loader` = the raw Cordis Loader; M5 calls only `loader.entries()` and
+  reads `.id`/`.options.disabled` for `rows[].disabledRaw`.
+
+M7 implementation:
+- `src/plugin/boot.mjs`: one process-wide
+  `globalThis[Symbol.for('@dshsync/host-boot-id')] ??= randomUUID()`.
+  Stable across plugin remount, new per Host process; **never** in status/UI/server.
+- `ports.mjs` passes `services.loader = ctx.get('loader')`, `bootId: hostBootId()`
+  and the other live services to M5 `createDesktopHostAdapter` (direct factory,
+  which is the documented production shape; `hostAdapterFromContext` is a
+  fallback for older source). `createDesktopPort` still receives M5
+  `createDesktopTransaction`.
+
+Assertion-level RED → GREEN (new `boot.test.mjs` + strengthened `ports.test.mjs`):
+- RED before `boot.mjs`/direct factory: boot identity missing; ports did not pass
+  `loader`/`bootId`; 3 failures.
+- GREEN: 4/4; stable same process, different after `resetHostBootIdForTest()`;
+  boot id absent from service/status source; adapter receives loader + bootId and
+  `facts.bootId`/`host.bootId`/`transactionOptions().bootId` agree.
+
+Pinned M5 suite in its worktree at `c71d8fb`: **72/72**, including
+`bootId facts are exposed and carried into transaction options` and
+`R1-9b a restart-pending live journal waits for a new Host boot before committing`
+(the no-false-commit-on-reload behavior).
+
+Disposable rc.5 assembly (M4 `d424762`, M5 `c71d8fb`, M6 `d9454bf`) mounted:
+- `include:dshsync` active;
+- `hostAdapterAvailable:true`, `coordinator available:true`, true version/protocol;
+- preview read-only blocked `dshsync/passphrase`;
+- client boot combo 200 with slot/namespace.
+No connect/publish/apply/restore; assembly/run root removed. This is a seam
+pass, not product acceptance; actual restart/recover mutation and real fixture
+apply remain for M5/M8 after merges.

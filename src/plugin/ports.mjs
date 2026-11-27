@@ -10,6 +10,7 @@
  */
 
 import { homedir } from 'node:os'
+import { hostBootId } from './boot.mjs'
 import { join } from 'node:path'
 
 const DESKTOP_MODULE = new URL('../desktop/index.mjs', import.meta.url).href
@@ -39,6 +40,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importM
     pluginManager: ctx.get('pluginManager'),
     configEditor: ctx.get('configEditor'),
     pluginInventory: ctx.get('pluginInventory'),
+    loader: ctx.get('loader'),
   }
   if (services.pluginManager === undefined || services.configEditor === undefined || services.pluginInventory === undefined) {
     return { available: false, reason: 'host-services-unavailable' }
@@ -62,7 +64,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importM
   } catch (error) {
     return { available: false, reason: 'sync-module-not-installed', error }
   }
-  if (typeof desktopModule.hostAdapterFromContext !== 'function') {
+  if (typeof desktopModule.createDesktopHostAdapter !== 'function' && typeof desktopModule.hostAdapterFromContext !== 'function') {
     return { available: false, reason: 'desktop-adapter-factory-missing' }
   }
   if (typeof snapshotModule.captureSnapshot !== 'function' || typeof snapshotModule.projectSnapshot !== 'function') {
@@ -73,20 +75,24 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importM
   }
 
   try {
-    const hostAdapter = await desktopModule.hostAdapterFromContext({
-      ctx,
+    const facts = {
       services: {
         pluginManager: services.pluginManager,
         configEditor: services.configEditor,
         pluginInventory: services.pluginInventory,
+        loader: services.loader,
       },
       profileContext: profile,
       dshVersion: desktop.version,
       hostProtocolVersion: desktop.hostProtocolVersion,
       hmr: ctx.get('hmr') !== undefined,
       roots,
+      bootId: hostBootId(),
       excludePackages: [/dshsync/i],
-    })
+    }
+    const hostAdapter = typeof desktopModule.createDesktopHostAdapter === 'function'
+      ? await desktopModule.createDesktopHostAdapter(facts)
+      : await desktopModule.hostAdapterFromContext({ ctx, ...facts })
     const port = await syncModule.createDesktopPort({
       hostAdapter,
       captureSnapshot: snapshotModule.captureSnapshot,

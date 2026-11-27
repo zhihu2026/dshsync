@@ -32,6 +32,15 @@ function moduleTable(calls) {
         calls.push(['hostAdapterFromContext', input])
         return { readInventory: async () => ({ rows: [] }) }
       },
+      async createDesktopHostAdapter(input) {
+        calls.push(['createDesktopHostAdapter', input])
+        return {
+          readInventory: async () => ({ rows: [] }),
+          facts: { bootId: input.bootId },
+          host: { bootId: input.bootId },
+          transactionOptions: () => ({ bootId: input.bootId }),
+        }
+      },
     },
     snapshot: {
       captureSnapshot() {},
@@ -63,7 +72,7 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.equal(result.reason, null)
   assert.deepEqual(result.port, { kind: 'desktop-port' })
 
-  const adapterInput = calls.find(([name]) => name === 'hostAdapterFromContext')[1]
+  const adapterInput = calls.find(([name]) => name === 'createDesktopHostAdapter' || name === 'hostAdapterFromContext')[1]
   assert.equal(adapterInput.profileContext, base.profile)
   assert.equal(adapterInput.dshVersion, '0.2.2-rc.5')
   assert.equal(adapterInput.hostProtocolVersion, 4)
@@ -71,9 +80,15 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.deepEqual(adapterInput.roots, { 'dsh-home': '/tmp/home', 'agents-home': adapterInput.roots['agents-home'] })
   assert.ok(Array.isArray(adapterInput.excludePackages))
   assert.equal(adapterInput.services.pluginManager, base.ctx.get('pluginManager'))
+  assert.equal(adapterInput.services.loader, base.ctx.get('loader'))
+  assert.equal(typeof adapterInput.bootId, 'string')
+  assert.ok(adapterInput.bootId.length > 0)
 
   const portInput = calls.find(([name]) => name === 'createDesktopPort')[1]
   assert.equal(typeof portInput.hostAdapter.readInventory, 'function')
+  assert.equal(typeof portInput.hostAdapter.facts.bootId, 'string')
+  assert.equal(portInput.hostAdapter.host.bootId, portInput.hostAdapter.facts.bootId)
+  assert.equal(portInput.hostAdapter.transactionOptions().bootId, portInput.hostAdapter.facts.bootId)
   assert.equal(portInput.stageRoot, '/tmp/home/state/dshsync/stage')
   assert.equal(portInput.profileDir, '/tmp/profile')
   assert.deepEqual(portInput.roots, adapterInput.roots)
