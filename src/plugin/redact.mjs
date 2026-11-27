@@ -18,7 +18,7 @@ const ITEM_KEYS = ['key', 'kind', 'category', 'action', 'item', 'previousLocal',
 const CONFLICT_KEYS = ['key', 'kind', 'category', 'reason', 'base', 'local', 'remote', 'choices', 'fingerprint']
 const LOCAL_ONLY_KEYS = ['key', 'kind', 'category', 'label', 'reason', 'action']
 const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured']
-const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'lastResult', 'lastRestore', 'undoRevision']
+const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'lastResult', 'lastRestore', 'undoRevision']
 const DEVICE_KEYS = ['id', 'name', 'version', 'current', 'upgradeRequired', 'trusted']
 
 function isPlainObject(value) {

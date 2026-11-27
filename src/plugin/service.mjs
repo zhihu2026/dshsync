@@ -9,6 +9,7 @@
 import { AUTO_INTERVALS, CATEGORIES, MODES } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
+import { normalizeApprovedSourceRoots } from './sources.mjs'
 
 let protocol = null
 try {
@@ -136,6 +137,8 @@ export class DshSyncService extends ServiceBase {
     this.coordinator = options.coordinator
     this.stateDir = options.stateDir
     this.scheduler = options.scheduler ?? null
+    this.roots = options.roots ?? null
+    this.profileDir = options.profileDir ?? null
     this.lastPreview = null
     this.operationSecrets = []
   }
@@ -464,7 +467,15 @@ export class DshSyncService extends ServiceBase {
     return await this.run('updateSettings', async () => {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
-      const settings = await this.settings.update(input)
+      const patch = { ...input }
+      if (input.approvedSourceRoots !== undefined) {
+        patch.approvedSourceRoots = await normalizeApprovedSourceRoots(input.approvedSourceRoots, {
+          home: this.roots?.['dsh-home'],
+          agentsHome: this.roots?.['agents-home'],
+          profileDir: this.profileDir,
+        })
+      }
+      const settings = await this.settings.update(patch)
       this.configureScheduler(settings)
       let followError = null
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null) {

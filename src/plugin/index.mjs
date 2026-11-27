@@ -83,7 +83,14 @@ export async function apply(ctx, config = {}) {
     version: config.runtimeVersion ?? runtime?.version ?? await readRuntimeVersion(),
     hostProtocolVersion: config.hostProtocolVersion ?? runtime?.hostProtocolVersion ?? null,
   }
-  const ports = await loadDesktopPort({ ctx, profile, desktop, stateDir })
+  const ports = await loadDesktopPort({
+    ctx,
+    profile,
+    desktop,
+    stateDir,
+    approvedSourceRoots: settings.get().approvedSourceRoots,
+    capture: () => ({ approvedSourceRoots: settings.get().approvedSourceRoots }),
+  })
   desktop.hostAdapterAvailable = ports.available
   desktop.hostAdapterReason = ports.reason
   desktop.hostAdapterError = typeof ports.error?.message === 'string' ? ports.error.message : null
@@ -108,7 +115,11 @@ export async function apply(ctx, config = {}) {
     ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}: ${coordinator.error?.message ?? coordinator.error ?? 'no detail'}); ports=${ports.reason}:${ports.error?.message ?? 'no detail'}`)
   }
 
-  const service = new DshSyncService(ctx, { settings, secrets, desktop, coordinator, stateDir, scheduler: null })
+  const service = new DshSyncService(ctx, {
+    settings, secrets, desktop, coordinator, stateDir, scheduler: null,
+    roots: { 'dsh-home': profile.home, 'agents-home': process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents') },
+    profileDir: profile.dir,
+  })
   const scheduler = createFollowScheduler({
     poll: () => service.pollScheduled(),
     onResult: (result) => {

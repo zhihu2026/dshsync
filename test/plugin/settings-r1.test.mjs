@@ -58,3 +58,10 @@ test('failed poll outcomes are storable without secret values', async () => {
     (error) => error.code === 'DSHSYNC_INVALID_RESULT',
   )
 })
+
+test('approved Magpie source roots are device-local settings with an empty default', async () => {
+  const { settings } = await settingsIn()
+  assert.deepEqual(settings.get().approvedSourceRoots, [])
+  await settings.update({ approvedSourceRoots: ['/tmp/approved-library'] })
+  assert.deepEqual(settings.get().approvedSourceRoots, ['/tmp/approved-library'])
+})

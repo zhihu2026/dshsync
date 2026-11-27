@@ -95,8 +95,8 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 80
-# pass 80
+# tests 85
+# pass 85
 # fail 0
 # duration_ms ~480
 ```
@@ -213,8 +213,8 @@ The 25 failures were the review findings themselves:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 80
-# pass 80
+# tests 85
+# pass 85
 # fail 0
 ```
 
@@ -473,3 +473,52 @@ Disposable rc.5 assembly (M4 `d424762`, M5 `c71d8fb`, M6 `d9454bf`) mounted:
 No connect/publish/apply/restore; assembly/run root removed. This is a seam
 pass, not product acceptance; actual restart/recover mutation and real fixture
 apply remain for M5/M8 after merges.
+
+## 13. M5 fixed-action Host fixture mount diagnosis
+
+M5's `m5hostsmoke` package from `/tmp/m5-driver-clean-VVDQu0/smoke/` installed but
+stayed `fiberPhase:null` and `POST /api/m5hostsmoke/run` 404. Root cause was
+packaging: the tarball contained `package/desktop/desktop/*` while `index.mjs`
+imports `./desktop/index.mjs`, so the host module import failed before a fiber
+was created. Flattening `desktop/desktop` → `desktop` (test-only copy, no tracked
+M5/M7 source change) makes the same fixture mount.
+
+Fresh isolated rc.5, M8 helper:
+```text
+install m5hostsmoke@1.0.1      dependency + dsh.profile.bundles present
+pluginInventory                include:m5hostsmoke enabled=true fiberPhase=active
+POST /api/m5hostsmoke/run      HTTP 200 ok:true
+v1-only variant                owner inventory include:m5host-fixture enabled/active;
+                               M5 transaction status committed, m5host-fixture@1.0.0
+full fixture                   v1 committed; v2 install-failed;
+                               rollback-failed “previous m5host-fixture could not be
+                               removed before reinstalling”, previousUsable:false;
+                               owner inventory after: no restored m5host-fixture
+```
+
+The mount fix is M5's packaging; the v2 rollback failure is a separate M5
+transaction defect and was routed. M7 shipped API unchanged; no generic endpoint
+or user DSH access. Disposable root removed.
+
+## 14. Trusted Magpie skill-source roots
+
+M4 review-f noted M7 supplied no explicit approved source root for Magpie-style
+linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
+
+- `src/plugin/sources.mjs` canonicalizes user-selected absolute directories and
+  refuses `/`, DSH home, agents home, the Desktop profile control area, ancestors
+  of those, descendants of the profile area, files/missing paths, duplicates and
+  more than 16 roots. It stats only; it never reads linker destination contents.
+- `settings.mjs` persists the array with the existing atomic device-local file.
+- `index.mjs`/`service.mjs` validate updates through `sources.mjs` with real
+  profile/home facts; `ports.mjs` forwards
+  `capture: () => ({approvedSourceRoots})` to M6 `createDesktopPort`, which merges
+  it into M4 `captureSnapshot({approvedSourceRoots})`.
+- The native page renders the roots with add/remove controls; no broad parent is
+  pre-approved.
+
+Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
+ports capture mapping, service canonicalization/protected refusal, UI add/remove.
+Final suite **85/85**; pack **15 files, 38,414 bytes**. A real linked-skill
+library + M4 capture/omission case remains in M8's merged real-content acceptance,
+and M4 review-f's Profile-canary fix must land before that run.

@@ -67,6 +67,11 @@ window.__ModuleLoader__.load({
       categorySkills: '技能',
       categoriesHint: '关闭的分类不会同步，各设备保留自己的数据；预览中仍会标出。',
       localOnlyHeading: '仅本机保留',
+      sourceRootsHeading: '已批准的技能来源',
+      sourceRootsIntro: '为 Magpie 式外链技能库选择本机目录；仅批准该窄目录，不批准 home、Profile 或凭据目录。',
+      sourceRootsAdd: '添加来源',
+      sourceRootsRemove: '移除',
+      sourceRootPlaceholder: '/absolute/path/to/library',
       refollow: '重新跟随',
       resumeFollow: '重新跟随此字段',
       deviceId: '设备 ID',
@@ -168,6 +173,11 @@ window.__ModuleLoader__.load({
       categorySkills: 'Skills',
       categoriesHint: 'A disabled category is not synced; each device keeps its own data and the preview still marks it.',
       localOnlyHeading: 'Kept only on this device',
+      sourceRootsHeading: 'Approved skill sources',
+      sourceRootsIntro: 'Approve one narrow local library directory for Magpie-style linked skills; never a home, Profile or credential directory.',
+      sourceRootsAdd: 'Add source',
+      sourceRootsRemove: 'Remove',
+      sourceRootPlaceholder: '/absolute/path/to/library',
       refollow: 'Re-follow',
       resumeFollow: 'Re-follow this field',
       deviceId: 'Device ID',
@@ -294,7 +304,7 @@ window.__ModuleLoader__.load({
         error: null,
         busy: null,
         notice: null,
-        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '' },
+        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '' },
         conflicts: {},
         seed: false,
         repairConfirmed: false,
@@ -692,6 +702,47 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async addSourceRoot() {
+          await controller.run('addSourceRoot', async () => {
+            const path = state.drafts.sourceRoot.trim()
+            if (path.length === 0) {
+              publish({ notice: { kind: 'error', message: 'Enter an absolute library directory' } })
+              return
+            }
+            const current = state.data?.settings?.approvedSourceRoots ?? []
+            if (current.includes(path)) {
+              publish({ notice: { kind: 'error', message: 'That source root is already approved' } })
+              return
+            }
+            const roots = [...current, path]
+            const result = await call('updateSettings', { approvedSourceRoots: roots })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings !== undefined
+                ? { ...result.settings, approvedSourceRoots: roots }
+                : { ...data.settings, approvedSourceRoots: roots }
+              publish({ data: { ...data, settings, mode: settings.mode }, drafts: { ...state.drafts, sourceRoot: '' } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
+        async removeSourceRoot(path) {
+          await controller.run('removeSourceRoot', async () => {
+            const current = state.data?.settings?.approvedSourceRoots ?? []
+            const roots = current.filter(root => root !== path)
+            const result = await call('updateSettings', { approvedSourceRoots: roots })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings !== undefined
+                ? { ...result.settings, approvedSourceRoots: roots }
+                : { ...data.settings, approvedSourceRoots: roots }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
         async setInterval(intervalMinutes) {
           await controller.run('setInterval', async () => {
             const result = await call('updateSettings', { autoIntervalMinutes: intervalMinutes })
@@ -893,6 +944,22 @@ window.__ModuleLoader__.load({
               h(Switch, { checked: settings.categories[category], label: t(categoryKeys[category]), onChange: value => { void controller.setCategory(category, value) } }),
               h('span', null, t(categoryKeys[category]))))),
           h('p', { className: 'dshsync-hint' }, t('categoriesHint')),
+          h('h4', null, t('sourceRootsHeading')),
+          h('p', { className: 'dshsync-hint' }, t('sourceRootsIntro')),
+          settings.approvedSourceRoots !== undefined && settings.approvedSourceRoots.length > 0
+            ? h('ul', { className: 'dshsync-list' }, ...settings.approvedSourceRoots.map(root => h('li', { key: root },
+              h('div', { className: 'dshsync-item' },
+                h('span', { className: 'dshsync-mono' }, root),
+                h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.removeSourceRoot(root) } }, t('sourceRootsRemove'))))))
+            : null,
+          h('div', { className: 'dshsync-row' },
+            h(Field, { label: t('sourceRootsHeading') }, h(Input, {
+              value: snapshot.drafts.sourceRoot,
+              'aria-label': t('sourceRootsHeading'),
+              placeholder: t('sourceRootPlaceholder'),
+              onChange: event => controller.setDraft('sourceRoot', event.target.value),
+            })),
+            h(Button, { variant: 'outline', onClick: () => { void controller.addSourceRoot() } }, t('sourceRootsAdd'))),
           h('h4', null, t('localOnlyHeading')),
           snapshot.preview?.localOnly !== undefined && snapshot.preview.localOnly.length > 0
             ? h('ul', { className: 'dshsync-list' }, ...snapshot.preview.localOnly.map(entry => h('li', { key: entry.key },

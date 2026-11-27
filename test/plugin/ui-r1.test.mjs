@@ -33,7 +33,7 @@ function status(overrides = {}) {
   return {
     desktop: { profile: 'desktop', platform: 'darwin', supported: true, version: '0.2.2-rc.5', hostProtocolVersion: 4 },
     mode: 'follow-server',
-    settings: { version: 1, mode: 'follow-server', follow: true, autoIntervalMinutes: 3, categories: { plugins: true, instructions: true, skills: true }, lastResult: null, lastRestore: null },
+    settings: { version: 1, mode: 'follow-server', follow: true, autoIntervalMinutes: 3, categories: { plugins: true, instructions: true, skills: true }, approvedSourceRoots: ['/tmp/approved-library'], lastResult: null, lastRestore: null },
     secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' } },
     coordinator: { available: true, reason: null },
     sync: {
@@ -101,6 +101,22 @@ function treeOf(controller) {
 function textOf(tree) {
   return JSON.stringify(tree)
 }
+
+test('approved skill source roots are visible, addable and removable as device-local settings', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  const text = textOf(treeOf(controller))
+  assert.ok(text.includes('/tmp/approved-library'))
+  controller.setDraft('sourceRoot', '/tmp/another-library')
+  calls.length = 0
+  await controller.addSourceRoot()
+  const add = calls.find(([method]) => method === 'updateSettings')
+  assert.deepEqual(add[1], { approvedSourceRoots: ['/tmp/approved-library', '/tmp/another-library'] })
+  assert.equal(controller.getSnapshot().drafts.sourceRoot, '')
+  await controller.removeSourceRoot('/tmp/approved-library')
+  const remove = calls.filter(([method]) => method === 'updateSettings').at(-1)
+  assert.deepEqual(remove[1], { approvedSourceRoots: ['/tmp/another-library'] })
+})
 
 test('the page renders the two-sided diff, exclusions, digests and local-only markers', async () => {
   const { controller } = harness()

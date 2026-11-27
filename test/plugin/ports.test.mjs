@@ -49,18 +49,19 @@ function moduleTable(calls) {
     sync: {
       async createDesktopPort(input) {
         calls.push(['createDesktopPort', input])
-        return { kind: 'desktop-port' }
+        return { kind: 'desktop-port', capture: input.capture }
       },
     },
   }
 }
 
 test('the real Host facts are passed through M5 adapter and M6 createDesktopPort', async () => {
-  const base = facts()
+  const base = facts({ approvedSourceRoots: ['/tmp/approved-library'] })
   const calls = []
   const table = moduleTable(calls)
   const result = await loadDesktopPort({
     ...base,
+    approvedSourceRoots: base.approvedSourceRoots,
     importModule: async (url) => {
       if (url.includes('/desktop/index.mjs')) return table.desktop
       if (url.includes('/snapshot/index.mjs')) return table.snapshot
@@ -70,7 +71,8 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   })
   assert.equal(result.available, true)
   assert.equal(result.reason, null)
-  assert.deepEqual(result.port, { kind: 'desktop-port' })
+  assert.equal(result.port.kind, 'desktop-port')
+  assert.equal(typeof result.port.capture, 'function')
 
   const adapterInput = calls.find(([name]) => name === 'createDesktopHostAdapter' || name === 'hostAdapterFromContext')[1]
   assert.equal(adapterInput.profileContext, base.profile)
@@ -92,6 +94,8 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.equal(portInput.stageRoot, '/tmp/home/state/dshsync/stage')
   assert.equal(portInput.profileDir, '/tmp/profile')
   assert.deepEqual(portInput.roots, adapterInput.roots)
+  assert.equal(typeof portInput.capture, 'function')
+  assert.deepEqual(await portInput.capture(), { approvedSourceRoots: [base.approvedSourceRoots[0]] })
 })
 
 test('missing host services or dependency modules are explicit unavailable facts, not fake ports', async () => {
@@ -99,9 +103,10 @@ test('missing host services or dependency modules are explicit unavailable facts
   const missing = await loadDesktopPort({ ...noServices, importModule: async () => { throw new Error('should not import') } })
   assert.deepEqual(missing, { available: false, reason: 'host-services-unavailable' })
 
-  const base = facts()
+  const base = facts({ approvedSourceRoots: ['/tmp/approved-library'] })
   const result = await loadDesktopPort({
     ...base,
+    approvedSourceRoots: base.approvedSourceRoots,
     importModule: async (url) => {
       if (url.includes('/desktop/index.mjs')) throw Object.assign(new Error('missing'), { code: 'ERR_MODULE_NOT_FOUND' })
       return {}

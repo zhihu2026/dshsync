@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lastResult: null,
   lastRestore: null,
   undoRevision: null,
+  approvedSourceRoots: Object.freeze([]),
 })
 
 /** A refused device-local settings operation. */
@@ -46,7 +47,7 @@ export class SettingsError extends Error {
 }
 
 const SECRET_FIELD = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
-const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories'])
+const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots'])
 const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction', 'code', 'message'])
 const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision'])
 
@@ -189,7 +190,17 @@ function normalizeLoaded(input) {
       ? null
       : normalizeResult(input.lastRestore, RESTORE_KEYS),
     undoRevision: typeof input.undoRevision === 'string' && input.undoRevision.length > 0 ? input.undoRevision : null,
+    approvedSourceRoots: Array.isArray(input.approvedSourceRoots)
+      ? input.approvedSourceRoots.filter(path => typeof path === 'string' && path.length > 0)
+      : [],
   }
+}
+
+function normalizeSourceRoots(value) {
+  if (!Array.isArray(value) || value.length > 16 || value.some(path => typeof path !== 'string' || path.length === 0)) {
+    throw new SettingsError('DSHSYNC_INVALID_SOURCE_ROOT', 'approvedSourceRoots must be at most 16 non-empty path strings')
+  }
+  return [...new Set(value)]
 }
 
 function applyPatch(base, patch) {
@@ -216,6 +227,7 @@ function applyPatch(base, patch) {
     if (patch.autoIntervalMinutes === 0 && patch.follow === undefined) candidate.follow = false
   }
   if (patch.categories !== undefined) candidate.categories = normalizeCategories(patch.categories, candidate.categories)
+  if (patch.approvedSourceRoots !== undefined) candidate.approvedSourceRoots = normalizeSourceRoots(patch.approvedSourceRoots)
   if (candidate.follow && candidate.autoIntervalMinutes === 0) {
     throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')
   }

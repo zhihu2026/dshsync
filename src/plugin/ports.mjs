@@ -28,7 +28,7 @@ const SYNC_MODULE = new URL('../sync/index.mjs', import.meta.url).href
  * }} input - live facts.
  * @returns {Promise<{ available: boolean, reason: string | null, port?: object, hostAdapter?: object }>}
  */
-export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importModule = url => import(url) }) {
+export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approvedSourceRoots = [], capture, importModule = url => import(url) }) {
   const roots = {
     'dsh-home': profile?.home,
     'agents-home': process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents'),
@@ -98,6 +98,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importM
       captureSnapshot: snapshotModule.captureSnapshot,
       projectSnapshot: snapshotModule.projectSnapshot,
       createDesktopTransaction: desktopModule.createDesktopTransaction,
+      capture: typeof capture === 'function' ? capture : () => ({ approvedSourceRoots: [...approvedSourceRoots] }),
       roots,
       stageRoot: join(stateDir, 'stage'),
       profileDir: profile.dir,
