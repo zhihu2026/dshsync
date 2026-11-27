@@ -237,7 +237,7 @@ function validGitSubdirectory(value) {
 }
 
 const GIT_SUBDIRECTORY = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/(?:[^/?#]+\/)*[^/?#]+(?:\.git)?$/;
+const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/[^/?#]+\/[^/?#]+(?:\/[^/?#]+)*(?:\.git)?$/;
 const TARBALL_URL_PATH = /\.(?:tgz|tar\.gz)$/i;
 
 /**
@@ -545,7 +545,7 @@ function parseGitSource(rawSpec) {
 }
 
 function urlValidationReason(url) {
-  if (typeof url !== 'string') return 'invalid-source';
+  if (typeof url !== 'string' || url !== url.trim()) return 'invalid-source';
   const hashIndex = url.indexOf('#');
   if (hashIndex !== -1) return url.slice(hashIndex + 1).length === 0 ? 'invalid-source' : 'auth-bearing-source';
   const queryIndex = url.indexOf('?');

@@ -32,6 +32,7 @@ export {
 } from './files.mjs';
 export { validateSnapshotFiles } from './layout.mjs';
 export { itemCategory, assertItemCategory } from './items.mjs';
+export { validateOrderItems, projectOrders } from './orders.mjs';
 export { snapshotManifest, snapshotEntries, snapshotFromEntries } from './archive.mjs';
 export {
   projectPluginRows,

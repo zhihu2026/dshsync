@@ -122,6 +122,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       if (nameExcluded) {
         excludedNames.add(record.name);
         excludedNames.add(canonicalName);
+        excludedNames.add(slot);
       }
       if (slotExcluded) excludedNames.add(slot);
       if (typeof record.patchId === 'string' && record.patchId.length > 0) negativeRowIds.add(record.patchId);
@@ -535,8 +536,9 @@ export async function captureSnapshot(options = {}) {
       const slot = [...facts.slots][0];
       const name = [...facts.names][0];
       if (slot !== undefined) slotById.set(id, { slot, name });
+      const namesExcluded = [...facts.names].some((factName) => excluded(factName));
       for (const factSlot of facts.slots) {
-        if (excluded(factSlot)) {
+        if (namesExcluded || excluded(factSlot)) {
           excludedNames.add(factSlot);
           negativeRowIds.add(id);
           negativeReasons.set(id, 'row-excluded');
@@ -701,6 +703,15 @@ export async function captureSnapshot(options = {}) {
     policy,
     limits: options.limits,
     approvedSourceRoots: options.approvedSourceRoots,
+    privateRoots: [
+      options.profileDir,
+      join(options.dshHome, 'profiles'),
+      join(options.dshHome, 'package.json'),
+      join(options.dshHome, 'cordis.patch.yml'),
+      join(options.dshHome, '.credentials.yaml'),
+      join(options.agentsHome, 'cordis.patch.yml'),
+      join(options.agentsHome, '.credentials.yaml'),
+    ],
   });
   omissions.push(...fileCapture.omissions);
 

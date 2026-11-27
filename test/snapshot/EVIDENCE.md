@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 6)
+# M4 evidence — portable snapshot and privacy boundary (review round 7)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -36,19 +36,21 @@ node --test 'test/snapshot/*.test.mjs'
    conditional omissions/target conditions, protected/unverified target occupants,
    canonical source syntax and incomplete target provenance, category escape,
    rejected-marker omissions and prototype-named provider routes.
-6. After reviewer-e, `test/snapshot/review-e.test.mjs` added 10 protective tests;
-   all 10 failed on tip ed6c520 (`/tmp/m4-reviewe-red.log`) before round-6 fixes:
-   arbitrary linked home ancestors, slot-fact conflict/negative bundle order,
-   target local/device-local rows and built-in occupants, string/object/list
-   conditions, rc.5/M5 source grammar and own-property kinds, unreadable markers,
-   and whole-item direct projection validation. The prior review-d arbitrary
-   ancestor fixture was corrected to require approval.
-7. Existing tests were updated only for intentional home/source reason shifts;
-   failures were reviewed as API-delta assertions.
+6. After reviewer-e, `test/snapshot/review-e.test.mjs` added 10 tests on tip
+   ed6c520 (`/tmp/m4-reviewe-red.log`): **9 assertion-level failures and 1
+   compatibility test** (`/tmp` known macOS alias) that already passed. The prior
+   review-d arbitrary ancestor fixture was corrected to require approval.
+7. After reviewer-f, `test/snapshot/review-f.test.mjs` added 6 tests; all 6 failed
+   on tip 3459010 (`/tmp/m4-reviewf-red.log`) before round-7 fixes: private Profile
+   control roots under a broad approval, self alias in bundle order, order
+   shape/identity/duplicate validation, target-aware projected order, unlistable
+   directories, and M5 single-segment/whitespace source parity.
+8. Existing tests were updated only for intentional API/reason shifts; failures
+   were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **92 tests, 92 pass, 0 fail** (`/tmp/m4-alle2.log`).
+Final run: **98 tests, 98 pass, 0 fail** (`/tmp/m4-allf1.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -56,6 +58,7 @@ Final run: **92 tests, 92 pass, 0 fail** (`/tmp/m4-alle2.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
 | `review-d.test.mjs` | 13 | round-4 reviewer: both-home approval and canonical volume aliases, case-insensitive protected dirs and M2 ZIP, slot-aware negative membership, conditional omissions/target raw conditions, protected/unverified occupants, canonical source/target provenance, category ownership + M3 filter, rejected-marker omissions, prototype-named provider route |
 | `review-c.test.mjs` | 12 | round-3 reviewer: one canonical admission for marker/flat/homes and protected M2 ZIP markers, raw conditional rows/config-root expressions, managed disabled rows, self/protected projection, exact source agreement/semver/commit, decoded provider dictionary routes, archive directory spellings and manifest mode |
@@ -146,6 +149,21 @@ Evidence highlights:
   is device-local, and `compat`/`models`/retry objects are not portable.
   `projectPluginRows` refuses updates through target `!!js` expressions or
   incompatible target containers and preserves the original.
+- `captureSnapshot` passes canonical `profileDir`, DSH `profiles`, home package/patch
+  overlays and home credential overlays as private roots to the same admission
+  gate; they are refused (`private-profile`) even under a broad approved ancestor,
+  while unrelated authorized skill resources still capture.
+- Canonical-name/self exclusions suppress every corresponding slot; an ordinary
+  alias cannot survive in bundle order, while a sibling canonical-name slot remains
+  when only another alias is excluded.
+- `projectOrders` validates order arrays/categories/identities/duplicates and merges
+  requested orders with target protected/built-in/local bundle and row order,
+  returning `requested/preserved/before/effective/removed`; M6 must apply the
+  `effective` shape rather than raw arrays.
+- Unlistable directories become logical `directory-unreadable` omissions while the
+  marker and other authorized content stay captured.
+- Portable Git origins require at least two HTTPS path segments; tarball URLs reject
+  trailing whitespace and raw delimiters, matching M5 exact preflight.
 - Registry validation requires exact source name, a valid ≤214-character alias when
   the slot differs, canonical semver (no leading-zero/prerelease/build-empty forms),
   and a 40-digit Git commit. Git accepts pinned multi-segment HTTPS origins with

@@ -8,6 +8,7 @@ import {
 import { SNAPSHOT_SCHEMA } from './capture.mjs';
 import { validateSnapshotFiles } from './layout.mjs';
 import { assertItemCategory } from './items.mjs';
+import { validateOrderItems } from './orders.mjs';
 
 const ROOT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -44,6 +45,7 @@ function validateItems(items) {
     }
     assertItemCategory(item);
   }
+  validateOrderItems(items);
   return validateSnapshotFiles(items);
 }
 

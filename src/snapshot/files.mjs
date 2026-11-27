@@ -88,21 +88,51 @@ function enterWork(state) {
 
 async function listDirBounded(state, directory) {
   const entries = [];
-  const dir = await opendir(directory);
+  let dir;
+  try {
+    dir = await opendir(directory);
+  } catch {
+    return { entries, reason: 'directory-unreadable' };
+  }
   try {
     for await (const entry of dir) {
       if (state.workExhausted) break;
       if (!enterWork(state)) break;
       entries.push(entry);
     }
+  } catch {
+    return { entries, reason: 'directory-unreadable' };
   } finally {
     try {
       await dir.close();
     } catch (error) {
-      if (error?.code !== 'ERR_DIR_CLOSED') throw error;
+      if (error?.code !== 'ERR_DIR_CLOSED') return { entries, reason: 'directory-unreadable' };
     }
   }
-  return sortEntries(entries);
+  return { entries: sortEntries(entries) };
+}
+
+async function canonicalPrivateRoots(paths) {
+  if (paths === undefined) return [];
+  if (!Array.isArray(paths)) throw new SnapshotError('INVALID_PRIVATE_ROOT', 'privateRoots must be an array');
+  const roots = [];
+  for (const path of paths) {
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+      throw new SnapshotError('INVALID_PRIVATE_ROOT', 'private roots must be absolute paths');
+    }
+    let resolvedPath;
+    try {
+      resolvedPath = await realpath(path);
+    } catch {
+      resolvedPath = resolve(path);
+    }
+    if (!roots.includes(resolvedPath)) roots.push(resolvedPath);
+  }
+  return roots;
+}
+
+function privateBoundaryReason(realPath, privateRoots) {
+  return privateRoots.some((root) => isWithin(root, realPath)) ? 'private-profile' : undefined;
 }
 
 async function canonicalApprovedRoots(paths) {
@@ -157,7 +187,9 @@ async function resolveEntry(absolutePath, allowedRoots) {
   return { kind: 'other', info };
 }
 
-function canonicalAdmissionReason(realPath, boundaries, kind) {
+function canonicalAdmissionReason(realPath, boundaries, kind, privateRoots = []) {
+  const privateReason = privateBoundaryReason(realPath, privateRoots);
+  if (privateReason !== undefined) return privateReason;
   const containing = boundaries.filter((root) => isWithin(root, realPath));
   if (containing.length === 0) return 'symlink-outside-approved';
   const fullReason = credentialPathReason(realPath);
@@ -275,7 +307,13 @@ async function captureSkillTree(state, options) {
   }
   state.activeDirectories.add(directoryReal);
   state.traversedDirectories.add(directoryReal);
-  const entries = await listDirBounded(state, directoryReal);
+  const listing = await listDirBounded(state, directoryReal);
+  if (listing.reason !== undefined) {
+    state.activeDirectories.delete(directoryReal);
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, listing.reason);
+    return;
+  }
+  const entries = listing.entries;
 
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
@@ -317,7 +355,7 @@ async function captureSkillTree(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsupported-entry');
       continue;
     }
-    const targetReason = canonicalAdmissionReason(resolved.realPath, state.allowedRoots, resolved.kind);
+    const targetReason = canonicalAdmissionReason(resolved.realPath, state.allowedRoots, resolved.kind, state.privateRoots);
     if (targetReason !== undefined) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, targetReason);
       continue;
@@ -368,6 +406,11 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
+  const privateRootReason = privateBoundaryReason(rootReal, state.privateRoots);
+  if (privateRootReason !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', privateRootReason);
+    return;
+  }
   const boundaryReason = rootBoundaryCredentialReason(rootReal);
   if (boundaryReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', boundaryReason);
@@ -376,7 +419,12 @@ async function captureSkillRoot(state, options) {
   const scopedRoots = [rootReal, ...state.approvedRoots];
   const previousAllowed = state.allowedRoots;
   state.allowedRoots = scopedRoots;
-  const entries = await listDirBounded(state, rootReal);
+  const rootListing = await listDirBounded(state, rootReal);
+  if (rootListing.reason !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', rootListing.reason);
+    return;
+  }
+  const entries = rootListing.entries;
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
     if (options.skipSystem === true && entry.name === '.system') {
@@ -416,7 +464,7 @@ async function captureSkillRoot(state, options) {
       continue;
     }
     if (resolved.kind !== 'directory' && resolved.kind !== 'file') continue;
-    const targetReason = canonicalAdmissionReason(resolved.realPath, scopedRoots, resolved.kind);
+    const targetReason = canonicalAdmissionReason(resolved.realPath, scopedRoots, resolved.kind, state.privateRoots);
     if (targetReason !== undefined) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, targetReason);
       continue;
@@ -454,7 +502,7 @@ async function captureSkillRoot(state, options) {
         continue;
       }
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
-      const markerAdmission = canonicalAdmissionReason(skillResolved.realPath, scopedRoots, 'file');
+      const markerAdmission = canonicalAdmissionReason(skillResolved.realPath, scopedRoots, 'file', state.privateRoots);
       if (markerAdmission !== undefined) {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, markerAdmission);
         continue;
@@ -502,6 +550,11 @@ async function captureInstruction(state, options) {
   }
   const info = await lstatOrNull(path);
   if (info === null) return;
+  const privateHome = privateBoundaryReason(homeReal, state.privateRoots);
+  if (privateHome !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', privateHome);
+    return;
+  }
   const homeBoundary = rootBoundaryCredentialReason(homeReal);
   if (homeBoundary !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'home-credential');
@@ -521,7 +574,7 @@ async function captureInstruction(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'not-a-file');
     return;
   }
-  const targetReason = canonicalAdmissionReason(resolved.realPath, allowed, 'file');
+  const targetReason = canonicalAdmissionReason(resolved.realPath, allowed, 'file', state.privateRoots);
   if (targetReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', targetReason);
     return;
@@ -598,6 +651,7 @@ export async function captureGlobalFiles(options) {
   const policy = options.policy ?? createPortablePolicy();
   const limits = resolveLimits(policy, options.limits);
   const approvedRoots = await canonicalApprovedRoots(options.approvedSourceRoots);
+  const privateRoots = await canonicalPrivateRoots(options.privateRoots);
   const state = {
     items: [],
     blobs: new Map(),
@@ -607,6 +661,7 @@ export async function captureGlobalFiles(options) {
     traversedDirectories: new Set(),
     allowedRoots: [],
     approvedRoots,
+    privateRoots,
     limits,
     fileCount: 0,
     totalBytes: 0,

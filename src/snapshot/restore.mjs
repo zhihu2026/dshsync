@@ -12,6 +12,7 @@ import {
 } from './policy.mjs';
 import { planSnapshotFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
 import { assertItemCategory } from './items.mjs';
+import { projectOrders } from './orders.mjs';
 
 const PROTECTED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const INDEX_PATTERN = /^(0|[1-9][0-9]*)$/;
@@ -588,10 +589,12 @@ export function projectSnapshot({ snapshot, target = {}, policy } = {}) {
   const files = planSnapshotFiles({ snapshot, roots: target.roots ?? {} });
   const plugins = projectPluginPackages({ items: snapshot.items, target });
   const configs = projectPluginRows({ items: snapshot.items, policy: effectivePolicy, target });
+  const orders = projectOrders({ items: snapshot.items, target });
   return {
     files,
     plugins,
     configs,
+    orders,
     blocked: plugins.blocked || configs.blocked,
   };
 }
