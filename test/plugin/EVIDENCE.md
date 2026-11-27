@@ -519,6 +519,25 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **85/85**; pack **15 files, 38,414 bytes**. A real linked-skill
+Final suite **85/85**; pack **15 files, 38,546 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
+
+### M4 `6894cf7` synthetic linked-skill capture
+
+A test-only synthetic layout (outside the repo) used:
+- `library/skill-one/{SKILL.md,notes.txt,profile-link.txt}` with `profile-link.txt` →
+  `<profileDir>/cordis.patch.yml`;
+- `$DSH_AGENTS_HOME/skills/skill-one` → the library skill dir;
+- M7 `normalizeApprovedSourceRoots([library], facts)` then M4
+  `captureSnapshot({profileDir,dshHome,agentsHome,dshVersion,inventory:{entries:[]},approvedSourceRoots})`.
+
+Result:
+- captured `file:skill/agents-home/skill-one/SKILL.md` and `notes.txt`;
+- private canary absent from items and blobs;
+- `profile-link.txt` omission reason = `symlink-outside-approved`, **not** M4's
+  stated `private-profile` (the outside-approved check runs before the private
+  boundary). Routed to M4; M8 P21's name/value assertions still pass, reason
+  assertion would need M4 ordering fixed.
+- M7 stores `approvedSourceRoots` as canonical realpaths; M8 must compare with
+  `realpath(<run>/approved-library)`.
