@@ -15,6 +15,8 @@ import { createOwnerClient, readPluginInventory } from './lib/owner.mjs'
 import { readInstalledContract, contractComplete } from './lib/contract.mjs'
 import { installExactTarball } from './lib/install.mjs'
 import { runTransactionFixtureDriver } from './lib/transaction-fixture.mjs'
+import { buildFixturePackage, packFixturePackage } from './lib/fixture-package.mjs'
+import { readFixtureLabel, writeFixtureLabelOverride } from './lib/fixture-field.mjs'
 import {
   createProductRpc, createProductSession, runProductDrivers,
   PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, PLANNED_SCENARIO_IDS, REQUIRED_ENDPOINTS, probeContractReadOnly,
@@ -278,6 +280,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     const passphrase = `acceptance-passphrase-${randomBytes(12).toString('hex')}`
     const withoutCoordinator = createProductSession({
       instances, rpcs: rpcsWithoutCoordinator,
+      rpcFactory: (instance, index) => createProductRpc({ client: createOwnerClient({ instance }), contract: contracts[index] }),
       dav: { mode: 'none', origin: '', username: '', password: '' },
       passphrase, wrongPassphrase: `${passphrase}-wrong`, passphraseMarker: 'marker',
       connection: { baseUrl: 'http://127.0.0.1:1', username: 'x', password: 'x' },
@@ -316,6 +319,24 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     client: createOwnerClient({ instance }),
     contract: contracts[index],
   }))
+  const fixtureDir = join(run.root, 'acceptance-fixtures')
+  const fixtureServer = packFixturePackage(buildFixturePackage({
+    directory: join(run.root, 'fixture-server'), name: 'dshsync-fixture', version: '1.0.0', rowId: 'dshsync-fixture', rowConfig: { label: 'server-a' },
+  }), fixtureDir)
+  const fixtureLocal = packFixturePackage(buildFixturePackage({
+    directory: join(run.root, 'fixture-local'), name: 'dshsync-fixture', version: '1.0.0', rowId: 'dshsync-fixture', rowConfig: { label: 'local-b' },
+  }), fixtureDir)
+  const fixtureSecond = packFixturePackage(buildFixturePackage({
+    directory: join(run.root, 'fixture-v2'), name: 'dshsync-fixture', version: '2.0.0', rowId: 'dshsync-fixture', rowConfig: { label: 'server-a' },
+  }), fixtureDir)
+  const installFixture = async (instance, tarball) => {
+    await stopIsolatedDesktops([instance])
+    clearSingletonResidue(instance)
+    await installExactTarball({ instance, tarball, packageName: 'dshsync-fixture' })
+    launchInstance(instance)
+    await waitReady(instance)
+    return instance
+  }
   recordScenario(report, {
     id: 'S7',
     title: 'Read-only owner surface probe (no destructive calls)',
@@ -335,7 +356,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     const wrongPassphrase = `acceptance-passphrase-wrong-${randomBytes(12).toString('hex')}`
     const passphraseMarker = `marker-${randomBytes(10).toString('hex')}`
     const session = createProductSession({
-      instances, rpcs, dav: { ...target, mode: target.mode },
+      instances, rpcs, rpcFactory: (instance, index) => createProductRpc({ client: createOwnerClient({ instance }), contract: contracts[index] }),
+      dav: { ...target, mode: target.mode },
       passphrase, wrongPassphrase, passphraseMarker,
       connection: { baseUrl: `${target.origin}/${target.namespace}`, username: target.username, password: target.password },
       lowerApp,
@@ -344,6 +366,12 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       request,
       followWaitMs,
       transactionDriver: transactionDriverFor(),
+      fixtureV1Server: fixtureServer,
+      fixtureV1Local: fixtureLocal,
+      fixtureV2: fixtureSecond,
+      installFixture,
+      readFixtureLabel: (instance, name) => readFixtureLabel(instance.profilePath, name),
+      revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
     await session.rpcA.saveConnection(session.connection)
     await session.rpcA.savePassphrase(passphrase)

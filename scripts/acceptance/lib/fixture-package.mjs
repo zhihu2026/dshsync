@@ -7,7 +7,7 @@ import { join } from 'node:path'
  * bundle shape as a real plugin. It gives acceptance exact-version install,
  * reinstall and rollback targets without touching the product under test.
  */
-export function buildFixturePackage({ directory, name, version, rowId = name, marker = null }) {
+export function buildFixturePackage({ directory, name, version, rowId = name, marker = null, rowConfig = null }) {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const manifest = {
     name,
@@ -20,8 +20,11 @@ export function buildFixturePackage({ directory, name, version, rowId = name, ma
     dsh: { bundle: { platforms: ['darwin'], patch: './cordis.patch.yml' } },
   }
   writeFileSync(join(directory, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
+  const configBlock = rowConfig === null
+    ? ''
+    : `      config:\n${Object.entries(rowConfig).map(([key, value]) => `        ${key}: ${JSON.stringify(value)}\n`).join('')}`
   writeFileSync(join(directory, 'cordis.patch.yml'),
-    `- insert:\n    - id: ${rowId}\n      name: ${name}\n`, { mode: 0o600 })
+    `- insert:\n    - id: ${rowId}\n      name: ${name}\n${configBlock}`, { mode: 0o600 })
   const markerLine = marker === null ? '' : `export const marker = ${JSON.stringify(marker)}\n`
   writeFileSync(join(directory, 'index.mjs'),
     `export const name = ${JSON.stringify(name)}\n${markerLine}export function apply() {}\n`, { mode: 0o600 })

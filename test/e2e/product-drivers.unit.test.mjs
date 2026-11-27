@@ -133,7 +133,7 @@ test('M5 fixture transaction evidence must prove the prior target usable', () =>
     oldVersion: '0.1.0',
     enabledOrderBefore: ['a'], enabledOrderAfter: ['a'], remoteWrites: 0,
     journal: { recorded: true },
-    oldActiveFiber: { version: '0.1.0', active: true, fiberPhase: 'active' },
+    selectedOnDisk: { version: '0.1.0', present: true },
   }
   assert.deepEqual(validateTransactionEvidence(good), { ok: true, missing: [] })
   assert.equal(validateTransactionEvidence({ ...good, profileDigestAfter: 'sha256:b' }).ok, false)
@@ -141,8 +141,8 @@ test('M5 fixture transaction evidence must prove the prior target usable', () =>
   assert.equal(validateTransactionEvidence({ ...good, remoteWrites: 1 }).ok, false)
   assert.equal(validateTransactionEvidence({ ...good, journal: {} }).ok, false)
   assert.equal(validateTransactionEvidence({ ...good, oldVersion: '9.9.9' }).ok, false)
-  assert.equal(validateTransactionEvidence({ ...good, oldActiveFiber: { ...good.oldActiveFiber, fiberPhase: 'stopped' } }).ok, false)
-  assert.equal(validateTransactionEvidence({ ...good, oldActiveFiber: undefined }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, selectedOnDisk: { ...good.selectedOnDisk, present: false } }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, selectedOnDisk: { ...good.selectedOnDisk, version: '9.9.9' } }).ok, false)
 })
 
 test('outcomes distinguish product failures from harness defects and blocks', () => {

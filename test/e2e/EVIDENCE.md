@@ -308,7 +308,10 @@ evidence (no user log was touched).
 
 ## Schedule, rejoin and transaction-driver work (pre-coordinator)
 
-- P17/P18/P19 drivers added: periodic bidirectional propagation (two real
+- P1 secret check now ignores placeholder-length values; it only asserts that
+  real (>=6 char) passphrase/WebDAV passwords never appear in status text.
+- P19/P20 split and made positive: P19 seeds a controlled plugin divergence (B keeps fixture v1 while plugins are disabled, A moves to v2 and publishes), requires first-pull confirmation, checks the adopted server version, a preserved `replacement` backup and an unchanged remote fingerprint (zero push). P20 seeds a portable fixture `label` field (server-a on A, local-b on B), pulls once, reverts locally, requires `localOverrides`, keeps the override through an unrelated remote push, then `resumeFollow` + apply must adopt server-a with an unchanged remote fingerprint. Fixture tarballs carry a row config, and RPC clients are rebuilt after any stop/install/relaunch so host ports stay current.
+- P17/P18/P19 legacy description removed below; periodic bidirectional propagation (two real
   3-minute windows, no manual apply), repeated automatic ticks leaving a
   same-item conflict paused with zero publishes and intact local bytes, and
   category disable/re-enable adopting rather than pushing plus `localOnly`
@@ -335,9 +338,12 @@ evidence (no user log was touched).
   isolated profile, validates rollback proof (equal digest, old exact version,
   enabled order, zero remote writes, journal, `oldActiveFiber`) and then
   independently relaunches the **real Host** and queries owner
-  `pluginInventory/list` for the surviving active fiber. Its `oldActiveFiber`
-  is disk-derived, so P8 stays blocked until the Host itself executes the
-  transaction; this is supporting evidence only.
+  `pluginInventory/list` for the surviving active fiber. M5 later renamed its
+  proof to `selectedOnDisk` (`activeFiberProof:null`, `proofKind:
+  'offline-selected-on-disk'`); acceptance now validates that renamed shape, so
+  P8 stays blocked until the Host itself executes the transaction and owner
+  inventory reports active fiber/version/order. This is supporting evidence
+  only.
 
 ```
 $ DSH_SYNC_ACCEPTANCE_LIVE=1 DSH_SYNC_ACCEPTANCE_TRANSACTION_DRIVER=<wt-5>/test/desktop/fixture-transaction-driver.mjs \

@@ -139,12 +139,13 @@ function scopedReadState(instance) {
  * namespace, a real passphrase and exact local artifacts.
  */
 export function createProductSession({
-  instances, rpcs, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-  lowerApp, restartInstance, upgradeInstance, request, fixture, fixtureSecondVersion, followWaitMs = 200_000,
+  instances, rpcs, rpcFactory, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
+  lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
+  readFixtureLabel, revertFixtureLabel, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
 }) {
   const [a, b] = instances
-  const rpcA = rpcs[0]
-  const rpcB = rpcs[1] ?? rpcs[0]
+  let current = [...rpcs]
+  const rpcFor = index => current[index] ?? current[0]
   const stateOf = instance => ({ runtime: scopedReadState(instance), scopes: captureScopes({ instance }) })
   const remoteOf = vaultId => readRemoteSnapshot({ dav, vaultId })
   const deviceIdOf = async rpc => {
@@ -161,8 +162,16 @@ export function createProductSession({
     return result
   }
   return {
-    a, b, rpcA, rpcB, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-    lowerApp, restartInstance, upgradeInstance, request, fixture, fixtureSecondVersion, followWaitMs,
+    a, b,
+    get rpcA() { return rpcFor(0) },
+    get rpcB() { return rpcFor(1) },
+    refreshRpcs() {
+      current = instances.map((instance, index) => rpcFactory(instance, index))
+      return current
+    },
+    dav, passphrase, wrongPassphrase, passphraseMarker, connection,
+    lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
+    readFixtureLabel, revertFixtureLabel, fixtureName, followWaitMs,
     stateOf,
     remoteOf,
     remoteFingerprint,
@@ -206,10 +215,11 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         signal: AbortSignal.timeout(15_000),
       })
       assert([401, 403].includes(nonOwner.status), `an unauthenticated status call was admitted with ${String(nonOwner.status)}`)
+      const secretValues = [session.passphrase, session.connection.password]
+        .filter(value => typeof value === 'string' && value.length >= 6)
       for (const status of [statusA, statusB]) {
         const text = JSON.stringify(status)
-        assert(!text.includes(session.passphrase), 'status leaked the sealing passphrase')
-        assert(!text.includes(session.connection.password), 'status leaked the WebDAV password')
+        for (const value of secretValues) assert(!text.includes(value), 'status leaked a real credential value')
       }
       return {
         evidence: [
@@ -660,12 +670,12 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         if (result.remoteWrites !== 0) throw new Error('a local installation transaction wrote to the remote')
         supporting.push(
           { source: 'observed', detail: `child-process transaction ${String(result.status)} code=${String(result.code)} targetUntouched=${String(result.targetUntouched)}` },
-          { source: 'observed', detail: `profile byte digest unchanged ${String(result.profileDigestAfter)}; journal ${String(result.journal?.status ?? 'recorded')}; old fiber ${String(result.oldActiveFiber?.version)} ${String(result.oldActiveFiber?.fiberPhase)} (disk-derived, supporting only)` },
+          { source: 'observed', detail: `profile byte digest unchanged ${String(result.profileDigestAfter)}; journal ${String(result.journal?.status ?? 'recorded')}; selected on disk ${String(result.selectedOnDisk?.version)} (${String(result.proofKind)}, supporting only)` },
         )
       }
       return {
         status: 'blocked',
-        reason: 'P8 requires the Desktop Host itself to execute the M5 transaction and acceptance to query the real owner pluginInventory/list for active fiber proof after rollback. A child-process or live-shaped host report cannot satisfy this; it is supporting evidence only until the merged product exposes the apply path.',
+        reason: 'P8 requires the Desktop Host itself to execute the M5 transaction and acceptance to query the real owner pluginInventory/list for active fiber/version/order after rollback. The M5 driver now reports selectedOnDisk/offline proof only (activeFiberProof:null), so it is supporting evidence and cannot pass P8.',
         evidence: supporting,
       }
     },
@@ -820,41 +830,114 @@ export const PRODUCT_SCENARIO_DRIVERS = [
   },
   {
     id: 'P19',
-    title: 'Category rejoin adopts instead of pushing and field override is releasable',
-    requires: ['status', 'preview', 'follow', 'updateSettings', 'resumeFollow'],
+    title: 'Category rejoin adopts the server state with a preserved backup and no push',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
     async run(session) {
+      if (session.fixtureV2 === undefined || session.installFixture === undefined) {
+        return { status: 'blocked', reason: 'needs the acceptance fixture tarballs (v1/v2) and a stop-install-relaunch callback to create a controlled plugin divergence' }
+      }
+      await session.installFixture(session.b, session.fixtureV1Local)
+      session.refreshRpcs()
+      await session.installFixture(session.a, session.fixtureV1Server)
+      session.refreshRpcs()
       await session.rpcB.updateSettings({ categories: { plugins: false } })
-      const localBefore = session.stateOf(session.b)
+      // Controlled divergence while the category is disabled: A gains fixture v2, B keeps v1.
+      await session.installFixture(session.a, session.fixtureV2)
+      session.refreshRpcs()
+      const planA = await session.rpcA.preview({})
+      assert(planA?.plan?.revision !== undefined, 'publisher preview produced no plan for the controlled divergence')
+      await session.rpcA.apply({ revision: planA.plan.revision })
+      const remoteWithV2 = await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)
+      const remoteFingerprint = session.remoteFingerprint(remoteWithV2)
+      const localBefore = readRuntimeState({ profileDir: session.b.profilePath })
+      assert(localBefore.installed[session.fixtureName] !== null, 'local device lost its plugin copy while the category was disabled')
       const previewOff = await session.rpcB.preview({})
-      assert(['ready', 'noop', 'blocked', 'conflict'].includes(previewOff?.status), `disabled-category preview ${String(previewOff?.status)}`)
       const localOnly = previewOff?.localOnly ?? previewOff?.plan?.localOnly ?? []
-      assert(Array.isArray(localOnly), 'preview did not expose localOnly entries')
-      const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+      assert(Array.isArray(localOnly) && localOnly.length > 0, 'disabled-category preview surfaced no localOnly entries for the controlled divergence')
       await session.rpcB.updateSettings({ categories: { plugins: true } })
       const previewOn = await session.rpcB.preview({})
-      assert(['ready', 'noop'].includes(previewOn?.status) || previewOn?.confirmation?.firstPullConfirmationRequired === true,
-        `re-enabled preview ${String(previewOn?.status)}`)
-      assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteBefore,
-        're-enabling a category pushed to the remote instead of adopting')
-      assert(Object.keys(localBefore.runtime.installed).every(name => localBefore.runtime.installed[name] === null
-        || session.stateOf(session.b).runtime.installed[name] === localBefore.runtime.installed[name]),
-        'disabled category did not retain the local plugin copy')
-      const status = await session.rpcB.status()
-      const overrides = status?.localOverrides ?? status?.sync?.localOverrides ?? []
-      let released = 0
-      if (Array.isArray(overrides) && overrides.length > 0) {
-        const result = await session.rpcB.resumeFollow({ keys: overrides.map(entry => entry.key) })
-        assert(['noop', 'blocked'].includes(result?.status), `resumeFollow ${String(result?.status)}`)
-        const after = (await session.rpcB.status())?.localOverrides ?? []
-        released = overrides.length - after.length
-        assert(released > 0 || result?.status === 'noop', 'resumeFollow did not release the overrides')
-      }
+      const confirmation = previewOn?.confirmation ?? previewOn?.plan?.confirmation
+      assert(confirmation?.firstPullConfirmationRequired === true || previewOn?.plan?.status === 'ready',
+        `re-enabled preview did not require first-pull confirmation (${String(previewOn?.plan?.status ?? previewOn?.status)})`)
+      const adopted = await session.rpcB.apply({ revision: previewOn.plan.revision, confirmFirstPull: true })
+      assert(['applied', 'pending'].includes(adopted?.status), `rejoin apply ${String(adopted?.status)}`)
+      const after = readRuntimeState({ profileDir: session.b.profilePath })
+      assert(after.installed[session.fixtureName] === readRuntimeState({ profileDir: session.a.profilePath }).installed[session.fixtureName],
+        'rejoin did not adopt the server plugin version')
+      assert(adopted.replacement !== undefined && adopted.replacement !== null, 'rejoin did not preserve a backup of the replaced local copy')
+      const remoteAfter = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+      assert(remoteAfter === remoteFingerprint, 'the rejoining device pushed to the remote instead of adopting')
       return {
         evidence: [
-          { source: 'observed', detail: `disabled category kept local plugin copies; preview localOnly entries ${String(localOnly.length)}` },
-          { source: 'observed', detail: `re-enable preview ${String(previewOn?.status)} with zero remote writes` },
-          { source: 'observed', detail: `local field overrides ${String(overrides.length)} -> released ${String(released)} after resumeFollow` },
-          { source: 'derived', detail: 'a field override is only releasable when the product actually surfaced one; otherwise this records the rejoin semantics alone' },
+          { source: 'observed', detail: `controlled divergence: A adopted fixture ${String(readRuntimeState({ profileDir: session.a.profilePath }).installed[session.fixtureName])}, B kept ${String(localBefore.installed[session.fixtureName])} while plugins were disabled` },
+          { source: 'observed', detail: `disabled preview localOnly entries ${String(localOnly.length)}; rejoin required confirmation and reported replacement backup` },
+          { source: 'observed', detail: `B adopted ${String(after.installed[session.fixtureName])}; remote fingerprint unchanged by the rejoin` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'P20',
+    title: 'Approved portable field override survives unrelated pushes and is releasable',
+    requires: ['status', 'preview', 'apply', 'updateSettings', 'resumeFollow'],
+    async run(session) {
+      if (session.fixtureV1Server === undefined || session.fixtureV1Local === undefined
+        || session.installFixture === undefined || session.readFixtureLabel === undefined) {
+        return { status: 'blocked', reason: 'needs acceptance fixture v1 with different portable labels plus a stop-install-relaunch callback' }
+      }
+      // 0) Seed both devices with the same fixture version but different portable labels.
+      await session.installFixture(session.a, session.fixtureV1Server)
+      await session.installFixture(session.b, session.fixtureV1Local)
+      session.refreshRpcs()
+      assert.equal(session.readFixtureLabel(session.a, session.fixtureName), 'server-a')
+      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'local-b')
+      // 1) A publishes the server field; B pulls it once (approved overwrite).
+      await session.rpcA.updateSettings({ categories: { plugins: true } })
+      const plan = await session.rpcA.preview({})
+      assert(plan?.plan?.revision !== undefined, 'no plan to publish the portable fixture field')
+      await session.rpcA.apply({ revision: plan.plan.revision })
+      const pulled = await session.rpcB.preview({})
+      assert(pulled?.plan?.status === 'ready', `follow-up pull preview ${String(pulled?.plan?.status)}`)
+      await session.rpcB.apply({ revision: pulled.plan.revision, confirmFirstPull: true })
+      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'server-a', 'the approved field was not pulled')
+      assert(session.stateOf(session.b).runtime.rows.some(row => row.id === session.fixtureName), 'fixture row is not addressable locally after the pull')
+      // 2) B reverts the field while the server field is unchanged.
+      const reverted = session.revertFixtureLabel === undefined ? false : session.revertFixtureLabel(session.b, session.fixtureName, 'local-b')
+      assert.equal(reverted, true, 'could not stage the local field revert')
+      const statusAfterRevert = await session.rpcB.status()
+      const overrides = statusAfterRevert?.localOverrides ?? statusAfterRevert?.sync?.localOverrides ?? []
+      assert(overrides.length > 0, 'local field revert was not surfaced as a local override')
+      const key = overrides[0].key
+      const remoteStable = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+      // 3) Unrelated remote push/tick must keep the override local.
+      await session.rpcA.updateSettings({ categories: { plugins: true } })
+      const other = join(session.a.agents, 'AGENTS.md')
+      process.getBuiltinModule('node:fs').writeFileSync(other, `${readFileSync(other, 'utf8')}\nunrelated push ${String(Date.now())}\n`)
+      const planA = await session.rpcA.preview({})
+      assert(planA?.plan?.status === 'ready', `unrelated push preview ${String(planA?.plan?.status)}`)
+      await session.rpcA.apply({ revision: planA.plan.revision })
+      const afterPush = await session.rpcB.status()
+      const still = afterPush?.localOverrides ?? afterPush?.sync?.localOverrides ?? []
+      assert(still.some(entry => entry.key === key), 'unrelated remote push dropped the local field override')
+      assert(session.stateOf(session.b).runtime.rows.find(row => row.id === session.fixtureName) !== undefined,
+        'local override key vanished from the local profile')
+      // 4) Explicit resume, then the next apply adopts the server field without a local push.
+      const resumed = await session.rpcB.resumeFollow({ keys: [key] })
+      assert(['noop', 'blocked'].includes(resumed?.status), `resumeFollow ${String(resumed?.status)}`)
+      const postResume = await session.rpcB.status()
+      const remaining = postResume?.localOverrides ?? postResume?.sync?.localOverrides ?? []
+      assert(!remaining.some(entry => entry.key === key), 'resumeFollow did not release the override')
+      const adopt = await session.rpcB.preview({})
+      assert(adopt?.plan?.status === 'ready', `post-resume preview ${String(adopt?.plan?.status)}`)
+      await session.rpcB.apply({ revision: adopt.plan.revision })
+      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'server-a', 'post-resume apply did not adopt the server field')
+      assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteStable,
+        'post-resume apply published the local field to the remote')
+      return {
+        evidence: [
+          { source: 'observed', detail: 'approved portable field was pulled once, reverted locally, and surfaced as a local override' },
+          { source: 'observed', detail: 'an unrelated remote push kept the override local; resumeFollow released it' },
+          { source: 'observed', detail: 'post-resume apply adopted the server field without a new local publication' },
         ],
       }
     },
@@ -866,7 +949,7 @@ export const PENDING_SCENARIOS = {}
 
 export const PLANNED_SCENARIO_IDS = Object.freeze([
   'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10',
-  'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19',
+  'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20',
 ])
 
 export const PENDING_TITLES = {

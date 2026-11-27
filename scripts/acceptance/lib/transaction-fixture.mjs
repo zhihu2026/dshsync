@@ -20,7 +20,7 @@ export class TransactionDriverError extends Error {
 /** Fields any M5 fixture transaction result must carry before acceptance believes it. */
 export const TRANSACTION_RESULT_FIELDS = Object.freeze([
   'status', 'targetUntouched', 'previousUsable', 'profileDigestBefore', 'profileDigestAfter',
-  'oldVersion', 'enabledOrderBefore', 'enabledOrderAfter', 'remoteWrites', 'journal', 'oldActiveFiber',
+  'oldVersion', 'enabledOrderBefore', 'enabledOrderAfter', 'remoteWrites', 'journal', 'selectedOnDisk',
 ])
 
 /** Validate a fixture transaction result without assuming more than M5 promises. */
@@ -36,10 +36,9 @@ export function validateTransactionEvidence(result) {
   if (result.remoteWrites !== 0) missing.push('remoteWrites')
   const journalOk = result.journal?.recorded === true || ['failed', 'rolled-back'].includes(result.journal?.status)
   if (!journalOk) missing.push('journal')
-  const fiber = result.oldActiveFiber
-  const fiberOk = fiber?.active === true && fiber?.fiberPhase === 'active'
-    && typeof fiber?.version === 'string' && fiber.version === result.oldVersion
-  if (!fiberOk) missing.push('oldActiveFiber')
+  const selected = result.selectedOnDisk
+  const selectedOk = selected?.present === true && typeof selected?.version === 'string' && selected.version === result.oldVersion
+  if (!selectedOk) missing.push('selectedOnDisk')
   return { ok: missing.length === 0, missing }
 }
 

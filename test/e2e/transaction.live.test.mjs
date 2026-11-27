@@ -45,9 +45,10 @@ test('M5 fixture transaction rolls back a target-only failure and the real Host 
   assert.deepEqual(result.enabledOrderBefore, result.enabledOrderAfter)
   assert.equal(result.profileDigestBefore, result.profileDigestAfter)
   assert.equal(result.remoteWrites, 0)
-  assert.equal(result.oldActiveFiber.version, '1.0.0')
-  assert.equal(result.oldActiveFiber.active, true)
-  assert.equal(result.oldActiveFiber.fiberPhase, 'active')
+  assert.equal(result.selectedOnDisk.version, '1.0.0')
+  assert.equal(result.selectedOnDisk.present, true)
+  assert.equal(result.proofKind, 'offline-selected-on-disk')
+  assert.equal(result.activeFiberProof, null)
   assert.equal(readRuntimeState({ profileDir: instance.profilePath }).installed[NAME], '1.0.0')
 
   // Independent Host proof: after the rollback the real owner inventory still has the old bundle active.

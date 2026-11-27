@@ -131,6 +131,11 @@ acceptance tools only; they are not the product package.
 
 ## Schedule and transaction seams
 
+- P19/P20 use acceptance fixture bundles with a portable `label` row config:
+  P19 creates a real plugin divergence while the category is disabled and
+  requires adoption + backup + zero remote writes; P20 creates a real portable
+  field override, keeps it through an unrelated push and requires
+  `resumeFollow` + apply to adopt the server value without pushing.
 - P17 waits two real 3-minute windows and proves periodic **bidirectional**
   propagation with no manual preview/apply; P18 keeps a same-item conflict
   through two automatic ticks with zero remote writes and unchanged local bytes;
