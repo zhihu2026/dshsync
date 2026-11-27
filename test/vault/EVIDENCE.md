@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 257
-# pass 255
+# tests 264
+# pass 262
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (257 pass / 0 fail). The M2 suite is
+qualification container below, both pass (264 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **255 pass / 2 skipped** without the Apache env, **257 pass /
+regressions: **262 pass / 2 skipped** without the Apache env, **264 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -742,6 +742,37 @@ product modules with the new tests: **0 pass / 6 fail**. GREEN after the fixes:
 - Public outcomes propagate cleanup: peer conflicts carry `lockRelease`, and
   repair `WRITE_OUTCOME_UNKNOWN`/`HEAD_CONFLICT` errors carry
   `lockRelease`/`lockCleanup`; an asynchronous UNLOCK remains `unknown`.
+
+### R1 reviewer-i fixes (1e5532c)
+
+Timestamped RED: on 2026-11-27T22:22:16Z the new
+`test/vault/dav-lock-review-i.test.mjs` was run against the exact 1e5532c
+product modules with the new tests: **0 pass / 7 fail**. GREEN after the fixes:
+**7 pass / 0 fail**.
+
+- The XML declaration is a complete grammar, not a permissive tail: only
+  `version="1.0"`, then optional legal `encoding`, then optional
+  `standalone="yes|no"`, in that order, then `?>`. Extra pseudo-attributes are
+  rejected.
+- XML 1.0 character ranges are enforced for raw text and attribute values,
+  including lone surrogates; numeric character references must decode to a
+  valid XML 1.0 code point, otherwise the proof is malformed. Malformed token
+  hrefs can no longer normalize to the header token.
+- Parsing and traversal are bounded: 64 KiB XML, 64 element depth and 2048
+  nodes; the DAV collection walk is iterative. A 6000-level owner tree now
+  fails as malformed instead of escaping with `RangeError`.
+- An unexpected success-class LOCK response without a proof (e.g. HTTP 204) is
+  `unknown` (`lock-not-completed`), not a thrown terminal failure; no target
+  PUT and no release of an unproven token.
+- Cleanup propagation now covers: direct `writeUnderLock` lock-unknown results
+  (`cleanup`), terminal HTTP failures thrown by store writes (`lockRelease`,
+  while preserving the original `FORBIDDEN`/status), repair errors
+  (`lockRelease`/`lockCleanup`), and the signed peer registry's applied/conflict
+  results. An asynchronous UNLOCK remains `unknown` and exactly one UNLOCK is
+  attempted.
+- Acquisition and refresh malformed-proof regressions assert zero target PUT,
+  unchanged bytes, and one safe UNLOCK for the proven refresh token; Apache's
+  legal rootless proof still qualifies.
 
 ### Limits / follow-ups
 

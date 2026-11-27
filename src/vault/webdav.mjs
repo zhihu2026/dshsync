@@ -1202,6 +1202,7 @@ export function createVaultStore(options = {}) {
     }
 
     let result;
+    let thrown = null;
     try {
       const under = await readUnderLock(
         transport,
@@ -1260,12 +1261,18 @@ export function createVaultStore(options = {}) {
           result = { status: 'unknown', reason: written.reason ?? 'write-outcome-unknown' };
         }
       }
+    } catch (error) {
+      thrown = error;
     } finally {
       const released = await releaseLock(acquired.lock);
       if (result && released.status !== 'released' && released.status !== 'not-held') {
         result.lockRelease = released.status;
       }
+      if (thrown !== null && released.status !== 'released' && released.status !== 'not-held') {
+        thrown.lockRelease = released.status;
+      }
     }
+    if (thrown !== null) throw thrown;
     return result;
   }
 

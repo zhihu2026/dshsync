@@ -7,6 +7,9 @@ const DEFAULT_REFRESH_LEAD_MS = 30_000;
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/;
 const TOKEN_PATTERN = /^[A-Za-z0-9._:/-]{1,512}$/;
 const PROBE_PREFIX_DEFAULT = '/_probe/';
+const MAX_LOCK_XML_BYTES = 64 * 1024;
+const MAX_XML_DEPTH = 64;
+const MAX_XML_NODES = 2048;
 const PROBE_A = Buffer.from('probe-l1');
 const PROBE_B = Buffer.from('probe-l2');
 const PROBE_C = Buffer.from('probe-l3');
@@ -130,13 +133,47 @@ function decodeXml(value) {
     .replaceAll('&amp;', '&');
 }
 
+function isXmlChar(codePoint) {
+  return codePoint === 0x9 || codePoint === 0xA || codePoint === 0xD
+    || (codePoint >= 0x20 && codePoint <= 0xD7FF)
+    || (codePoint >= 0xE000 && codePoint <= 0xFFFD)
+    || (codePoint >= 0x10000 && codePoint <= 0x10FFFF);
+}
+
+function validateXmlCharacters(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const low = value.charCodeAt(index + 1);
+      if (!(low >= 0xDC00 && low <= 0xDFFF)) throw new Error('lone surrogate');
+      const codePoint = ((code - 0xD800) * 0x400) + (low - 0xDC00) + 0x10000;
+      if (!isXmlChar(codePoint)) throw new Error('invalid xml character');
+      index += 1;
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      throw new Error('lone surrogate');
+    } else if (!isXmlChar(code)) {
+      throw new Error('invalid xml character');
+    }
+  }
+}
+
 function validateXmlText(value) {
+  validateXmlCharacters(value);
   let index = 0;
   while (index < value.length) {
     const amp = value.indexOf('&', index);
     if (amp === -1) return;
     const match = /^&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/.exec(value.slice(amp));
     if (match === null) throw new Error('invalid entity reference');
+    const name = match[1];
+    if (name.startsWith('#')) {
+      const codePoint = name.startsWith('#x')
+        ? Number.parseInt(name.slice(2), 16)
+        : Number.parseInt(name.slice(1), 10);
+      if (!Number.isSafeInteger(codePoint) || !isXmlChar(codePoint)) {
+        throw new Error('invalid numeric character reference');
+      }
+    }
     index = amp + match[0].length;
   }
 }
@@ -202,7 +239,7 @@ function splitElementName(name) {
 
 function parseXmlTree(xml) {
   let text = xml;
-  const declaration = /^\s*<\?xml\s+version\s*=\s*("1\.0"|'1\.0')(?:\s+[^?]*)?\?>/i.exec(text);
+  const declaration = /^\s*<\?xml\s+version\s*=\s*(?:"1\.0"|'1.0')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"yes"|"no"|'yes'|'no'))?\s*\?>/i.exec(text);
   if (declaration !== null) {
     text = text.slice(declaration[0].length);
   } else if (/^\s*<\?/.test(text)) {
@@ -210,6 +247,7 @@ function parseXmlTree(xml) {
   }
   const root = { ns: '', local: '#document', children: [], text: '' };
   const stack = [{ node: root, ns: { '': '' } }];
+  let nodeCount = 0;
   let index = 0;
   while (index < text.length) {
     const open = text.indexOf('<', index);
@@ -287,8 +325,13 @@ function parseXmlTree(xml) {
       text: '',
       attrs,
     };
+    nodeCount += 1;
+    if (nodeCount > MAX_XML_NODES) throw new Error('xml node limit');
     stack.at(-1).node.children.push(node);
-    if (!selfClosing) stack.push({ node, ns });
+    if (!selfClosing) {
+      if (stack.length >= MAX_XML_DEPTH) throw new Error('xml depth limit');
+      stack.push({ node, ns });
+    }
     index = close + 1;
   }
   if (stack.length !== 1) throw new Error('unclosed elements');
@@ -303,9 +346,16 @@ function davChildren(node, local) {
 }
 
 function collectDav(node, local, out = []) {
-  for (const child of node.children) {
-    if (child.ns === 'DAV:' && child.local === local) out.push(child);
-    collectDav(child, local, out);
+  const stack = [node];
+  let visited = 0;
+  while (stack.length > 0) {
+    const current = stack.pop();
+    visited += 1;
+    if (visited > MAX_XML_NODES + 1) throw new Error('xml node limit');
+    if (current.ns === 'DAV:' && current.local === local) out.push(current);
+    for (let index = current.children.length - 1; index >= 0; index -= 1) {
+      stack.push(current.children[index]);
+    }
   }
   return out;
 }
@@ -332,6 +382,7 @@ function parseLockDiscovery(xml) {
   if (typeof xml !== 'string' || xml.trim() === '') {
     return { ok: false, reason: 'missing-lockdiscovery' };
   }
+  if (xml.length > MAX_LOCK_XML_BYTES) return { ok: false, reason: 'xml-too-large' };
   let document;
   try {
     document = parseXmlTree(xml);
@@ -650,7 +701,7 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
   if (status === 423) return { status: 'locked', httpStatus: status };
   if (status === 412 || status === 404) return { status: 'missing', httpStatus: status };
   if (status === 405 || status === 501) return { status: 'unsupported', httpStatus: status };
-  if (status === 202 || status === 207) {
+  if (status >= 200 && status < 300) {
     return { status: 'unknown', reason: 'lock-not-completed', httpStatus: status };
   }
   if (status === 401 || status === 403) return { status: 'denied', httpStatus: status };
@@ -881,6 +932,7 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
       status: 'lock-unknown',
       reason: freshness.reason ?? 'lock-not-proven',
       httpStatus: freshness.httpStatus ?? null,
+      ...(freshness.cleanup !== undefined ? { cleanup: freshness.cleanup } : {}),
     };
   }
   const current = LOCK_STATE.get(options.lock);
