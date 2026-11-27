@@ -481,36 +481,66 @@ function trustedResolve(base, value) {
 }
 
 /**
- * Provider-specific facts only: the tagged credentials-local provider resolves
- * an explicit `path` (or `dshHome` plus its fixed filename) against its Host
- * working directory. Any other plugin config field is ordinary content.
+ * Provider-specific facts only. Tagged rc.5 `resolveSpec` passes an explicit
+ * `path` byte-for-byte to `resolve`, while `resolveDshHome` keeps an empty
+ * explicit value and expands only `~`, `~/` and `~\\` against the account home.
+ * A missing trusted fact leaves the store unresolved instead of guessing.
  */
-function credentialsLocalPrivatePaths(pluginConfigs, hostCwd) {
-  const paths = [];
-  let incomplete = false;
-  const base = typeof hostCwd === 'string' && isAbsolute(hostCwd) ? hostCwd : undefined;
-  for (const record of Array.isArray(pluginConfigs) ? pluginConfigs : []) {
-    if (record === null || typeof record !== 'object' || record.config === null
-      || typeof record.config !== 'object' || !isCredentialsLocalRecord(record)) continue;
-    const explicitPath = typeof record.config.path === 'string' && record.config.path.trim().length > 0
-      ? record.config.path.trim()
-      : undefined;
-    const home = typeof record.config.dshHome === 'string' && record.config.dshHome.trim().length > 0
-      ? record.config.dshHome.trim()
-      : undefined;
-    if (explicitPath !== undefined) {
-      const resolved = trustedResolve(base, explicitPath);
-      if (resolved === undefined) incomplete = true;
-      else paths.push(resolved);
-      continue;
-    }
-    if (home !== undefined) {
-      const resolved = trustedResolve(base, home);
-      if (resolved === undefined) incomplete = true;
-      else paths.push(join(resolved, CREDENTIALS_FILENAME));
-    }
+function expandProviderHome(value, hostHome) {
+  if (!value.startsWith('~')) return { value };
+  if (value !== '~' && !value.startsWith('~/') && !value.startsWith('~\\')) return { value };
+  if (typeof hostHome !== 'string' || !isAbsolute(hostHome)) return { incomplete: true };
+  if (value === '~') return { value: hostHome };
+  return { value: join(hostHome, value.slice(2)) };
+}
+
+function resolveProviderLocation(value, hostCwd) {
+  if (isAbsolute(value)) return value;
+  if (typeof hostCwd === 'string' && isAbsolute(hostCwd)) return resolve(hostCwd, value);
+  return undefined;
+}
+
+function providerStorePaths(config, hostCwd, hostHome) {
+  if (config.path !== undefined) {
+    if (typeof config.path !== 'string') return { incomplete: true };
+    const resolved = resolveProviderLocation(config.path, hostCwd);
+    return resolved === undefined ? { incomplete: true } : { paths: [resolved] };
   }
-  return { paths, complete: !incomplete };
+  if (config.dshHome !== undefined) {
+    if (typeof config.dshHome !== 'string') return { incomplete: true };
+    const expanded = expandProviderHome(config.dshHome, hostHome);
+    if (expanded.incomplete) return expanded;
+    const resolved = resolveProviderLocation(expanded.value, hostCwd);
+    if (resolved === undefined) return { incomplete: true };
+    return { paths: [join(resolved, CREDENTIALS_FILENAME)] };
+  }
+  return { paths: [] };
+}
+
+function credentialsLocalPrivatePaths(pluginConfigs, facts, limit) {
+  const paths = [];
+  let candidates = 0;
+  let complete = true;
+  for (const record of Array.isArray(pluginConfigs) ? pluginConfigs : []) {
+    if (record === null || typeof record !== 'object' || !isCredentialsLocalRecord(record)) continue;
+    candidates += 1;
+    if (candidates > limit) {
+      complete = false;
+      break;
+    }
+    const config = record.config;
+    if (config === null || typeof config !== 'object') {
+      complete = false;
+      break;
+    }
+    const stores = providerStorePaths(config, facts.hostCwd, facts.hostHome);
+    if (stores.incomplete) {
+      complete = false;
+      break;
+    }
+    paths.push(...stores.paths);
+  }
+  return { paths, complete };
 }
 
 async function profileBackupPrivatePaths(profileDir, limit) {
@@ -801,16 +831,17 @@ export async function captureSnapshot(options = {}) {
     ? options.limits.maxVisitedEntries
     : policy.limits.maxVisitedEntries;
   const backups = await profileBackupPrivatePaths(options.profileDir, discoveryLimit);
-  const credentials = credentialsLocalPrivatePaths(options.pluginConfigs, options.hostCwd);
-  const discoveredPrivate = [
-    ...backups.paths,
-    ...credentials.paths,
-    ...explicitPrivatePaths(options.privatePaths),
-  ];
-  const privateBoundaryIncomplete = backups.complete === false
-    || credentials.complete === false
-    || backups.visited > discoveryLimit
-    || discoveredPrivate.length > discoveryLimit;
+  let privateBoundaryIncomplete = backups.complete === false;
+  let discoveredPrivate = [...backups.paths];
+  if (!privateBoundaryIncomplete) {
+    const providerFacts = { hostCwd: options.hostCwd, hostHome: options.hostHome };
+    const providerBudget = Math.max(0, discoveryLimit - backups.visited);
+    const credentials = credentialsLocalPrivatePaths(options.pluginConfigs, providerFacts, providerBudget);
+    privateBoundaryIncomplete = credentials.complete === false;
+    discoveredPrivate = [...discoveredPrivate, ...credentials.paths, ...explicitPrivatePaths(options.privatePaths)];
+    if (!privateBoundaryIncomplete && (backups.visited > discoveryLimit
+      || discoveredPrivate.length > discoveryLimit)) privateBoundaryIncomplete = true;
+  }
   const privateRoots = [
     options.profileDir,
     join(options.profileDir, 'package.json'),

@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 11)
+# M4 evidence — portable snapshot and privacy boundary (review round 12)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -81,12 +81,20 @@ node --test 'test/snapshot/*.test.mjs'
    installed-record order; and 64 recovery copies were probed despite `maxVisitedEntries`
    without a fail-closed result. A fifth post-RED guard covers a relative credential
    path with no trusted cwd.
-12. Existing tests were updated only for intentional API/reason shifts; failures
+12. After reviewer-k, `test/snapshot/review-k.test.mjs` added 4 tests and was run at the
+   exact reviewed tip **04af7b7** (contemporaneous, `/tmp/m4-reviewk-04af-red.log`):
+   **all 4 failed with ordinary assertion/type failures** — trailing-space `path`,
+   explicit empty `dshHome` and tilde `dshHome` stores were resolved differently from
+   tagged rc.5 and entered raw/M2 ZIP; unknown path forms did not fail closed;
+   a DSHSYNC-reserved slot with a portable canonical name projected `install`; and
+   every provider candidate was materialized despite the discovery budget/Profile
+   failure. No missing exports.
+13. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **116 tests, 116 pass, 0 fail** (`/tmp/m4-postcommit-j.log`).
+Final run: **120 tests, 120 pass, 0 fail** (`/tmp/m4-postcommit-k.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -97,6 +105,7 @@ Final run: **116 tests, 116 pass, 0 fail** (`/tmp/m4-postcommit-j.log`).
 | `review-h.test.mjs` | 4 | round-8 reviewer: hard-link control identity (BigInt dev/ino, anchored read), source:null fail-closed siblings, installed alias protection across order/row/package, raw HTTPS whitespace/control rejection |
 | `review-i.test.mjs` | 3 | round-9 reviewer: bounded private sources (Profile recovery backup, home `.env`, configured credential-store path) and unverified multiply linked files stay out of raw/M2 ZIP, with logical path-only omissions; canonical-name and slot-only membership stay distinct and order-independent through the M2 ZIP pipeline |
 | `review-j.test.mjs` | 5 | round-10 reviewer: both initial and ordinal Profile backup names and a trusted-cwd-relative credentials-local path stay out of raw/M2 ZIP; ordinary skill-filesystem home/dir config keeps authorized homes and skills; canonical and slot facts survive a canonical/slot name collision with permutation independence and real M2 ZIP; bounded private discovery fails closed (`private-boundary-unavailable`) without naming paths, including a relative credential path lacking a trusted cwd |
+| `review-k.test.mjs` | 4 | round-11 reviewer: tagged rc.5 provider resolver semantics (trailing-space explicit path, explicit empty dshHome, trusted-account-home tilde) keep every supported store out of raw/M2 ZIP; unknown/disallowed forms fail closed redacted; a DSHSYNC-reserved slot is refused across package/config projection and real M2 ZIP; provider candidate materialization is budget-bounded and skipped after Profile discovery failure |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -135,7 +144,7 @@ Evidence highlights:
 
 - `captureSnapshot({profileDir,dshHome,agentsHome,dshVersion?,inventory,
   pluginConfigs,policy,approvedSourceRoots,excludePackages,privatePaths,hostCwd,
-  limits})` →
+  hostHome,limits})` →
   `{schema:'dshsync/snapshot@1', source:{kind:'dsh-desktop',dshVersion,os,
   profile}, items, omissions, blobs:Map<contentDigest,Buffer>, stats}`.
 - `inventory` (trusted Desktop metadata):
@@ -200,16 +209,22 @@ Evidence highlights:
   admission gate; they are refused (`private-profile`) even under a broad approved
   ancestor, while unrelated authorized skill resources still capture. Ordinary
   `dshHome`/`agentsHome`/`customSkillDirs` and other plugin keys stay authorized content.
-  A provider `path`/`dshHome` is resolved only with a trusted absolute `hostCwd` fact
-  (tagged credentials-local resolves against the Host working directory); an
-  unresolvable relative provider path fails closed. Omissions carry only the logical
-  path and reason, never a private canonical path.
+  A provider store is resolved with tagged rc.5 semantics: an explicit `path` keeps
+  every byte (including surrounding whitespace) and resolves against the trusted absolute
+  `hostCwd`; an explicitly empty `dshHome` stays explicit and resolves against that cwd;
+  only `~`, `~/` and `~\\` are expanded, and only against the trusted absolute
+  `hostHome` account fact. Missing `hostCwd`/`hostHome`, non-string `path`/`dshHome`,
+  relative values without a trusted cwd, or any other unsupported form fail closed.
+  Omissions carry only the logical path and reason, never a private canonical path.
 - Private discovery is bounded by the `maxVisitedEntries` budget while enumerating
-  Profile recovery names and provider paths, before any `realpath`/`stat` of discovered
-  roots. Exhausting the budget, an unreadable Profile directory, an unresolvable
-  relative provider path, or too many discovered roots yields one redacted
-  `{category:'global',scope:'$',reason:'private-boundary-unavailable'}` omission and no
-  file bytes instead of an unbounded probe of possible private data.
+  Profile recovery names and provider candidates, before any `realpath`/`stat` of
+  discovered roots. Provider candidates are materialized only for the remaining
+  budget; the scan stops before reading the overflowing candidate's config. If
+  Profile discovery already failed (unreadable directory or budget reached), provider
+  discovery is skipped entirely. Exhausting the budget, an unreadable Profile
+  directory, an unresolvable provider store, or too many discovered roots yields one
+  redacted `{category:'global',scope:'$',reason:'private-boundary-unavailable'}` omission
+  and no file bytes instead of an unbounded probe of possible private data.
 - A file whose opened inode is multiply linked (`nlink > 1`) and whose private identity
   cannot be ruled out is refused as `hardlink-unverified` before any byte is read; known
   private identities are refused first as `private-profile`. The identity, `nlink`, size
@@ -223,8 +238,11 @@ Evidence highlights:
   never becomes a canonical fact for another package whose real name collides with one
   of those aliases; package, config, row and order consumers consult the matching
   family (`canonical` name for canonical membership, slot identity for slot
-  membership). Result is independent of installed-record order, including
-  explicit-empty and explicit-request bundle/row orders; canonical-name/self
+  membership). The reserved DSHSYNC lexical predicate is applied independently to the
+  canonical name and to the slot identity in package, row and order projection, so a
+  portable canonical name cannot install into a reserved slot and a reserved canonical
+  name cannot hide behind an ordinary slot. Result is independent of installed-record
+  order, including explicit-empty and explicit-request bundle/row orders; canonical-name
   exclusions still suppress every corresponding slot.
 - `projectOrders` validates order arrays/categories/identities/duplicates and merges
   requested orders with target protected/built-in/local bundle and row order,

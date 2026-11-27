@@ -160,6 +160,7 @@ export function targetFacts(target) {
 
 export function packageExclusionReason(facts, canonicalName, slotName) {
   if (isDshSyncPackage(canonicalName)
+    || isDshSyncPackage(slotName)
     || facts.selfCanonical.has(canonicalName)
     || facts.selfSlots.has(slotName)
     || facts.excludedCanonical.has(canonicalName)
@@ -169,7 +170,8 @@ export function packageExclusionReason(facts, canonicalName, slotName) {
 }
 
 export function excludedRowName(facts, canonicalName, slotName) {
-  if (isDshSyncPackage(canonicalName) || facts.selfCanonical.has(canonicalName) || facts.selfSlots.has(slotName)) return true;
+  if (isDshSyncPackage(canonicalName) || isDshSyncPackage(slotName)
+    || facts.selfCanonical.has(canonicalName) || facts.selfSlots.has(slotName)) return true;
   if (facts.excludedCanonical.has(canonicalName) || facts.excludedSlots.has(slotName)) return true;
   return facts.protectedCanonical.has(canonicalName) || facts.protectedSlots.has(slotName);
 }
