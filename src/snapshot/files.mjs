@@ -165,7 +165,7 @@ function containingRoot(roots, candidate) {
 }
 
 async function resolveEntry(absolutePath, allowedRoots, privateRoots = []) {
-  const info = await lstat(absolutePath);
+  const info = await lstat(absolutePath, { bigint: true });
   if (info.isSymbolicLink()) {
     let realPath;
     try {
@@ -175,7 +175,7 @@ async function resolveEntry(absolutePath, allowedRoots, privateRoots = []) {
     }
     if (privateBoundaryReason(realPath, privateRoots) !== undefined) return { kind: 'private', realPath };
     if (containingRoot(allowedRoots, realPath) === undefined) return { kind: 'outside' };
-    const target = await stat(realPath);
+    const target = await stat(realPath, { bigint: true });
     return {
       kind: target.isDirectory() ? 'directory' : target.isFile() ? 'file' : 'other',
       realPath,
@@ -221,7 +221,27 @@ function identityKey(statInfo) {
   return `${statInfo.dev}:${statInfo.ino}`;
 }
 
-async function openAndReadBounded(realPath, maxBytes, privateIdentities) {
+/**
+ * Bind the approved canonical regular-file observation to the object actually
+ * opened. The caller has already applied the canonical path admission; a
+ * mismatch here means the path no longer denotes the observed object.
+ */
+export function approvedHandleReason(info, admission) {
+  if (info === null || typeof info !== 'object' || typeof info.isFile !== 'function') {
+    return 'file-identity-unavailable';
+  }
+  if (info.isFile() !== true) return 'not-regular-file';
+  if (admission === null || typeof admission !== 'object') return 'approved-boundary-unavailable';
+  if (!Array.isArray(admission.allowedRoots) || admission.allowedRoots.length === 0
+    || !Array.isArray(admission.privateRoots)) return 'approved-boundary-unavailable';
+  if (typeof admission.expectedIdentity !== 'string' || admission.expectedIdentity.length === 0) {
+    return 'approved-boundary-unavailable';
+  }
+  if (identityKey(info) !== admission.expectedIdentity) return 'approved-object-mismatch';
+  return undefined;
+}
+
+async function openAndReadBounded(realPath, maxBytes, privateIdentities, admission) {
   let handle;
   try {
     handle = await open(realPath, 'r');
@@ -230,7 +250,7 @@ async function openAndReadBounded(realPath, maxBytes, privateIdentities) {
   }
   let outcome;
   try {
-    outcome = await readHandleBounded(handle, maxBytes, privateIdentities);
+    outcome = await readHandleBounded(realPath, handle, maxBytes, privateIdentities, admission);
   } catch {
     outcome = { reason: 'read-failed' };
   }
@@ -244,7 +264,7 @@ async function openAndReadBounded(realPath, maxBytes, privateIdentities) {
   return outcome;
 }
 
-async function readHandleBounded(handle, maxBytes, privateIdentities) {
+async function readHandleBounded(realPath, handle, maxBytes, privateIdentities, admission) {
   let info;
   try {
     info = await handle.stat({ bigint: true });
@@ -254,6 +274,10 @@ async function readHandleBounded(handle, maxBytes, privateIdentities) {
   if (privateIdentities.uncertain) return { reason: 'file-identity-unavailable' };
   if (privateIdentities.identities.has(identityKey(info))) return { reason: 'private-profile' };
   if (info.nlink > 1n) return { reason: 'hardlink-unverified' };
+  const admissionReason = approvedHandleReason(info, admission);
+  if (admissionReason !== undefined) return { reason: admissionReason };
+  const boundaryReason = canonicalAdmissionReason(realPath, admission.allowedRoots, 'file', admission.privateRoots);
+  if (boundaryReason !== undefined) return { reason: boundaryReason };
   const size = Number(info.size);
   if (!Number.isSafeInteger(size)) return { reason: 'file-too-large', size: Number.MAX_SAFE_INTEGER };
   if (size > maxBytes) return { reason: 'size-over-budget', size };
@@ -297,7 +321,12 @@ async function captureFile(state, options) {
     return false;
   }
   const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
-  const read = await openAndReadBounded(realPath, cap, state.privateIdentities);
+  const admission = {
+    expectedIdentity: options.info === undefined ? undefined : identityKey(options.info),
+    allowedRoots: Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots,
+    privateRoots: state.privateRoots,
+  };
+  const read = await openAndReadBounded(realPath, cap, state.privateIdentities, admission);
   if (read.reason !== undefined) {
     if (read.reason === 'size-over-budget') {
       const reason = read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large';
@@ -424,6 +453,7 @@ async function captureSkillTree(state, options) {
         category: SNAPSHOT_CATEGORIES.SKILL,
         rootId,
         info: resolved.info,
+        allowedRoots: state.allowedRoots,
       });
     }
   }
@@ -570,6 +600,7 @@ async function captureSkillRoot(state, options) {
         category: SNAPSHOT_CATEGORIES.SKILL,
         rootId,
         info: skillResolved.info,
+        allowedRoots: scopedRoots,
       });
       if (!markerCaptured) continue;
       await captureSkillTree(state, {
@@ -588,6 +619,7 @@ async function captureSkillRoot(state, options) {
         category: SNAPSHOT_CATEGORIES.SKILL,
         rootId,
         info: resolved.info,
+        allowedRoots: scopedRoots,
       });
     }
   }
@@ -646,6 +678,7 @@ async function captureInstruction(state, options) {
     category: SNAPSHOT_CATEGORIES.INSTRUCTION,
     rootId,
     info: resolved.info,
+    allowedRoots: allowed,
   });
 }
 

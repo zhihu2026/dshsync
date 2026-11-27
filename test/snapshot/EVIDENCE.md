@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 14)
+# M4 evidence — portable snapshot and privacy boundary (review round 15)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -102,20 +102,35 @@ node --test 'test/snapshot/*.test.mjs'
    entry, archive or credential content was read.
 14. After reviewer-m, `test/snapshot/review-m.test.mjs` added 3 tests and was run at the
    exact reviewed tip **699cbde** (`/tmp/m4-reviewm-699-red.log`): **all 3 failed with
-   ordinary `AssertionError`**. The pure resolver returned `{paths:[]}` (a completed
-   literal default) for the inert whole-config marker `{__jsExpr:'ctx.config'}`, for the
-   same marker carrying a literal `path`, and for an array root; provider extraction
-   reported `complete:true`; and capture admitted ordinary skill files with no
-   `private-boundary-unavailable` omission. The literal empty config control passed at
-   baseline. No expression was evaluated and no credential content was used.
-15. Existing tests were updated only for intentional API/reason shifts; failures
+   ordinary `AssertionError`**. The **actual first failures** were: the resolver test
+   stopped on the plain marker, where the parent returned `{paths:[]}` instead of
+   `{incomplete:true}`; the extraction test stopped on the same plain marker, where the
+   parent returned `{paths:[],complete:true}` instead of `complete:false`; and the
+   capture test stopped at its first file-item assertion, because capture admitted
+   ordinary skill files. Later assertions — the marker carrying a literal `path`, the
+   array root, the literal empty resolver control, the extraction empty control and the
+   capture omission assertion — were **not reached** in that RED run. Independent pure
+   resolver/extraction calls separately confirmed that the parent returned
+   `{paths:['/fixture/provider.txt']}` for the marker-plus-path, was unresolved for array
+   roots, and returned the literal empty default `{paths:[]}` / `complete:true`; those
+   are separately checked controls and branches, not first-RED evidence. No expression
+   was evaluated and no credential content was used.
+15. After reviewer-n, `test/snapshot/review-n.test.mjs` added 1 opened-handle binding test
+   using inert stat-shaped objects only (no handle is opened and no bytes are read). It
+   was run against the exact reviewed tip **24d6842** (`/tmp/m4-reviewn-24d-red.log`):
+   the first assertion that failed was the identity disagreement expected to return
+   `approved-object-mismatch`, which the parent seam returned as `undefined`; the
+   matching-identity control assertion had passed, while the non-regular-file and
+   missing-approved-observation assertions were not reached. Those controls and branches
+   were separately verified on the fix.
+16. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **124 tests, 124 pass, 0 fail** (`/tmp/m4-reviewm-scoped.log`).
-Combined vault/plan/snapshot suite: **364 tests, 364 pass, 0 fail**
-(`/tmp/m4-reviewm-combined.log`).
+Final run: **125 tests, 125 pass, 0 fail** (`/tmp/m4-reviewn-scoped.log`).
+Combined vault/plan/snapshot suite: **365 tests, 365 pass, 0 fail**
+(`/tmp/m4-reviewn-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -129,6 +144,7 @@ Combined vault/plan/snapshot suite: **364 tests, 364 pass, 0 fail**
 | `review-k.test.mjs` | 4 | round-11 reviewer: tagged rc.5 provider resolver semantics (trailing-space explicit path, explicit empty dshHome, trusted-account-home tilde) keep every supported store out of raw/M2 ZIP; unknown/disallowed forms fail closed redacted; a DSHSYNC-reserved slot is refused across package/config projection and real M2 ZIP; provider candidate materialization is budget-bounded and skipped after Profile discovery failure |
 | `review-l.test.mjs` | 1 | round-12 reviewer: provider resolver parity with Node `resolve` before any filesystem discovery, for already-absolute `path` and `dshHome` values and a trusted-cwd-relative value, using inert strings only |
 | `review-m.test.mjs` | 3 | round-13 reviewer: a whole-config Loader marker (inert, never evaluated), an array root and a marker carrying a literal path are unresolved and fail closed redacted, while the literal empty config stays the accepted default; resolver, extraction and capture-level coverage |
+| `review-n.test.mjs` | 1 | round-14 reviewer: an opened handle is bound to the approved canonical regular-file observation by identity; identity disagreement, non-regular object and a missing approved observation are redacted refusals, using inert stat-shaped objects only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -262,6 +278,13 @@ Evidence highlights:
   `read-failed` omission (no partial bytes, no raw error or absolute path) while other
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
+- The opened handle is also bound to the approved canonical regular-file observation:
+  the expected `dev`/`ino` comes from the same stat that supplied the admitted entry's
+  kind, the handle must report a regular file, and the canonical approved boundary is
+  rechecked with the existing admission helper before any byte is read. A mismatch
+  emits `approved-object-mismatch`, a non-regular object `not-regular-file`, and a
+  missing approved observation `approved-boundary-unavailable`; stable approved links,
+  both AGENTS roots and file modes still capture.
 - Target membership keeps three structurally separate set families: declared/installed
   canonical names, explicitly declared slots, and canonically-derived alias slots. A
   trusted canonical exclusion/protection covers only its own installed alias slots and

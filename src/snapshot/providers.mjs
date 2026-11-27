@@ -1,5 +1,4 @@
 import { isAbsolute, join, resolve } from 'node:path';
-import { isDynamicValue } from './policy.mjs';
 
 export const CREDENTIALS_FILENAME = '.credentials.yaml';
 export const CREDENTIALS_LOCAL_PATTERN = /^(?:@[^/]+\/)?dsh-credentials-local$/;
@@ -44,7 +43,7 @@ function providerLocation(value, hostCwd) {
  * resolution; a missing fact leaves the store unresolved rather than guessing.
  */
 export function resolveCredentialsLocalStore(config, facts = {}) {
-  if (!isLiteralConfigRoot(config) || Object.hasOwn(config, '__jsExpr') || isDynamicValue(config)) {
+  if (!isLiteralConfigRoot(config) || Object.hasOwn(config, '__jsExpr')) {
     return { incomplete: true };
   }
   if (config.path !== undefined) {
