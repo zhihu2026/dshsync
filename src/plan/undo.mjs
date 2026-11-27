@@ -90,6 +90,33 @@ function assertPlanRevision(plan) {
   }
 }
 
+function undoRecordBody(record) {
+  return {
+    version: record.version,
+    planRevision: record.planRevision,
+    affected: record.affected,
+  };
+}
+
+function verifyRecordDigest(record) {
+  if (typeof record.recordDigest !== 'string' || record.recordDigest.length === 0) {
+    throw new PlanInputError('invalid-record', 'persisted undo record has no integrity digest');
+  }
+
+  let computed;
+  try {
+    computed = digestOf(undoRecordBody(record));
+  } catch (error) {
+    throw new PlanInputError('invalid-record', `undo record body is not canonical JSON: ${error.message}`);
+  }
+  if (computed !== record.recordDigest) {
+    throw new PlanInputError(
+      'invalid-record',
+      'persisted undo record integrity digest does not match its version, planRevision or affected body',
+    );
+  }
+}
+
 function normalizeCurrentInput(current, absentKeysInput) {
   let items;
   let absentKeys;
@@ -181,7 +208,8 @@ export function createUndoRecord({ plan } = {}) {
     })
     .sort((left, right) => keyOrder(left.key, right.key));
 
-  return { version: 1, planRevision: plan.revision, affected };
+  const record = { version: 1, planRevision: plan.revision, affected };
+  return { ...record, recordDigest: digestOf(record) };
 }
 
 export function undoPlan({ record, current, absentKeys } = {}) {
@@ -209,6 +237,8 @@ export function undoPlan({ record, current, absentKeys } = {}) {
     seen.add(affectedEntry.key);
     normalized.push(affectedEntry);
   }
+
+  verifyRecordDigest(record);
 
   const currentInput = normalizeCurrentInput(current, absentKeys);
   const currentMap = indexItems(currentInput.items, 'current');

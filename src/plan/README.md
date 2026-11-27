@@ -174,7 +174,9 @@ const undo = undoPlan({
 ```
 
 - `createUndoRecord` 先重算并校验完整计划 revision；被修改过 `items` / `sides` 等任何字段但未更新 revision 的 JSON plan 会按 `invalid-plan` 拒绝。
-- `record` 从计划项 `previousLocal` 推导应用前状态，不需要调用方另传“before”；`record` JSON 可序列化。
+- `record` 从计划项 `previousLocal` 推导应用前状态，不需要调用方另传“before”；`record` JSON 可序列化，形状为 `{ version: 1, planRevision, affected, recordDigest }`。
+- `recordDigest` 是覆盖规范化 `{ version, planRevision, affected }` 的 `sha256:` 摘要（含 before/after 图像）。`undoPlan` 在记录形状校验后、生成任何动作前校验它；缺失、格式错误或与记录体不匹配（例如 before/after、planRevision 或 version 被改）均按 `invalid-record` 拒绝。
+- 该摘要用于发现**意外不一致/损坏**，不声称能防住能重新计算摘要的授权写入者。M6 必须把 `createUndoRecord` 的返回值原样保存在本地 durable store，并在 undo 时使用该副本；不要在别处重组 `affected`/`version`/`planRevision`。记录外层可以附加 M6 自己的元数据，摘要只覆盖上述三个字段。
 - 受影响键 = 会改变本机的动作：`pull` / `delete-local` / `delete-both`。
 - 持久化记录必须显式包含 `before` / `after`（只接受字面 `null` 表示缺席，不接受 `undefined`）、`kind`，且嵌套项的 `key` 必须与受影响键一致；缺失字段、键/类型/分类不一致、`before`/`after` 皆为 null 或内容未变化都按 `invalid-record` 拒绝。
 - `current` 必须覆盖每个 affected key：要么在 `items` 中给出该键的**完整当前项（不按 categories 过滤）**，要么在 `absentKeys` 中显式声明已查过完整本地状态且不存在。遗漏、矛盾、重复或多余 absent key 均按 `invalid-current-coverage` 拒绝；单纯的分类过滤列表不能证明缺席。

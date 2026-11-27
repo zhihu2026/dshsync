@@ -213,3 +213,38 @@ node --test test/plan/*.test.mjs
 ```
 
 Historical limitation remains as section 2 states; no original assertion-level RED is claimed beyond the logs already disclosed.
+
+## 5. Review d r1 — persisted undo integrity digest
+
+Pre-fix tip: `52d0f5f`. New tests in `test/plan/review-d.test.mjs`, run before the fix:
+
+```bash
+cd .tower/worktrees/wt-3
+node --test test/plan/review-d.test.mjs
+# tests 7, pass 2, fail 5
+```
+
+The two passing tests were the legitimate insertion (`before:null`) and deletion (`after:null`) controls. The five failures were assertion-level `Missing expected exception` cases:
+
+```text
+shape-valid altered before image: no rejection
+shape-valid altered after image: no rejection
+missing recordDigest: no rejection
+stale recordDigest: no rejection
+altered planRevision with old digest: no rejection
+```
+
+Fixes:
+- `createUndoRecord` returns `recordDigest`, a `sha256:` digest over canonical `{ version, planRevision, affected }`.
+- `undoPlan` validates record shapes first, then the digest, before any current lookup/action; missing or mismatched digest is `invalid-record`.
+- Legitimate `before:null` insertion and `after:null` deletion records continue to undo.
+- The digest detects accidental inconsistency only; it is not a defense against an authorized writer who can recompute it. M6 must persist and use the record as created in its local durable store.
+
+Final GREEN:
+
+```bash
+node --test test/plan/*.test.mjs
+# tests 82, pass 82, fail 0
+```
+
+Historical limitation remains as section 2 states.
