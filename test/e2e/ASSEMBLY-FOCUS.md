@@ -11,7 +11,14 @@ Assembled on 2026-11-28 from exact `git archive` objects (read-only; no branch m
 | M10 vault | `1e5532c` | `src/vault` |
 | main plan | `ff10882` | `src/plan` |
 
-Assembly directory: `/tmp/dshsync-acc-focus.1795817743` (disposable).
+Reproduce with `node scripts/acceptance/assemble-package.mjs --out=<dir> --m7=… --m4=… --m5=… --m6=… --m10=… --plan=…`
+(it uses `git archive` only and prints the produced SHA-256). Rebuilt with the
+newer reviewer pins M4 `35d23a2`, M5 `3cb4dfa`, M10 `b7c13ae` (same M7 `83ad298`,
+M6 `e9c58b8`, plan `ff10882`) → SHA-256
+`cecfbf15f1034eac81ea82cde5b6815950f157bb5e832d591850c563c1ef0922`; F0's
+vaultId blocker is expected to persist until a new M7 pin lands.
+
+Assembly directory used for the first run: `/tmp/dshsync-acc-focus.1795817743` (disposable).
 Tarball: `/tmp/dshsync-focus-pkg/dshsync-0.1.0-rc.1.tgz`, 68 files,
 SHA-256 `4ad9eb3b8028ee68a5e972a73c6af90146206b7cdb5ebf6e18f196529c3000de`.
 
