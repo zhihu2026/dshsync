@@ -242,24 +242,36 @@ export function createPeerRegistry(options = {}) {
     const bytes = Buffer.from(JSON.stringify(record), 'utf8');
     const conditions = existing === null || existing === undefined
       ? { ifNoneMatch: '*' }
-      : { ifMatch: existing.etag };
+      : { ifMatch: existing.revisionToken ?? existing.etag };
     const result = await store.putPeer(deviceId, bytes, conditions);
     if (result.status === 'applied') {
       return {
         status: 'applied',
         record,
         etag: result.etag,
+        ...(result.revisionToken ? { revisionToken: result.revisionToken } : {}),
         ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       };
     }
     if (result.status === 'conflict') {
-      return { status: 'conflict', record, etag: result.etag };
+      return {
+        status: 'conflict',
+        record,
+        etag: result.etag,
+        ...(result.revisionToken ? { revisionToken: result.revisionToken } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+      };
     }
     return {
       status: 'unknown',
       record,
       reason: result.reason,
       ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
     };
   }
 
@@ -285,7 +297,12 @@ export function createPeerRegistry(options = {}) {
         rejected.push({ deviceId, reason: verified.reason });
         continue;
       }
-      records.push({ record: parsed, etag: raw.etag, trusted: paired.has(deviceId) });
+      records.push({
+        record: parsed,
+        etag: raw.etag,
+        ...(raw.revisionToken ? { revisionToken: raw.revisionToken } : {}),
+        trusted: paired.has(deviceId),
+      });
     }
     records.sort((left, right) => left.record.deviceId.localeCompare(right.record.deviceId));
     rejected.sort((left, right) => left.deviceId.localeCompare(right.deviceId));

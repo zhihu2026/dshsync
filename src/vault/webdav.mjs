@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { inspectSealHeader, SealError } from './seal.mjs';
+import {
+  DavLockError,
+  acquireExclusiveLock,
+  createIfAbsent,
+  probeLockWrites,
+  readUnderLock,
+  releaseLock,
+  writeUnderLock,
+} from './dav-lock.mjs';
 
 const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
@@ -10,7 +19,11 @@ const GENERATION_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_HEAD_BYTES = 64 * 1024;
-const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
+const WRITE_STRATEGIES = Object.freeze(['auto', 'etag', 'lock']);
+const REVISION_TOKEN_PATTERN = /^(?:etag|digest):/;
+const DEFAULT_LOCK_TIMEOUT_SECONDS = 120;
+const DEFAULT_REFRESH_LEAD_MS = 30000;
 const PROPFIND_BODY = Buffer.from(
   '<?xml version="1.0" encoding="utf-8"?>'
   + '<D:propfind xmlns:D="DAV:"><D:prop>'
@@ -100,6 +113,51 @@ function isCompletedPutStatus(status) {
 
 function isStrongEtag(value) {
   return typeof value === 'string' && /^"[^"]*"$/.test(value);
+}
+
+function isValidIfNoneMatchValue(value) {
+  if (typeof value !== 'string') return false;
+  let index = 0;
+  while (index < value.length && /\s/.test(value[index])) index += 1;
+  if (index < value.length && value[index] === '*') {
+    index += 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    return index === value.length;
+  }
+  for (;;) {
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (value.startsWith('W/', index)) index += 2;
+    if (index >= value.length || value[index] !== '"') return false;
+    const close = value.indexOf('"', index + 1);
+    if (close === -1) return false;
+    index = close + 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length) return true;
+    if (value[index] !== ',') return false;
+    index += 1;
+  }
+}
+
+function isStrongIfMatchValue(value) {
+  if (typeof value !== 'string') return false;
+  let index = 0;
+  while (index < value.length && /\s/.test(value[index])) index += 1;
+  if (index < value.length && value[index] === '*') {
+    index += 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    return index === value.length;
+  }
+  for (;;) {
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length || value[index] !== '"') return false;
+    const close = value.indexOf('"', index + 1);
+    if (close === -1) return false;
+    index = close + 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length) return true;
+    if (value[index] !== ',') return false;
+    index += 1;
+  }
 }
 
 async function readLimitedBody(response, limit) {
@@ -495,7 +553,7 @@ export function createWebDavTransport(options = {}) {
 
       const limit = requestOptions.maxResponseBytes ?? maxResponseBytes;
       const declaredLength = Number(response.headers.get('content-length'));
-      const needsBody = method === 'GET' || method === 'PROPFIND';
+      const needsBody = method === 'GET' || method === 'PROPFIND' || method === 'LOCK';
       const definitiveStatusError = response.status < 200 || response.status >= 300;
       let bytes = Buffer.alloc(0);
       if (needsBody && !definitiveStatusError) {
@@ -555,10 +613,13 @@ export function createWebDavTransport(options = {}) {
     }
   }
 
-  function request(method, path, requestOptions = {}) {
+  function urlFor(path) {
     const encoded = encodePathSegments(path);
-    const url = `${origin}${basePath === '/' ? '' : basePath.slice(0, -1)}${encoded}`;
-    return perform(method.toUpperCase(), path, url, requestOptions);
+    return `${origin}${basePath === '/' ? '' : basePath.slice(0, -1)}${encoded}`;
+  }
+
+  function request(method, path, requestOptions = {}) {
+    return perform(method.toUpperCase(), path, urlFor(path), requestOptions);
   }
 
   return {
@@ -567,6 +628,16 @@ export function createWebDavTransport(options = {}) {
     origin,
     basePath,
     request,
+    urlFor,
+    lock(path, headers = {}, requestOptions = {}) {
+      return request('LOCK', path, { ...requestOptions, headers });
+    },
+    unlock(path, token, requestOptions = {}) {
+      return request('UNLOCK', path, {
+        ...requestOptions,
+        headers: { 'Lock-Token': `<${token}>`, ...(requestOptions.headers ?? {}) },
+      });
+    },
     get(path, requestOptions) {
       return request('GET', path, requestOptions);
     },
@@ -698,6 +769,22 @@ export function createVaultStore(options = {}) {
   if (!Number.isSafeInteger(maxDiscoveryBytes) || maxDiscoveryBytes <= 0) {
     throw new VaultError('INVALID_OPTION', 'maxDiscoveryBytes must be a positive integer');
   }
+  const requestedStrategy = options.writeStrategy ?? 'auto';
+  if (!WRITE_STRATEGIES.includes(requestedStrategy)) {
+    throw new VaultError('INVALID_OPTION', 'writeStrategy must be auto, etag or lock');
+  }
+  const lockTimeoutSeconds = options.lockTimeoutSeconds === undefined
+    ? DEFAULT_LOCK_TIMEOUT_SECONDS
+    : options.lockTimeoutSeconds;
+  if (!Number.isSafeInteger(lockTimeoutSeconds) || lockTimeoutSeconds < 1 || lockTimeoutSeconds > 3600) {
+    throw new VaultError('INVALID_OPTION', 'lockTimeoutSeconds must be an integer between 1 and 3600');
+  }
+  const refreshLeadMs = options.refreshLeadMs === undefined ? DEFAULT_REFRESH_LEAD_MS : options.refreshLeadMs;
+  if (!Number.isSafeInteger(refreshLeadMs) || refreshLeadMs < 0) {
+    throw new VaultError('INVALID_OPTION', 'refreshLeadMs must be a non-negative integer');
+  }
+  let writeState = null;
+  let writeSelection = null;
 
   function assertMetadataSize(kind, bytes) {
     if (bytes.length > maxMetadataBytes) {
@@ -719,6 +806,7 @@ export function createVaultStore(options = {}) {
     history: `${base}/snapshots/history/`,
     peers: `${base}/peers/`,
     quarantine: `${base}/quarantine/heads/`,
+    quarantineRevisions: `${base}/quarantine/revisions/`,
     probe: `${base}/_probe/`,
   });
   const namespaceDirectories = [
@@ -731,6 +819,7 @@ export function createVaultStore(options = {}) {
     paths.peers,
     `${base}/quarantine/`,
     paths.quarantine,
+    paths.quarantineRevisions,
     paths.probe,
   ];
 
@@ -749,7 +838,7 @@ export function createVaultStore(options = {}) {
     }
   }
 
-  async function readRaw(path) {
+  async function readRaw(path, readOptions = {}) {
     const response = await transport.get(path);
     if (response.status === 404) return null;
     await requireSuccess(response, 'GET', path);
@@ -760,13 +849,35 @@ export function createVaultStore(options = {}) {
         contentRange: response.headers.get('content-range'),
       });
     }
-    if (!isStrongEtag(response.etag)) {
+    const bytes = response.bytes;
+    const digest = sha256Hex(bytes);
+    const rawEtag = isStrongEtag(response.etag) || (typeof response.etag === 'string' && response.etag.startsWith('W/'))
+      ? response.etag
+      : null;
+    const strong = isStrongEtag(rawEtag);
+    const weak = typeof rawEtag === 'string' && rawEtag.startsWith('W/');
+    if (!strong && writeState?.strategy === 'etag') {
       throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
         path,
-        etag: response.etag ?? null,
+        etag: rawEtag,
       });
     }
-    return { bytes: response.bytes, etag: response.etag };
+    if (!strong && writeState === null && !weak && readOptions.allowMissingEtag !== true) {
+      throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
+        path,
+        etag: rawEtag,
+      });
+    }
+    return {
+      bytes,
+      etag: rawEtag,
+      rawEtag,
+      serverEtag: rawEtag,
+      digest,
+      token: `digest:${digest}`,
+      revisionToken: `digest:${digest}`,
+      strongEtag: strong,
+    };
   }
 
   async function resolveAmbiguous(path, bytes, conditions) {
@@ -888,8 +999,381 @@ export function createVaultStore(options = {}) {
     return attempt();
   }
 
+  async function selectWriteStrategy() {
+    if (writeState !== null) {
+      return { strategy: writeState.strategy, capability: writeState.capability, reasons: [] };
+    }
+    if (writeSelection === null) {
+      writeSelection = (async () => {
+        await ensureNamespace();
+        let etagCapability = null;
+        if (requestedStrategy === 'auto' || requestedStrategy === 'etag') {
+          etagCapability = await probeConditionalWrites();
+        }
+        if (requestedStrategy === 'etag') {
+          if (etagCapability.conditionalWrites) {
+            return { strategy: 'etag', capability: etagCapability, reasons: [] };
+          }
+          return {
+            strategy: 'unsupported',
+            capability: {
+              strategy: 'unsupported',
+              etag: etagCapability,
+              lock: null,
+              reasons: [...etagCapability.reasons],
+            },
+            reasons: etagCapability.reasons,
+          };
+        }
+        if (requestedStrategy === 'auto' && etagCapability.conditionalWrites) {
+          return { strategy: 'etag', capability: etagCapability, reasons: [] };
+        }
+        const lockCapability = await probeLockWrites(transport, {
+          probePrefix: paths.probe,
+          origin: transport.origin,
+        });
+        if (lockCapability.supported) {
+          return { strategy: 'lock', capability: lockCapability, reasons: [] };
+        }
+        const reasons = [...(etagCapability?.reasons ?? []), ...lockCapability.reasons];
+        return {
+          strategy: 'unsupported',
+          capability: {
+            strategy: 'unsupported',
+            etag: etagCapability,
+            lock: lockCapability,
+            reasons,
+          },
+          reasons,
+        };
+      })().finally(() => {
+        writeSelection = null;
+      });
+    }
+    const selected = await writeSelection;
+    if (selected.strategy !== 'unsupported' && writeState === null) {
+      writeState = { strategy: selected.strategy, capability: selected.capability };
+    }
+    return selected;
+  }
+
+  async function ensureCapabilities() {
+    const selected = await selectWriteStrategy();
+    if (selected.strategy === 'unsupported') {
+      throw new VaultError(
+        'UNSUPPORTED_CONDITIONAL_WRITES',
+        'the WebDAV server enforces neither strong-ETag conditional writes nor exclusive write locks; '
+        + 'refusing to write without a verified write protection',
+        { capability: selected.capability },
+      );
+    }
+    return selected.capability;
+  }
+
+  async function qualifyWriteStrategy() {
+    return selectWriteStrategy();
+  }
+
+  function digestFromToken(token) {
+    if (typeof token !== 'string' || !token.startsWith('digest:')) return null;
+    const digest = token.slice('digest:'.length);
+    if (!/^[a-f0-9]{64}$/.test(digest)) {
+      throw new VaultError('INVALID_OPTION', 'revisionToken carries an invalid digest');
+    }
+    return digest;
+  }
+
+  function expectedTokenMatches(expected, current) {
+    if (expected === null) return current.token === null;
+    if (typeof expected !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
+    }
+    const expectedDigest = digestFromToken(expected);
+    if (expectedDigest !== null) return current.digest === expectedDigest;
+    if (expected.startsWith('etag:')) {
+      return writeState?.strategy === 'etag' && current.etag === expected.slice('etag:'.length);
+    }
+    if (writeState?.strategy === 'lock') return false;
+    return current.etag === expected;
+  }
+
+  function lockResult(result, path, body) {
+    if (result.status === 'created' || result.status === 'exists') {
+      const digest = sha256Hex(body);
+      return {
+        status: 'applied',
+        etag: result.etag ?? null,
+        digest,
+        revisionToken: `digest:${digest}`,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.status === 'exists' ? { recovery: 'verified-exists' } : {}),
+      };
+    }
+    if (result.status === 'collision') {
+      return {
+        status: 'precondition-failed',
+        etag: result.etag ?? null,
+        digest: result.digest,
+        revisionToken: `digest:${result.digest}`,
+        reason: 'representation-collision',
+      };
+    }
+    if (result.status === 'denied' || result.status === 'failed') {
+      throw davStatusError({ status: result.httpStatus }, 'PUT', path);
+    }
+    return { status: 'unknown', reason: result.reason ?? 'write-outcome-unknown' };
+  }
+
+  async function putWithLock(path, body, expectation = {}) {
+    if (expectation.create === true) {
+      const result = await createIfAbsent(transport, path, body);
+      return lockResult(result, path, body);
+    }
+    const expectedDigest = expectation.current?.digest ?? digestFromToken(expectation.token);
+    if (expectedDigest === null && expectation.exists !== true) {
+      throw new VaultError(
+        'INVALID_OPTION',
+        'lock write protection requires a content-bound revisionToken (digest:...) or a same-representation read',
+      );
+    }
+    const pre = await readUnderLock(transport, path);
+    if (pre.status === 'missing') {
+      return { status: 'precondition-failed', etag: null, reason: 'missing' };
+    }
+    if (pre.status !== 'read') {
+      return { status: 'unknown', reason: pre.reason ?? `pre-read-${pre.status}` };
+    }
+    const acquired = await acquireExclusiveLock(transport, path, {
+      timeoutSeconds: lockTimeoutSeconds,
+      origin: transport.origin,
+      ifMatchExists: true,
+    });
+    if (acquired.status !== 'held') {
+      if (acquired.status === 'missing') {
+        return { status: 'precondition-failed', etag: null, reason: 'missing' };
+      }
+      if (acquired.status === 'locked') {
+        return { status: 'precondition-failed', etag: null, reason: 'locked-by-other' };
+      }
+      if (acquired.status === 'unknown') {
+        return {
+          status: 'unknown',
+          reason: acquired.reason ?? 'lock-outcome-unknown',
+          ...(acquired.httpStatus !== undefined ? { httpStatus: acquired.httpStatus } : {}),
+          ...(acquired.cleanup !== undefined ? { lockCleanup: acquired.cleanup } : {}),
+        };
+      }
+      if (acquired.status === 'ambiguous') {
+        return {
+          status: 'unknown',
+          reason: acquired.reason ?? 'lock-proof-ambiguous',
+          httpStatus: acquired.httpStatus ?? null,
+        };
+      }
+      if (acquired.status === 'unsupported') {
+        return { status: 'unknown', reason: 'lock-unsupported-after-qualification' };
+      }
+      if (acquired.status === 'denied' || acquired.status === 'failed') {
+        throw davStatusError({ status: acquired.httpStatus }, 'LOCK', path);
+      }
+      return { status: 'precondition-failed', etag: null, reason: 'lock-precondition-failed' };
+    }
+    if (acquired.lock.lockNullCreated) {
+      let targetDisposition = 'created-by-lock';
+      try {
+        const created = await readUnderLock(transport, path);
+        if (created.status === 'read') {
+          targetDisposition = created.bytes.length === 0
+            ? 'created-by-lock-empty'
+            : 'created-by-lock-nonempty';
+        }
+      } catch {
+        targetDisposition = 'created-by-lock-unverified';
+      }
+      const cleanup = await releaseLock(acquired.lock);
+      return {
+        status: 'unknown',
+        etag: null,
+        reason: 'lock-null-created',
+        targetDisposition,
+        targetMutatedByClient: false,
+        ...(cleanup.status !== 'released' && cleanup.status !== 'not-held'
+          ? { lockCleanup: cleanup.status }
+          : {}),
+      };
+    }
+
+    let result;
+    let thrown = null;
+    try {
+      const under = await readUnderLock(
+        transport,
+        path,
+        expectedDigest === null ? {} : { expectedDigest },
+      );
+      if (under.status === 'missing') {
+        result = { status: 'precondition-failed', etag: null, reason: 'missing' };
+      } else if (under.status === 'stale') {
+        result = {
+          status: 'precondition-failed',
+          etag: under.etag ?? null,
+          digest: under.digest,
+          revisionToken: `digest:${under.digest}`,
+          reason: 'stale-preview',
+        };
+      } else if (under.status !== 'read') {
+        result = { status: 'unknown', reason: under.reason ?? `read-${under.status}` };
+      } else {
+        const written = await writeUnderLock(transport, path, body, {
+          lock: acquired.lock,
+          expectedDigest: under.digest,
+          refreshLeadMs,
+          timeoutSeconds: lockTimeoutSeconds,
+        });
+        if (written.status === 'applied') {
+          const digest = written.digest ?? sha256Hex(body);
+          result = {
+            status: 'applied',
+            etag: written.etag ?? null,
+            digest,
+            revisionToken: `digest:${digest}`,
+            ...(written.recovery ? { recovery: written.recovery } : {}),
+          };
+        } else if (written.status === 'stale') {
+          result = {
+            status: 'precondition-failed',
+            etag: written.etag ?? null,
+            reason: 'stale-preview',
+            ...(written.digest ? { digest: written.digest, revisionToken: `digest:${written.digest}` } : {}),
+          };
+        } else if (written.status === 'locked') {
+          result = { status: 'precondition-failed', etag: null, reason: 'locked-by-other' };
+        } else if (written.status === 'lock-lost') {
+          result = {
+            status: 'precondition-failed',
+            etag: null,
+            reason: 'lock-lost',
+            ...(written.cleanup !== undefined ? { lockCleanup: written.cleanup } : {}),
+          };
+        } else if (written.status === 'missing') {
+          result = { status: 'precondition-failed', etag: null, reason: 'missing' };
+        } else if (written.status === 'failed' || written.status === 'denied') {
+          throw davStatusError({ status: written.httpStatus }, 'PUT', path);
+        } else {
+          result = { status: 'unknown', reason: written.reason ?? 'write-outcome-unknown' };
+        }
+      }
+    } catch (error) {
+      thrown = error;
+    } finally {
+      const released = await releaseLock(acquired.lock);
+      if (result && released.status !== 'released' && released.status !== 'not-held') {
+        result.lockRelease = released.status;
+      }
+      if (thrown !== null && released.status !== 'released' && released.status !== 'not-held') {
+        thrown.lockRelease = released.status;
+      }
+    }
+    if (thrown !== null) throw thrown;
+    return result;
+  }
+
+  async function putMutable(path, bytes, expectation = {}) {
+    const body = Buffer.from(bytes);
+    if (writeState?.strategy === 'lock') return putWithLock(path, body, expectation);
+    let conditions;
+    if (expectation.create === true) {
+      conditions = { ifNoneMatch: '*' };
+    } else {
+      let etag = expectation.current?.etag ?? null;
+      let portableDigest = null;
+      let rawIfMatch = null;
+      if (typeof expectation.token === 'string') {
+        if (expectation.token.startsWith('etag:')) rawIfMatch = expectation.token.slice('etag:'.length);
+        else {
+          portableDigest = digestFromToken(expectation.token);
+          if (portableDigest === null) rawIfMatch = expectation.token;
+        }
+      }
+      if (portableDigest !== null) {
+        let current;
+        try {
+          current = await readRaw(path);
+        } catch {
+          return { status: 'unknown', reason: 'portable-validator-read-failed' };
+        }
+        if (current === null) return { status: 'precondition-failed', reason: 'missing' };
+        if (current.digest !== portableDigest) {
+          return {
+            status: 'precondition-failed',
+            reason: 'stale-preview',
+            digest: current.digest,
+            revisionToken: current.revisionToken,
+            etag: current.etag,
+          };
+        }
+        etag = current.etag;
+      } else if (rawIfMatch !== null) {
+        if (!isStrongIfMatchValue(rawIfMatch)) {
+          throw new VaultError(
+            'INVALID_VALIDATOR',
+            'conditional writes require a strong If-Match wildcard or strong ETag list',
+          );
+        }
+        etag = rawIfMatch;
+      }
+      if (!isStrongIfMatchValue(etag)) {
+        throw new VaultError(
+          'INVALID_VALIDATOR',
+          'conditional writes require a strong If-Match wildcard or strong ETag list',
+        );
+      }
+      conditions = { ifMatch: etag };
+    }
+    const result = await putWithConditions(path, body, conditions);
+    if (result.status === 'applied') {
+      const digest = sha256Hex(body);
+      return {
+        ...result,
+        digest,
+        revisionToken: `digest:${digest}`,
+      };
+    }
+    return result;
+  }
+
   async function putImmutable(path, bytes) {
-    const result = await putWithConditions(path, bytes, { ifNoneMatch: '*' });
+    const body = Buffer.from(bytes);
+    if (writeState?.strategy === 'lock') {
+      const locked = await createIfAbsent(transport, path, body);
+      if (locked.status === 'created') {
+        const digest = sha256Hex(body);
+        return {
+          status: 'created',
+          etag: locked.etag ?? null,
+          digest,
+          revisionToken: `digest:${digest}`,
+          ...(locked.recovery ? { recovery: locked.recovery } : {}),
+        };
+      }
+      if (locked.status === 'exists') {
+        const digest = sha256Hex(body);
+        return { status: 'exists', etag: locked.etag ?? null, digest };
+      }
+      if (locked.status === 'collision') {
+        return {
+          status: 'collision',
+          etag: locked.etag ?? null,
+          digest: locked.digest,
+          revisionToken: `digest:${locked.digest}`,
+        };
+      }
+      if (locked.status === 'denied' || locked.status === 'failed') {
+        throw davStatusError({ status: locked.httpStatus }, 'PUT', path);
+      }
+      return { status: 'unknown', reason: locked.reason ?? 'immutable-outcome-unknown' };
+    }
+    const result = await putWithConditions(path, body, { ifNoneMatch: '*' });
     if (result.status === 'applied') {
       return {
         status: 'created',
@@ -906,23 +1390,32 @@ export function createVaultStore(options = {}) {
         return { status: 'unknown', reason: 'immutable-read-failed' };
       }
       if (existing === null) return { status: 'unknown', reason: 'immutable-read-missing' };
-      if (bytesEqual(existing.bytes, bytes)) return { status: 'exists', etag: existing.etag };
+      if (bytesEqual(existing.bytes, body)) return { status: 'exists', etag: existing.etag };
       return { status: 'collision', etag: existing.etag };
     }
     return result;
   }
 
-  async function readHead() {
-    const raw = await readRaw(paths.head);
+  async function readHead(readOptions = {}) {
+    const raw = await readRaw(paths.head, readOptions);
     if (raw === null) {
-      return { head: null, etag: null, raw: null, invalid: null };
+      return { head: null, etag: null, token: null, revisionToken: null, raw: null, invalid: null };
     }
     if (raw.bytes.length > MAX_HEAD_BYTES) {
       return {
         head: null,
         etag: raw.etag,
+        token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
-        invalid: { reason: 'head-too-large', bytes: raw.bytes, etag: raw.etag },
+        invalid: {
+          reason: 'head-too-large',
+          bytes: raw.bytes,
+          etag: raw.etag,
+          digest: raw.digest,
+          token: raw.token,
+          revisionToken: raw.revisionToken,
+        },
       };
     }
     let parsed;
@@ -932,8 +1425,17 @@ export function createVaultStore(options = {}) {
       return {
         head: null,
         etag: raw.etag,
+        token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
-        invalid: { reason: 'invalid-json', bytes: raw.bytes, etag: raw.etag },
+        invalid: {
+          reason: 'invalid-json',
+          bytes: raw.bytes,
+          etag: raw.etag,
+          digest: raw.digest,
+          token: raw.token,
+          revisionToken: raw.revisionToken,
+        },
       };
     }
     const reason = validateHeadValue(parsed);
@@ -941,11 +1443,28 @@ export function createVaultStore(options = {}) {
       return {
         head: null,
         etag: raw.etag,
+        token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
-        invalid: { reason, bytes: raw.bytes, etag: raw.etag },
+        invalid: {
+          reason,
+          bytes: raw.bytes,
+          etag: raw.etag,
+          digest: raw.digest,
+          token: raw.token,
+          revisionToken: raw.revisionToken,
+        },
       };
     }
-    return { head: parsed, etag: raw.etag, raw: raw.bytes, invalid: null };
+    return {
+      head: parsed,
+      etag: raw.etag,
+      token: raw.token,
+      revisionToken: raw.revisionToken,
+      digest: raw.digest,
+      raw: raw.bytes,
+      invalid: null,
+    };
   }
 
   async function listCollection(path) {
@@ -1057,19 +1576,129 @@ export function createVaultStore(options = {}) {
 
   async function readRevision(revisionId) {
     validateRevisionId(revisionId);
-    const raw = await readRaw(`${paths.revisions}${revisionId}.seal`);
+    const raw = await readRaw(`${paths.revisions}${revisionId}.seal`, { allowMissingEtag: true });
     if (raw === null) {
       throw new VaultError('REVISION_NOT_FOUND', `remote revision ${revisionId} does not exist`);
     }
     if (sha256Hex(raw.bytes) !== revisionId) {
       throw new VaultError('REVISION_INTEGRITY', `remote revision ${revisionId} does not match its content hash`);
     }
-    return { id: revisionId, bytes: raw.bytes, etag: raw.etag };
+    return {
+      id: revisionId,
+      bytes: raw.bytes,
+      etag: raw.etag,
+      digest: raw.digest,
+      revisionToken: raw.token,
+    };
+  }
+
+  async function readRevisionStatus(revisionId) {
+    if (typeof revisionId !== 'string' || !REVISION_ID_PATTERN.test(revisionId)) {
+      return { status: 'malformed' };
+    }
+    let response;
+    try {
+      response = await transport.get(`${paths.revisions}${revisionId}.seal`);
+    } catch (error) {
+      if (error instanceof DavError && error.code === 'RESPONSE_TOO_LARGE') {
+        return { status: 'too-large' };
+      }
+      return { status: 'unavailable' };
+    }
+    if (response.status === 404) return { status: 'missing' };
+    if (response.status === 401) return { status: 'auth' };
+    if (response.status === 403) return { status: 'forbidden' };
+    if (response.headers.get('content-range') !== null || response.status === 206
+      || response.status === 202 || response.status === 204 || response.status === 207) {
+      return { status: 'incomplete', httpStatus: response.status };
+    }
+    if (response.status !== 200) {
+      if (response.status === 408 || response.status === 429 || response.status >= 500) {
+        return { status: 'unavailable', httpStatus: response.status };
+      }
+      return { status: 'unavailable', httpStatus: response.status };
+    }
+    const bytes = Buffer.from(response.bytes ?? []);
+    if (bytes.length > maxRevisionBytes) return { status: 'too-large', bytes: bytes.length };
+    const digest = sha256Hex(bytes);
+    const base = {
+      bytes,
+      digest,
+      etag: response.etag ?? null,
+      revisionToken: `digest:${digest}`,
+    };
+    return digest === revisionId
+      ? { status: 'ok', ...base }
+      : { status: 'hash-mismatch', ...base };
   }
 
   async function readPeer(deviceIdToRead) {
     validateDeviceId(deviceIdToRead);
-    return readRaw(`${paths.peers}${deviceIdToRead}.json`);
+    return readRaw(`${paths.peers}${deviceIdToRead}.json`, { allowMissingEtag: true });
+  }
+
+  async function prepareStrongPeerConditions(path, conditions) {
+    const prepared = { ...conditions };
+    if (prepared.ifMatch === undefined) return { conditions: prepared };
+    let etag = prepared.ifMatch;
+    if (etag.startsWith('etag:')) etag = etag.slice('etag:'.length);
+    const portableDigest = digestFromToken(prepared.ifMatch);
+    if (portableDigest !== null) {
+      let current;
+      try {
+        current = await readRaw(path);
+      } catch {
+        return { result: { status: 'unknown', reason: 'portable-validator-read-failed' } };
+      }
+      if (current === null) return { result: { status: 'precondition-failed', reason: 'missing' } };
+      if (current.digest !== portableDigest) {
+        return {
+          result: {
+            status: 'precondition-failed',
+            reason: 'stale-preview',
+            digest: current.digest,
+            revisionToken: current.revisionToken,
+            etag: current.etag,
+          },
+        };
+      }
+      etag = current.etag;
+    }
+    if (!isStrongIfMatchValue(etag)) {
+      throw new VaultError(
+        'INVALID_VALIDATOR',
+        'peer conditionals require a strong If-Match wildcard or strong ETag list',
+      );
+    }
+    if (prepared.ifNoneMatch !== undefined && !isValidIfNoneMatchValue(prepared.ifNoneMatch)) {
+      throw new VaultError(
+        'INVALID_VALIDATOR',
+        'peer conditionals require a strong If-None-Match wildcard or strong ETag list',
+      );
+    }
+    prepared.ifMatch = etag;
+    return { conditions: prepared };
+  }
+
+  async function putPeerWithLock(path, bytes, conditions) {
+    if (conditions.ifMatch !== undefined && conditions.ifNoneMatch !== undefined) {
+      throw new VaultError(
+        'INVALID_OPTION',
+        'lock strategy cannot enforce If-Match and If-None-Match on the same peer write',
+      );
+    }
+    if (conditions.ifNoneMatch !== undefined && conditions.ifNoneMatch !== '*') {
+      throw new VaultError('INVALID_OPTION', 'lock strategy only supports If-None-Match: * for peer creates');
+    }
+    if (conditions.ifNoneMatch === '*') return putMutable(path, bytes, { create: true });
+    if (conditions.ifMatch === '*') return putMutable(path, bytes, { exists: true });
+    if (digestFromToken(conditions.ifMatch) !== null) {
+      return putMutable(path, bytes, { token: conditions.ifMatch });
+    }
+    throw new VaultError(
+      'INVALID_OPTION',
+      'lock strategy requires a digest revisionToken for peer updates; a raw ETag is not content-bound',
+    );
   }
 
   async function putPeer(deviceIdToWrite, bytes, conditions = {}) {
@@ -1081,16 +1710,42 @@ export function createVaultStore(options = {}) {
     const peerBytes = Buffer.from(bytes);
     assertMetadataSize('peer', peerBytes);
     await ensureCapabilities();
-    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, peerBytes, capturedConditions);
+    const peerPath = `${paths.peers}${deviceIdToWrite}.json`;
+    let result;
+    if (writeState?.strategy === 'lock') {
+      result = await putPeerWithLock(peerPath, peerBytes, capturedConditions);
+    } else {
+      const prepared = await prepareStrongPeerConditions(peerPath, capturedConditions);
+      result = prepared.result ?? await putWithConditions(peerPath, peerBytes, prepared.conditions);
+    }
+    if (result.status === 'applied' && writeState?.strategy !== 'lock') {
+      const digest = sha256Hex(peerBytes);
+      result = {
+        ...result,
+        digest,
+        revisionToken: `digest:${digest}`,
+      };
+    }
     if (result.status === 'applied') {
       return {
         status: 'applied',
         etag: result.etag,
+        revisionToken: result.revisionToken,
         ...(result.recovery ? { recovery: result.recovery } : {}),
         ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
       };
     }
-    if (result.status === 'precondition-failed') return { status: 'conflict', etag: result.etag };
+    if (result.status === 'precondition-failed') {
+      return {
+        status: 'conflict',
+        etag: result.etag,
+        revisionToken: result.revisionToken,
+        ...(result.reason ? { reason: result.reason } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+      };
+    }
     return result;
   }
 
@@ -1109,6 +1764,12 @@ export function createVaultStore(options = {}) {
         const current = await readRaw(probePath);
         if (current === null || !bytesEqual(current.bytes, expected)) {
           reasons.push('probe-content-mismatch');
+          return null;
+        }
+        if (!isStrongEtag(current.rawEtag)) {
+          reasons.push(typeof current.rawEtag === 'string' && current.rawEtag.startsWith('W/')
+            ? 'weak-etags'
+            : 'etag-unavailable');
           return null;
         }
         return current;
@@ -1134,7 +1795,7 @@ export function createVaultStore(options = {}) {
         const current = await readRaw(probePath);
         if (current === null
           || !bytesEqual(current.bytes, expectedBytes)
-          || current.etag !== expectedEtag) {
+          || current.rawEtag !== expectedEtag) {
           reasons.push(`${label}-mutated`);
         }
       } catch {
@@ -1151,7 +1812,7 @@ export function createVaultStore(options = {}) {
         reasons.push(`probe-create-${create.status}`);
       } else {
         const first = await observe(bodies.create);
-        const firstEtag = first?.etag ?? null;
+        const firstEtag = first?.rawEtag ?? null;
         if (firstEtag !== null) etagSource = 'get';
         if (firstEtag === null) {
           // observe() already recorded the reason.
@@ -1170,7 +1831,7 @@ export function createVaultStore(options = {}) {
             reasons.push(`if-match-update-${update.status}`);
           } else {
             const second = await observe(bodies.update);
-            const secondEtag = second?.etag ?? null;
+            const secondEtag = second?.rawEtag ?? null;
             if (secondEtag === null) {
               // observe() already recorded the reason.
             } else if (secondEtag === firstEtag) {
@@ -1206,18 +1867,6 @@ export function createVaultStore(options = {}) {
       etagSource,
       reasons,
     };
-  }
-
-  async function ensureCapabilities() {
-    const capability = await probeConditionalWrites();
-    if (!capability.conditionalWrites) {
-      throw new VaultError(
-        'UNSUPPORTED_CONDITIONAL_WRITES',
-        'the WebDAV server does not enforce the conditional writes required by the vault',
-        { capability },
-      );
-    }
-    return capability;
   }
 
   async function historyMatches(headBytes) {
@@ -1280,6 +1929,8 @@ export function createVaultStore(options = {}) {
       throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
     }
 
+    await ensureNamespace();
+    await ensureCapabilities();
     const current = await readHead();
     if (current.invalid !== null) {
       throw new VaultError(
@@ -1290,13 +1941,17 @@ export function createVaultStore(options = {}) {
     }
     if (expectedEtag !== undefined) {
       const expected = expectedEtag;
-      if ((expected === null && current.etag !== null) || (expected !== null && current.etag !== expected)) {
+      if (!expectedTokenMatches(expected, current)) {
         return {
           status: 'conflict',
           revisionId: null,
           head: current.head,
           etag: current.etag,
+          revisionToken: current.token,
           expectedEtag: expected,
+          reason: writeState?.strategy === 'lock' && digestFromToken(String(expected)) === null
+            ? 'legacy-validator-not-content-bound'
+            : 'expected-revision-token-mismatch',
         };
       }
     }
@@ -1311,6 +1966,7 @@ export function createVaultStore(options = {}) {
         revision: { status: 'exists' },
         head: current.head,
         etag: current.etag,
+        revisionToken: current.token,
         historyRecorded,
       };
     }
@@ -1330,9 +1986,6 @@ export function createVaultStore(options = {}) {
     const headBytes = Buffer.from(JSON.stringify(head), 'utf8');
     assertMetadataSize('head', headBytes);
 
-    await ensureNamespace();
-    await ensureCapabilities();
-
     const revision = await putImmutable(`${paths.revisions}${revisionId}.seal`, sealedBytes);
     if (revision.status === 'collision') {
       throw new VaultError('REVISION_COLLISION', `remote revision ${revisionId} contains different bytes`);
@@ -1345,12 +1998,14 @@ export function createVaultStore(options = {}) {
         reason: revision.reason ?? 'revision-outcome-unknown',
         head: current.head,
         etag: current.etag,
+        revisionToken: current.token,
         ...(revision.retryStatus !== undefined ? { retryStatus: revision.retryStatus } : {}),
       };
     }
 
-    const conditions = current.etag === null ? { ifNoneMatch: '*' } : { ifMatch: current.etag };
-    const headResult = await putWithConditions(paths.head, headBytes, conditions);
+    const headResult = current.raw === null
+      ? await putMutable(paths.head, headBytes, { create: true })
+      : await putMutable(paths.head, headBytes, { current });
 
     if (headResult.status === 'applied') {
       const historyRecorded = await recordHistory(headBytes);
@@ -1360,9 +2015,11 @@ export function createVaultStore(options = {}) {
         revision,
         head,
         etag: headResult.etag,
+        revisionToken: headResult.revisionToken,
         historyRecorded,
         ...(headResult.recovery ? { recovery: headResult.recovery } : {}),
         ...(headResult.retryStatus !== undefined ? { retryStatus: headResult.retryStatus } : {}),
+        ...(headResult.lockRelease !== undefined ? { lockRelease: headResult.lockRelease } : {}),
       };
     }
     if (headResult.status === 'precondition-failed') {
@@ -1373,7 +2030,11 @@ export function createVaultStore(options = {}) {
         revision,
         head: latest.head,
         etag: latest.etag,
-        expectedEtag: current.etag,
+        revisionToken: latest.token,
+        expectedEtag: current.token,
+        reason: headResult.reason ?? 'head-precondition-failed',
+        ...(headResult.lockRelease !== undefined ? { lockRelease: headResult.lockRelease } : {}),
+        ...(headResult.lockCleanup !== undefined ? { lockCleanup: headResult.lockCleanup } : {}),
         ...(latest.invalid ? { invalidHead: { ...latest.invalid } } : {}),
       };
     }
@@ -1384,7 +2045,10 @@ export function createVaultStore(options = {}) {
       reason: headResult.reason ?? 'head-outcome-unknown',
       head: current.head,
       etag: current.etag,
+      revisionToken: current.token,
       ...(headResult.retryStatus !== undefined ? { retryStatus: headResult.retryStatus } : {}),
+      ...(headResult.lockRelease !== undefined ? { lockRelease: headResult.lockRelease } : {}),
+      ...(headResult.lockCleanup !== undefined ? { lockCleanup: headResult.lockCleanup } : {}),
     };
   }
 
@@ -1428,19 +2092,23 @@ export function createVaultStore(options = {}) {
       revisions: 0,
       history: 0,
       peers: 0,
-      capabilities: null,
+      capabilities: writeState === null
+        ? null
+        : { strategy: writeState.strategy, ...writeState.capability },
+      writeStrategy: writeState?.strategy ?? null,
       connection: connection.ok
         ? { dav: connection.dav, davClasses: connection.davClasses, namespaceReady: connection.namespaceReady }
         : { error: connection.error },
       error: null,
     };
     try {
-      const read = await readHead();
-      if (read.head !== null) status.head = { ...read.head };
+      const read = await readHead({ allowMissingEtag: true });
+      if (read.head !== null) status.head = { ...read.head, revisionToken: read.token };
       if (read.invalid !== null) {
         status.invalidHead = {
           reason: read.invalid.reason,
           etag: read.invalid.etag,
+          revisionToken: read.invalid.token,
           bytesLength: read.invalid.bytes.length,
           sha256: sha256Hex(read.invalid.bytes),
         };
@@ -1477,16 +2145,501 @@ export function createVaultStore(options = {}) {
     return { head: Object.freeze(reparsed), bytes };
   }
 
+  function buildRepairOriginal(options) {
+    if (options.kind === 'invalid-head') {
+      const invalid = options.invalid;
+      if (!invalid || !Buffer.isBuffer(invalid.bytes)) {
+        throw new VaultError('INVALID_OPTION', 'invalid-head repair requires the exact invalid bytes');
+      }
+      const bytes = Buffer.from(invalid.bytes);
+      const digest = sha256Hex(bytes);
+      if (invalid.digest !== undefined && invalid.digest !== digest) {
+        throw new VaultError('INVALID_OPTION', 'invalid-head digest does not match its bytes');
+      }
+      return {
+        original: Object.freeze({
+          kind: 'invalid-head',
+          bytes,
+          digest,
+          etag: typeof invalid.etag === 'string' ? invalid.etag : null,
+          revisionToken: `digest:${digest}`,
+        }),
+      };
+    }
+    if (options.kind === 'damaged-revision') {
+      const observed = options.observedHead;
+      const damage = options.damage;
+      if (!observed || !Buffer.isBuffer(observed.bytes) || !damage || typeof damage !== 'object') {
+        throw new VaultError('INVALID_OPTION', 'damaged-revision repair requires observed head bytes and damage');
+      }
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        throw new VaultError('INVALID_OPTION', 'only confirmed missing or hash-mismatched revisions are damage');
+      }
+      const bytes = Buffer.from(observed.bytes);
+      const digest = sha256Hex(bytes);
+      if (observed.digest !== undefined && observed.digest !== digest) {
+        throw new VaultError('INVALID_OPTION', 'observed head digest does not match its bytes');
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        throw new VaultError('INVALID_OPTION', 'damaged-revision repair requires a structurally valid observed head');
+      }
+      const reason = validateHeadValue(parsed);
+      if (reason !== null) {
+        throw new VaultError('INVALID_OPTION', `observed head is not repairable: ${reason}`);
+      }
+      if (typeof damage.revision !== 'string' || !REVISION_ID_PATTERN.test(damage.revision)) {
+        throw new VaultError('INVALID_OPTION', 'damage.revision must be a revision id');
+      }
+      if (damage.revision !== parsed.revision) {
+        throw new VaultError('INVALID_OPTION', 'damage.revision does not match the observed head');
+      }
+      return {
+        original: Object.freeze({
+          kind: 'damaged-revision',
+          bytes,
+          digest,
+          etag: typeof observed.etag === 'string' ? observed.etag : null,
+          revisionToken: `digest:${digest}`,
+          head: Object.freeze(parsed),
+        }),
+        damage: Object.freeze({ revision: damage.revision, status: damage.status }),
+      };
+    }
+    throw new VaultError('INVALID_OPTION', 'repair kind must be invalid-head or damaged-revision');
+  }
+
+  function prepareHeadRepair(options = {}) {
+    const built = buildRepairOriginal(options);
+    const candidate = snapshotHeadCandidate(options.newHead);
+    assertMetadataSize('repair-head', candidate.bytes);
+    const digest = sha256Hex(candidate.bytes);
+    return Object.freeze({
+      kind: options.kind,
+      generation: candidate.head.generation,
+      head: candidate.head,
+      bytes: candidate.bytes,
+      digest,
+      revisionToken: `digest:${digest}`,
+      original: built.original,
+      ...(built.damage ? { damage: built.damage } : {}),
+    });
+  }
+
+  function validateRepairAttempt(attempt) {
+    if (attempt === null || typeof attempt !== 'object' || Array.isArray(attempt)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt must be a candidate object');
+    }
+    if (attempt.kind !== 'invalid-head' && attempt.kind !== 'damaged-revision') {
+      throw new VaultError('INVALID_OPTION', 'repair attempt kind is invalid');
+    }
+    if (!Buffer.isBuffer(attempt.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are required');
+    }
+    const bytes = Buffer.from(attempt.bytes);
+    const digest = sha256Hex(bytes);
+    if (attempt.digest !== digest || attempt.revisionToken !== `digest:${digest}`) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt digest does not match its bytes');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'));
+    } catch {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are not JSON');
+    }
+    const reason = validateHeadValue(parsed);
+    if (reason !== null) throw new VaultError('INVALID_OPTION', `repair attempt head is invalid: ${reason}`);
+    if (!bytesEqual(Buffer.from(JSON.stringify(parsed), 'utf8'), bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are not canonical');
+    }
+    if (attempt.generation !== parsed.generation || attempt.generation !== attempt.head?.generation) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt generation does not match its head');
+    }
+    for (const key of HEAD_KEYS) {
+      if (attempt.head?.[key] !== parsed[key]) {
+        throw new VaultError('INVALID_OPTION', `repair attempt head field ${key} does not match its bytes`);
+      }
+    }
+    assertMetadataSize('repair-head', bytes);
+
+    const original = attempt.original;
+    if (original === null || typeof original !== 'object' || !Buffer.isBuffer(original.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original bytes are required');
+    }
+    if (original.etag !== undefined && original.etag !== null && typeof original.etag !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original etag must be a string or null');
+    }
+    const originalBytes = Buffer.from(original.bytes);
+    const originalDigest = sha256Hex(originalBytes);
+    if (original.kind !== attempt.kind || original.digest !== originalDigest
+      || original.revisionToken !== `digest:${originalDigest}`) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original identity is invalid');
+    }
+    if (attempt.kind === 'damaged-revision') {
+      let originalHead;
+      try {
+        originalHead = JSON.parse(originalBytes.toString('utf8'));
+      } catch {
+        throw new VaultError('INVALID_OPTION', 'damaged repair original head is not JSON');
+      }
+      const originalReason = validateHeadValue(originalHead);
+      if (originalReason !== null) {
+        throw new VaultError('INVALID_OPTION', `damaged repair original head is invalid: ${originalReason}`);
+      }
+      if (attempt.damage?.revision !== originalHead.revision
+        || (attempt.damage.status !== 'missing' && attempt.damage.status !== 'hash-mismatch')) {
+        throw new VaultError('INVALID_OPTION', 'repair attempt damage identity is invalid');
+      }
+    }
+    return {
+      kind: attempt.kind,
+      generation: parsed.generation,
+      head: parsed,
+      bytes,
+      digest,
+      original: { ...original, bytes: originalBytes, digest: originalDigest },
+      damage: attempt.damage ? { ...attempt.damage } : null,
+    };
+  }
+
+  async function putPreparedHeadOnce(attempt, current) {
+    let response = null;
+    let ambiguous = false;
+    try {
+      response = await transport.put(paths.head, attempt.bytes, {
+        'If-Match': current.etag,
+        'Content-Type': 'application/octet-stream',
+      });
+    } catch {
+      ambiguous = true;
+    }
+    const verify = async (recovery) => {
+      let latest;
+      try {
+        latest = await readHead();
+      } catch (error) {
+        return {
+          status: 'unknown',
+          reason: `prepared-write-readback-${error?.code ?? 'failed'}`,
+          readbackCode: error?.code ?? null,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+        };
+      }
+      if (latest.raw !== null && bytesEqual(latest.raw, attempt.bytes)) {
+        return {
+          status: 'applied',
+          etag: latest.etag,
+          revisionToken: latest.token,
+          ...(recovery ? { recovery } : {}),
+        };
+      }
+      return {
+        status: 'unknown',
+        reason: recovery ?? 'prepared-write-unresolved',
+        ...(latest.head ? { head: latest.head } : {}),
+      };
+    };
+    if (ambiguous) return verify('prepared-write-ambiguous');
+    if (response.status === 200 || response.status === 201 || response.status === 204) {
+      return verify('prepared-write-applied');
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { status: 'denied', httpStatus: response.status };
+    }
+    if (response.status === 412) {
+      return { status: 'precondition-failed', etag: response.etag ?? null, reason: 'precondition-failed' };
+    }
+    if (isAmbiguousStatus(response.status)) {
+      return verify('prepared-write-ambiguous');
+    }
+    return {
+      status: 'unknown',
+      reason: `prepared-write-status-${response.status}`,
+      httpStatus: response.status,
+    };
+  }
+
+  async function repairHeadAttempt(attemptInput) {
+    const attempt = validateRepairAttempt(attemptInput);
+
+    const exact = (current) => current.raw !== null && bytesEqual(current.raw, attempt.bytes);
+    const matchesOriginal = (current) => {
+      if (attempt.kind === 'invalid-head') {
+        return current.invalid !== null && bytesEqual(current.invalid.bytes, attempt.original.bytes);
+      }
+      return current.head !== null
+        && bytesEqual(current.raw, attempt.original.bytes)
+        && current.head.revision === attempt.damage.revision;
+    };
+    const observation = (current) => ({
+      head: current.head,
+      invalid: current.invalid ? { reason: current.invalid.reason, digest: current.invalid.digest } : null,
+      etag: current.etag,
+      revisionToken: current.token,
+    });
+
+    const initial = await readHead({ allowMissingEtag: true });
+    if (exact(initial)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: initial.etag,
+        revisionToken: initial.token,
+      };
+    }
+
+    await ensureCapabilities();
+    if (writeState?.strategy !== 'lock' && attempt.original.etag === null) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt requires a raw ETag on the strong ETag path');
+    }
+    const first = await readHead();
+    if (exact(first)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: first.etag,
+        revisionToken: first.token,
+      };
+    }
+    if (!matchesOriginal(first)) {
+      return { status: 'superseded', candidateDigest: attempt.digest, generation: attempt.generation, current: observation(first) };
+    }
+    if (attempt.kind === 'invalid-head') {
+      if (first.invalid.reason === 'unsupported-format' || first.invalid.reason === 'head-too-large') {
+        return {
+          status: 'refused',
+          reason: 'head-not-repairable',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          current: observation(first),
+        };
+      }
+    } else {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          revisionStatus: damage.status,
+        };
+      }
+    }
+
+    const targetRevision = await readRevision(attempt.head.revision);
+    try {
+      const header = inspectSealHeader(targetRevision.bytes);
+      if (header.ciphertextLength !== header.plaintextLength) {
+        throw new SealError('BAD_ENVELOPE', 'repair target has inconsistent seal framing');
+      }
+    } catch (error) {
+      if (error instanceof SealError) {
+        throw new VaultError('INVALID_SEALED_BYTES', 'repair target is not a supported sealed revision', { reason: error.code });
+      }
+      throw error;
+    }
+    if (attempt.head.parent !== null) await readRevision(attempt.head.parent);
+
+    let retainedRevision = null;
+    if (attempt.kind === 'damaged-revision') {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          revisionStatus: damage.status,
+        };
+      }
+      if (damage.status === 'hash-mismatch') {
+        const retained = await putImmutable(
+          `${paths.quarantineRevisions}${sha256Hex(damage.bytes)}.json`,
+          damage.bytes,
+        );
+        if (retained.status === 'collision' || retained.status === 'unknown' || retained.status === 'failed') {
+          throw new VaultError('REVISION_RETENTION_FAILED', 'damaged revision bytes could not be preserved', {
+            reason: retained.status,
+          });
+        }
+        retainedRevision = {
+          revisionId: attempt.damage.revision,
+          digest: sha256Hex(damage.bytes),
+          quarantineId: sha256Hex(damage.bytes),
+        };
+      }
+    }
+
+    const quarantinedId = sha256Hex(attempt.original.bytes);
+    const quarantine = await putImmutable(`${paths.quarantine}${quarantinedId}.json`, attempt.original.bytes);
+    if (quarantine.status === 'collision') {
+      throw new VaultError('QUARANTINE_COLLISION', 'quarantine object already contains different bytes');
+    }
+    if (quarantine.status === 'unknown') {
+      throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'quarantine outcome could not be verified', { reason: quarantine.reason });
+    }
+
+    const recheck = await readHead();
+    if (exact(recheck)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        quarantinedId,
+        ...(retainedRevision ? { retainedRevision } : {}),
+      };
+    }
+    if (!matchesOriginal(recheck)) {
+      return { status: 'superseded', candidateDigest: attempt.digest, generation: attempt.generation, current: observation(recheck), quarantinedId };
+    }
+    if (attempt.kind === 'damaged-revision') {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          revisionStatus: damage.status,
+        };
+      }
+      if (damage.status === 'hash-mismatch') {
+        const finalDigest = sha256Hex(damage.bytes);
+        if (retainedRevision === null || finalDigest !== retainedRevision.digest) {
+          return {
+            status: 'refused',
+            reason: 'damage-changed',
+            candidateDigest: attempt.digest,
+            generation: attempt.generation,
+            quarantinedId,
+            revisionStatus: damage.status,
+          };
+        }
+      }
+    }
+
+    let currentForWrite;
+    if (attempt.kind === 'invalid-head') {
+      if (writeState?.strategy !== 'lock') {
+        const finalEtag = recheck.etag;
+        if (!isStrongEtag(attempt.original.etag) || !isStrongEtag(finalEtag)
+          || finalEtag !== attempt.original.etag) {
+          return {
+            status: 'refused',
+            reason: 'validator-not-bound',
+            candidateDigest: attempt.digest,
+            generation: attempt.generation,
+            quarantinedId,
+          };
+        }
+      }
+      currentForWrite = {
+        etag: attempt.original.etag,
+        digest: attempt.original.digest,
+        token: writeState?.strategy === 'lock'
+          ? `digest:${attempt.original.digest}`
+          : `etag:${attempt.original.etag}`,
+      };
+    } else {
+      currentForWrite = {
+        etag: recheck.etag,
+        digest: recheck.digest,
+        token: recheck.token,
+      };
+    }
+    const result = writeState?.strategy === 'lock'
+      ? await putMutable(paths.head, attempt.bytes, { current: currentForWrite })
+      : await putPreparedHeadOnce(attempt, currentForWrite);
+    if (result.status === 'denied') {
+      throw davStatusError({ status: result.httpStatus }, 'PUT', paths.head);
+    }
+    if (result.status === 'applied') {
+      const historyRecorded = await recordHistory(attempt.bytes);
+      return {
+        status: 'applied',
+        outcome: 'applied',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: result.etag,
+        revisionToken: result.revisionToken,
+        quarantinedId,
+        ...(retainedRevision ? { retainedRevision } : {}),
+        historyRecorded,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+      };
+    }
+    if (result.status === 'precondition-failed') {
+      const latest = await readHead();
+      if (exact(latest)) {
+        return {
+          status: 'exact-landed',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          ...(retainedRevision ? { retainedRevision } : {}),
+        };
+      }
+      if (matchesOriginal(latest)) {
+        return {
+          status: 'unchanged-original',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          current: observation(latest),
+          reason: result.reason ?? 'guarded-write-rejected',
+          ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        };
+      }
+      return {
+        status: 'superseded',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        current: observation(latest),
+        quarantinedId,
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      };
+    }
+    return {
+      status: 'unknown',
+      candidateDigest: attempt.digest,
+      generation: attempt.generation,
+      quarantinedId,
+      reason: result.reason ?? 'repair-outcome-unknown',
+      ...(result.readbackCode !== undefined ? { readbackCode: result.readbackCode } : {}),
+      ...(retainedRevision ? { retainedRevision } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+    };
+  }
+
   async function repairHead(repairOptions = {}) {
+    if (repairOptions.attempt !== undefined) {
+      return repairHeadAttempt(repairOptions.attempt);
+    }
     const invalidInput = repairOptions.invalid;
-    if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes) || typeof invalidInput.etag !== 'string') {
-      throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes and ETag');
+    if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes');
     }
     const invalidBytes = Buffer.from(invalidInput.bytes);
-    const invalidEtag = invalidInput.etag;
+    const invalidEtag = typeof invalidInput.etag === 'string' ? invalidInput.etag : null;
     const candidate = snapshotHeadCandidate(repairOptions.newHead);
     assertMetadataSize('repair-head', candidate.bytes);
     await ensureCapabilities();
+    if (writeState?.strategy !== 'lock' && invalidEtag === null) {
+      throw new VaultError('INVALID_OPTION', 'repairHead requires a raw ETag on the strong ETag path');
+    }
 
     const current = await readHead();
     if (current.head !== null) {
@@ -1509,7 +2662,11 @@ export function createVaultStore(options = {}) {
         { reason: current.invalid.reason },
       );
     }
-    if (current.invalid.etag !== invalidEtag || !bytesEqual(current.invalid.bytes, invalidBytes)) {
+    if (writeState?.strategy === 'lock') {
+      if (!bytesEqual(current.invalid.bytes, invalidBytes)) {
+        throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
+      }
+    } else if (current.invalid.etag !== invalidEtag || !bytesEqual(current.invalid.bytes, invalidBytes)) {
       throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
     }
 
@@ -1541,17 +2698,25 @@ export function createVaultStore(options = {}) {
       });
     }
 
-    const result = await putWithConditions(paths.head, candidate.bytes, { ifMatch: invalidEtag });
+    const result = await putMutable(paths.head, candidate.bytes, {
+      current: {
+        etag: invalidEtag,
+        digest: sha256Hex(invalidBytes),
+        token: writeState?.strategy === 'lock' ? `digest:${sha256Hex(invalidBytes)}` : `etag:${invalidEtag}`,
+      },
+    });
     if (result.status === 'applied') {
       const historyRecorded = await recordHistory(candidate.bytes);
       return {
         status: 'applied',
         head: candidate.head,
         etag: result.etag,
+        revisionToken: result.revisionToken,
         quarantinedId,
         historyRecorded,
         ...(result.recovery ? { recovery: result.recovery } : {}),
         ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
       };
     }
     if (result.status === 'precondition-failed') {
@@ -1559,11 +2724,17 @@ export function createVaultStore(options = {}) {
       throw new VaultError('HEAD_CONFLICT', 'the remote head changed during repair', {
         head: latest.head,
         etag: latest.etag,
+        revisionToken: latest.token,
+        reason: result.reason,
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       });
     }
     throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'repair head outcome could not be verified', {
       reason: result.reason,
       ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
     });
   }
 
@@ -1572,9 +2743,13 @@ export function createVaultStore(options = {}) {
     namespace,
     deviceId,
     paths,
-    limits: { maxRevisionBytes, maxMetadataBytes, maxDiscoveryBytes },
+    limits: { maxRevisionBytes, maxMetadataBytes, maxDiscoveryBytes, lockTimeoutSeconds, refreshLeadMs },
+    get writeStrategy() {
+      return writeState?.strategy ?? null;
+    },
     ensureNamespace,
     probeConditionalWrites,
+    qualifyWriteStrategy,
     verifyConnection,
     getStatus,
     readHead,
@@ -1582,6 +2757,8 @@ export function createVaultStore(options = {}) {
     listHistory,
     listPeerIds,
     readRevision,
+    readRevisionStatus,
+    prepareHeadRepair,
     readPeer,
     putPeer,
     publish,
