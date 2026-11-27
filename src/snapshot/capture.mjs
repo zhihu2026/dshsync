@@ -1,5 +1,5 @@
 import { lstat, opendir, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { itemFingerprint, SnapshotError } from './canonical.mjs';
 import { stagedPackageFingerprint } from './package.mjs';
 import {
@@ -11,6 +11,7 @@ import {
   validatePackageSource,
 } from './policy.mjs';
 import { captureGlobalFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
+import { credentialsLocalPrivatePaths } from './providers.mjs';
 import {
   hasRawCondition,
   isConditionValue,
@@ -465,84 +466,6 @@ function enabledRowOrder(inventory, rows) {
 }
 
 const PROFILE_BACKUP_PATTERN = /^cordis\.patch\.yml\.bak-[0-9]+(?:-[0-9]+)?$/;
-const CREDENTIALS_LOCAL_PATTERN = /^(?:@[^/]+\/)?dsh-credentials-local$/;
-const CREDENTIALS_FILENAME = '.credentials.yaml';
-
-function isCredentialsLocalRecord(record) {
-  return [record?.name, record?.slot].some((name) => (
-    typeof name === 'string' && CREDENTIALS_LOCAL_PATTERN.test(name)
-  ));
-}
-
-function trustedResolve(base, value) {
-  if (isAbsolute(value)) return value;
-  if (typeof base === 'string' && isAbsolute(base)) return resolve(base, value);
-  return undefined;
-}
-
-/**
- * Provider-specific facts only. Tagged rc.5 `resolveSpec` passes an explicit
- * `path` byte-for-byte to `resolve`, while `resolveDshHome` keeps an empty
- * explicit value and expands only `~`, `~/` and `~\\` against the account home.
- * A missing trusted fact leaves the store unresolved instead of guessing.
- */
-function expandProviderHome(value, hostHome) {
-  if (!value.startsWith('~')) return { value };
-  if (value !== '~' && !value.startsWith('~/') && !value.startsWith('~\\')) return { value };
-  if (typeof hostHome !== 'string' || !isAbsolute(hostHome)) return { incomplete: true };
-  if (value === '~') return { value: hostHome };
-  return { value: join(hostHome, value.slice(2)) };
-}
-
-function resolveProviderLocation(value, hostCwd) {
-  if (isAbsolute(value)) return value;
-  if (typeof hostCwd === 'string' && isAbsolute(hostCwd)) return resolve(hostCwd, value);
-  return undefined;
-}
-
-function providerStorePaths(config, hostCwd, hostHome) {
-  if (config.path !== undefined) {
-    if (typeof config.path !== 'string') return { incomplete: true };
-    const resolved = resolveProviderLocation(config.path, hostCwd);
-    return resolved === undefined ? { incomplete: true } : { paths: [resolved] };
-  }
-  if (config.dshHome !== undefined) {
-    if (typeof config.dshHome !== 'string') return { incomplete: true };
-    const expanded = expandProviderHome(config.dshHome, hostHome);
-    if (expanded.incomplete) return expanded;
-    const resolved = resolveProviderLocation(expanded.value, hostCwd);
-    if (resolved === undefined) return { incomplete: true };
-    return { paths: [join(resolved, CREDENTIALS_FILENAME)] };
-  }
-  return { paths: [] };
-}
-
-function credentialsLocalPrivatePaths(pluginConfigs, facts, limit) {
-  const paths = [];
-  let candidates = 0;
-  let complete = true;
-  for (const record of Array.isArray(pluginConfigs) ? pluginConfigs : []) {
-    if (record === null || typeof record !== 'object' || !isCredentialsLocalRecord(record)) continue;
-    candidates += 1;
-    if (candidates > limit) {
-      complete = false;
-      break;
-    }
-    const config = record.config;
-    if (config === null || typeof config !== 'object') {
-      complete = false;
-      break;
-    }
-    const stores = providerStorePaths(config, facts.hostCwd, facts.hostHome);
-    if (stores.incomplete) {
-      complete = false;
-      break;
-    }
-    paths.push(...stores.paths);
-  }
-  return { paths, complete };
-}
-
 async function profileBackupPrivatePaths(profileDir, limit) {
   const paths = [];
   let visited = 0;
