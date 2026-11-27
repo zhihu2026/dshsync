@@ -2316,7 +2316,18 @@ export function createVaultStore(options = {}) {
       ambiguous = true;
     }
     const verify = async (recovery) => {
-      const latest = await readHead();
+      let latest;
+      try {
+        latest = await readHead();
+      } catch (error) {
+        return {
+          status: 'unknown',
+          reason: `prepared-write-readback-${error?.code ?? 'failed'}`,
+          readbackCode: error?.code ?? null,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+        };
+      }
       if (latest.raw !== null && bytesEqual(latest.raw, attempt.bytes)) {
         return {
           status: 'applied',
@@ -2334,6 +2345,9 @@ export function createVaultStore(options = {}) {
     if (ambiguous) return verify('prepared-write-ambiguous');
     if (response.status === 200 || response.status === 201 || response.status === 204) {
       return verify('prepared-write-applied');
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { status: 'denied', httpStatus: response.status };
     }
     if (response.status === 412) {
       return { status: 'precondition-failed', etag: response.etag ?? null, reason: 'precondition-failed' };
@@ -2367,7 +2381,7 @@ export function createVaultStore(options = {}) {
       revisionToken: current.token,
     });
 
-    const initial = await readHead();
+    const initial = await readHead({ allowMissingEtag: true });
     if (exact(initial)) {
       return {
         status: 'exact-landed',
@@ -2545,6 +2559,9 @@ export function createVaultStore(options = {}) {
     const result = writeState?.strategy === 'lock'
       ? await putMutable(paths.head, attempt.bytes, { current: currentForWrite })
       : await putPreparedHeadOnce(attempt, currentForWrite);
+    if (result.status === 'denied') {
+      throw davStatusError({ status: result.httpStatus }, 'PUT', paths.head);
+    }
     if (result.status === 'applied') {
       const historyRecorded = await recordHistory(attempt.bytes);
       return {

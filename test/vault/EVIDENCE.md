@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 279
-# pass 276
+# tests 283
+# pass 280
 # fail 0
 # skipped 3
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The three skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, all pass (279 pass / 0 fail). The M2 suite is
+qualification container below, all pass (283 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **276 pass / 3 skipped** without the Apache env, **279 pass /
+regressions: **280 pass / 3 skipped** without the Apache env, **283 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -840,6 +840,31 @@ file is **14 pass / 0 fail**.
   path, and only missing/hash-mismatch are damage.
 - Apache root and `/dav-test/` reruns remain green, including the prepared
   missing/hash-mismatch repair fixture.
+
+### Prepared repair compatibility corrections (review of ac351da)
+
+Contemporaneous RED (recorded 2026-11-27T23:02:19Z): the repair file was
+**14 pass / 4 fail** on ac351da;
+after the fixes it is **18 pass / 0 fail**.
+
+- Complete byte observation can omit the ETag before qualification: repaired
+  `readHead({allowMissingEtag:true})` at the pre-qualification reconciliation
+  step. `exact-landed` therefore works read-only on a no-ETag server with
+  only GET/HEAD and `writeStrategy` still null. Non-exact prepared repair then
+  qualifies to the lock strategy and applies the damaged-revision repair on the
+  same no-ETag server; strong strategy still requires its strong validator.
+- A prepared strong-ETag head PUT is still despatched once, but a failed
+  post-dispatch readback (403, partial response, missing strong ETag, network)
+  now returns `unknown` with `candidateDigest`, `generation`,
+  `reason:'prepared-write-readback-<code>'` and `readbackCode`. It no longer
+  escapes as a plain read error, so M6 keeps the dispatch fence.
+- An explicit 401/403 head PUT rejection is now a definitive
+  AUTH/FORBIDDEN error with its HTTP status preserved, not `unknown`. Other
+  single-dispatch ambiguity behavior is unchanged.
+- The single-PUT contract remains for prepared strong repair; legacy
+  `repairHead({invalid,newHead})` keeps its previous retry behavior.
+- Apache root and `/dav-test/` reruns remain green, including prepared
+  missing/hash-mismatch repair fixtures.
 
 ### Limits / follow-ups
 
