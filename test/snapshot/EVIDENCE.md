@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 15)
+# M4 evidence — portable snapshot and privacy boundary (review round 16)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -111,8 +111,9 @@ node --test 'test/snapshot/*.test.mjs'
    array root, the literal empty resolver control, the extraction empty control and the
    capture omission assertion — were **not reached** in that RED run. Independent pure
    resolver/extraction calls separately confirmed that the parent returned
-   `{paths:['/fixture/provider.txt']}` for the marker-plus-path, was unresolved for array
-   roots, and returned the literal empty default `{paths:[]}` / `complete:true`; those
+   `{paths:['/fixture/provider.txt']}` for the marker-plus-path, returned `{paths:[]}`
+   for an array root at that parent (only the fix makes it `{incomplete:true}`), and
+   returned the literal empty default `{paths:[]}` / `complete:true`; those
    are separately checked controls and branches, not first-RED evidence. No expression
    was evaluated and no credential content was used.
 15. After reviewer-n, `test/snapshot/review-n.test.mjs` added 1 opened-handle binding test
@@ -122,15 +123,33 @@ node --test 'test/snapshot/*.test.mjs'
    `approved-object-mismatch`, which the parent seam returned as `undefined`; the
    matching-identity control assertion had passed, while the non-regular-file and
    missing-approved-observation assertions were not reached. Those controls and branches
-   were separately verified on the fix.
-16. Existing tests were updated only for intentional API/reason shifts; failures
+   were separately verified on the fix. The unchanged test cannot run verbatim against
+   the exact parent: its named `approvedHandleReason` export does not exist there, so a
+   parent replay fails at import/export resolution, not at an assertion. The recorded
+   assertion-level RED used a mechanical seam that exported the same helper returning
+   `undefined` (the parent's behavior) and then failed at the mismatch assertion; the
+   assertion is therefore baseline-adapted, distinct from a verbatim-parent replay.
+16. After reviewer-o, `test/snapshot/review-o.test.mjs` added 1 approved-directory-chain
+   binding test using inert chain/identity records only (no directory is opened, raced or
+   read). It was run against the exact reviewed tip **0013837**
+   (`/tmp/m4-reviewo-001-red.log`) through the same kind of mechanical seam: the chain
+   comparison helper was exported returning `undefined` (the parent's lexical-only
+   behavior). The first failing assertion was the replaced nested-directory case expected
+   to return `approved-directory-changed`; the matching-chain control had passed, while
+   the missing-chain and incomplete-observation assertions were not reached. Those
+   branches and the successful normal capture path were separately verified on the fix.
+   Platform capability check on this macOS/Node v22.22.3: `O_DIRECTORY`/`O_NOFOLLOW`
+   opens work, but Node exposes no dirfd-relative `openat` and `/dev/fd/<dirfd>/<child>`
+   does not traverse on macOS (ENOENT), so the supported model is held directory handles
+   plus a post-open identity re-observation; unprovable hops fail closed.
+17. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **125 tests, 125 pass, 0 fail** (`/tmp/m4-reviewn-scoped.log`).
-Combined vault/plan/snapshot suite: **365 tests, 365 pass, 0 fail**
-(`/tmp/m4-reviewn-combined.log`).
+Final run: **126 tests, 126 pass, 0 fail** (`/tmp/m4-reviewo-scoped.log`).
+Combined vault/plan/snapshot suite: **366 tests, 366 pass, 0 fail**
+(`/tmp/m4-reviewo-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -145,6 +164,7 @@ Combined vault/plan/snapshot suite: **365 tests, 365 pass, 0 fail**
 | `review-l.test.mjs` | 1 | round-12 reviewer: provider resolver parity with Node `resolve` before any filesystem discovery, for already-absolute `path` and `dshHome` values and a trusted-cwd-relative value, using inert strings only |
 | `review-m.test.mjs` | 3 | round-13 reviewer: a whole-config Loader marker (inert, never evaluated), an array root and a marker carrying a literal path are unresolved and fail closed redacted, while the literal empty config stays the accepted default; resolver, extraction and capture-level coverage |
 | `review-n.test.mjs` | 1 | round-14 reviewer: an opened handle is bound to the approved canonical regular-file observation by identity; identity disagreement, non-regular object and a missing approved observation are redacted refusals, using inert stat-shaped objects only |
+| `review-o.test.mjs` | 1 | round-15 reviewer: an opened file must still descend through the approved directory objects observed at admission; a replaced nested directory, a missing chain and an incomplete observation are redacted refusals, using inert chain/identity records only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -285,6 +305,15 @@ Evidence highlights:
   emits `approved-object-mismatch`, a non-regular object `not-regular-file`, and a
   missing approved observation `approved-boundary-unavailable`; stable approved links,
   both AGENTS roots and file modes still capture.
+- Approved-directory containment is object-bound rather than only lexical: every
+  directory from the containing approved root down to the file's parent is opened with
+  `O_DIRECTORY` and held while the file is opened (with `O_NOFOLLOW`), and its
+  `dev`/`ino` chain is re-observed immediately before the read. A replaced directory,
+  missing chain or incomplete observation emits `approved-directory-changed` /
+  `approved-directory-unavailable`; handles are closed after each file. macOS Node has
+  no dirfd-relative `openat` and `/dev/fd/<dirfd>/<child>` does not traverse, so this
+  held-handle plus post-open identity check is the strongest supported proof; anything
+  it cannot establish fails closed.
 - Target membership keeps three structurally separate set families: declared/installed
   canonical names, explicitly declared slots, and canonically-derived alias slots. A
   trusted canonical exclusion/protection covers only its own installed alias slots and

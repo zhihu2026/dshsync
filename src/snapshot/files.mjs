@@ -1,4 +1,4 @@
-import { lstatSync } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
@@ -226,6 +226,105 @@ function identityKey(statInfo) {
  * opened. The caller has already applied the canonical path admission; a
  * mismatch here means the path no longer denotes the observed object.
  */
+function directoryOpenFlags() {
+  return constants.O_RDONLY | constants.O_DIRECTORY;
+}
+
+function fileOpenFlags() {
+  return constants.O_RDONLY | constants.O_NOFOLLOW;
+}
+
+async function closeHandles(handles) {
+  for (const handle of handles ?? []) {
+    try {
+      await handle.close();
+    } catch {
+      // The directory object was already verified; a close failure cannot add bytes.
+    }
+  }
+}
+
+/**
+ * Compare the directory objects observed after the file open with the chain
+ * held from admission. Any missing observation fails closed; any identity
+ * change means the path no longer descends through the admitted directories.
+ */
+export function approvedDirectoryReason(chain, observedIdentities) {
+  if (chain === null || typeof chain !== 'object'
+    || !Array.isArray(chain.components) || !Array.isArray(chain.identities)
+    || chain.components.length === 0 || chain.components.length !== chain.identities.length) {
+    return 'approved-directory-unavailable';
+  }
+  if (!Array.isArray(observedIdentities) || observedIdentities.length !== chain.identities.length) {
+    return 'approved-directory-unavailable';
+  }
+  for (const [index, identity] of observedIdentities.entries()) {
+    if (identity !== chain.identities[index]) return 'approved-directory-changed';
+  }
+  return undefined;
+}
+
+/**
+ * Hold every directory object from the approved root down to the file's
+ * parent. Node exposes no dirfd-relative open, so this is the strongest
+ * supported anchor: the handles pin the admitted objects while the file is
+ * opened and a fresh path observation is compared with them.
+ */
+async function holdDirectoryChain(rootReal, parentPath) {
+  const relativePath = relative(rootReal, parentPath);
+  if (relativePath.startsWith('..') || isAbsolute(relativePath)) {
+    return { reason: 'approved-directory-unavailable' };
+  }
+  const components = [rootReal];
+  let current = rootReal;
+  for (const segment of relativePath.split(sep).filter((segment) => segment.length > 0)) {
+    current = join(current, segment);
+    components.push(current);
+  }
+  const handles = [];
+  const identities = [];
+  for (const component of components) {
+    let handle;
+    try {
+      handle = await open(component, directoryOpenFlags());
+    } catch {
+      await closeHandles(handles);
+      return { reason: 'approved-directory-unavailable' };
+    }
+    let info;
+    try {
+      info = await handle.stat({ bigint: true });
+    } catch {
+      try { await handle.close(); } catch { /* ignore */ }
+      await closeHandles(handles);
+      return { reason: 'approved-directory-unavailable' };
+    }
+    if (!info.isDirectory()) {
+      try { await handle.close(); } catch { /* ignore */ }
+      await closeHandles(handles);
+      return { reason: 'approved-directory-changed' };
+    }
+    handles.push(handle);
+    identities.push(identityKey(info));
+  }
+  return { root: rootReal, components, identities, handles };
+}
+
+async function observeDirectoryChain(chain) {
+  const observedIdentities = [];
+  for (const component of chain.components) {
+    let info;
+    try {
+      info = await stat(component, { bigint: true });
+    } catch {
+      return { reason: 'approved-directory-unavailable' };
+    }
+    if (!info.isDirectory()) return { reason: 'approved-directory-changed' };
+    observedIdentities.push(identityKey(info));
+  }
+  return { observedIdentities };
+}
+
 export function approvedHandleReason(info, admission) {
   if (info === null || typeof info !== 'object' || typeof info.isFile !== 'function') {
     return 'file-identity-unavailable';
@@ -244,9 +343,9 @@ export function approvedHandleReason(info, admission) {
 async function openAndReadBounded(realPath, maxBytes, privateIdentities, admission) {
   let handle;
   try {
-    handle = await open(realPath, 'r');
-  } catch {
-    return { reason: 'read-failed' };
+    handle = await open(realPath, fileOpenFlags());
+  } catch (error) {
+    return { reason: error?.code === 'ELOOP' ? 'approved-object-mismatch' : 'read-failed' };
   }
   let outcome;
   try {
@@ -276,6 +375,13 @@ async function readHandleBounded(realPath, handle, maxBytes, privateIdentities, 
   if (info.nlink > 1n) return { reason: 'hardlink-unverified' };
   const admissionReason = approvedHandleReason(info, admission);
   if (admissionReason !== undefined) return { reason: admissionReason };
+  const observedDirectories = await observeDirectoryChain(admission.directoryChain);
+  if (observedDirectories.reason !== undefined) return { reason: observedDirectories.reason };
+  const directoryReason = approvedDirectoryReason(
+    admission.directoryChain,
+    observedDirectories.observedIdentities,
+  );
+  if (directoryReason !== undefined) return { reason: directoryReason };
   const boundaryReason = canonicalAdmissionReason(realPath, admission.allowedRoots, 'file', admission.privateRoots);
   if (boundaryReason !== undefined) return { reason: boundaryReason };
   const size = Number(info.size);
@@ -321,12 +427,29 @@ async function captureFile(state, options) {
     return false;
   }
   const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
+  const roots = Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots;
+  const rootReal = containingRoot(roots, realPath);
+  if (rootReal === undefined) {
+    addOmission(state, category, rootId, logicalPath, 'approved-boundary-unavailable');
+    return false;
+  }
+  const directoryChain = await holdDirectoryChain(rootReal, dirname(realPath));
+  if (directoryChain.reason !== undefined) {
+    addOmission(state, category, rootId, logicalPath, directoryChain.reason);
+    return false;
+  }
   const admission = {
     expectedIdentity: options.info === undefined ? undefined : identityKey(options.info),
-    allowedRoots: Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots,
+    allowedRoots: roots,
     privateRoots: state.privateRoots,
+    directoryChain,
   };
-  const read = await openAndReadBounded(realPath, cap, state.privateIdentities, admission);
+  let read;
+  try {
+    read = await openAndReadBounded(realPath, cap, state.privateIdentities, admission);
+  } finally {
+    await closeHandles(directoryChain.handles);
+  }
   if (read.reason !== undefined) {
     if (read.reason === 'size-over-budget') {
       const reason = read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large';
