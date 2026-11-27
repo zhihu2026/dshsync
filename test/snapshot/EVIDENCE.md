@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 8)
+# M4 evidence — portable snapshot and privacy boundary (review round 9)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -56,12 +56,18 @@ node --test 'test/snapshot/*.test.mjs'
    order; structured row identity/enablement and duplicate order keys. Reviewer-g's
    original findings were independently reproduced by the reviewer; this overlay
    is reconstructed for worker-side provenance, not contemporaneous with 6894cf7.
-9. Existing tests were updated only for intentional API/reason shifts; failures
+9. After reviewer-h, `test/snapshot/review-h.test.mjs` added 4 tests. They were run
+   against an exact Git-archive checkout of **dc69e177** (reconstructed overlay,
+   tests authored after review; no compatibility cases in this set). All 4 failed:
+   3 ordinary behaviour assertions and 1 `TypeError` on `source:null`; no missing
+   exports. Log `/tmp/m4-reviewh-dc69-red2.log`. Reviewer-h independently
+   reproduced the same findings.
+10. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **104 tests, 104 pass, 0 fail** (`/tmp/m4-allg3.log`).
+Final run: **108 tests, 108 pass, 0 fail** (`/tmp/m4-allh2.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -69,6 +75,7 @@ Final run: **104 tests, 104 pass, 0 fail** (`/tmp/m4-allg3.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review-h.test.mjs` | 4 | round-8 reviewer: hard-link control identity (BigInt dev/ino, anchored read), source:null fail-closed siblings, installed alias protection across order/row/package, raw HTTPS whitespace/control rejection |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -117,9 +124,10 @@ Evidence highlights:
   `plugin|instruction|skill`):
   - `plugin:<packageName>` → `{name,version,source,contentFingerprint,alias?}`.
     `source` is `{kind:'registry',name,version,alias?}`,
-    `{kind:'git',url,commit,subdirectory?}`, `{kind:'tarball',url,
-    requiresContentVerification:true}` or `{kind:'local'}`; extra trusted fields
-    are never serialized. Built-in sources and DSHSYNC itself are excluded.
+    `{kind:'git',url,commit,subdirectory?,alias?}`, `{kind:'tarball',url,
+    requiresContentVerification:true,alias?}` or `{kind:'local',alias?}`; extra
+    trusted fields are never serialized. Built-in sources and DSHSYNC itself are
+    excluded.
   - `plugin-row:<enc patchId>#<name>` → `{name,disabled}`.
   - `plugin-config:<enc patchId>#<name>#<field>` → validated typed leaf.
   - `order:bundles` → filtered `bundleOrder`; `order:rows` → filtered enabled
@@ -174,8 +182,14 @@ Evidence highlights:
   `effective` shape rather than raw arrays.
 - Unlistable directories become logical `directory-unreadable` omissions while the
   marker and other authorized content stay captured.
-- Portable Git origins require at least two HTTPS path segments; tarball URLs reject
-  trailing whitespace and raw delimiters, matching M5 exact preflight.
+- Profile-control admission also compares **BigInt `dev`/`ino` identity** of the
+  opened resource (anchored on the same file handle used for reading) against the
+  bounded identity set of known private controls. Hard links to a control backing
+  file are refused as `private-profile`; identity-unavailable reads fail closed.
+- Source validation fails closed on `source:null`/missing descriptors (`unsupported-source`)
+  without aborting capture: the refused slot leaves bundle order while valid
+  siblings survive. Raw HTTPS descriptors reject whitespace/control characters
+  before URL parsing.
 - Known Profile control files (`package.json`, `cordis.patch.yml`, lock/workspace/
   compatibility files, `.plugin-manager`) are resolved to their canonical backing
   targets and added as private roots; private precedence runs before approved
@@ -187,13 +201,13 @@ Evidence highlights:
   effect; explicit empty is deliberate managed clearing. M6 applies `effective`.
 - Order bundle requests drop slots whose package descriptor was refused, so no
   unsupported installation is requested by order alone.
-- Source grammar accepts single- and multi-segment pinned HTTPS Git (with M5 alias
-  fields and safe subdirectories) while rejecting WHATWG `https:host/...` spellings,
-  whitespace and raw URL delimiters.
+- Source grammar accepts single- and multi-segment pinned HTTPS Git (matching
+  tagged rc.5/M5) with `alias` fields and safe subdirectories, while rejecting
+  WHATWG `https:host/...` spellings, whitespace/control characters and raw delimiters.
 - Registry validation requires exact source name, a valid ≤214-character alias when
   the slot differs, canonical semver (no leading-zero/prerelease/build-empty forms),
-  and a 40-digit Git commit. Git accepts pinned multi-segment HTTPS origins with
-  safe subdirectories (no `.`, `..`, `&`, `#`); tarballs must end `.tgz`/`.tar.gz`
+  and a 40-digit Git commit. Git accepts pinned single- or multi-segment HTTPS
+  origins with safe subdirectories (no `.`, `..`, `&`, `#`); tarballs must end `.tgz`/`.tar.gz`
   and carry no empty/raw URL delimiters. Source-kind tables use own-property lookups;
   target provenance is validated before comparison and unknown/incomplete descriptors
   become a controlled non-match. Portable-source keep requires exact target source

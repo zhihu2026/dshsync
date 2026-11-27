@@ -545,7 +545,7 @@ function parseGitSource(rawSpec) {
 }
 
 function urlValidationReason(url) {
-  if (typeof url !== 'string' || url !== url.trim()) return 'invalid-source';
+  if (typeof url !== 'string' || url !== url.trim() || /[\u0000-\u0020\u007f]/.test(url)) return 'invalid-source';
   if (url.startsWith('http://')) return 'insecure-source';
   if (!url.startsWith('https://')) return 'invalid-source';
   const hashIndex = url.indexOf('#');
@@ -577,13 +577,15 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     return { ok: false, reason: 'missing-content-fingerprint' };
   }
   if (alias !== undefined && !isPackageName(alias)) return { ok: false, reason: 'invalid-alias' };
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) {
+    return { ok: false, reason: 'unsupported-source' };
+  }
   if (source.alias !== undefined) {
     if (typeof source.alias !== 'string' || !isPackageName(source.alias)) {
       return { ok: false, reason: 'invalid-alias' };
     }
     if (source.alias !== alias) return { ok: false, reason: 'source-alias-mismatch' };
   }
-  if (source === null || typeof source !== 'object') return { ok: false, reason: 'unsupported-source' };
   if (source.kind === 'local'
     && (Object.hasOwn(source, 'path') || Object.hasOwn(source, 'url') || Object.hasOwn(source, 'location'))) {
     return { ok: false, reason: 'local-source-has-path' };

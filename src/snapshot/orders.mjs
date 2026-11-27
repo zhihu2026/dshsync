@@ -1,5 +1,5 @@
 import { SnapshotError } from './canonical.mjs';
-import { isDshSyncPackage, rowHasCondition } from './facts.mjs';
+import { isDshSyncPackage, rowHasCondition, targetFacts } from './facts.mjs';
 import { assertItemCategory } from './items.mjs';
 import { isPackageName } from './policy.mjs';
 
@@ -80,40 +80,6 @@ export function validateOrderItems(items) {
   return result;
 }
 
-function setOf(values) {
-  return new Set(Array.isArray(values) ? values.filter((value) => typeof value === 'string') : []);
-}
-
-function targetSets(target) {
-  const installed = Array.isArray(target?.installed) ? target.installed : [];
-  const builtins = setOf(target?.builtinPackages);
-  const locals = setOf(target?.localPackages);
-  const preserved = setOf(target?.preservedPackages);
-  const self = new Set();
-  for (const record of installed) {
-    if (record === null || typeof record !== 'object') continue;
-    const names = [record.name, record.slot, record.source?.name, record.source?.alias]
-      .filter((name) => typeof name === 'string');
-    if (record.source?.kind === 'built-in') for (const name of names) builtins.add(name);
-    if (record.source?.kind === 'local') for (const name of names) locals.add(name);
-    if (names.some((name) => isDshSyncPackage(name))) {
-      for (const name of names) self.add(name);
-    }
-  }
-  return {
-    exclude: setOf(target?.excludePackages),
-    protectedPackages: setOf(target?.protectedPackages),
-    builtins,
-    locals,
-    preserved,
-    self,
-    protectedRowIds: new Set([
-      ...setOf(target?.protectedRowIds),
-      ...setOf(target?.protectedRows),
-    ]),
-  };
-}
-
 function mergeOrder(before, requested, preserved) {
   const preservedSet = new Set(preserved);
   const requestedSet = new Set(requested);
@@ -136,21 +102,21 @@ export function projectOrders({ items, target } = {}) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
   for (const item of items) assertItemCategory(item);
   const orders = validateOrderItems(items);
-  const facts = targetSets(target);
+  const facts = targetFacts(target);
   const beforeBundles = Array.isArray(target?.bundleOrder) ? [...target.bundleOrder] : [];
   const beforeRows = Array.isArray(target?.rowOrder) ? [...target.rowOrder] : [];
 
   const isExcludedPackage = (name) => typeof name === 'string' && (
     isDshSyncPackage(name)
-    || facts.self.has(name)
-    || facts.exclude.has(name)
+    || facts.selfPackages.has(name)
+    || facts.excludePackages.has(name)
     || facts.protectedPackages.has(name)
   );
   const isPreservedBundle = (name) => typeof name === 'string' && (
     isExcludedPackage(name)
-    || facts.builtins.has(name)
-    || facts.locals.has(name)
-    || facts.preserved.has(name)
+    || facts.builtinPackages.has(name)
+    || facts.localPackages.has(name)
+    || facts.preservedPackages.has(name)
   );
   const bundlesPresent = Object.hasOwn(orders, 'order:bundles');
   const rawBundles = orders['order:bundles'] ?? [];
@@ -172,18 +138,17 @@ export function projectOrders({ items, target } = {}) {
     excludedRequested: excludedBundles,
   };
 
-  const rowMap = new Map();
-  for (const row of Array.isArray(target?.rows) ? target.rows : []) {
-    if (row !== null && typeof row === 'object' && typeof row.id === 'string') rowMap.set(row.id, row);
-  }
   const isPreservedRow = (id) => {
-    const row = rowMap.get(id);
+    const row = facts.rowsById.get(id);
     if (row === undefined) return facts.protectedRowIds.has(id);
     if (row.local === true || row.deviceLocal === true || row.protected === true || row.managed === false) return true;
     if (rowHasCondition(row)) return true;
     if (facts.protectedRowIds.has(id)) return true;
     return [id, row.slot, row.name].some((name) => typeof name === 'string' && (
-      isDshSyncPackage(name) || facts.exclude.has(name) || facts.protectedPackages.has(name)
+      isDshSyncPackage(name)
+      || facts.selfPackages.has(name)
+      || facts.excludePackages.has(name)
+      || facts.protectedPackages.has(name)
     ));
   };
   const rowsPresent = Object.hasOwn(orders, 'order:rows');

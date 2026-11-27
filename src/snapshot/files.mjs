@@ -217,42 +217,65 @@ function reserveLogicalPath(state, category, rootId, logicalPath) {
   return true;
 }
 
-async function readFileBounded(realPath, maxBytes) {
-  const handle = await open(realPath, 'r');
+function identityKey(statInfo) {
+  return `${statInfo.dev}:${statInfo.ino}`;
+}
+
+async function openAndReadBounded(realPath, maxBytes, privateIdentities) {
+  let handle;
   try {
-    const info = await handle.stat();
-    if (info.size > maxBytes) return { tooLarge: true, size: info.size };
+    handle = await open(realPath, 'r');
+  } catch {
+    return { reason: 'read-failed' };
+  }
+  try {
+    let info;
+    try {
+      info = await handle.stat({ bigint: true });
+    } catch {
+      return { reason: 'file-identity-unavailable' };
+    }
+    if (privateIdentities.uncertain) return { reason: 'file-identity-unavailable' };
+    if (privateIdentities.identities.has(identityKey(info))) return { reason: 'private-profile' };
+    const size = Number(info.size);
+    if (!Number.isSafeInteger(size)) return { reason: 'file-too-large', size: Number.MAX_SAFE_INTEGER };
+    if (size > maxBytes) return { reason: 'size-over-budget', size };
     const chunks = [];
     let total = 0;
     while (total <= maxBytes) {
-      const size = Math.min(64 * 1024, maxBytes + 1 - total);
-      if (size <= 0) break;
-      const chunk = Buffer.allocUnsafe(size);
-      const { bytesRead } = await handle.read(chunk, 0, size, null);
+      const readSize = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (readSize <= 0) break;
+      const chunk = Buffer.allocUnsafe(readSize);
+      const { bytesRead } = await handle.read(chunk, 0, readSize, null);
       if (bytesRead === 0) break;
       chunks.push(chunk.subarray(0, bytesRead));
       total += bytesRead;
-      if (total > maxBytes) return { tooLarge: true, size: total };
+      if (total > maxBytes) return { reason: 'size-over-budget', size: total };
     }
-    if (total !== info.size) return { tooLarge: true, size: total };
-    return { bytes: Buffer.concat(chunks), size: total };
+    if (total !== size) return { reason: 'size-over-budget', size: total };
+    return { bytes: Buffer.concat(chunks), size, mode: Number(info.mode & 0o7777n) };
   } finally {
     await handle.close();
   }
 }
 
+async function privateIdentityState(privateRoots) {
+  const identities = new Set();
+  let uncertain = false;
+  for (const path of privateRoots) {
+    try {
+      const info = await stat(path, { bigint: true });
+      identities.add(identityKey(info));
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') uncertain = true;
+    }
+  }
+  return { identities, uncertain };
+}
+
 async function captureFile(state, options) {
-  const { realPath, logicalPath, category, rootId, info } = options;
+  const { realPath, logicalPath, category, rootId } = options;
   if (state.outputExhausted || state.workExhausted) return false;
-  if (info.size > state.limits.maxFileBytes) {
-    addOmission(state, category, rootId, logicalPath, 'file-too-large');
-    return false;
-  }
-  if (state.fileCount + 1 > state.limits.maxFiles) {
-    addOmission(state, category, rootId, logicalPath, 'too-many-files');
-    state.outputExhausted = true;
-    return false;
-  }
   const remainingTotal = state.limits.maxTotalBytes - state.totalBytes;
   if (remainingTotal <= 0) {
     addOmission(state, category, rootId, logicalPath, 'total-too-large');
@@ -260,21 +283,25 @@ async function captureFile(state, options) {
     return false;
   }
   const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
-  let read;
-  try {
-    read = await readFileBounded(realPath, cap);
-  } catch {
-    addOmission(state, category, rootId, logicalPath, 'read-failed');
+  const read = await openAndReadBounded(realPath, cap, state.privateIdentities);
+  if (read.reason !== undefined) {
+    if (read.reason === 'size-over-budget') {
+      const reason = read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large';
+      addOmission(state, category, rootId, logicalPath, reason);
+      if (read.size > state.limits.maxFileBytes) return false;
+      state.outputExhausted = true;
+      return false;
+    }
+    addOmission(state, category, rootId, logicalPath, read.reason);
     return false;
   }
-  if (read.tooLarge) {
-    addOmission(state, category, rootId, logicalPath, read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large');
-    if (read.size > state.limits.maxFileBytes) return false;
+  if (state.fileCount + 1 > state.limits.maxFiles) {
+    addOmission(state, category, rootId, logicalPath, 'too-many-files');
     state.outputExhausted = true;
     return false;
   }
   const bytes = read.bytes;
-  const mode = normalizeMode(info.mode);
+  const mode = normalizeMode(read.mode);
   const contentDigest = sha256Digest(bytes);
   const value = { root: rootId, path: logicalPath, mode, contentDigest };
   const fingerprint = itemFingerprint('file', value);
@@ -671,6 +698,7 @@ export async function captureGlobalFiles(options) {
   const limits = resolveLimits(policy, options.limits);
   const approvedRoots = await canonicalApprovedRoots(options.approvedSourceRoots);
   const privateRoots = await canonicalPrivateRoots(options.privateRoots);
+  const privateIdentities = await privateIdentityState(privateRoots);
   const state = {
     items: [],
     blobs: new Map(),
@@ -681,6 +709,7 @@ export async function captureGlobalFiles(options) {
     allowedRoots: [],
     approvedRoots,
     privateRoots,
+    privateIdentities,
     limits,
     fileCount: 0,
     totalBytes: 0,

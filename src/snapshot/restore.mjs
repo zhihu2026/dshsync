@@ -411,24 +411,6 @@ export function projectPluginPackages({ items, target } = {}) {
       continue;
     }
     const canonicalName = value.name;
-    const exclusion = packageExclusionReason(
-      facts,
-      slot,
-      canonicalName,
-      value.source?.name,
-      value.source?.alias,
-    );
-    if (exclusion !== undefined) {
-      actions.push({
-        slot,
-        name: canonicalName,
-        packageName: canonicalName,
-        action: 'blocked',
-        reason: exclusion,
-        version: value.version,
-      });
-      continue;
-    }
     const validation = validatePackageSource({
       name: canonicalName,
       version: value.version,
@@ -482,6 +464,24 @@ export function projectPluginPackages({ items, target } = {}) {
         packageName: canonicalName,
         action: 'blocked',
         reason: blockedOccupant,
+        version: value.version,
+      });
+      continue;
+    }
+    const exclusion = packageExclusionReason(
+      facts,
+      slot,
+      canonicalName,
+      value.source?.name,
+      value.source?.alias,
+    );
+    if (exclusion !== undefined) {
+      actions.push({
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
+        action: 'blocked',
+        reason: exclusion,
         version: value.version,
       });
       continue;
