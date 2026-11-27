@@ -199,10 +199,16 @@ attempt (0.2.0 still installed), and `plugin remove` removed the dependency,
 bundle entry and installed tree.
 
 ```
-$ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product
-counts: { "pass": 5, "fail": 0, "blocked": 16 }
+$ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
+    --tarball=/tmp/dshsync-pkg/dshsync-0.1.0-rc.1.tgz
+counts: { "pass": 10, "fail": 0, "blocked": 16 }
 acceptanceResult: nonzero
 ```
+
+(That early run without `--tarball` produced 5 pass / 16 blocked; the run with
+the real pre-integration tarball produced the 10 passes listed below. An
+owner-only non-owner check was added to P1 after this run and will assert
+`401` on an unauthenticated `dshSync/status` in the next run.)
 
 S2 (content-hash WsgiDAV), S3 (stock Apache weak validators + lock session), S1
 (two isolated rc.5 instances), S4 (owner transport) and S5 (user runtime
@@ -226,3 +232,54 @@ supplied, and the run exited nonzero as intended.
 M10 R1 (`b55faca`) is the lock-mode contract acceptance will check: P16 reads
 `writeStrategy`/revision-token reporting from status on the live Apache server
 while the server stays up.
+
+## Mount/RPC acceptance with the real pre-integration tarball (M7 6027e35)
+
+Tarball: `cd wt-7 && npm pack --ignore-scripts` → `dshsync-0.1.0-rc.1.tgz`
+(package `dshsync`, engines `>=0.2.2-rc.4 <=0.2.2-rc.5`, 13 files, no `src/sync`).
+
+```
+$ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
+    --tarball=/tmp/dshsync-pkg/dshsync-0.1.0-rc.1.tgz
+PASS S2  real WsgiDAV strong-validator matrix
+PASS S3  stock Apache weak validators + standard lock session (kept alive through product)
+PASS S1  two isolated rc.5 instances, disjoint roots/ports/credentials
+PASS S8  web UI booted without a crash for our shell pids
+PASS S4  owner transport (pluginInventory/list)
+PASS S6  exact tarball installed into both isolated profiles profiles via the bundled CLI
+PASS S9  installed package ships the Plugins-tab client bundle (settings.plugins.tab, dshSync)
+PASS P1  owner-only status; real version 0.2.2-rc.5; host protocol 4; no secret values
+PASS P14 DAV username change without a password refused with DSHSYNC_CONNECTION_REENTRY_REQUIRED
+BLOCKED P2/P3/P6/P9/P10/P11/P15/P16 — package-failure: tarball has no src/sync coordinator
+BLOCKED P4/P5/P7/P8/P12/P13 — reviewed coordinator tarball still required
+acceptanceResult: nonzero
+```
+
+The blocked reasons are the product truth for this tip: `preview` answers
+`DSHSYNC_COORDINATOR_UNAVAILABLE` and `status.coordinator.available` is false.
+No scenario was marked pass without a real effect.
+
+## rc.4 lower device mounts the same tarball (P7 prerequisite)
+
+```
+$ DSH_SYNC_ACCEPTANCE_TARBALL=<tgz> DSH_SYNC_ACCEPTANCE_LOWER_APP=<built rc.4 app> \
+  DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/skew.live.test.mjs
+ok 1 - a second authentic app release runs beside the installed one at its own version
+```
+
+Observed: rc.5 and the locally built rc.4 app ran concurrently; the rc.4 profile
+installed `dshsync@0.1.0-rc.1` **without any exemption** under
+`>=0.2.2-rc.4 <=0.2.2-rc.5`; `dshSync/status` on rc.4 reported
+`desktop.version 0.2.2-rc.4`, `hostProtocolVersion 4`, and
+`coordinator.available=false` (no spoofing, no fake semver). The real
+rc.4↔rc.5 mutation gate still needs the merged coordinator.
+
+## Web-boot failure found by the new S8 check
+
+Two new `crash-*web-boot.log` files naming our shells showed
+`desktop web: failed to load plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=…`
+while the Host was ready and owner RPC worked. Filed as a Tower finding (bug,
+medium). Harness mitigation now in place: per-instance `--disk-cache-dir` under
+the run root and S8 fails the run when a new web-boot crash names our shell pid.
+The shared log directory is only read; the two crash files were left in place as
+evidence (no user log was touched).

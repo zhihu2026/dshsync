@@ -26,6 +26,8 @@ export function createRunRoot({ base = '/tmp', clock = Date.now } = {}) {
     userDataB: join(root, 'instances', 'B', 'user-data'),
     workspaceA: join(root, 'instances', 'A', 'workspace'),
     workspaceB: join(root, 'instances', 'B', 'workspace'),
+    cacheA: join(root, 'instances', 'A', 'cache'),
+    cacheB: join(root, 'instances', 'B', 'cache'),
     logA: join(root, 'instances', 'A', 'desktop.log'),
     logB: join(root, 'instances', 'B', 'desktop.log'),
     davData: join(root, 'dav', 'data'),
@@ -34,7 +36,7 @@ export function createRunRoot({ base = '/tmp', clock = Date.now } = {}) {
     markdown: join(root, 'report.md'),
   }
   for (const key of ['instances', 'dav']) mkdirSync(join(root, key), { recursive: true, mode: 0o700 })
-  for (const key of ['homeA', 'homeB', 'agentsA', 'agentsB', 'userDataA', 'userDataB', 'workspaceA', 'workspaceB', 'davData', 'davConfig']) {
+  for (const key of ['homeA', 'homeB', 'agentsA', 'agentsB', 'userDataA', 'userDataB', 'workspaceA', 'workspaceB', 'cacheA', 'cacheB', 'davData', 'davConfig']) {
     mkdirSync(paths[key], { recursive: true, mode: 0o700 })
   }
   return { root, runId, namespace: namespaceForRun(runId), paths }

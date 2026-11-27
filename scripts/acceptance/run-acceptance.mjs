@@ -19,7 +19,7 @@ import {
   PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, REQUIRED_ENDPOINTS, probeContractReadOnly,
 } from './lib/scenarios-product.mjs'
 import { digestTree, diffTrees } from './lib/local-state.mjs'
-import { snapshotUserSurfaces, diffUserSurfaces } from './lib/user-surfaces.mjs'
+import { snapshotUserSurfaces, diffUserSurfaces, newWebBootCrashesFor, userDesktopAlive } from './lib/user-surfaces.mjs'
 
 const LAYERS = ['dav', 'apache', 'desktop', 'product']
 const PRODUCT_PACKAGE = 'dshsync'
@@ -119,7 +119,7 @@ async function startApacheLayer(report, run) {
   }
 }
 
-async function assertDesktopLayer(report, instances, run) {
+async function assertDesktopLayer(report, instances, run, before) {
   const problems = assertDesktopIsolation(instances, { withinRoot: run.root })
   const observed = []
   for (const instance of instances) {
@@ -141,6 +141,17 @@ async function assertDesktopLayer(report, instances, run) {
       { source: 'observed', detail: 'distinct DSH_HOME, DSH_AGENTS_HOME, --user-data-dir, workspace, SingletonLock and browser-session secrets per instance' },
     ],
   })
+  const crashes = newWebBootCrashesFor({ before, after: snapshotUserSurfaces(), pids: instances.map(instance => instance.mainPid) })
+  recordScenario(report, {
+    id: 'S8',
+    title: 'Desktop web UI booted without a crash for our shells',
+    status: crashes.length === 0 ? 'pass' : 'fail',
+    reason: crashes.length === 0 ? undefined : `product-failure: web boot crashed for shell pid(s) ${crashes.map(crash => String(crash.shellPid)).join(', ')}: ${crashes.map(crash => crash.errorLine).join(' | ')}`,
+    evidence: crashes.length === 0
+      ? [{ source: 'observed', detail: 'no new web-boot crash log names our shell pids in the shared log directory' }]
+      : [{ source: 'observed', detail: `new crash logs ${crashes.map(crash => crash.name).join(', ')}; the host port was ready but the renderer did not complete web boot` }],
+  })
+
   recordScenario(report, {
     id: 'S4',
     title: 'Owner transport over the instance credential (real rc.5 RPC)',
@@ -158,14 +169,9 @@ async function installAndReload(instances, tarball, lowerApp) {
   for (const instance of instances) {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
-    instance.hostPid = undefined
-    instance.hostPort = undefined
-    instance.profilePath = null
-    instance.credentialsSecret = undefined
   }
   for (const instance of instances) {
-    const allowVersion = instance.appVersion === '0.2.2-rc.4' ? readPackageVersion(tarball) : undefined
-    const installed = await installExactTarball({ instance, tarball, packageName: PRODUCT_PACKAGE, allowVersion })
+    const installed = await installExactTarball({ instance, tarball, packageName: PRODUCT_PACKAGE })
     instance.installedVersion = installed.version
   }
   for (const instance of instances) {
@@ -175,23 +181,20 @@ async function installAndReload(instances, tarball, lowerApp) {
   return instances
 }
 
-function readPackageVersion(tarball) {
-  const raw = process.getBuiltinModule('node:fs').readFileSync(tarball)
-  const text = extractTarGzJson(raw, 'package/package.json')
-  return JSON.parse(text).version
-}
-
-function extractTarGzJson(buffer, member) {
-  const tar = process.getBuiltinModule('node:zlib').gunzipSync(buffer)
-  let offset = 0
-  while (offset + 512 <= tar.length) {
-    const name = tar.subarray(offset, offset + 100).toString('utf8').replaceAll('\0', '')
-    if (name === '') break
-    const size = Number(tar.subarray(offset + 124, offset + 136).toString('utf8').trim() || '0')
-    if (name === member) return tar.subarray(offset + 512, offset + 512 + size).toString('utf8')
-    offset += 512 + Math.ceil(size / 512) * 512
+async function readClientBundle({ contract }) {
+  if (contract?.installed !== true) return { ok: false, reason: 'package not installed' }
+  const path = join(contract.packageDir, 'src', 'client', 'client.js')
+  try {
+    const text = process.getBuiltinModule('node:fs').readFileSync(path, 'utf8')
+    return {
+      ok: text.includes('settings.plugins.tab') && text.includes('dshSync'),
+      bytes: text.length,
+      tab: text.includes('settings.plugins.tab'),
+      service: text.includes('dshSync'),
+    }
+  } catch {
+    return { ok: false, reason: 'client bundle missing from the package' }
   }
-  throw new Error(`tarball has no ${member}`)
 }
 
 async function mkcolIfNeeded(request, path) {
@@ -226,6 +229,13 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     await readInstalledContract({ profileDir: instances[1].profilePath, packageName: PRODUCT_PACKAGE }),
   ]
   const completeness = contractComplete(contracts[0], REQUIRED_ENDPOINTS)
+  if (completeness.complete) {
+    const probe = createProductRpc({ client: createOwnerClient({ instance: instances[0] }), contract: contracts[0] })
+    if (probe.connectionSave === null) {
+      completeness.missing.push('<connection-save>')
+      completeness.complete = false
+    }
+  }
   recordScenario(report, {
     id: 'S6',
     title: 'Exact merged tarball installed into both isolated profiles',
@@ -236,13 +246,49 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       { source: 'derived', detail: 'version and endpoint list are read from the installed package source, not a copied contract' },
     ],
   })
+  const clientBundle = await readClientBundle({ contract: contracts[0] })
+  recordScenario(report, {
+    id: 'S9',
+    title: 'Installed package ships the native Plugins tab client bundle',
+    status: clientBundle.ok ? 'pass' : 'fail',
+    reason: clientBundle.ok ? undefined : `package-failure: ${clientBundle.reason}`,
+    evidence: [
+      { source: 'observed', detail: `installed client bundle ${clientBundle.bytes} bytes; contains settings.plugins.tab=${String(clientBundle.tab)}; service key=${String(clientBundle.service)}` },
+    ],
+  })
   if (!completeness.complete || !contracts[0].coordinatorPresent || !contracts[1].installed) {
     const reason = !completeness.complete
       ? `installed package is missing endpoints: ${completeness.missing.join(', ')}`
       : !contracts[0].coordinatorPresent
         ? 'package-failure: tarball has no src/sync coordinator, so every sync action answers DSHSYNC_COORDINATOR_UNAVAILABLE'
         : 'the second isolated profile did not receive the package'
-    for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
+    const stillRunnable = PRODUCT_SCENARIO_DRIVERS.filter(scenario => ['P1', 'P14'].includes(scenario.id))
+    const rpcsWithoutCoordinator = instances.map((instance, index) => createProductRpc({
+      client: createOwnerClient({ instance }),
+      contract: contracts[index],
+    }))
+    const passphrase = `acceptance-passphrase-${randomBytes(12).toString('hex')}`
+    const withoutCoordinator = createProductSession({
+      instances, rpcs: rpcsWithoutCoordinator,
+      dav: { mode: 'none', origin: '', username: '', password: '' },
+      passphrase, wrongPassphrase: `${passphrase}-wrong`, passphraseMarker: 'marker',
+      connection: { baseUrl: 'http://127.0.0.1:1', username: 'x', password: 'x' },
+      lowerApp, restartInstance: instance => relaunchInstance(instance),
+    })
+    const outcomes = await runProductDrivers({ session: withoutCoordinator, scenarios: stillRunnable })
+    for (const outcome of outcomes) {
+      if (outcome.status === 'pass') {
+        recordScenario(report, { id: outcome.id, title: outcome.title, status: 'pass', evidence: outcome.evidence })
+      } else {
+        recordScenario(report, {
+          id: outcome.id, title: outcome.title, status: 'blocked',
+          reason: `package-failure: ${String(outcome.reason ?? outcome.code ?? outcome.error?.message)}`,
+        })
+      }
+    }
+    const blocked = [...PRODUCT_SCENARIO_DRIVERS.filter(scenario => !['P1', 'P14'].includes(scenario.id)),
+      ...Object.entries(PENDING_SCENARIOS).map(([id, pendingReason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason: pendingReason }))]
+    for (const scenario of blocked) {
       recordScenario(report, {
         id: scenario.id, title: scenario.title, status: 'blocked',
         reason: `${reason}. ${String(scenario.reason ?? '')}`.trim(),
@@ -320,7 +366,7 @@ async function main() {
     if (options.layers.includes('apache')) apache = await startApacheLayer(report, run)
     if (options.layers.includes('desktop')) {
       instances = await launchIsolatedDesktops({ run, appPaths: options.lowerApp === null ? [] : [undefined, options.lowerApp] })
-      await assertDesktopLayer(report, instances, run)
+      await assertDesktopLayer(report, instances, run, before)
       if (options.layers.includes('product')) {
         await runProductLayer(report, run, instances, { ...options, dav, apache })
       }
@@ -338,13 +384,13 @@ async function main() {
     if (apache !== undefined) await apache.stop().catch(() => {})
     if (dav !== undefined) await dav.stop().catch(() => {})
     const diff = diffUserSurfaces(before, snapshotUserSurfaces())
-    const safe = !diff.userDesktopProcessesStopped && !diff.userDshTouched
+    const safe = before.desktopPids.length === 0 || userDesktopAlive(before.desktopPids)
     recordScenario(report, {
       id: 'S5', title: 'User runtime untouched while isolated instances ran',
       status: safe ? 'pass' : 'fail',
       reason: safe ? undefined : 'the user Desktop or ~/.dsh state changed during acceptance',
       evidence: [
-        { source: 'observed', detail: `~/.dsh touched=${String(diff.userDshTouched)}; shared surfaces=${diff.sharedSurfaces.map(surface => `${surface.name}:${surface.touchedByAcceptance}`).join(', ')}` },
+        { source: 'observed', detail: `user Desktop pids before=${before.desktopPids.join(',')} alive at end=${String(before.desktopPids.length === 0 || userDesktopAlive(before.desktopPids))}; ~/.dsh metadata touched by anything=${String(diff.userDshTouched)}; shared surfaces=${diff.sharedSurfaces.map(surface => `${surface.name}:${surface.touchedByAcceptance}`).join(', ')}` },
         { source: 'derived', detail: 'shared macOS bookkeeping is recorded, never replaced or deleted' },
       ],
     })

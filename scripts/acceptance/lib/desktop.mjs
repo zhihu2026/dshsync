@@ -48,6 +48,7 @@ export function createInstance({ run, id, appPath = DEFAULT_APP }) {
     agents: run.paths[`agents${id}`],
     userData: run.paths[`userData${id}`],
     workspace: run.paths[`workspace${id}`],
+    cache: run.paths[`cache${id}`],
     log: run.paths[`log${id}`],
     credentialsPath: join(home, '.credentials.yaml'),
     profilePath: null,
@@ -62,6 +63,7 @@ export function launchInstance(instance) {
   const logFd = openSync(instance.log, 'a', 0o600)
   const child = spawn(instance.binary, [
     `--user-data-dir=${instance.userData}`,
+    `--disk-cache-dir=${instance.cache}`,
     '--use-mock-keychain',
   ], {
     env: {

@@ -109,6 +109,12 @@ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
   `product-failure` (stable `DSHSYNC_*` refusal), `harness-defect` (transport or
   driver failure), or `blocked`. Any non-pass keeps the acceptance result
   nonzero.
+- Two extra acceptance checks run before the product drivers: **S8** fails the
+  run when a new `web-boot` crash log in the shared macOS log directory names one
+  of our shell pids (the Host can be "ready" while the UI never rendered), and
+  **S9** verifies the installed package really ships the native Plugins-tab
+  client bundle. Each instance also gets its own `--disk-cache-dir` so the
+  shared Chromium disk cache cannot leak between isolated launches.
 - Local measurements never trust the product DTO: profile dependencies,
   `dsh.profile.bundles` order, composed bundle-patch rows and installed package
   versions are read from disk; remote bytes are fetched from the test DAV and

@@ -10,8 +10,8 @@ import { inspectSnapshotArchive, readRemoteSnapshot } from './vault-remote.mjs'
 /** Methods the M7 package must declare before product acceptance can run. */
 export const REQUIRED_ENDPOINTS = Object.freeze([
   'status', 'connect', 'preview', 'apply', 'follow', 'undo', 'restore', 'restoreUndo',
-  'repairRemote', 'devices', 'savePassphrase', 'forgetPassphrase', 'saveConnection',
-  'forgetWebDav', 'updateSettings', 'clearLastResult',
+  'repairRemote', 'devices', 'savePassphrase', 'forgetPassphrase',
+  'forgetWebDav', 'updateSettings', 'clearLastResult', 'resumeFollow',
 ])
 
 /** RPC error carries the product code so failures can be attributed correctly. */
@@ -199,6 +199,13 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       assert(statusA.desktop?.hostProtocolVersion === 4, 'host protocol is not 4')
       assert(statusA.desktop?.supported === true, 'Desktop profile is not supported')
       assert(statusB.desktop?.version === session.b.appVersion, 'second instance reports the wrong version')
+      const nonOwner = await fetch(`http://127.0.0.1:${String(session.a.hostPort)}/api/dshSync/status`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'client-request', rpcId: 'acceptance-non-owner', method: 'dshSync/status', payload: { args: {} } }),
+        signal: AbortSignal.timeout(15_000),
+      })
+      assert([401, 403].includes(nonOwner.status), `an unauthenticated status call was admitted with ${String(nonOwner.status)}`)
       for (const status of [statusA, statusB]) {
         const text = JSON.stringify(status)
         assert(!text.includes(session.passphrase), 'status leaked the sealing passphrase')
@@ -208,7 +215,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         evidence: [
           { source: 'observed', detail: `A ${String(statusA.desktop?.version)} mode=${String(statusA.mode)} coordinator=${String(statusA.coordinator?.available)}` },
           { source: 'observed', detail: `B ${String(statusB.desktop?.version)} mode=${String(statusB.mode)}` },
-          { source: 'observed', detail: 'status text contains neither passphrase nor WebDAV password' },
+          { source: 'observed', detail: `unauthenticated dshSync/status rejected with ${String(nonOwner.status)}; authenticated status text contains neither passphrase nor WebDAV password` },
         ],
       }
     },
@@ -389,7 +396,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     async run(session) {
       await session.rpcA.saveConnection(session.connection)
       const same = await session.rpcA.saveConnection({ baseUrl: session.connection.baseUrl, username: session.connection.username })
-      assert(same.baseUrl === session.connection.baseUrl, 'same-address save did not echo the connection')
+      const normalize = value => String(value ?? '').replace(/\/+$/u, '')
+      assert(normalize(same?.baseUrl) === normalize(session.connection.baseUrl), 'same-address save did not echo the connection')
       let refusal = null
       try {
         await session.rpcA.saveConnection({ baseUrl: session.connection.baseUrl, username: `${session.connection.username}-changed` })
@@ -498,7 +506,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
 export const PENDING_SCENARIOS = {
   P4: 'disjoint merge plus M6 R1 stale-local overwrite during mixed publish+pull and capture omission becoming a remote deletion need the reviewed coordinator tarball',
   P5: 'same-item conflict pause and choice resolution need the reviewed coordinator tarball',
-  P7: 'version mismatch plus real upgrade alignment: needs the lower rc.4 profile to accept the package (exact allow-version exemption) and the merged tarball',
+  P7: 'version mismatch plus real upgrade alignment: the package now accepts rc.4; the peer-version gate needs the merged coordinator tarball',
   P8: 'installation rollback with the product transaction: install-level rejection is covered by the fixture live test; product rollback needs M7/M5',
   P12: 'server restore and restore-undo need the merged coordinator tarball',
   P13: 'invalid remote head repair needs the reviewed coordinator tarball',

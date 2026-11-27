@@ -4,8 +4,11 @@ import { strict as assert } from 'node:assert'
 import { createRunRoot, removeRunRoot } from '../../scripts/acceptance/lib/run-root.mjs'
 import {
   DEFAULT_APP, assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops,
+  launchInstance, waitReady,
 } from '../../scripts/acceptance/lib/desktop.mjs'
 import { createOwnerClient } from '../../scripts/acceptance/lib/owner.mjs'
+import { installExactTarball } from '../../scripts/acceptance/lib/install.mjs'
+import { readInstalledContract } from '../../scripts/acceptance/lib/contract.mjs'
 import { snapshotUserSurfaces, diffUserSurfaces } from '../../scripts/acceptance/lib/user-surfaces.mjs'
 
 const LIVE = process.env.DSH_SYNC_ACCEPTANCE_LIVE === '1'
@@ -27,6 +30,23 @@ test('a second authentic app release runs beside the installed one at its own ve
       assert.equal(inventory.status, 200, `${instance.id} owner transport answered`)
       assert.ok(Array.isArray(inventory.body.result.value.entries))
       assert.ok(instance.hostPort > 0)
+    }
+    const tarball = process.env.DSH_SYNC_ACCEPTANCE_TARBALL
+    if (tarball !== undefined) {
+      const lower = instances[1]
+      await stopIsolatedDesktops([lower])
+      const installed = await installExactTarball({ instance: lower, tarball, packageName: 'dshsync' })
+      assert.equal(installed.version, '0.1.0-rc.1')
+      launchInstance(lower)
+      await waitReady(lower)
+      const lowerStatus = await createOwnerClient({ instance: lower }).call('dshSync/status', {})
+      assert.equal(lowerStatus.status, 200, `lower owner status answered ${String(lowerStatus.status)}`)
+      assert.equal(lowerStatus.body.result.value.desktop.version, '0.2.2-rc.4', 'lower device reports its real version')
+      assert.equal(lowerStatus.body.result.value.desktop.hostProtocolVersion, 4)
+      assert.equal(lowerStatus.body.result.value.coordinator.available, false, 'pre-integration package has no coordinator')
+      const lowerContract = await readInstalledContract({ profileDir: lower.profilePath })
+      assert.equal(lowerContract.version, '0.1.0-rc.1')
+      assert.equal(lowerContract.engines.dsh, '>=0.2.2-rc.4 <=0.2.2-rc.5')
     }
   } finally {
     if (instances !== undefined) await stopIsolatedDesktops(instances)

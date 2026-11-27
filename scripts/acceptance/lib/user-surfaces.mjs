@@ -34,17 +34,45 @@ function logsFootprint() {
   if (!existsSync(LOGS)) return null
   try {
     const entries = readdirSync(LOGS, { withFileTypes: true })
-    return { count: entries.length, stat: statOf(LOGS) }
+    return {
+      count: entries.length,
+      stat: statOf(LOGS),
+      names: entries.filter(entry => entry.isFile()).map(entry => entry.name).sort(),
+    }
   } catch {
-    return { count: null, stat: statOf(LOGS) }
+    return { count: null, stat: statOf(LOGS), names: [] }
   }
+}
+
+/**
+ * Crash logs that appeared during the run and belong to our instances, by shell pid.
+ * The shared log directory is read-only: nothing is replaced or deleted.
+ */
+export function newWebBootCrashesFor({ before, after, pids }) {
+  const beforeNames = new Set(before.logs?.names ?? [])
+  const crashes = []
+  for (const name of after.logs?.names ?? []) {
+    if (beforeNames.has(name) || !name.includes('crash-') || !name.includes('web-boot')) continue
+    const path = join(LOGS, name)
+    try {
+      const head = readFileSync(path, 'utf8').slice(0, 4000)
+      const shellPid = Number(/shell pid:\s*(\d+)/u.exec(head)?.[1] ?? NaN)
+      if (!Number.isSafeInteger(shellPid) || !pids.includes(shellPid)) continue
+      const errorLine = /--- error ---\n([^\n]+)/u.exec(head)?.[1] ?? 'unknown'
+      crashes.push({ name, shellPid, errorLine })
+    } catch {
+      // An unreadable log is reported by its name only.
+      crashes.push({ name, shellPid: null, errorLine: 'unreadable' })
+    }
+  }
+  return crashes
 }
 
 /** Record the user-owned surfaces an isolated launch is known to touch or share. */
 export function snapshotUserSurfaces() {
   return {
     at: Date.now(),
-    desktopPids: listDesktopProcesses(readProcessTable()),
+    desktopPids: listDesktopProcesses(readProcessTable(), { exclude: '/dshsync-acc-' }),
     anchors: userAnchors(),
     prefs: statOf(PREFS),
     logs: logsFootprint(),
