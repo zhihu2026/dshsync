@@ -13,23 +13,70 @@ function keyOrder(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function validateStoredItem(item, label) {
+function validateStoredItem(item, label, code = 'invalid-record') {
   if (item === null || item === undefined) return null;
   if (typeof item !== 'object' || Array.isArray(item)) {
-    throw new PlanInputError('invalid-record', `${label} must be an item or null`);
+    throw new PlanInputError(code, `${label} must be an item or null`);
+  }
+  if (typeof item.key !== 'string' || item.key.length === 0) {
+    throw new PlanInputError(code, `${label} has no logical key`);
   }
   if (typeof item.kind !== 'string' || item.kind.length === 0) {
-    throw new PlanInputError('invalid-record', `${label} has no kind`);
+    throw new PlanInputError(code, `${label} has no kind`);
   }
   const hasFingerprint = Object.hasOwn(item, 'fingerprint');
   if (hasFingerprint && (typeof item.fingerprint !== 'string' || item.fingerprint.length === 0)) {
-    throw new PlanInputError('invalid-record', `${label} has an invalid fingerprint`);
+    throw new PlanInputError(code, `${label} has an invalid fingerprint`);
   }
   if (!hasFingerprint && !(Object.hasOwn(item, 'value') && item.value !== undefined)) {
-    throw new PlanInputError('invalid-record', `${label} needs a value or fingerprint`);
+    throw new PlanInputError(code, `${label} needs a value or fingerprint`);
   }
   itemContent(item);
   return item;
+}
+
+function normalizeAffectedEntry(entry, code) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new PlanInputError(code, 'affected entry must be an object');
+  }
+  if (typeof entry.key !== 'string' || entry.key.length === 0) {
+    throw new PlanInputError(code, 'affected entry has no logical key');
+  }
+  if (typeof entry.kind !== 'string' || entry.kind.length === 0) {
+    throw new PlanInputError(code, `affected entry ${entry.key} has no kind`);
+  }
+  if (!Object.hasOwn(entry, 'before') || !Object.hasOwn(entry, 'after')) {
+    throw new PlanInputError(code, `affected entry ${entry.key} must include explicit before and after fields`);
+  }
+
+  const before = validateStoredItem(entry.before, `before of ${entry.key}`, code);
+  const after = validateStoredItem(entry.after, `after of ${entry.key}`, code);
+
+  if (before && before.key !== entry.key) {
+    throw new PlanInputError(code, `before item key ${before.key} does not match affected key ${entry.key}`);
+  }
+  if (after && after.key !== entry.key) {
+    throw new PlanInputError(code, `after item key ${after.key} does not match affected key ${entry.key}`);
+  }
+  if (!before && !after) {
+    throw new PlanInputError(code, `affected entry ${entry.key} does not represent a local change`);
+  }
+  if (after && after.kind !== entry.kind) {
+    throw new PlanInputError(code, `after item kind ${after.kind} does not match affected kind ${entry.kind}`);
+  }
+  if (!after && before.kind !== entry.kind) {
+    throw new PlanInputError(code, `before item kind ${before.kind} does not match affected kind ${entry.kind}`);
+  }
+  if (before && after && sameItem(before, after)) {
+    throw new PlanInputError(code, `affected entry ${entry.key} does not change content`);
+  }
+
+  return {
+    key: entry.key,
+    kind: entry.kind,
+    before: before ? cloneItem(before) : null,
+    after: after ? cloneItem(after) : null,
+  };
 }
 
 function sameSlot(current, expected) {
@@ -62,13 +109,19 @@ export function createUndoRecord({ plan } = {}) {
       if (typeof entry.key !== 'string' || entry.key.length === 0) {
         throw new PlanInputError('invalid-plan', 'plan item has no logical key');
       }
+      if (typeof entry.kind !== 'string' || entry.kind.length === 0) {
+        throw new PlanInputError('invalid-plan', `plan item ${entry.key} has no kind`);
+      }
       const before = entry.previousLocal === null || entry.previousLocal === undefined
         ? null
-        : validateStoredItem(cloneItem(entry.previousLocal), `before of ${entry.key}`);
+        : cloneItem(entry.previousLocal);
       const after = entry.action === 'pull' && entry.item !== null && entry.item !== undefined
-        ? validateStoredItem(cloneItem(entry.item), `after of ${entry.key}`)
+        ? cloneItem(entry.item)
         : null;
-      return { key: entry.key, kind: entry.kind, before, after };
+      return normalizeAffectedEntry(
+        { key: entry.key, kind: entry.kind, before, after },
+        'invalid-plan',
+      );
     })
     .sort((left, right) => keyOrder(left.key, right.key));
 
@@ -91,24 +144,21 @@ export function undoPlan({ record, current } = {}) {
 
   const currentMap = indexItems(current, 'current');
   const seen = new Set();
-  const changed = [];
+  const normalized = [];
 
   for (const entry of record.affected) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new PlanInputError('invalid-record', 'undo record has a malformed affected entry');
+    const affectedEntry = normalizeAffectedEntry(entry, 'invalid-record');
+    if (seen.has(affectedEntry.key)) {
+      throw new PlanInputError('invalid-record', `undo record repeats affected key ${affectedEntry.key}`);
     }
-    if (typeof entry.key !== 'string' || entry.key.length === 0) {
-      throw new PlanInputError('invalid-record', 'undo record affected entry has no key');
-    }
-    if (seen.has(entry.key)) {
-      throw new PlanInputError('invalid-record', `undo record repeats affected key ${entry.key}`);
-    }
-    seen.add(entry.key);
-    validateStoredItem(entry.before, `before of ${entry.key}`);
-    validateStoredItem(entry.after, `after of ${entry.key}`);
+    seen.add(affectedEntry.key);
+    normalized.push(affectedEntry);
+  }
 
+  const changed = [];
+  for (const entry of normalized) {
     const currentItem = currentMap.get(entry.key) ?? null;
-    if (!sameSlot(currentItem, entry.after ?? null)) changed.push(entry.key);
+    if (!sameSlot(currentItem, entry.after)) changed.push(entry.key);
   }
 
   changed.sort(keyOrder);
@@ -123,7 +173,7 @@ export function undoPlan({ record, current } = {}) {
     });
   }
 
-  const actions = record.affected
+  const actions = normalized
     .map((entry) => ({
       key: entry.key,
       kind: entry.kind,

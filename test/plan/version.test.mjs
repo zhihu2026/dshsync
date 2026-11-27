@@ -6,7 +6,7 @@ import {
   parseDshVersion,
   PlanInputError,
 } from '../../src/plan/index.mjs';
-import { setting } from './helpers.mjs';
+import { sameVersions, setting } from './helpers.mjs';
 
 test('compares semver precedence, including prereleases, numerically', () => {
   const cases = [
@@ -172,4 +172,20 @@ test('follow-server mode is blocked on version mismatch and never produces local
   assert.deepEqual(plan.items, []);
   assert.deepEqual(plan.sides.local, []);
   assert.equal(plan.guidance.code, 'local-outdated');
+});
+
+test('M6 initialization contract: absent snapshot plus missing peer version stays version-unknown', () => {
+  const plan = buildPlan({ local: [], remote: null });
+
+  assert.equal(plan.status, 'blocked');
+  assert.equal(plan.guidance.code, 'version-unknown');
+  assert.deepEqual(plan.items, []);
+});
+
+test('M6 initialization contract: empty local state with equal provided versions is a noop', () => {
+  const plan = buildPlan({ local: [], remote: [], versions: sameVersions });
+
+  assert.equal(plan.status, 'noop');
+  assert.deepEqual(plan.items, []);
+  assert.equal(plan.firstJoin, true);
 });

@@ -38,9 +38,9 @@ export function parseDshVersion(raw) {
   return {
     raw,
     source: text,
-    major: Number(majorText),
-    minor: Number(minorText),
-    patch: Number(patchText),
+    major: majorText,
+    minor: minorText,
+    patch: patchText,
     prerelease,
     build,
   };
@@ -54,11 +54,16 @@ export function versionIdentity(version) {
   return `${core}${prerelease}${build}`;
 }
 
+function compareDecimal(left, right) {
+  if (left.length !== right.length) return left.length < right.length ? -1 : 1;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function compareIdentifiers(left, right) {
   const leftIsNumber = /^\d+$/.test(left);
   const rightIsNumber = /^\d+$/.test(right);
   if (leftIsNumber && rightIsNumber) {
-    return Math.sign(Number(left) - Number(right));
+    return compareDecimal(left, right);
   }
   if (leftIsNumber) return -1;
   if (rightIsNumber) return 1;
@@ -67,7 +72,8 @@ function compareIdentifiers(left, right) {
 
 export function compareParsedVersions(left, right) {
   for (const field of ['major', 'minor', 'patch']) {
-    if (left[field] !== right[field]) return Math.sign(left[field] - right[field]);
+    const compared = compareDecimal(left[field], right[field]);
+    if (compared !== 0) return compared;
   }
 
   if (left.prerelease.length === 0 && right.prerelease.length === 0) return 0;

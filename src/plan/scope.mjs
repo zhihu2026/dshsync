@@ -19,11 +19,13 @@ export function normalizeCategories(categories) {
   return [...seen].sort();
 }
 
-export function filterItems(byKey, categories) {
-  if (!categories) return new Map(byKey);
+export function filterItems(byKey, categories, excludedKeys = null) {
+  if (!categories && !excludedKeys) return new Map(byKey);
   const scoped = new Map();
   for (const [key, item] of byKey) {
-    if (categories.includes(itemCategory(item))) scoped.set(key, item);
+    if (excludedKeys && excludedKeys.has(key)) continue;
+    if (categories && !categories.includes(itemCategory(item))) continue;
+    scoped.set(key, item);
   }
   return scoped;
 }

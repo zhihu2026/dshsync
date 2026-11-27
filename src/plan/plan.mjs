@@ -3,6 +3,7 @@ import {
   cloneItem,
   digestOf,
   indexItems,
+  itemCategory,
   sameItem,
 } from './canonical.mjs';
 import { digestMap, filterItems, normalizeCategories } from './scope.mjs';
@@ -39,6 +40,7 @@ function emptySummary() {
     resolved: 0,
     overwritesLocal: 0,
     overwritesRemote: 0,
+    excluded: 0,
   };
 }
 
@@ -53,6 +55,36 @@ function unionKeys(...maps) {
     for (const key of map.keys()) keys.add(key);
   }
   return [...keys].sort(keyOrder);
+}
+
+function stabilizeCategories(categories, ...maps) {
+  const observed = new Map();
+  for (const map of maps) {
+    if (!map) continue;
+    for (const [key, item] of map) {
+      let categoriesForItem = observed.get(key);
+      if (!categoriesForItem) {
+        categoriesForItem = new Set();
+        observed.set(key, categoriesForItem);
+      }
+      categoriesForItem.add(itemCategory(item));
+    }
+  }
+
+  const excluded = [];
+  const excludedKeys = new Set();
+  for (const [key, categoriesForItem] of observed) {
+    if (categoriesForItem.size < 2) continue;
+    const observedCategories = [...categoriesForItem].sort(keyOrder);
+    if (categories && !observedCategories.some((category) => categories.includes(category))) {
+      continue;
+    }
+    excludedKeys.add(key);
+    excluded.push({ key, reason: 'ambiguous-category', categories: observedCategories });
+  }
+
+  excluded.sort((left, right) => keyOrder(left.key, right.key));
+  return { excluded, excludedKeys };
 }
 
 function makeEntry({ key, kind, action, result = null, local = null, remote = null, resolution }) {
@@ -264,7 +296,7 @@ function applyChoices(entries, conflicts, choices) {
   };
 }
 
-function summarize(entries, conflicts, resolved) {
+function summarize(entries, conflicts, resolved, excludedCount = 0) {
   const summary = emptySummary();
   summary.total = entries.length;
   for (const entry of entries) {
@@ -274,6 +306,7 @@ function summarize(entries, conflicts, resolved) {
   }
   summary.conflicts = conflicts.length;
   summary.resolved = resolved.length;
+  summary.excluded = excludedCount;
   return summary;
 }
 
@@ -418,6 +451,7 @@ function blockedPlan({ mode, firstJoin, firstJoinAuthority, categories, version,
     sides: { local: [], remote: [] },
     conflicts: [],
     resolved: [],
+    excluded: [],
     summary: emptySummary(),
   });
 }
@@ -469,9 +503,14 @@ export function buildPlan(input) {
   }
   const firstJoinAuthority = firstJoin ? (mode === 'follow-server' ? 'server' : authorityInput) : null;
 
-  const baseMap = firstJoin ? null : filterItems(indexItems(input.base, 'base'), categories);
-  const localMap = filterItems(indexItems(input.local, 'local'), categories);
-  const remoteMap = remoteProvided ? filterItems(indexItems(input.remote, 'remote'), categories) : null;
+  const rawBaseMap = firstJoin ? null : indexItems(input.base, 'base');
+  const rawLocalMap = indexItems(input.local, 'local');
+  const rawRemoteMap = remoteProvided ? indexItems(input.remote, 'remote') : null;
+
+  const { excluded, excludedKeys } = stabilizeCategories(categories, rawBaseMap, rawLocalMap, rawRemoteMap);
+  const baseMap = rawBaseMap ? filterItems(rawBaseMap, categories, excludedKeys) : null;
+  const localMap = filterItems(rawLocalMap, categories, excludedKeys);
+  const remoteMap = rawRemoteMap ? filterItems(rawRemoteMap, categories, excludedKeys) : null;
 
   let entries;
   let conflicts;
@@ -500,7 +539,7 @@ export function buildPlan(input) {
   conflicts = resolvedPlan.conflicts;
   const resolved = resolvedPlan.resolved;
 
-  const summary = summarize(entries, conflicts, resolved);
+  const summary = summarize(entries, conflicts, resolved, excluded.length);
   const actionable = entries.some((entry) => entry.action !== 'keep' && entry.action !== 'conflict');
   const status = conflicts.length > 0 ? 'conflict' : actionable ? 'ready' : 'noop';
 
@@ -523,6 +562,7 @@ export function buildPlan(input) {
     sides: makeSides(entries),
     conflicts,
     resolved,
+    excluded,
     summary,
   });
 }

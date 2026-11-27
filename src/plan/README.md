@@ -77,7 +77,9 @@ buildPlan({
   }],
   sides: { local: [...], remote: [...] },  // 分别给 UI 的本机/远端变更
   conflicts: [{ key, kind, reason, base, local, remote, choices }],
-  resolved, summary,
+  resolved,
+  excluded: [{ key, reason: 'ambiguous-category', categories: [...] }],
+  summary,
   revision,                     // sha256:...，绑定动作、冲突、版本、摘要与两侧状态
 }
 ```
@@ -128,7 +130,7 @@ buildPlan({
 
 版本检查先于项校验：缺失、无法解析或不相等时返回 `blocked`、`items: []`，绝不 `ready`。
 
-- 比较使用完整 SemVer 语义序（含 prerelease：数字按数值比较，`rc.9 < rc.10`；release 高于 prerelease；build metadata 不参与排序）。
+- 比较使用完整 SemVer 语义序（含 prerelease：数字按数值比较，`rc.9 < rc.10`；release 高于 prerelease；build metadata 不参与排序）。数字标识符以十进制字符串保存并按长度/字典序无损比较，超出 `Number.MAX_SAFE_INTEGER` 也不会被舍入。
 - **相等要求完整版本标识相同**：`0.2.2-rc.5+buildA` 与 `0.2.2-rc.5+buildB` 虽然语义序相同，仍然 `blocked`，`guidance.code:'same-version-alignment'`，`lowerDevice` 为 null。
 - 真正有先后差异时 `lowerDevice` 指向低版本设备，`guidance.code` 为 `local-outdated` / `remote-outdated`，消息包含两端版本号。
 - `version-unknown` / `invalid-version` 同样返回可展示的 `guidance`。
@@ -138,6 +140,7 @@ buildPlan({
 `categories` 是启用同步的分类集合。过滤发生在 three-way 之前，**域外项在所有侧都被忽略**，因此：
 
 - 未捕获/未启用分类的项不会被当作删除、冲突或推送；
+- 同一逻辑键在两侧观察到不同分类时视为歧义，键会从所有侧排除并列入 `excluded`（`reason:'ambiguous-category'`），绝不因一侧被过滤而生成删除/覆盖；
 - `digests` 与 `revision` 只反映适用域；
 - 要真实删除某个分类内的项，调用方必须把该分类包含在 `categories` 并让该项缺席。
 
@@ -158,6 +161,7 @@ const undo = undoPlan({ record, current });     // current = 应用后本机适�
 
 - `record` 从计划项 `previousLocal` 推导应用前状态，不需要调用方另传“before”；`record` JSON 可序列化。
 - 受影响键 = 会改变本机的动作：`pull` / `delete-local` / `delete-both`。
+- 持久化记录必须显式包含 `before` / `after`（`null` 表示缺席）、`kind`，且嵌套项的 `key` 必须与受影响键一致；缺失字段、键/类型不一致、`before`/`after` 皆为 null 或内容未变化都按 `invalid-record` 拒绝，不会产生删除/覆盖动作。
 - `undoPlan` 输出 `{ status, actions, planRevision, revision }`；`actions` 为 `restore` 或 `delete`，只作用于本机。
 - 若任一受影响键在应用后又被本地编辑（内容身份不同，包括被删除），返回 `status:'blocked'`、`reason:'newer-local-edits'`、`keys`，且 **不部分撤销**。
 - 无关键的本地编辑不阻止撤销，也不会被撤销覆盖。
