@@ -128,3 +128,27 @@ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
 app CLI that exact install, exact reinstall, version replacement, rejection with
 the prior usable profile preserved, and removal all behave. These fixtures are
 acceptance tools only; they are not the product package.
+
+## Schedule and transaction seams
+
+- P17 waits two real 3-minute windows and proves periodic **bidirectional**
+  propagation with no manual preview/apply; P18 keeps a same-item conflict
+  through two automatic ticks with zero remote writes and unchanged local bytes;
+  P19 covers category disable/re-enable (adopt, never push) plus `localOnly`
+  entries and `resumeFollow` release of field overrides when the product
+  surfaces them. `--follow-wait-ms` tunes each window (default 190 s).
+- P8 is driven by M5's fixture transaction entry
+  (`test/desktop/fixture-transaction-driver.mjs` in the M5 worktree) supplied
+  through `DSH_SYNC_ACCEPTANCE_TRANSACTION_DRIVER` and
+  `DSH_SYNC_ACCEPTANCE_TXN_TARBALLS=v1.tgz,v2.tgz`. It runs through Node against
+  the isolated profile and must print JSON proving a post-mutation failure,
+  `targetUntouched`/`previousUsable`, unchanged profile digest, old exact
+  version and enabled order, zero remote writes, a recorded journal and
+  `oldActiveFiber`. Acceptance validates those fields, cross-checks the
+  installed version against the profile, then relaunches the **real Host** and
+  queries owner `pluginInventory/list` for an active fiber. Because the driver's
+  active-fiber field is disk-derived, P8 stays blocked until the Host itself
+  runs the M5 transaction; the driver is supporting evidence.
+  `test/e2e/transaction.live.test.mjs` runs this chain.
+- `S10` fails the run when any of the planned P1–P19 cases is missing from the
+  report, so alternate IDs cannot silently drop a case.

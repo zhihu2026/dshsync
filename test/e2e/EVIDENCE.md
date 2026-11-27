@@ -305,3 +305,55 @@ medium). Harness mitigation now in place: per-instance `--disk-cache-dir` under
 the run root and S8 fails the run when a new web-boot crash names our shell pid.
 The shared log directory is only read; the two crash files were left in place as
 evidence (no user log was touched).
+
+## Schedule, rejoin and transaction-driver work (pre-coordinator)
+
+- P17/P18/P19 drivers added: periodic bidirectional propagation (two real
+  3-minute windows, no manual apply), repeated automatic ticks leaving a
+  same-item conflict paused with zero publishes and intact local bytes, and
+  category disable/re-enable adopting rather than pushing plus `localOnly`
+  entries and `resumeFollow` release when overrides exist.
+- `PLANNED_SCENARIO_IDS` covers P1–P19; a new `S10` gate fails the report if any
+  planned case is omitted.
+- P8 stays a **blocked case** until the Desktop Host itself executes the M5
+  transaction: tower requires independent owner `pluginInventory/list` proof of
+  the prior active fiber after rollback, so a child-process or live-shaped host
+  report is supporting evidence only. `transaction-fixture.mjs` validates such
+  supporting runs (status failed|rolled-back, equal profile digests, old exact
+  version, unchanged enabled order, zero remote writes, recorded journal) and is
+  unit-tested; the entry was requested from M5 (same-slot fixture 1.0.0 → 2.0.0,
+  target-only failure after a recorded mutation).
+- The install live test was extended to prove Host state after a rejected
+  install: relaunch the isolated instance, query the real owner
+  `pluginInventory/list`, and require the surviving `dshsync-fixture@0.2.0`
+  bundle row to be `enabled:true` with `fiberPhase:'active'` before removal.
+  This is supporting coverage for P8 while the merged package still lacks the
+  in-product transaction path.
+- M5 delivered `test/desktop/fixture-transaction-driver.mjs` (real
+  `createDesktopTransaction` plus the bundled pnpm, target-only failure after a
+  recorded mutation). `test/e2e/transaction.live.test.mjs` runs it against an
+  isolated profile, validates rollback proof (equal digest, old exact version,
+  enabled order, zero remote writes, journal, `oldActiveFiber`) and then
+  independently relaunches the **real Host** and queries owner
+  `pluginInventory/list` for the surviving active fiber. Its `oldActiveFiber`
+  is disk-derived, so P8 stays blocked until the Host itself executes the
+  transaction; this is supporting evidence only.
+
+```
+$ DSH_SYNC_ACCEPTANCE_LIVE=1 DSH_SYNC_ACCEPTANCE_TRANSACTION_DRIVER=<wt-5>/test/desktop/fixture-transaction-driver.mjs \
+  node --test test/e2e/transaction.live.test.mjs
+ok 1 - M5 fixture transaction rolls back a target-only failure and the real Host keeps the old fiber
+# pass 1  # fail 0
+```
+
+Observed: the real M5 transaction installed fixture 1.0.0, a target-only
+replacement failure rolled it back (`status:'rolled-back'`,
+`targetUntouched:true`, `previousUsable:true`), profile digest before/after equal,
+enabled order unchanged, zero remote writes, journal `rolled-back`,
+`oldActiveFiber {version:'1.0.0', active:true, fiberPhase:'active'}` (disk-derived,
+supporting only), and after an independent relaunch the real Host owner
+`pluginInventory/list` still reported the fixture row `enabled:true` with
+`fiberPhase:'active'`.
+- With the current pre-integration tarball all coordinator cases, including
+  P17–P19, remain blocked as `package-failure`; no schedule or rejoin effect is
+  claimed as verified.

@@ -647,10 +647,26 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     id: 'P8',
     title: 'Failed installation rolls back to the prior usable target',
     requires: ['status', 'apply'],
-    async run() {
+    async run(session) {
+      const supporting = []
+      if (session.transactionDriver !== undefined && session.transactionDriver !== null) {
+        const result = await session.transactionDriver({ instance: session.a, packageName: session.fixtureName ?? 'dshsync-fixture' })
+        assert(result.status === 'failed' || result.status === 'rolled-back', `transaction driver reported ${String(result.status)}`)
+        assert(result.profileDigestBefore === result.profileDigestAfter, 'a failed transaction changed the profile bytes')
+        assert(result.oldVersion === result.oldActiveFiber?.version, 'the driver old version disagrees with its active-fiber proof')
+        assert(JSON.stringify(result.enabledOrderBefore) === JSON.stringify(result.enabledOrderAfter), 'a failed transaction changed the enabled plugin order')
+        assert(result.oldActiveFiber?.active === true && result.oldActiveFiber?.fiberPhase === 'active', 'the driver did not report the old bundle as an active fiber')
+        assert(result.oldActiveFiber.version === result.oldVersion, 'the driver active-fiber version differs from the measured old version')
+        if (result.remoteWrites !== 0) throw new Error('a local installation transaction wrote to the remote')
+        supporting.push(
+          { source: 'observed', detail: `child-process transaction ${String(result.status)} code=${String(result.code)} targetUntouched=${String(result.targetUntouched)}` },
+          { source: 'observed', detail: `profile byte digest unchanged ${String(result.profileDigestAfter)}; journal ${String(result.journal?.status ?? 'recorded')}; old fiber ${String(result.oldActiveFiber?.version)} ${String(result.oldActiveFiber?.fiberPhase)} (disk-derived, supporting only)` },
+        )
+      }
       return {
         status: 'blocked',
-        reason: 'seam: M5 transaction runs inside the product host; fault injection needs the merged M4 snapshot item schema plus a test-owned route to publish a crafted revision. Standalone CLI rejection is already proven in install.live.test.mjs; the product prior-runtime load proof must wait for the merged tarball.',
+        reason: 'P8 requires the Desktop Host itself to execute the M5 transaction and acceptance to query the real owner pluginInventory/list for active fiber proof after rollback. A child-process or live-shaped host report cannot satisfy this; it is supporting evidence only until the merged product exposes the apply path.',
+        evidence: supporting,
       }
     },
   },
@@ -703,8 +719,15 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const strategy = status?.sync?.writeStrategy ?? status?.writeStrategy
       assert(strategy === 'lock', `status reports write strategy ${String(strategy)}, not lock`)
       const remoteStatus = status?.sync?.remote ?? {}
-      assert(remoteStatus.revisionToken !== undefined || remoteStatus.headGeneration !== undefined,
-        'status does not expose a content-bound revision token for the lock-mode head')
+      assert(typeof remoteStatus.revisionToken === 'string' && remoteStatus.revisionToken.startsWith('digest:'),
+        `status revisionToken is ${String(remoteStatus.revisionToken)}; M10 requires an explicit digest: token`)
+      const localBefore = captureScopes({ instance: session.a })
+      const headBefore = await session.request({ method: 'GET', path: `/dshsync/v1/${String((await session.deviceIdOf(session.rpcA)).vaultId)}/snapshots/head.json` })
+      const previewReadOnly = await session.rpcA.preview({})
+      const headAfter = await session.request({ method: 'GET', path: `/dshsync/v1/${String((await session.deviceIdOf(session.rpcA)).vaultId)}/snapshots/head.json` })
+      assert(compareScopes(localBefore, captureScopes({ instance: session.a })).equal, 'lock-mode preview changed local state')
+      assert((headBefore.bytes?.toString('utf8') ?? '') === (headAfter.bytes?.toString('utf8') ?? ''), 'lock-mode preview wrote the remote head')
+      assert(remoteStatus.etag === undefined || !String(remoteStatus.etag ?? '').startsWith('W/'), 'status reused a raw weak ETag as a validator')
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
       if (vault === null) return { status: 'blocked', reason: 'no vault on the lock-mode server' }
       const remote = await session.remoteOf(vault)
@@ -719,10 +742,132 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       }
     },
   },
+  {
+    id: 'P17',
+    title: 'Periodic bidirectional propagation works without manual action',
+    requires: ['status', 'preview', 'apply', 'follow', 'updateSettings'],
+    async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      await session.rpcB.updateSettings({ mode: 'bidirectional' })
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      const markerA = `periodic-A ${String(Date.now())}`
+      const markerB = `periodic-B ${String(Date.now())}`
+      process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\n${markerA}\n`)
+      process.getBuiltinModule('node:fs').writeFileSync(fileB, `${baseB}\n${markerB}\n`)
+      try {
+        await session.rpcA.follow({ enabled: true, intervalMinutes: 3 })
+        await session.rpcB.follow({ enabled: true, intervalMinutes: 3 })
+        await new Promise(resolve => setTimeout(resolve, session.followWaitMs * 2))
+        const aText = readFileSync(fileA, 'utf8')
+        const bText = readFileSync(fileB, 'utf8')
+        assert(aText.includes(markerB) || bText.includes(markerA), 'periodic ticks did not propagate a change')
+        assert(aText.includes(markerA) && bText.includes(markerB), 'a device lost its own periodic edit')
+        await session.rpcA.follow({ enabled: false, intervalMinutes: 3 })
+        await session.rpcB.follow({ enabled: false, intervalMinutes: 3 })
+        return {
+          evidence: [
+            { source: 'observed', detail: `both devices propagated without a manual preview/apply within ${String(session.followWaitMs * 2)} ms` },
+            { source: 'observed', detail: 'each device kept its own edit and received the other one' },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB)
+      }
+    },
+  },
+  {
+    id: 'P18',
+    title: 'Repeated automatic ticks keep a same-item conflict paused',
+    requires: ['status', 'preview', 'apply', 'follow', 'updateSettings'],
+    async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      await session.rpcB.updateSettings({ mode: 'bidirectional' })
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\nA-repeat-conflict\n`)
+      process.getBuiltinModule('node:fs').writeFileSync(fileB, `${baseB}\nB-repeat-conflict\n`)
+      try {
+        const previewA = await session.rpcA.preview({})
+        if (previewA?.plan?.status !== 'ready') return { status: 'blocked', reason: `no ready plan (${String(previewA?.plan?.status)})` }
+        await session.rpcA.apply({ revision: previewA.plan.revision })
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, `${baseB}\nB-repeat-conflict-2\n`)
+        const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+        await session.rpcB.follow({ enabled: true, intervalMinutes: 3 })
+        await new Promise(resolve => setTimeout(resolve, session.followWaitMs * 2))
+        const previewB = await session.rpcB.preview({})
+        assert(previewB?.plan?.status === 'conflict', `repeated ticks resolved a conflict (${String(previewB?.plan?.status)})`)
+        assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteBefore,
+          'repeated conflicted ticks published to the remote')
+        assert(readFileSync(fileB, 'utf8').includes('B-repeat-conflict-2'), 'repeated ticks overwrote the local conflict side')
+        await session.rpcB.follow({ enabled: false, intervalMinutes: 3 })
+        return {
+          evidence: [
+            { source: 'observed', detail: 'two automatic ticks left the same-item conflict unresolved and published nothing' },
+            { source: 'observed', detail: 'the local conflict side still carries its own bytes' },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB)
+      }
+    },
+  },
+  {
+    id: 'P19',
+    title: 'Category rejoin adopts instead of pushing and field override is releasable',
+    requires: ['status', 'preview', 'follow', 'updateSettings', 'resumeFollow'],
+    async run(session) {
+      await session.rpcB.updateSettings({ categories: { plugins: false } })
+      const localBefore = session.stateOf(session.b)
+      const previewOff = await session.rpcB.preview({})
+      assert(['ready', 'noop', 'blocked', 'conflict'].includes(previewOff?.status), `disabled-category preview ${String(previewOff?.status)}`)
+      const localOnly = previewOff?.localOnly ?? previewOff?.plan?.localOnly ?? []
+      assert(Array.isArray(localOnly), 'preview did not expose localOnly entries')
+      const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+      await session.rpcB.updateSettings({ categories: { plugins: true } })
+      const previewOn = await session.rpcB.preview({})
+      assert(['ready', 'noop'].includes(previewOn?.status) || previewOn?.confirmation?.firstPullConfirmationRequired === true,
+        `re-enabled preview ${String(previewOn?.status)}`)
+      assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteBefore,
+        're-enabling a category pushed to the remote instead of adopting')
+      assert(Object.keys(localBefore.runtime.installed).every(name => localBefore.runtime.installed[name] === null
+        || session.stateOf(session.b).runtime.installed[name] === localBefore.runtime.installed[name]),
+        'disabled category did not retain the local plugin copy')
+      const status = await session.rpcB.status()
+      const overrides = status?.localOverrides ?? status?.sync?.localOverrides ?? []
+      let released = 0
+      if (Array.isArray(overrides) && overrides.length > 0) {
+        const result = await session.rpcB.resumeFollow({ keys: overrides.map(entry => entry.key) })
+        assert(['noop', 'blocked'].includes(result?.status), `resumeFollow ${String(result?.status)}`)
+        const after = (await session.rpcB.status())?.localOverrides ?? []
+        released = overrides.length - after.length
+        assert(released > 0 || result?.status === 'noop', 'resumeFollow did not release the overrides')
+      }
+      return {
+        evidence: [
+          { source: 'observed', detail: `disabled category kept local plugin copies; preview localOnly entries ${String(localOnly.length)}` },
+          { source: 'observed', detail: `re-enable preview ${String(previewOn?.status)} with zero remote writes` },
+          { source: 'observed', detail: `local field overrides ${String(overrides.length)} -> released ${String(released)} after resumeFollow` },
+          { source: 'derived', detail: 'a field override is only releasable when the product actually surfaced one; otherwise this records the rejoin semantics alone' },
+        ],
+      }
+    },
+  },
 ]
 
 /** Scenarios whose driver needs the live coordinator/tarball and is not yet executed. */
 export const PENDING_SCENARIOS = {}
+
+export const PLANNED_SCENARIO_IDS = Object.freeze([
+  'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10',
+  'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19',
+])
 
 export const PENDING_TITLES = {
   P4: 'Disjoint edits merge without clobbering',

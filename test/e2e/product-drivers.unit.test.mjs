@@ -16,7 +16,8 @@ import {
 import {
   vaultPaths, validateVaultId, readRemoteSnapshot, inspectSnapshotArchive,
 } from '../../scripts/acceptance/lib/vault-remote.mjs'
-import { classifyOutcome } from '../../scripts/acceptance/lib/scenarios-product.mjs'
+import { classifyOutcome, PLANNED_SCENARIO_IDS, PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS } from '../../scripts/acceptance/lib/scenarios-product.mjs'
+import { validateTransactionEvidence } from '../../scripts/acceptance/lib/transaction-fixture.mjs'
 
 const SERVICE_SOURCE = `
 export const REMOTE_ENDPOINTS = Object.freeze([
@@ -115,6 +116,33 @@ test('remote vault paths and archive inspection are namespace-bound and independ
   })
   assert.throws(() => validateVaultId('../../escape'), /vault id/)
   assert.throws(() => validateVaultId('a'), /vault id/)
+})
+
+test('planned cases are all backed by drivers and none is silently optional', () => {
+  const driven = new Set(PRODUCT_SCENARIO_DRIVERS.map(scenario => scenario.id))
+  const missing = PLANNED_SCENARIO_IDS.filter(id => !driven.has(id))
+  assert.deepEqual(missing, [])
+  assert.deepEqual(Object.keys(PENDING_SCENARIOS), [], 'pending duplicates would be recorded twice')
+  assert.equal(PLANNED_SCENARIO_IDS.length >= 19, true)
+})
+
+test('M5 fixture transaction evidence must prove the prior target usable', () => {
+  const good = {
+    status: 'failed', targetUntouched: true, previousUsable: true,
+    profileDigestBefore: 'sha256:a', profileDigestAfter: 'sha256:a',
+    oldVersion: '0.1.0',
+    enabledOrderBefore: ['a'], enabledOrderAfter: ['a'], remoteWrites: 0,
+    journal: { recorded: true },
+    oldActiveFiber: { version: '0.1.0', active: true, fiberPhase: 'active' },
+  }
+  assert.deepEqual(validateTransactionEvidence(good), { ok: true, missing: [] })
+  assert.equal(validateTransactionEvidence({ ...good, profileDigestAfter: 'sha256:b' }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, enabledOrderAfter: ['b'] }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, remoteWrites: 1 }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, journal: {} }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, oldVersion: '9.9.9' }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, oldActiveFiber: { ...good.oldActiveFiber, fiberPhase: 'stopped' } }).ok, false)
+  assert.equal(validateTransactionEvidence({ ...good, oldActiveFiber: undefined }).ok, false)
 })
 
 test('outcomes distinguish product failures from harness defects and blocks', () => {

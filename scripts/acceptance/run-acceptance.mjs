@@ -14,9 +14,10 @@ import {
 import { createOwnerClient, readPluginInventory } from './lib/owner.mjs'
 import { readInstalledContract, contractComplete } from './lib/contract.mjs'
 import { installExactTarball } from './lib/install.mjs'
+import { runTransactionFixtureDriver } from './lib/transaction-fixture.mjs'
 import {
   createProductRpc, createProductSession, runProductDrivers,
-  PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, REQUIRED_ENDPOINTS, probeContractReadOnly,
+  PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, PLANNED_SCENARIO_IDS, REQUIRED_ENDPOINTS, probeContractReadOnly,
 } from './lib/scenarios-product.mjs'
 import { digestTree, diffTrees } from './lib/local-state.mjs'
 import { snapshotUserSurfaces, diffUserSurfaces, newWebBootCrashesFor, userDesktopAlive } from './lib/user-surfaces.mjs'
@@ -26,12 +27,13 @@ const PRODUCT_PACKAGE = 'dshsync'
 const DRIVER_ORDER = ['P1', 'P2', 'P14', 'P6', 'P3', 'P4', 'P5', 'P12', 'P13', 'P7', 'P8', 'P15', 'P11', 'P9', 'P10', 'P16']
 
 function parseArguments(argv) {
-  const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null }
+  const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null, followWaitMs: 190_000 }
   for (const argument of argv) {
     if (argument.startsWith('--layers=')) options.layers = argument.slice('--layers='.length).split(',').filter(Boolean)
     else if (argument === '--keep') options.keep = true
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
+    else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
     else throw new Error(`unknown argument ${argument}`)
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
@@ -202,6 +204,12 @@ async function mkcolIfNeeded(request, path) {
   if (![201, 405].includes(response.status)) throw new Error(`MKCOL ${path} returned ${String(response.status)}`)
 }
 
+function transactionDriverFor() {
+  const entry = process.env.DSH_SYNC_ACCEPTANCE_TRANSACTION_DRIVER
+  if (entry === undefined || entry.length === 0) return undefined
+  return options => runTransactionFixtureDriver({ entry, ...options })
+}
+
 function davTargets({ run, dav, apache }) {
   const targets = []
   if (dav !== undefined) targets.push({ mode: 'strong', origin: dav.origin, username: dav.username, password: dav.password, namespace: `${run.namespace}-strong` })
@@ -209,7 +217,7 @@ function davTargets({ run, dav, apache }) {
   return targets
 }
 
-async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache }) {
+async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs }) {
   if (tarball === null) {
     for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
       recordScenario(report, {
@@ -277,6 +285,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       restartInstance: instance => relaunchInstance(instance),
       upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
       request: undefined,
+      followWaitMs,
+      transactionDriver: transactionDriverFor(),
     })
     const outcomes = await runProductDrivers({ session: withoutCoordinator, scenarios: stillRunnable })
     for (const outcome of outcomes) {
@@ -286,6 +296,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
         recordScenario(report, {
           id: outcome.id, title: outcome.title, status: 'blocked',
           reason: `package-failure: ${String(outcome.reason ?? outcome.code ?? outcome.error?.message)}`,
+          evidence: outcome.evidence ?? [],
         })
       }
     }
@@ -331,6 +342,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       restartInstance: instance => relaunchInstance(instance),
       upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
       request,
+      followWaitMs,
+      transactionDriver: transactionDriverFor(),
     })
     await session.rpcA.saveConnection(session.connection)
     await session.rpcA.savePassphrase(passphrase)
@@ -341,7 +354,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       if (outcome.status === 'pass') {
         recordScenario(report, { id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'pass', evidence: outcome.evidence })
       } else if (outcome.status === 'blocked') {
-        recordScenario(report, { id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'blocked', reason: String(outcome.reason) })
+        recordScenario(report, {
+          id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'blocked',
+          reason: String(outcome.reason), evidence: outcome.evidence ?? [],
+        })
       } else {
         const classification = outcome.code?.startsWith('DSHSYNC_COORDINATOR_UNAVAILABLE') ? 'package-failure' : outcome.code?.startsWith('DSHSYNC_') ? 'product-failure' : 'harness-defect'
         recordScenario(report, {
@@ -401,6 +417,17 @@ async function main() {
       ],
     })
     report.notes.push('Limitation: shared macOS bookkeeping may be touched (~/Library/Preferences/com.deepseek.dsh.plist metadata, a 0-byte crash log, one update check); no user values are read or replaced, no log is deleted, and no user process is stopped.')
+    if (options.layers.includes('product')) {
+      const recorded = new Set(report.scenarios.map(scenario => scenario.id.split('/')[0]))
+      const omitted = PLANNED_SCENARIO_IDS.filter(id => !recorded.has(id))
+      recordScenario(report, {
+        id: 'S10',
+        title: 'Every planned product case is present in the report',
+        status: omitted.length === 0 ? 'pass' : 'fail',
+        reason: omitted.length === 0 ? undefined : `planned cases omitted: ${omitted.join(', ')}`,
+        evidence: [{ source: 'observed', detail: `planned ${String(PLANNED_SCENARIO_IDS.length)} product cases; recorded ${String(PLANNED_SCENARIO_IDS.length - omitted.length)}` }],
+      })
+    }
     writeFileSync(run.paths.report, renderJson(report))
     writeFileSync(run.paths.markdown, renderMarkdown(report))
   }

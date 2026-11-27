@@ -3,7 +3,8 @@ import { strict as assert } from 'node:assert'
 import { join } from 'node:path'
 
 import { createRunRoot, removeRunRoot } from '../../scripts/acceptance/lib/run-root.mjs'
-import { createInstance, launchInstance, waitReady, stopInstance } from '../../scripts/acceptance/lib/desktop.mjs'
+import { createInstance, launchInstance, waitReady, stopInstance, relaunchInstance } from '../../scripts/acceptance/lib/desktop.mjs'
+import { createOwnerClient } from '../../scripts/acceptance/lib/owner.mjs'
 import {
   buildFixturePackage, buildBrokenFixturePackage, packFixturePackage,
 } from '../../scripts/acceptance/lib/fixture-package.mjs'
@@ -57,6 +58,18 @@ test('the bundled CLI installs, reinstalls and rejects a broken bundle without l
   const afterBroken = readRuntimeState({ profileDir: instance.profilePath })
   assert.equal(compareRuntimeState(beforeBroken, afterBroken).equal, true, 'rejected install changed the usable profile')
   assert.equal(installedPackageState(instance.profilePath, NAME).version, '0.2.0', 'previous fixture version survived rejection')
+
+  // Independent Host proof: the rejected install must leave the prior bundle active in a real Host.
+  await relaunchInstance(instance)
+  const owner = createOwnerClient({ instance })
+  const inventory = await owner.call('pluginInventory/list', {})
+  assert.equal(inventory.status, 200)
+  const entries = inventory.body.result.value.entries
+  const fixtureEntry = entries.find(entry => entry.enabled === true
+    && (String(entry.entryId).includes(NAME) || String(entry.moduleName).includes(NAME)))
+  assert.ok(fixtureEntry, `the real Host inventory has no active ${NAME} entry: ${JSON.stringify(entries.slice(0, 6))}`)
+  assert.equal(fixtureEntry.fiberPhase, 'active', 'the surviving fixture is not an active Host fiber')
+  await stopInstance(instance)
 
   await removePackage({ instance, packageName: NAME })
   const removed = installedPackageState(instance.profilePath, NAME)
