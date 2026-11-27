@@ -27,6 +27,7 @@ function secret() {
 
 const VERSION_SHAPE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+const PACKAGE_NAME_MAX_LENGTH = 214;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/;
 const SAFE_MARKER = /^[A-Za-z0-9.][A-Za-z0-9._ -]{0,127}$/;
@@ -225,11 +226,18 @@ function isExactVersion(value) {
 }
 
 export function isPackageName(value) {
-  return typeof value === 'string' && PACKAGE_NAME.test(value);
+  return typeof value === 'string'
+    && value.length <= PACKAGE_NAME_MAX_LENGTH
+    && PACKAGE_NAME.test(value);
+}
+
+function validGitSubdirectory(value) {
+  if (typeof value !== 'string' || !GIT_SUBDIRECTORY.test(value)) return false;
+  return value.split('/').every((segment) => segment !== '.' && segment !== '..');
 }
 
 const GIT_SUBDIRECTORY = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/[^/?#]+\/[^/?#]+(?:\.git)?$/;
+const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/(?:[^/?#]+\/)*[^/?#]+(?:\.git)?$/;
 const TARBALL_URL_PATH = /\.(?:tgz|tar\.gz)$/i;
 
 /**
@@ -512,7 +520,7 @@ function parseGitSource(rawSpec) {
   let subdirectory;
   if (paths.length === 1) {
     subdirectory = paths[0].slice('path:'.length).replace(/^\/+|\/+$/g, '');
-    if (!GIT_SUBDIRECTORY.test(subdirectory)) {
+    if (!validGitSubdirectory(subdirectory)) {
       return { source: { kind: 'local' }, reason: 'invalid-source' };
     }
   }
@@ -537,6 +545,11 @@ function parseGitSource(rawSpec) {
 }
 
 function urlValidationReason(url) {
+  if (typeof url !== 'string') return 'invalid-source';
+  const hashIndex = url.indexOf('#');
+  if (hashIndex !== -1) return url.slice(hashIndex + 1).length === 0 ? 'invalid-source' : 'auth-bearing-source';
+  const queryIndex = url.indexOf('?');
+  if (queryIndex !== -1) return url.slice(queryIndex + 1).length === 0 ? 'invalid-source' : 'auth-bearing-source';
   let parsed;
   try {
     parsed = new URL(url);
@@ -572,16 +585,18 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     git: ['kind', 'url', 'commit', 'subdirectory'],
     tarball: ['kind', 'url', 'requiresContentVerification'],
     local: ['kind'],
+    'built-in': [],
   };
-  const allowed = allowedFields[source.kind];
-  if (allowed !== undefined && Object.keys(source).some((key) => !allowed.includes(key))) {
+  const allowed = Object.hasOwn(allowedFields, source.kind) ? allowedFields[source.kind] : undefined;
+  if (allowed === undefined) return { ok: false, reason: 'unsupported-source' };
+  if (Object.keys(source).some((key) => !allowed.includes(key))) {
     return { ok: false, reason: 'unexpected-source-field' };
   }
   switch (source.kind) {
     case 'built-in':
       return { ok: false, reason: 'built-in-not-portable' };
     case 'registry':
-      if (typeof source.name !== 'string' || !PACKAGE_NAME.test(source.name)) {
+      if (!isPackageName(source.name)) {
         return { ok: false, reason: 'missing-source-name' };
       }
       if (source.name !== name) return { ok: false, reason: 'source-name-mismatch' };
@@ -607,10 +622,8 @@ export function validatePackageSource({ name, version, source, contentFingerprin
       if (typeof source.commit !== 'string' || !/^[0-9a-f]{40}$/i.test(source.commit)) {
         return { ok: false, reason: 'mutable-source' };
       }
-      if (source.subdirectory !== undefined) {
-        if (typeof source.subdirectory !== 'string' || !GIT_SUBDIRECTORY.test(source.subdirectory)) {
-          return { ok: false, reason: 'invalid-source' };
-        }
+      if (source.subdirectory !== undefined && !validGitSubdirectory(source.subdirectory)) {
+        return { ok: false, reason: 'invalid-source' };
       }
       return { ok: true };
     }

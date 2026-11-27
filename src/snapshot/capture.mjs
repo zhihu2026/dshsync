@@ -26,11 +26,12 @@ function excludedPackage(name, extra = []) {
   return isDshSyncPackage(name) || extra.includes(name);
 }
 
+function isConditionValue(value) {
+  return isDynamicValue(value) || (typeof value === 'string' && value.trim().startsWith('!!js'));
+}
+
 function hasRawCondition(...values) {
-  return values.some((value) => (
-    isDynamicValue(value)
-    || (typeof value === 'string' && value.trim().startsWith('!!js'))
-  ));
+  return values.some((value) => isConditionValue(value));
 }
 
 function compareOmissions(left, right) {
@@ -115,10 +116,14 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     if (typeof record.patchId === 'string' && record.patchId.length > 0) {
       slotById.set(record.patchId, { slot, name: canonicalName });
     }
-    if (excluded(record.name) || excluded(slot) || excluded(canonicalName)) {
-      excludedNames.add(record.name);
-      excludedNames.add(slot);
-      excludedNames.add(canonicalName);
+    const nameExcluded = excluded(record.name) || excluded(canonicalName);
+    const slotExcluded = excluded(slot);
+    if (nameExcluded || slotExcluded) {
+      if (nameExcluded) {
+        excludedNames.add(record.name);
+        excludedNames.add(canonicalName);
+      }
+      if (slotExcluded) excludedNames.add(slot);
       if (typeof record.patchId === 'string' && record.patchId.length > 0) negativeRowIds.add(record.patchId);
       continue;
     }
@@ -498,36 +503,64 @@ export async function captureSnapshot(options = {}) {
     });
     pluginItems = trusted.items;
     const builtInRows = trusted.builtIn;
-    excludedNames = trusted.excludedNames;
-    slotById = trusted.slotById;
-    negativeRowIds = trusted.negativeRowIds;
+    excludedNames = new Set(trusted.excludedNames);
     const negativeReasons = new Map();
-    for (const id of negativeRowIds) negativeReasons.set(id, 'row-excluded');
-    for (const id of builtInRows) negativeReasons.set(id, 'row-not-managed');
+    const factsById = new Map();
+    const addFact = (id, slot, name) => {
+      if (typeof id !== 'string' || id.length === 0) return;
+      const facts = factsById.get(id) ?? { slots: new Set(), names: new Set() };
+      if (typeof slot === 'string' && slot.length > 0) facts.slots.add(slot);
+      if (typeof name === 'string' && name.length > 0) facts.names.add(name);
+      factsById.set(id, facts);
+    };
+    for (const [id, meta] of trusted.slotById) addFact(id, meta.slot, meta.name);
     for (const record of Array.isArray(options.pluginConfigs) ? options.pluginConfigs : []) {
       if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue;
-      const slot = typeof record.slot === 'string' && record.slot.length > 0
-        ? record.slot
-        : slotById.get(record.id)?.slot ?? record.name;
-      if (!slotById.has(record.id)) slotById.set(record.id, { slot, name: record.name });
-      if (typeof record.name === 'string' && (excluded(record.name) || excluded(slot))) {
-        excludedNames.add(slot);
-        negativeRowIds.add(record.id);
-        negativeReasons.set(record.id, 'row-excluded');
+      addFact(record.id, record.slot, record.name);
+    }
+    for (const row of Array.isArray(inventory.rows) ? inventory.rows : []) {
+      if (row === null || typeof row !== 'object' || typeof row.id !== 'string') continue;
+      addFact(row.id, row.slot, row.name);
+    }
+    const conflictRowIds = new Set();
+    const negativeRowIds = new Set(trusted.negativeRowIds);
+    slotById = new Map();
+    for (const [id, facts] of factsById) {
+      if (facts.slots.size > 1) {
+        conflictRowIds.add(id);
+        negativeRowIds.add(id);
+        negativeReasons.set(id, 'slot-conflict');
+        continue;
       }
+      const slot = [...facts.slots][0];
+      const name = [...facts.names][0];
+      if (slot !== undefined) slotById.set(id, { slot, name });
+      for (const factSlot of facts.slots) {
+        if (excluded(factSlot)) {
+          excludedNames.add(factSlot);
+          negativeRowIds.add(id);
+          negativeReasons.set(id, 'row-excluded');
+        }
+      }
+      for (const factName of facts.names) {
+        if (excluded(factName)) {
+          excludedNames.add(factName);
+          negativeRowIds.add(id);
+          negativeReasons.set(id, 'row-excluded');
+        }
+      }
+    }
+    for (const id of builtInRows) {
+      negativeRowIds.add(id);
+      negativeReasons.set(id, 'row-not-managed');
     }
     for (const row of Array.isArray(inventory.rows) ? inventory.rows : []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) continue;
-      if (typeof row.slot === 'string' && row.slot.length > 0 && !slotById.has(row.id)) {
-        slotById.set(row.id, { slot: row.slot, name: row.name });
-      }
-      const meta = slotById.get(row.id);
       if (row.managed === false || row.local === true || row.deviceLocal === true) {
         negativeRowIds.add(row.id);
         negativeReasons.set(row.id, 'row-not-managed');
       }
-      if ((typeof row.name === 'string' && excluded(row.name))
-        || (meta !== undefined && (excluded(meta.slot) || excluded(meta.name)))) {
+      if (typeof row.name === 'string' && excluded(row.name)) {
         negativeRowIds.add(row.id);
         negativeReasons.set(row.id, 'row-excluded');
       }
@@ -575,18 +608,6 @@ export async function captureSnapshot(options = {}) {
         });
         continue;
       }
-      const meta = slotById.get(row.id);
-      if (meta !== undefined && (excluded(meta.slot) || excluded(meta.name))) {
-        rows.delete(row.id);
-        eligibleRowIds.delete(row.id);
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: row.name,
-          path: row.id,
-          reason: 'row-excluded',
-        });
-        continue;
-      }
       if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)
         && row.managed !== true && !managedNames.has(row.name)) continue;
       const current = rows.get(row.id);
@@ -604,7 +625,7 @@ export async function captureSnapshot(options = {}) {
         row.rawDisabled,
         row.disabledExpression,
         row.condition,
-      ) || isDynamicValue(row.disabled) || current?.conditional === true;
+      ) || isConditionValue(row.disabled) || current?.conditional === true;
       rows.set(row.id, {
         id: row.id,
         name: row.name,

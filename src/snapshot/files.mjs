@@ -428,8 +428,14 @@ async function captureSkillRoot(state, options) {
         continue;
       }
       const skillFile = join(resolved.realPath, 'SKILL.md');
-      const skillResolved = await resolveEntry(skillFile, scopedRoots).catch(() => ({ kind: 'missing' }));
+      const skillResolved = await resolveEntry(skillFile, scopedRoots).catch((error) => ({
+        kind: error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'missing' : 'unreadable',
+      }));
       const markerLogicalPath = `${entry.name}/SKILL.md`;
+      if (skillResolved.kind === 'unreadable') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'marker-unreadable');
+        continue;
+      }
       if (skillResolved.kind === 'outside') {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'symlink-outside-approved');
         continue;
@@ -530,23 +536,47 @@ async function captureInstruction(state, options) {
   });
 }
 
+const KNOWN_SYSTEM_ALIASES = new Map([
+  ['/tmp', '/private/tmp'],
+  ['/var', '/private/var'],
+  ['/etc', '/private/etc'],
+]);
+
 async function homeLinkReason(home, approvedRoots) {
-  let info;
+  let realHome;
   try {
-    info = await lstat(home);
+    realHome = await realpath(home);
   } catch (error) {
     if (error?.code === 'ENOENT') return undefined;
     return 'home-unreadable';
   }
-  if (!info.isSymbolicLink()) return undefined;
-  let realHome;
-  try {
-    realHome = await realpath(home);
-  } catch {
-    return 'home-unreadable';
+  if (credentialPathReason(home) !== undefined || credentialPathReason(realHome) !== undefined) {
+    return 'home-credential';
   }
-  if (credentialPathReason(realHome) !== undefined) return 'home-credential';
-  if (containingRoot(approvedRoots, realHome) === undefined) return 'home-outside-approved';
+  const segments = home.split(sep).filter((segment) => segment.length > 0);
+  let current = sep;
+  for (const segment of segments) {
+    current = join(current, segment);
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined;
+      return 'home-unreadable';
+    }
+    if (!info.isSymbolicLink()) continue;
+    let aliasTarget;
+    try {
+      aliasTarget = await realpath(current);
+    } catch {
+      return 'home-unreadable';
+    }
+    const known = KNOWN_SYSTEM_ALIASES.get(current);
+    const knownAlias = known !== undefined && resolve(aliasTarget) === resolve(known);
+    if (!knownAlias && containingRoot(approvedRoots, realHome) === undefined) {
+      return 'home-outside-approved';
+    }
+  }
   return undefined;
 }
 

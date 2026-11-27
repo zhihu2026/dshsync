@@ -11,6 +11,7 @@ import {
   FIELD_PORTABILITY,
 } from './policy.mjs';
 import { planSnapshotFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
+import { assertItemCategory } from './items.mjs';
 
 const PROTECTED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const INDEX_PATTERN = /^(0|[1-9][0-9]*)$/;
@@ -29,13 +30,14 @@ function rowHasCondition(row) {
     || isConditionValue(row.disabledRaw)
     || isConditionValue(row.rawDisabled)
     || isConditionValue(row.disabledExpression)
-    || (typeof row.condition === 'string' && row.condition.trim().startsWith('!!js'))
+    || isConditionValue(row.condition)
   );
 }
 
 function occupantReason(facts, current, slot) {
   if (current === undefined) return undefined;
   const names = [slot, current.slot, current.name, current.source?.name, current.source?.alias];
+  if (current.source?.kind === 'built-in') return 'built-in-occupant';
   const exclusion = packageExclusionReason(facts, ...names);
   if (exclusion !== undefined || current.protected === true) return 'protected-occupant';
   if (current.source?.kind === 'local') return 'unverified-local-occupant';
@@ -156,9 +158,19 @@ function ensureContainer(node, segment) {
   return { container: node[segment] };
 }
 
+function containsCondition(value, depth = 0) {
+  if (depth > 8) return true;
+  if (isConditionValue(value)) return true;
+  if (Array.isArray(value)) return value.some((entry) => containsCondition(entry, depth + 1));
+  if (value !== null && typeof value === 'object') {
+    return Object.keys(value).some((key) => containsCondition(value[key], depth + 1));
+  }
+  return false;
+}
+
 function targetLeafError(descriptor, existing) {
   if (existing === undefined) return undefined;
-  if (isDynamicValue(existing)) return 'target-expression';
+  if (containsCondition(existing)) return 'target-expression';
   const list = descriptor.type === 'string[]' || descriptor.type === 'integer[]';
   if (list) return Array.isArray(existing) ? undefined : 'target-incompatible';
   return Array.isArray(existing) || existing === null || typeof existing === 'object'
@@ -242,16 +254,20 @@ export function projectPluginRows({ items, policy, target } = {}) {
       continue;
     }
     const targetRow = byId.get(parsed.id);
-    if (excludedRowName(facts, parsed.plugin)
-      || facts.protectedRowIds.has(parsed.id)
-      || targetRow?.protected === true
-      || targetRow?.managed === false) {
-      refused.push({
-        key: item.key,
-        rowId: parsed.id,
-        plugin: parsed.plugin,
-        reason: excludedRowName(facts, parsed.plugin) ? 'self-package' : 'protected-row',
-      });
+    if (excludedRowName(facts, parsed.plugin) || (typeof targetRow?.slot === 'string' && excludedRowName(facts, targetRow.slot))) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'self-package' });
+      continue;
+    }
+    if (targetRow?.local === true) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'local-row' });
+      continue;
+    }
+    if (targetRow?.deviceLocal === true) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'device-local-row' });
+      continue;
+    }
+    if (facts.protectedRowIds.has(parsed.id) || targetRow?.protected === true || targetRow?.managed === false) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'protected-row' });
       continue;
     }
 
@@ -567,6 +583,7 @@ export function projectSnapshot({ snapshot, target = {}, policy } = {}) {
   if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.items)) {
     throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.items must be an array');
   }
+  for (const item of snapshot.items) assertItemCategory(item);
   const effectivePolicy = policy ?? createPortablePolicy();
   const files = planSnapshotFiles({ snapshot, roots: target.roots ?? {} });
   const plugins = projectPluginPackages({ items: snapshot.items, target });

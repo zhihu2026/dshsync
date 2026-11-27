@@ -98,13 +98,23 @@ test('whole-home links require an approved boundary for both homes, and an ordin
   await writeText(join(realParent, 'home', 'AGENTS.md'), 'volume alias rule\n');
   const linkParent = join(await makeTemp(t, 'link-parent'), 'parent');
   await symlink(realParent, linkParent);
-  const aliased = await api.captureSnapshot({
+  const denied = await api.captureSnapshot({
     profileDir: profile.profileDir,
     dshHome: join(linkParent, 'home'),
     agentsHome: profile.agentsHome,
     dshVersion: '0.2.2-rc.5',
   });
-  assert.equal(aliased.items.some((item) => item.key === 'file:instruction/dsh-home/AGENTS.md'), true);
+  assert.equal(denied.items.some((item) => item.key === 'file:instruction/dsh-home/AGENTS.md'), false);
+  assert.ok(denied.omissions.some((omission) => omission.reason === 'home-outside-approved'));
+
+  const approved = await api.captureSnapshot({
+    profileDir: profile.profileDir,
+    dshHome: join(linkParent, 'home'),
+    agentsHome: profile.agentsHome,
+    dshVersion: '0.2.2-rc.5',
+    approvedSourceRoots: [realParent],
+  });
+  assert.equal(approved.items.some((item) => item.key === 'file:instruction/dsh-home/AGENTS.md'), true);
 });
 
 test('case-variant protected directories are refused even through approved links, including the M2 ZIP', async (t) => {
