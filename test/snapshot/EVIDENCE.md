@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 16)
+# M4 evidence — portable snapshot and privacy boundary (review round 17)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -142,14 +142,22 @@ node --test 'test/snapshot/*.test.mjs'
    opens work, but Node exposes no dirfd-relative `openat` and `/dev/fd/<dirfd>/<child>`
    does not traverse on macOS (ENOENT), so the supported model is held directory handles
    plus a post-open identity re-observation; unprovable hops fail closed.
-17. Existing tests were updated only for intentional API/reason shifts; failures
+17. After reviewer-p, `test/snapshot/review-p.test.mjs` added 4 tests and was run at the
+   exact reviewed tip **fcddcd8** (`/tmp/m4-reviewp-fcd-red.log`): **0 pass, 4 fail**.
+   The actual first failure of test 1 was the root-relative `..assets` skill marker key
+   (omitted at that tip); its `..assets` resource and both AGENTS controls were not
+   reached and are separately verified on the fix. Tests 2–4 failed because no native
+   artifact/module existed at the parent (spawn/import failure), not as assertion-level
+   replays; they cover the universal executable + ordinary anchored read, a FIFO leaf
+   refused without waiting, and anchor-identity disagreement through the launcher.
+18. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **126 tests, 126 pass, 0 fail** (`/tmp/m4-reviewo-scoped.log`).
-Combined vault/plan/snapshot suite: **366 tests, 366 pass, 0 fail**
-(`/tmp/m4-reviewo-combined.log`).
+Final run: **130 tests, 130 pass, 0 fail** (`/tmp/m4-reviewp-scoped.log`).
+Combined vault/plan/snapshot suite: **370 tests, 370 pass, 0 fail**
+(`/tmp/m4-reviewp-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -163,8 +171,9 @@ Combined vault/plan/snapshot suite: **366 tests, 366 pass, 0 fail**
 | `review-k.test.mjs` | 4 | round-11 reviewer: tagged rc.5 provider resolver semantics (trailing-space explicit path, explicit empty dshHome, trusted-account-home tilde) keep every supported store out of raw/M2 ZIP; unknown/disallowed forms fail closed redacted; a DSHSYNC-reserved slot is refused across package/config projection and real M2 ZIP; provider candidate materialization is budget-bounded and skipped after Profile discovery failure |
 | `review-l.test.mjs` | 1 | round-12 reviewer: provider resolver parity with Node `resolve` before any filesystem discovery, for already-absolute `path` and `dshHome` values and a trusted-cwd-relative value, using inert strings only |
 | `review-m.test.mjs` | 3 | round-13 reviewer: a whole-config Loader marker (inert, never evaluated), an array root and a marker carrying a literal path are unresolved and fail closed redacted, while the literal empty config stays the accepted default; resolver, extraction and capture-level coverage |
-| `review-n.test.mjs` | 1 | round-14 reviewer: an opened handle is bound to the approved canonical regular-file observation by identity; identity disagreement, non-regular object and a missing approved observation are redacted refusals, using inert stat-shaped objects only |
-| `review-o.test.mjs` | 1 | round-15 reviewer: an opened file must still descend through the approved directory objects observed at admission; a replaced nested directory, a missing chain and an incomplete observation are redacted refusals, using inert chain/identity records only |
+| `review-n.test.mjs` | 1 | round-14 reviewer: unit-level comparator only (not the production containment proof) for regular-file identity disagreement, non-regular object and a missing approved observation, using inert stat-shaped objects |
+| `review-o.test.mjs` | 1 | round-15 reviewer: unit-level comparator only (not the production containment proof) for a replaced nested directory, a missing chain and an incomplete observation, using inert chain/identity records |
+| `review-p.test.mjs` | 4 | round-16 reviewer: root-level AGENTS plus a valid `..assets` skill directory capture; shipped universal helper reads ordinary anchored bytes; FIFO leaf refused without blocking; launcher refuses anchor identity disagreement; synthetic dirs/ids only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -298,22 +307,31 @@ Evidence highlights:
   `read-failed` omission (no partial bytes, no raw error or absolute path) while other
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
-- The opened handle is also bound to the approved canonical regular-file observation:
-  the expected `dev`/`ino` comes from the same stat that supplied the admitted entry's
-  kind, the handle must report a regular file, and the canonical approved boundary is
-  rechecked with the existing admission helper before any byte is read. A mismatch
-  emits `approved-object-mismatch`, a non-regular object `not-regular-file`, and a
-  missing approved observation `approved-boundary-unavailable`; stable approved links,
-  both AGENTS roots and file modes still capture.
-- Approved-directory containment is object-bound rather than only lexical: every
-  directory from the containing approved root down to the file's parent is opened with
-  `O_DIRECTORY` and held while the file is opened (with `O_NOFOLLOW`), and its
-  `dev`/`ino` chain is re-observed immediately before the read. A replaced directory,
-  missing chain or incomplete observation emits `approved-directory-changed` /
-  `approved-directory-unavailable`; handles are closed after each file. macOS Node has
-  no dirfd-relative `openat` and `/dev/fd/<dirfd>/<child>` does not traverse, so this
-  held-handle plus post-open identity check is the strongest supported proof; anything
-  it cannot establish fails closed.
+- File bytes are read only through the committed macOS helper
+  `src/snapshot/native/anchor-read`, launched by `src/snapshot/native-read.mjs`. The
+  helper opens the approved canonical root with `O_DIRECTORY|O_NOFOLLOW`, verifies its
+  `dev`/`ino` against the observation, walks every validated component with
+  `openat(parent, name, O_DIRECTORY|O_NOFOLLOW)`, then opens the leaf
+  `openat(parent, leaf, O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` and fstats the **same
+  descriptor** for regular type, expected identity, known-private identity, `nlink`
+  and size before a bounded read. A replaced directory, missing chain or mismatch emits
+  `approved-directory-changed`/`approved-directory-unavailable`/`approved-object-mismatch`;
+  a non-regular object `not-regular-file`; known private identity `private-profile`;
+  links `hardlink-unverified`. Stable approved links, both AGENTS roots, root-level
+  files, valid `..assets` names and modes still capture.
+- The helper request is NUL-separated on bounded stdin (max 65536 bytes), never argv;
+  stdout is capped at the file byte budget and the launcher kills an over-budget or
+  timed-out child. Missing/not-executable helper maps to redacted
+  `anchored-read-unavailable`, so there is no path-based fallback. The pure
+  `approvedHandleReason`/`approvedDirectoryReason` comparators and their inert tests are
+  unit-level contracts only; they are not claimed as the production ancestry proof.
+- Native artifact/build record: `src/snapshot/native/BUILD.txt`, `BUILD.sha256`,
+  `build-native.sh` (build-time only), `verify-native.sh`. Built with Apple clang
+  21.0.0 against the macOS SDK, universal `arm64`+`x86_64`, minimum macOS 12.0, file
+  mode 0755, reproducible source-to-artifact SHA-256 check; a clean copied-source rebuild
+  reproduced the exact source/artifact hashes. Runtime requires no
+  compiler, install script or new npm dependency. M7 has been sent the packaging/path/
+  mode/codesign contract.
 - Target membership keeps three structurally separate set families: declared/installed
   canonical names, explicitly declared slots, and canonically-derived alias slots. A
   trusted canonical exclusion/protection covers only its own installed alias slots and
