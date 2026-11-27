@@ -57,6 +57,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R4 GREEN (after the reviewer-d fixes, from committed `c377b5f`):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 120
+# pass 120
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -543,6 +552,64 @@ The R3 suite is 111/111.
 M4 tip `4377cbf` adds trusted `hostCwd`/`hostHome` for credentials-local; the
 adapter exposes both absolute facts when supplied, falling back to the real
 Host cwd/HOME only when absolute.
+
+## R4 review fixes (reviewer-d 9 P1 items)
+
+The R4 suite is 120/120 at `c377b5f`.
+
+1. **Activation is an imported module generation, not resolver metadata.**
+   The adapter requires `LoaderEntry.moduleNamespace`, maps it through
+   `Loader.internal.loadCache` to a module URL inside the installed slot, and
+   records the namespace identity per entry. If the package version moves while
+   the namespace identity does not, the record is unverified
+   (`stale-module-namespace`) instead of adopting the resolver version. This
+   matches rc.5 `PluginPackages.replace()` (publication does not reload) and the
+   HMR namespace model. Test: `R4-1 resolver metadata moving without a new module
+   namespace is not the loaded version`.
+2. **Common unset policy/addressability.** Shape, typed-path, secret,
+   target/projected/inventory protected/device-local and `managed:false` checks
+   run before staging on both paths; live also requires every unset row to be
+   addressable, and re-checks policy before the ConfigEditor call. Test: `R4-2`.
+3. **Path-scoped config proof and in-writer inverses.** Row verification is a
+   recursive leaf-subset compare, so nested siblings survive. Undo/rollback
+   transforms check the current value under the ConfigEditor lock against the
+   before/after image and refuse a newer third state. Test: `R4-3`.
+4. **Direction-specific recovery.** An interrupted live undo journal
+   (`direction:undo`) is recovered by restoring the committed post-apply slots,
+   rows, enablement, managed order and portable after-state, then verified; it
+   no longer runs the apply inverse. Test: `R4-4`.
+5. **Durable exact prior bytes through undo.** Live replacement/removal keeps a
+   symlink-preserving byte backup in the committed record; undo reinstalls the
+   prior source, compares the fingerprint, and restores the recorded bytes when
+   they differ. Backups are kept until a successful undo or a newer commit
+   supersedes them, and are never resubmitted as build approvals. Test: `R4-5`.
+6. **Exact build-approval restoration.** Rollback restores the precise prior
+   pending/absent value of each consumed key from the pre-apply workspace, then
+   verifies it; it no longer grants blanket `true`. Test: `R4-6`.
+7. **In-flight managed order.** Toggles are journaled before the Host call and
+   rollback inverts them plus recomposes the full prior managed subsequence,
+   preserving protected/built-in layers even when a persisted toggle reported
+   failure. Test: `R4-7`.
+8. **Third-state portable inverses.** Restore requires the current bytes/mode/
+   link to match the recorded before or after image; newer local bytes keep the
+   journal `rollback-failed` instead of being overwritten, and portable
+   restoration must verify before the live journal is cleared. Test: `R4-8`.
+9. **Boot/version gates on offline recovery and live undo.** An offline
+   restart-pending journal with a recorded boot identity only proceeds after a
+   different generation; live undo reads the pinned runtime version before any
+   ConfigEditor call and refuses `version-mismatch`. Test: `R4-9`.
+
+### R4 exact-tip real runs
+
+- Fixture rebuilt from `c377b5f`: SHA-256
+  `90234b70afe9984cbf454bbcbef6a9f430556655d0da85c82c008a24096783a1`.
+- Real isolated rc.5 Host, owner-only `{args:{}}`, HTTP 200: v1 committed with
+  `loadedOriginVerified:true`/`loadedEvidence:'complete'`, loaded version 1.0.0,
+  active fiber and order base/web/v1; v2 install-failed rolled back
+  `previousUsable:true`; owner inventory after the failure still v1 active.
+- Bundled-pnpm offline driver: v1 committed; v2 verify-failed, rolled back
+  `previousUsable:true`, `targetUntouched:true`, identical digest/order, disk
+  proof only (`activeFiberProof:null`).
 
 ## Known limits
 
