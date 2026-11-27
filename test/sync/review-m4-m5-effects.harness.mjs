@@ -177,3 +177,46 @@ test('real M4 → M6 port refuses a whole patch-row deletion before any M5 effec
   assert.equal(out.effect.reason, 'row-removal-unsupported');
   assert.equal(await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8'), before);
 });
+
+test('follow-server first join waits without seed and bidirectional seed publishes the captured snapshot', { skip: SKIP_REAL }, async (t) => {
+  const fixture = await makeFixture();
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  await writeFile(join(roots['dsh-home'], 'AGENTS.md'), 'home instructions\n');
+  await writeFile(join(roots['agents-home'], 'AGENTS.md'), 'agent instructions\n');
+  await mkdir(join(roots['agents-home'], 'skills', 'focused-first-seed'), { recursive: true });
+  await writeFile(join(roots['agents-home'], 'skills', 'focused-first-seed', 'SKILL.md'), 'focused skill\n');
+  const tx = await createTransaction(fixture, { verifyNow: fixture.inventory });
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: () => snapshot.captureSnapshot({ profileDir: fixture.profileDir, dshVersion: version, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], inventory: { plugins: [], bundleOrder: [], rowOrder: [], rows: [] }, pluginConfigs: [] }),
+    projectSnapshot: snapshot.projectSnapshot,
+    target: { roots, installed: [], localMappings: [], rows: [] },
+    transaction: tx,
+  });
+  const current = await port.capture();
+  const localFiles = current.items.filter((entry) => entry.kind === 'file');
+  assert.ok(localFiles.length >= 3, JSON.stringify(current.items.map((entry) => entry.key)));
+  const w = await setupWorld(t, { desktopB: port });
+  const e = w.engines[B];
+  const follow = await e.preview();
+  assert.deepEqual(
+    { status: follow.status, total: follow.plan.summary.total, seed: follow.confirmation.seedRequired, required: follow.confirmation.required, waiting: follow.confirmation.waitingForInitialSnapshot, guidance: follow.guidance?.code ?? null },
+    { status: 'noop', total: 0, seed: false, required: false, waiting: true, guidance: 'waiting-for-initial-snapshot' },
+  );
+  const followApply = await e.apply({ revision: follow.observation.planRevision, seed: true });
+  assert.deepEqual({ status: followApply.status, remote: await w.readRemoteItems() }, { status: 'noop', remote: null });
+  await e.configure({ mode: 'bidirectional' });
+  const upload = await e.preview();
+  assert.equal(upload.status, 'ready', JSON.stringify(upload));
+  assert.equal(upload.confirmation.seedRequired, true);
+  assert.equal(upload.plan.summary.push >= localFiles.length, true, JSON.stringify(upload.plan.summary));
+  const seeded = await e.apply({ revision: upload.observation.planRevision, seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const remote = await w.readRemoteItems();
+  assert.ok(remote?.head, 'expected a remote revision after bidirectional seed');
+  assert.ok(remote.items.filter((entry) => entry.kind === 'file').length >= localFiles.length);
+  assert.equal((await w.states[B].read()).baseRevisionId, remote.head.revision);
+});
+

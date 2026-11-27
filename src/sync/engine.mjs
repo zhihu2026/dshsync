@@ -93,6 +93,19 @@ function describePlanBlock(plan) {
 }
 
 function confirmationOf(plan, migration = null) {
+  if (plan.mode === 'follow-server' && plan.firstJoin === true && plan.digests?.remote === null) {
+    return {
+      required: false,
+      reasons: [],
+      kind: 'waiting-for-initial-snapshot',
+      firstJoin: true,
+      needsInitialPublication: false,
+      seedRequired: false,
+      firstPullConfirmationRequired: false,
+      requiredInput: null,
+      waitingForInitialSnapshot: true,
+    };
+  }
   if (plan.status === 'blocked' || plan.status === 'conflict') {
     return {
       required: false,
@@ -1149,7 +1162,13 @@ export function createSyncEngine(ports = {}) {
       confirmation,
       firstJoinKind: confirmation.kind,
       localOnly: localOnlyRows(context.local, planObject, context.overrides),
-      guidance: planObject.guidance ?? null,
+      guidance: planObject.guidance ?? (planObject.mode === 'follow-server'
+        && planObject.firstJoin === true && planObject.digests?.remote === null
+        ? {
+          code: 'waiting-for-initial-snapshot',
+          message: '服务器尚无快照；跟随模式只拉取，上传设备需切换为双向模式后重新预览并初始化发布。',
+        }
+        : null),
       ...extra,
     };
   }
