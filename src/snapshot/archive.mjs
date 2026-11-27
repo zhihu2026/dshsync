@@ -7,6 +7,7 @@ import {
 } from './canonical.mjs';
 import { SNAPSHOT_SCHEMA } from './capture.mjs';
 import { validateSnapshotFiles } from './layout.mjs';
+import { assertItemCategory } from './items.mjs';
 
 const ROOT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -41,6 +42,7 @@ function validateItems(items) {
     if (item.fingerprint !== itemFingerprint(item.kind, item.value)) {
       throw new SnapshotError('FINGERPRINT_MISMATCH', `item ${item.key} fingerprint does not match its value`);
     }
+    assertItemCategory(item);
   }
   return validateSnapshotFiles(items);
 }

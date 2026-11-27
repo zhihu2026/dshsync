@@ -23,7 +23,7 @@ export function isCredentialFile(name) {
 }
 
 export function isExcludedDirectory(name) {
-  return EXCLUDED_DIRECTORIES.has(name);
+  return EXCLUDED_DIRECTORIES.has(name.toLowerCase());
 }
 
 const CREDENTIAL_DIRECTORY_NAMES = new Set([
@@ -33,6 +33,14 @@ const CREDENTIAL_DIRECTORY_NAMES = new Set([
 
 export function isCredentialDirectory(name) {
   return CREDENTIAL_DIRECTORY_NAMES.has(name.toLowerCase());
+}
+
+const PROTECTED_DIRECTORY_NAMES = new Set([
+  '.ssh', '.aws', '.gnupg', '.docker', '.kube', '.hg', '.svn',
+]);
+
+export function isProtectedDirectory(name) {
+  return PROTECTED_DIRECTORY_NAMES.has(name.toLowerCase());
 }
 
 /** Classify a logical path's credential component for an omission reason. */

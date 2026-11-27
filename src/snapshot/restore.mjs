@@ -23,6 +23,37 @@ function isConditionValue(value) {
   return isDynamicValue(value) || (typeof value === 'string' && value.trim().startsWith('!!js'));
 }
 
+function rowHasCondition(row) {
+  return row !== undefined && row !== null && (
+    isConditionValue(row.disabled)
+    || isConditionValue(row.disabledRaw)
+    || isConditionValue(row.rawDisabled)
+    || isConditionValue(row.disabledExpression)
+    || (typeof row.condition === 'string' && row.condition.trim().startsWith('!!js'))
+  );
+}
+
+function occupantReason(facts, current, slot) {
+  if (current === undefined) return undefined;
+  const names = [slot, current.slot, current.name, current.source?.name, current.source?.alias];
+  const exclusion = packageExclusionReason(facts, ...names);
+  if (exclusion !== undefined || current.protected === true) return 'protected-occupant';
+  if (current.source?.kind === 'local') return 'unverified-local-occupant';
+  return undefined;
+}
+
+function sourceValidForRecord(record, slot) {
+  if (record === undefined) return false;
+  const result = validatePackageSource({
+    name: record.name,
+    version: record.version,
+    source: record.source,
+    contentFingerprint: record.contentFingerprint,
+    alias: record.slot ?? slot,
+  });
+  return result.ok === true;
+}
+
 function targetFacts(target) {
   return {
     excludePackages: Array.isArray(target?.excludePackages) ? target.excludePackages : [],
@@ -55,10 +86,14 @@ function packageExclusionReason(facts, ...names) {
 
 function sourcesAgree(existing, incoming) {
   if (existing === undefined || incoming === undefined) return false;
-  const left = sanitizePackageSource(existing);
-  const right = sanitizePackageSource(incoming);
-  if (left === null || right === null) return false;
-  return canonicalJson(left) === canonicalJson(right);
+  try {
+    const left = sanitizePackageSource(existing);
+    const right = sanitizePackageSource(incoming);
+    if (left === null || right === null) return false;
+    return canonicalJson(left) === canonicalJson(right);
+  } catch {
+    return false;
+  }
 }
 
 function parsePluginKey(key) {
@@ -99,6 +134,10 @@ function parseFieldPath(field) {
   return decodeConfigFieldPath(field);
 }
 
+function own(node, key) {
+  return node !== null && typeof node === 'object' && Object.hasOwn(node, key) ? node[key] : undefined;
+}
+
 function expectContainer(existing) {
   if (existing === undefined) return { create: {} };
   if (isConditionValue(existing)) return { error: 'target-expression' };
@@ -111,7 +150,7 @@ function expectContainer(existing) {
 function ensureContainer(node, segment) {
   if (isConditionValue(node) || Array.isArray(node)) return { error: 'target-expression' };
   if (node === null || typeof node !== 'object') return { error: 'path-conflict' };
-  const expected = expectContainer(node[segment]);
+  const expected = expectContainer(own(node, segment));
   if (expected.error !== undefined) return expected;
   if (expected.create !== undefined) node[segment] = expected.create;
   return { container: node[segment] };
@@ -136,7 +175,7 @@ function setField(config, segments, value, descriptor) {
   }
   if (Array.isArray(node)) return { error: 'path-conflict' };
   const last = segments.at(-1);
-  const previous = node[last];
+  const previous = own(node, last);
   const error = targetLeafError(descriptor, previous);
   if (error !== undefined) return { error };
   node[last] = cloneJson(value);
@@ -196,7 +235,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
 
   for (const item of items) {
     if (item?.category !== SNAPSHOT_CATEGORIES.PLUGIN) continue;
-    if (item.kind !== 'setting') continue;
+    if (item.kind !== 'setting' || !item.key.startsWith('plugin-config:') && !item.key.startsWith('plugin-row:')) continue;
     const parsed = parsePluginKey(item.key);
     if (parsed === undefined) {
       refused.push({ key: item.key, reason: 'invalid-key' });
@@ -232,7 +271,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
         continue;
       }
       const existingRow = byId.get(parsed.id);
-      if (existingRow !== undefined && isConditionValue(existingRow.disabled)) {
+      if (rowHasCondition(existingRow)) {
         refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'target-expression' });
         continue;
       }
@@ -300,6 +339,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
       const route = segments[1];
       const providers = existingRow?.config?.[providerRouteField];
       const routeObject = providers !== null && typeof providers === 'object' && !Array.isArray(providers)
+        && Object.hasOwn(providers, route)
         ? providers[route]
         : undefined;
       if (routeObject !== undefined && isConditionValue(routeObject)) {
@@ -384,8 +424,8 @@ export function projectPluginPackages({ items, target } = {}) {
   const actions = [];
 
   for (const item of items) {
-    if (item?.kind !== 'plugin') continue;
-    const slot = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.key;
+    if (item?.kind !== 'plugin' || item.category !== 'plugin' || !item.key.startsWith('plugin:')) continue;
+    const slot = item.key.slice('plugin:'.length);
     const value = item.value;
     if (value === null || typeof value !== 'object' || typeof value.version !== 'string'
       || typeof value.name !== 'string') {
@@ -459,6 +499,19 @@ export function projectPluginPackages({ items, target } = {}) {
       }
       continue;
     }
+    const current = installed.get(slot);
+    const blockedOccupant = occupantReason(facts, current, slot);
+    if (blockedOccupant !== undefined) {
+      actions.push({
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
+        action: 'blocked',
+        reason: blockedOccupant,
+        version: value.version,
+      });
+      continue;
+    }
     if (value.source.kind === 'local') {
       actions.push({
         slot,
@@ -470,10 +523,10 @@ export function projectPluginPackages({ items, target } = {}) {
       });
       continue;
     }
-    const current = installed.get(slot);
     if (current !== undefined && sameIdentity(current)
       && current.version === value.version
       && current.contentFingerprint === value.contentFingerprint
+      && sourceValidForRecord(current, slot)
       && sourcesAgree(current.source, value.source)) {
       actions.push({
         slot,

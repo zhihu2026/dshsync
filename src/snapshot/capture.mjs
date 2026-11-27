@@ -97,6 +97,8 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
   const managed = new Map();
   const builtIn = new Set();
   const excludedNames = new Set();
+  const slotById = new Map();
+  const negativeRowIds = new Set();
   for (const record of inventory.plugins ?? []) {
     if (record === null || typeof record !== 'object' || typeof record.name !== 'string') continue;
     const slot = typeof record.slot === 'string' && record.slot.length > 0
@@ -110,14 +112,21 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       && typeof record.source.name === 'string' && record.source.name.length > 0
       ? record.source.name
       : record.name;
+    if (typeof record.patchId === 'string' && record.patchId.length > 0) {
+      slotById.set(record.patchId, { slot, name: canonicalName });
+    }
     if (excluded(record.name) || excluded(slot) || excluded(canonicalName)) {
       excludedNames.add(record.name);
       excludedNames.add(slot);
       excludedNames.add(canonicalName);
+      if (typeof record.patchId === 'string' && record.patchId.length > 0) negativeRowIds.add(record.patchId);
       continue;
     }
     if (record.source?.kind === 'built-in') {
-      if (typeof record.patchId === 'string' && record.patchId.length > 0) builtIn.add(record.patchId);
+      if (typeof record.patchId === 'string' && record.patchId.length > 0) {
+        builtIn.add(record.patchId);
+        negativeRowIds.add(record.patchId);
+      }
       continue;
     }
     if (typeof record.version !== 'string' || record.version.length === 0) {
@@ -191,18 +200,27 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       });
     }
     if (typeof record.patchId === 'string' && record.patchId.length > 0) {
+      const conditional = hasRawCondition(
+        record.disabled,
+        record.disabledRaw,
+        record.rawDisabled,
+        record.disabledExpression,
+        record.condition,
+      );
       managed.set(record.patchId, {
         id: record.patchId,
         name: canonicalName,
         disabled: record.enabled === false,
-        conditional: hasRawCondition(
-          record.disabled,
-          record.disabledRaw,
-          record.rawDisabled,
-          record.disabledExpression,
-          record.condition,
-        ),
+        conditional,
       });
+      if (conditional) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: canonicalName,
+          path: record.patchId,
+          reason: 'conditional-enablement',
+        });
+      }
     } else {
       omissions.push({
         category: SNAPSHOT_CATEGORIES.PLUGIN,
@@ -212,7 +230,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       });
     }
   }
-  return { items, managed, builtIn, excludedNames };
+  return { items, managed, builtIn, excludedNames, slotById, negativeRowIds };
 }
 
 async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }) {
@@ -288,7 +306,9 @@ function keysForRow(id, name) {
   };
 }
 
-function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded, eligibleRowIds }) {
+function captureConfigs({
+  pluginConfigs, policy, omissions, rows, excluded, eligibleRowIds, negativeRowIds, slotById,
+}) {
   const items = [];
   if (pluginConfigs === undefined) return items;
   if (!Array.isArray(pluginConfigs)) {
@@ -310,7 +330,10 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded, elig
   }
   records.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   for (const record of records) {
-    if (excluded(record.name)) {
+    const slot = typeof record.slot === 'string' && record.slot.length > 0
+      ? record.slot
+      : slotById.get(record.id)?.slot ?? record.name;
+    if (excluded(record.name) || excluded(slot) || negativeRowIds.has(record.id)) {
       omissions.push({
         category: SNAPSHOT_CATEGORIES.PLUGIN,
         scope: record.name,
@@ -461,6 +484,8 @@ export async function captureSnapshot(options = {}) {
   const rows = new Map();
   let excludedNames = new Set();
   let eligibleRowIds = new Set();
+  let negativeRowIds = new Set();
+  let slotById = new Map();
   if (inventory !== undefined) {
     if (inventory === null || typeof inventory !== 'object') {
       throw new SnapshotError('INVALID_INVENTORY', 'inventory must be trusted Desktop metadata');
@@ -472,17 +497,49 @@ export async function captureSnapshot(options = {}) {
       excluded,
     });
     pluginItems = trusted.items;
-    for (const row of trusted.managed.values()) {
-      if (!rows.has(row.id)) rows.set(row.id, row);
-    }
     const builtInRows = trusted.builtIn;
     excludedNames = trusted.excludedNames;
+    slotById = trusted.slotById;
+    negativeRowIds = trusted.negativeRowIds;
+    const negativeReasons = new Map();
+    for (const id of negativeRowIds) negativeReasons.set(id, 'row-excluded');
+    for (const id of builtInRows) negativeReasons.set(id, 'row-not-managed');
+    for (const record of Array.isArray(options.pluginConfigs) ? options.pluginConfigs : []) {
+      if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue;
+      const slot = typeof record.slot === 'string' && record.slot.length > 0
+        ? record.slot
+        : slotById.get(record.id)?.slot ?? record.name;
+      if (!slotById.has(record.id)) slotById.set(record.id, { slot, name: record.name });
+      if (typeof record.name === 'string' && (excluded(record.name) || excluded(slot))) {
+        excludedNames.add(slot);
+        negativeRowIds.add(record.id);
+        negativeReasons.set(record.id, 'row-excluded');
+      }
+    }
+    for (const row of Array.isArray(inventory.rows) ? inventory.rows : []) {
+      if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) continue;
+      const meta = slotById.get(row.id);
+      if (row.managed === false || row.local === true || row.deviceLocal === true) {
+        negativeRowIds.add(row.id);
+        negativeReasons.set(row.id, 'row-not-managed');
+      }
+      if ((typeof row.name === 'string' && excluded(row.name))
+        || (meta !== undefined && (excluded(meta.slot) || excluded(meta.name)))) {
+        negativeRowIds.add(row.id);
+        negativeReasons.set(row.id, 'row-excluded');
+      }
+    }
+    for (const row of trusted.managed.values()) {
+      if (negativeRowIds.has(row.id)) continue;
+      if (!rows.has(row.id)) rows.set(row.id, row);
+    }
     const orderedManagedIds = new Set(
       Array.isArray(inventory.rowOrder) ? inventory.rowOrder.filter((id) => typeof id === 'string') : [],
     );
     const managedNames = new Set([...trusted.managed.values()].map((row) => row.name));
     eligibleRowIds = new Set(
-      [...trusted.managed.keys(), ...orderedManagedIds].filter((id) => !builtInRows.has(id)),
+      [...trusted.managed.keys(), ...orderedManagedIds]
+        .filter((id) => !builtInRows.has(id) && !negativeRowIds.has(id)),
     );
     for (const omission of Array.isArray(inventory.rowOmissions) ? inventory.rowOmissions : []) {
       if (omission === null || typeof omission !== 'object') continue;
@@ -504,7 +561,29 @@ export async function captureSnapshot(options = {}) {
         }
         continue;
       }
-      if (excluded(row.name) || builtInRows.has(row.id) || row.managed === false) continue;
+      if (negativeRowIds.has(row.id) || excluded(row.name) || builtInRows.has(row.id) || row.managed === false) {
+        rows.delete(row.id);
+        eligibleRowIds.delete(row.id);
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: row.name,
+          path: row.id,
+          reason: negativeReasons.get(row.id) ?? 'row-not-managed',
+        });
+        continue;
+      }
+      const meta = slotById.get(row.id);
+      if (meta !== undefined && (excluded(meta.slot) || excluded(meta.name))) {
+        rows.delete(row.id);
+        eligibleRowIds.delete(row.id);
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: row.name,
+          path: row.id,
+          reason: 'row-excluded',
+        });
+        continue;
+      }
       if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)
         && row.managed !== true && !managedNames.has(row.name)) continue;
       const current = rows.get(row.id);
@@ -517,18 +596,27 @@ export async function captureSnapshot(options = {}) {
         });
         continue;
       }
+      const conditional = hasRawCondition(
+        row.disabledRaw,
+        row.rawDisabled,
+        row.disabledExpression,
+        row.condition,
+      ) || isDynamicValue(row.disabled) || current?.conditional === true;
       rows.set(row.id, {
         id: row.id,
         name: row.name,
         disabled: typeof row.disabled === 'boolean' ? row.disabled : current?.disabled,
-        conditional: hasRawCondition(
-          row.disabledRaw,
-          row.rawDisabled,
-          row.disabledExpression,
-          row.condition,
-        ) || (isDynamicValue(row.disabled) ? true : current?.conditional === true),
+        conditional,
       });
       eligibleRowIds.add(row.id);
+      if (conditional) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: row.name,
+          path: row.id,
+          reason: 'conditional-enablement',
+        });
+      }
     }
   } else {
     pluginItems = await fallbackPluginItems({
@@ -538,6 +626,8 @@ export async function captureSnapshot(options = {}) {
       excluded,
     });
     eligibleRowIds = new Set(pluginItems.map((item) => item.value.slot ?? item.key.slice('plugin:'.length)));
+    negativeRowIds = new Set();
+    slotById = new Map();
   }
 
   const configItems = captureConfigs({
@@ -547,6 +637,8 @@ export async function captureSnapshot(options = {}) {
     rows,
     excluded,
     eligibleRowIds,
+    negativeRowIds,
+    slotById,
   });
 
   const bundles = selectedBundleOrder(manifest, inventory, excludedNames, excluded);

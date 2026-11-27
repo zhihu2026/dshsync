@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 4)
+# M4 evidence — portable snapshot and privacy boundary (review round 5)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -30,13 +30,18 @@ node --test 'test/snapshot/*.test.mjs'
    protected marker/flat/home reads and M2 ZIP leakage, raw row conditions,
    managed disabled rows, self/protected projection, exact source agreement,
    decoded provider/dictionary semantics, and archive directory prefix/manifest mode.
-5. Existing tests were updated for intentional API changes (source-bearing target
-   installed records required for keep). Their failures were reviewed as
-   API-delta assertions, not regressions.
+5. After reviewer-d, `test/snapshot/review-d.test.mjs` added 12 protective tests;
+   all 12 failed on tip d424762 (`/tmp/m4-reviewd-red.log`) before round-5 fixes:
+   whole-home trust and `.SSH` case paths, slot-aware negative membership,
+   conditional omissions/target conditions, protected/unverified target occupants,
+   canonical source syntax and incomplete target provenance, category escape,
+   rejected-marker omissions and prototype-named provider routes.
+6. Existing tests were updated only for intentional API/reason shifts; failures
+   were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **69 tests, 69 pass, 0 fail** (`/tmp/m4-allc3.log`).
+Final run: **81 tests, 81 pass, 0 fail** (`/tmp/m4-alld3.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -44,6 +49,7 @@ Final run: **69 tests, 69 pass, 0 fail** (`/tmp/m4-allc3.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review-d.test.mjs` | 12 | round-4 reviewer: both-home approval and canonical volume aliases, case-insensitive protected dirs and M2 ZIP, slot-aware negative membership, conditional omissions/target raw conditions, protected/unverified occupants, canonical source/target provenance, category ownership + M3 filter, rejected-marker omissions, prototype-named provider route |
 | `review-c.test.mjs` | 12 | round-3 reviewer: one canonical admission for marker/flat/homes and protected M2 ZIP markers, raw conditional rows/config-root expressions, managed disabled rows, self/protected projection, exact source agreement/semver/commit, decoded provider dictionary routes, archive directory spellings and manifest mode |
 | `review-b.test.mjs` | 11 | round-2 reviewer: endpoint/API device-local, expression-safe leaf merge, marker-first admission, canonical flat containment + root-credential boundary, exact semver/tarball-first/custom-forge sources, slot identity, adapter row omissions, alias-keyed records, unified membership, rc.5 defaults/field encoding, `.system`/case eligibility |
 | `helpers.mjs` | 0 | synthetic fixtures/canaries only |
@@ -62,6 +68,9 @@ Evidence highlights:
 - An entirely refused set of settings returns no rows and no `create` patch.
 - Work and omission budgets stop traversal/read growth; capture reports unsafe
   file names instead of deferring them to archive time.
+- One category validator binds recognized kinds/keys to plugin, instruction or skill
+  at archive creation/decoding and direct projection; a package item tagged as a
+  skill is rejected before M3 or M4 can execute it.
 - Archive creation, archive reading and direct planning share one layout
   validator: instruction only `AGENTS.md`, skills flat `<name>.md` or
   `<dir>/...` with `<dir>/SKILL.md`, exact 644/755 modes, required semantic
@@ -94,14 +103,25 @@ Evidence highlights:
   - `file:instruction/<root>/AGENTS.md`, `file:skill/<root>/<relative>` →
     `{root,path,mode,contentDigest}`; fingerprint includes mode + content,
     `ref` is `blob:<contentDigest>`.
+- Whole-home links are checked before traversal: an unapproved symlinked home
+  emits `home-outside-approved`/`home-credential` for both instruction and skill
+  roots, while approved homes and ordinary canonical ancestor aliases still work.
+- Protected directory names are matched case-insensitively (`.SSH` etc.), before
+  any read and through approvals.
+- Row membership resolves positive and negative facts together by patchId + slot/name:
+  `managed:false`/local rows cannot be reseeded by package ids or `rowOrder`; an
+  excluded slot removes its row, config, order entry and bundle selection while
+  its sibling slot remains intact.
+- Conditional enablement from package, row or config emits `conditional-enablement`
+  omissions independently of shape; target rows with `disabled` plus raw condition
+  fields are immutable.
+- Projection refuses protected or unverified-local target slot occupants instead
+  of replacing them; matching local mappings still produce `keep-local`.
 - One `canonicalAdmissionReason` check is applied to every read: exact marker,
   bundle resources, flat skill files, both instruction homes and approved roots.
   It scans the full canonical target path and the path between the broadest
   containing approved root and the target, so nested approvals cannot hide a
   protected ancestor; protected root boundaries emit `root-credential`/`home-credential`.
-- Raw conditional enablement (`pluginConfigs.disabled`/adapter raw fields) is
-  never serialized as a boolean row or order entry; it emits `conditional-enablement`.
-  Projection refuses target `disabled` expressions and config-root expressions.
 - Inventory `rows` admit managed disabled rows independently of `rowOrder`
   (`managed:true`, matching managed package name, or ordered id); projection rejects
   DSHSYNC/self and trusted target-protected rows/packages.
@@ -113,10 +133,14 @@ Evidence highlights:
   is device-local, and `compat`/`models`/retry objects are not portable.
   `projectPluginRows` refuses updates through target `!!js` expressions or
   incompatible target containers and preserves the original.
-- Registry validation requires exact source name, an exact alias when the slot
-  differs, canonical semver (no leading-zero/prerelease numeric forms), and a
-  40-digit Git commit. A portable-source keep requires the target installed
-  descriptor to agree exactly; a local source requires a target local mapping.
+- Registry validation requires exact source name, an exact valid alias when the slot
+  differs, canonical semver (no leading-zero/prerelease/build-empty forms), and a
+  40-digit Git commit. Git URLs must be canonical M5-compatible HTTPS
+  repository forms; tarballs must end `.tgz`/`.tar.gz`; Git subdirectories reject
+  fragment delimiters. Target provenance is validated before comparison and
+  incomplete/non-string descriptors become a controlled non-match. A portable-source
+  keep requires exact target source agreement; local-only sources require a verified
+  local mapping.
 - Capture uses dependency-slot identity: `plugin:<slot>` with
   `{name: canonical package, slot, version, source, contentFingerprint}`; projection
   actions carry both `slot` and canonical `name`, and an unaliased target package

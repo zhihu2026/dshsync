@@ -216,8 +216,21 @@ function isExactVersion(value) {
       if (/^\d+$/.test(identifier) && identifier.length > 1 && identifier.startsWith('0')) return false;
     }
   }
+  if (match[5] !== undefined) {
+    for (const identifier of match[5].split('.')) {
+      if (identifier.length === 0) return false;
+    }
+  }
   return true;
 }
+
+export function isPackageName(value) {
+  return typeof value === 'string' && PACKAGE_NAME.test(value);
+}
+
+const GIT_SUBDIRECTORY = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/[^/?#]+\/[^/?#]+(?:\.git)?$/;
+const TARBALL_URL_PATH = /\.(?:tgz|tar\.gz)$/i;
 
 /**
  * One value validator used by both capture and projection. Only explicit
@@ -456,7 +469,7 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
     } catch {
       return { source: { kind: 'local' }, reason: 'unverified-source' };
     }
-    if (/\.(tgz|tar\.gz|tar)$/i.test(parsed.pathname)) {
+    if (/\.(tgz|tar\.gz)$/i.test(parsed.pathname)) {
       return {
         source: {
           kind: 'tarball',
@@ -467,7 +480,8 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
     }
     const repositoryPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
     const segments = repositoryPath.split('/');
-    if (segments.length === 2 && segments.every((segment) => segment.length > 0)) {
+    if (!parsed.pathname.endsWith('/') && segments.length === 2
+      && segments.every((segment) => segment.length > 0)) {
       return parseGitSource(trimmed);
     }
     if (/^https:\/\/[^?#]*\.git(#.*)?$/i.test(trimmed)) return parseGitSource(trimmed);
@@ -498,9 +512,7 @@ function parseGitSource(rawSpec) {
   let subdirectory;
   if (paths.length === 1) {
     subdirectory = paths[0].slice('path:'.length).replace(/^\/+|\/+$/g, '');
-    if (subdirectory.length === 0 || subdirectory.split('/').some((segment) => (
-      segment.length === 0 || segment === '.' || segment === '..' || segment.includes('\\')
-    ))) {
+    if (!GIT_SUBDIRECTORY.test(subdirectory)) {
       return { source: { kind: 'local' }, reason: 'invalid-source' };
     }
   }
@@ -549,6 +561,7 @@ export function validatePackageSource({ name, version, source, contentFingerprin
   if (typeof contentFingerprint !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(contentFingerprint)) {
     return { ok: false, reason: 'missing-content-fingerprint' };
   }
+  if (alias !== undefined && !isPackageName(alias)) return { ok: false, reason: 'invalid-alias' };
   if (source === null || typeof source !== 'object') return { ok: false, reason: 'unsupported-source' };
   if (source.kind === 'local'
     && (Object.hasOwn(source, 'path') || Object.hasOwn(source, 'url') || Object.hasOwn(source, 'location'))) {
@@ -573,9 +586,10 @@ export function validatePackageSource({ name, version, source, contentFingerprin
       }
       if (source.name !== name) return { ok: false, reason: 'source-name-mismatch' };
       if (source.alias !== undefined) {
-        if (typeof source.alias !== 'string' || source.alias !== alias) {
-          return { ok: false, reason: 'source-alias-mismatch' };
+        if (typeof source.alias !== 'string' || !isPackageName(source.alias)) {
+          return { ok: false, reason: 'invalid-alias' };
         }
+        if (source.alias !== alias) return { ok: false, reason: 'source-alias-mismatch' };
       } else if (typeof alias === 'string' && alias !== name) {
         return { ok: false, reason: 'source-alias-mismatch' };
       }
@@ -587,21 +601,29 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     case 'git': {
       const urlReason = typeof source.url === 'string' ? urlValidationReason(source.url) : 'invalid-source';
       if (urlReason !== undefined) return { ok: false, reason: urlReason };
+      if (typeof source.url !== 'string' || !CANONICAL_GIT_URL.test(source.url)) {
+        return { ok: false, reason: 'invalid-source' };
+      }
       if (typeof source.commit !== 'string' || !/^[0-9a-f]{40}$/i.test(source.commit)) {
         return { ok: false, reason: 'mutable-source' };
       }
       if (source.subdirectory !== undefined) {
-        if (typeof source.subdirectory !== 'string' || source.subdirectory.length === 0
-          || source.subdirectory.startsWith('/')
-          || source.subdirectory.split('/').some((segment) => (
-            segment.length === 0 || segment === '.' || segment === '..' || segment.includes('\\')
-          ))) return { ok: false, reason: 'invalid-source' };
+        if (typeof source.subdirectory !== 'string' || !GIT_SUBDIRECTORY.test(source.subdirectory)) {
+          return { ok: false, reason: 'invalid-source' };
+        }
       }
       return { ok: true };
     }
     case 'tarball': {
       const urlReason = typeof source.url === 'string' ? urlValidationReason(source.url) : 'invalid-source';
       if (urlReason !== undefined) return { ok: false, reason: urlReason };
+      let tarballUrl;
+      try {
+        tarballUrl = new URL(source.url);
+      } catch {
+        return { ok: false, reason: 'invalid-source' };
+      }
+      if (!TARBALL_URL_PATH.test(tarballUrl.pathname)) return { ok: false, reason: 'invalid-source' };
       if (source.requiresContentVerification !== true) return { ok: false, reason: 'unverified-source' };
       return { ok: true };
     }

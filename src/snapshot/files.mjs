@@ -17,6 +17,7 @@ import {
   isCredentialDirectory,
   isCredentialFile,
   isExcludedDirectory,
+  isProtectedDirectory,
   isWithin,
 } from './paths.mjs';
 import { validateSnapshotFiles } from './layout.mjs';
@@ -283,7 +284,13 @@ async function captureSkillTree(state, options) {
     const absolutePath = join(directoryReal, entry.name);
     const logicalPath = `${logicalPrefix}/${entry.name}`;
     if (isExcludedDirectory(entry.name)) {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'excluded-directory');
+      addOmission(
+        state,
+        SNAPSHOT_CATEGORIES.SKILL,
+        rootId,
+        logicalPath,
+        isProtectedDirectory(entry.name) ? 'credential-ancestry' : 'excluded-directory',
+      );
       continue;
     }
     const logicalCredentialReason = credentialPathReason(logicalPath);
@@ -379,7 +386,13 @@ async function captureSkillRoot(state, options) {
     if (EXCLUDED_FILES.has(entry.name)) continue;
     const absolutePath = join(rootDir, entry.name);
     if (isExcludedDirectory(entry.name)) {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'excluded-directory');
+      addOmission(
+        state,
+        SNAPSHOT_CATEGORIES.SKILL,
+        rootId,
+        entry.name,
+        isProtectedDirectory(entry.name) ? 'credential-ancestry' : 'excluded-directory',
+      );
       continue;
     }
     const entryCredentialReason = credentialPathReason(entry.name);
@@ -416,9 +429,25 @@ async function captureSkillRoot(state, options) {
       }
       const skillFile = join(resolved.realPath, 'SKILL.md');
       const skillResolved = await resolveEntry(skillFile, scopedRoots).catch(() => ({ kind: 'missing' }));
-      if (skillResolved.kind !== 'file' || basename(skillResolved.realPath) !== 'SKILL.md') continue;
-      if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
       const markerLogicalPath = `${entry.name}/SKILL.md`;
+      if (skillResolved.kind === 'outside') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'symlink-outside-approved');
+        continue;
+      }
+      if (skillResolved.kind === 'broken-link') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'broken-symlink');
+        continue;
+      }
+      if (skillResolved.kind === 'missing') continue;
+      if (skillResolved.kind !== 'file') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'invalid-marker');
+        continue;
+      }
+      if (basename(skillResolved.realPath) !== 'SKILL.md') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'invalid-marker');
+        continue;
+      }
+      if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
       const markerAdmission = canonicalAdmissionReason(skillResolved.realPath, scopedRoots, 'file');
       if (markerAdmission !== undefined) {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, markerAdmission);
@@ -501,6 +530,26 @@ async function captureInstruction(state, options) {
   });
 }
 
+async function homeLinkReason(home, approvedRoots) {
+  let info;
+  try {
+    info = await lstat(home);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined;
+    return 'home-unreadable';
+  }
+  if (!info.isSymbolicLink()) return undefined;
+  let realHome;
+  try {
+    realHome = await realpath(home);
+  } catch {
+    return 'home-unreadable';
+  }
+  if (credentialPathReason(realHome) !== undefined) return 'home-credential';
+  if (containingRoot(approvedRoots, realHome) === undefined) return 'home-outside-approved';
+  return undefined;
+}
+
 /**
  * Capture the two user-global instruction files and both skill roots using
  * bounded work, approved canonical link targets, credential exclusions on
@@ -537,18 +586,24 @@ export async function captureGlobalFiles(options) {
     omissionsCapped: false,
   };
 
-  await captureInstruction(state, { rootId: 'dsh-home', home: options.dshHome });
-  await captureInstruction(state, { rootId: 'agents-home', home: options.agentsHome });
-  await captureSkillRoot(state, {
-    rootId: 'dsh-home',
-    rootDir: join(options.dshHome, 'skills'),
-    skipSystem: true,
-  });
-  await captureSkillRoot(state, {
-    rootId: 'agents-home',
-    rootDir: join(options.agentsHome, 'skills'),
-    skipSystem: false,
-  });
+  const homes = [
+    { rootId: 'dsh-home', home: options.dshHome, skipSystem: true },
+    { rootId: 'agents-home', home: options.agentsHome, skipSystem: false },
+  ];
+  for (const home of homes) {
+    const homeReason = await homeLinkReason(home.home, approvedRoots);
+    if (homeReason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', homeReason);
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', homeReason);
+      continue;
+    }
+    await captureInstruction(state, { rootId: home.rootId, home: home.home });
+    await captureSkillRoot(state, {
+      rootId: home.rootId,
+      rootDir: join(home.home, 'skills'),
+      skipSystem: home.skipSystem,
+    });
+  }
 
   state.items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   state.omissions.sort((left, right) => `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
