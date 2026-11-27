@@ -91,6 +91,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, importM
       hostAdapter,
       captureSnapshot: snapshotModule.captureSnapshot,
       projectSnapshot: snapshotModule.projectSnapshot,
+      createDesktopTransaction: desktopModule.createDesktopTransaction,
       roots,
       stageRoot: join(stateDir, 'stage'),
       profileDir: profile.dir,

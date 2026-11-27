@@ -1046,7 +1046,7 @@ window.__ModuleLoader__.load({
         const sync = snapshot.data?.sync
         if (sync === null || sync === undefined) return null
         const devices = sync.devices ?? []
-        const upgrade = sync.upgradeFirst !== null && sync.upgradeFirst !== undefined
+        const upgrade = typeof sync.upgradeFirst === 'string'
           ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
           : null
         const deviceRows = devices.map((device) => {

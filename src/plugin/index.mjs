@@ -31,6 +31,20 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** Map M7's device-local settings object to M6's array-category settings shape. */
+function coordinatorSettingsOf(settings) {
+  const categories = []
+  if (settings.categories?.plugins === true) categories.push('plugin')
+  if (settings.categories?.instructions === true) categories.push('instruction')
+  if (settings.categories?.skills === true) categories.push('skill')
+  return {
+    mode: settings.mode,
+    follow: settings.follow,
+    intervalMinutes: settings.autoIntervalMinutes,
+    categories,
+  }
+}
+
 function profileContextOf(ctx) {
   try {
     return ctx.get('profileContext')
@@ -72,13 +86,14 @@ export async function apply(ctx, config = {}) {
   const ports = await loadDesktopPort({ ctx, profile, desktop, stateDir })
   desktop.hostAdapterAvailable = ports.available
   desktop.hostAdapterReason = ports.reason
+  desktop.hostAdapterError = typeof ports.error?.message === 'string' ? ports.error.message : null
 
   const coordinator = await loadCoordinator({
     profileDir: profile.dir,
     stateDir,
     desktop,
     settings: {
-      get: () => settings.get(),
+      get: () => coordinatorSettingsOf(settings.get()),
       update: patch => settings.update(patch),
     },
     secrets: {
@@ -90,7 +105,7 @@ export async function apply(ctx, config = {}) {
     ports: ports.available ? { desktop: ports.port } : undefined,
   })
   if (!coordinator.available) {
-    ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}); the page will report it`)
+    ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}: ${coordinator.error?.message ?? coordinator.error ?? 'no detail'}); ports=${ports.reason}:${ports.error?.message ?? 'no detail'}`)
   }
 
   const service = new DshSyncService(ctx, { settings, secrets, desktop, coordinator, stateDir, scheduler: null })

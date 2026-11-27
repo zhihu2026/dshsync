@@ -321,3 +321,62 @@ show `active`. This is **not** a product pass: `src/sync` is absent, so
 exercised; `status.sync` is null and preview is the explicit coordinator-
 unavailable result. The merged package must repeat this smoke with M6/M5/M4 and
 run actual operation effects.
+
+
+## 10. Disposable pinned M4/M5/M6 assembly binding (read-only, not end-to-end)
+
+To validate the real Host binding before merges, a throwaway package was assembled
+in `/tmp/m7-assembly` from this M7 branch (plugin/client/package/patch) plus exact
+read-only source snapshots:
+- M4 `feat/dshsync-portable-snapshot-and-privacy-bo` `d38d851` → `src/snapshot`
+- M5 `feat/dshsync-exact-install-and-desktop-transa` `9180171` → `src/desktop`
+- M6 `feat/dshsync-sync-operation-coordination` `d9454bf` → `src/sync`, `src/plan`, `src/vault`
+
+It was installed in fresh rc.5/rc.4 disposable Desktops exactly as §9. Only
+`status` and `preview` were called; no `apply`/`publish`/WebDAV write and no
+feature mutation. `/tmp` assembly was removed after the checks.
+
+rc.5 result:
+
+```text
+pluginInventory   include:dshsync active
+status            desktop: version 0.2.2-rc.5, hostProtocolVersion 4, supported true,
+                  hostAdapterAvailable true
+                  coordinator:{available:true,reason:null}
+                  sync: schemaVersion 1, deviceId dev-…, connected false, paired false,
+                  mode follow-server, follow {enabled:true,intervalMinutes:3},
+                  version {local:0.2.2-rc.5,remote:null}, code passphrase
+preview           HTTP 200 result.ok=false code dshsync/passphrase
+                  “口令缺失。请在设备本机设置同步口令。” (read-only block)
+non-owner         401
+```
+
+rc.4 result (same assembly):
+
+```text
+pluginInventory   include:dshsync active
+status            desktop version 0.2.2-rc.4, hostProtocolVersion 4, supported true,
+                  hostAdapterAvailable true, coordinator available true,
+                  sync deviceId dev-…, version.local 0.2.2-rc.4, code passphrase
+preview           dshsync/passphrase block, no writes
+non-owner         401
+```
+
+Binding defects found and fixed in M7:
+
+1. M6 `createDesktopPort` requires M5 `createDesktopTransaction` in addition to
+   `hostAdapter`/M4 functions; `ports.mjs` now passes it. Without it the port build
+   failed and the coordinator was `factory-failed`.
+2. M6 settings DTO uses `intervalMinutes` + category array (`plugin|instruction|skill`);
+   M7's device-local object uses `autoIntervalMinutes` + booleans. `index.mjs` now maps
+   the object through `coordinatorSettingsOf()`.
+3. Cordis `SyncError` codes (e.g. `passphrase`) were degraded to `dshsync/action-failed`;
+   the service now preserves them as `dshsync/passphrase` with the redacted message.
+4. M6 returned `upgradeFirst: true` (boolean) on an unconfigured vault; M7 renders
+   only string upgrade guidance and filed a TowerFinding for M6 (`src/sync`), not
+   fixed out of scope.
+
+This validates live facts, selected ctx services, roots, runtime version/protocol,
+owner DTOs and input forms, but **not** actual operation effects: preview is blocked
+at the missing passphrase, device pairing/WebDAV are unconfigured, and no sync ran.
+The exact final packaged tip must repeat §9 plus real operation effects after merges.

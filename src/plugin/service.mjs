@@ -186,6 +186,10 @@ export class DshSyncService extends ServiceBase {
       if (typeof error?.code === 'string' && error.code.startsWith('DSHSYNC_')) {
         throw new RemoteError(error.code, redactText(error.message, values), {})
       }
+      if (typeof error?.code === 'string' && error.code.length > 0 && (error?.name === 'SyncError' || error?.details !== undefined)) {
+        const code = error.code.startsWith('dshsync/') ? error.code : `dshsync/${error.code}`
+        throw new RemoteError(code, redactText(error.message, values), sanitizeValue(isPlainObject(error.details) ? error.details : {}, values))
+      }
       throw new RemoteError('dshsync/action-failed', redactText(error instanceof Error ? error.message : String(error), values), { action })
     } finally {
       this.operationSecrets = []
@@ -223,6 +227,9 @@ export class DshSyncService extends ServiceBase {
           platform: this.desktop?.platform ?? null,
           version: this.desktop?.version ?? null,
           hostProtocolVersion: this.desktop?.hostProtocolVersion ?? null,
+          hostAdapterAvailable: this.desktop?.hostAdapterAvailable ?? null,
+          hostAdapterReason: this.desktop?.hostAdapterReason ?? null,
+          hostAdapterError: this.desktop?.hostAdapterError ?? null,
           supported: decision.mount,
         },
         mode: settings.mode,
@@ -231,6 +238,7 @@ export class DshSyncService extends ServiceBase {
         coordinator: {
           available: this.coordinator?.available === true,
           reason: this.coordinator?.reason ?? null,
+          message: typeof this.coordinator?.error?.message === 'string' ? this.coordinator.error.message : (typeof this.coordinator?.error === 'string' ? this.coordinator.error : null),
         },
         sync,
         lastResult: settings.lastResult,

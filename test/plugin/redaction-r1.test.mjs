@@ -88,3 +88,20 @@ test('coordinator DTOs are whitelisted and cannot smuggle credentials or unknown
   assert.equal('passphrase' in status, false, 'unknown top-level fields are dropped')
   assert.equal('rawConfig' in preview.plan, false, 'unknown plan fields are dropped')
 })
+
+test('coordinator SyncError codes remain actionable instead of becoming action-failed', async () => {
+  const coordinator = createFakeCoordinator({
+    async preview() {
+      const error = new Error('口令缺失')
+      error.name = 'SyncError'
+      error.code = 'passphrase'
+      error.details = {}
+      throw error
+    },
+  })
+  const { service } = await harness(coordinator)
+  await assert.rejects(
+    () => service.preview({ silent: true }),
+    (error) => error.code === 'dshsync/passphrase',
+  )
+})

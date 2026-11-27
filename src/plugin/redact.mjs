@@ -115,7 +115,7 @@ function projectSync(sync, secrets = []) {
 export function projectStatus(status, secrets = []) {
   if (!isPlainObject(status)) return sanitizeValue(status, secrets)
   const out = pickKeys(status, STATUS_KEYS, secrets)
-  if (isPlainObject(status.desktop)) out.desktop = pickKeys(status.desktop, ['profile', 'platform', 'version', 'hostProtocolVersion', 'supported', 'hostAdapterAvailable', 'hostAdapterReason'], secrets, 2)
+  if (isPlainObject(status.desktop)) out.desktop = pickKeys(status.desktop, ['profile', 'platform', 'version', 'hostProtocolVersion', 'supported', 'hostAdapterAvailable', 'hostAdapterReason', 'hostAdapterError'], secrets, 2)
   if (isPlainObject(status.settings)) out.settings = projectSettings(status.settings, secrets)
   if (isPlainObject(status.secrets)) {
     out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'writeStrategy'], secrets, 2) : { configured: false } }
