@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 251
-# pass 249
+# tests 257
+# pass 255
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (251 pass / 0 fail). The M2 suite is
+qualification container below, both pass (257 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **249 pass / 2 skipped** without the Apache env, **251 pass /
+regressions: **255 pass / 2 skipped** without the Apache env, **257 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -712,6 +712,36 @@ product modules with the new tests: **0 pass / 5 fail**. GREEN after the fixes:
 - A managed peer write whose UNLOCK is accepted asynchronously now reports
   `lockRelease: unknown` instead of omitting cleanup; a direct `releaseLock`
   with 202 returns `unknown/httpStatus:202`, not `released`.
+
+### R1 reviewer-h fixes (036a2cc)
+
+Timestamped RED: on 2026-11-27T22:11:16Z the new
+`test/vault/dav-lock-review-h.test.mjs` was run against the exact 036a2cc
+product modules with the new tests: **0 pass / 6 fail**. GREEN after the fixes:
+**6 pass / 0 fail**.
+
+- XML proof is stricter: the optional document declaration must include
+  `version="1.0"` (no bare `<?xml?>`), no whitespace is allowed between `<`/`</`
+  and an element name, entity references in attribute values and text must be
+  predefined or numeric (`&unknown;` is invalid), and all prior bounded-subset
+  rules remain. Store-level peer LOCK overrides with the real token for a
+  versionless declaration, leading whitespace and an undeclared entity now
+  produce zero target PUT and unchanged bytes.
+- `Lock-Token` header parsing distinguishes absent from present-invalid:
+  repeated, conflicting, empty or malformed headers are ambiguous and never
+  fall back to the body token; only a single valid `<token>` may agree with the
+  body/refresh proof. A store-level repeated-header response sends zero PUT.
+- Qualification freezes `freshLock.expiresAt` at acquisition and uses a
+  client-clock deadline; the two positive steps call `writeUnderLock` with
+  `refresh: false`, so they cannot renew the lease. The bracket fails if the
+  original lease expires before/after any step, even when the backend would
+  accept a refresh. Regression advances the client clock on the first guard
+  GET; 036a2cc qualified via refresh, fixed tip does not.
+- Refresh transport loss and an invalid HTTP 200 proof now retire the known
+  token and attempt exactly one safe UNLOCK, propagating cleanup; no PUT follows.
+- Public outcomes propagate cleanup: peer conflicts carry `lockRelease`, and
+  repair `WRITE_OUTCOME_UNKNOWN`/`HEAD_CONFLICT` errors carry
+  `lockRelease`/`lockCleanup`; an asynchronous UNLOCK remains `unknown`.
 
 ### Limits / follow-ups
 

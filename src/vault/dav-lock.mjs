@@ -77,6 +77,36 @@ function parseLockTokenValue(value) {
   return match[1];
 }
 
+function parseLockTokenHeader(value) {
+  if (value === null || value === undefined) return { present: false };
+  if (typeof value !== 'string' || value.trim() === '') {
+    return { present: true, valid: false, reason: 'empty' };
+  }
+  const tokens = [];
+  let index = 0;
+  const skip = () => {
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+  };
+  skip();
+  while (index < value.length) {
+    if (value[index] !== '<') return { present: true, valid: false, reason: 'shape' };
+    const close = value.indexOf('>', index + 1);
+    if (close === -1) return { present: true, valid: false, reason: 'shape' };
+    const token = parseLockTokenValue(value.slice(index, close + 1));
+    if (token === null) return { present: true, valid: false, reason: 'shape' };
+    tokens.push(token);
+    index = close + 1;
+    skip();
+    if (index >= value.length) break;
+    if (value[index] !== ',') return { present: true, valid: false, reason: 'shape' };
+    index += 1;
+    skip();
+    if (index >= value.length) return { present: true, valid: false, reason: 'shape' };
+  }
+  if (tokens.length !== 1) return { present: true, valid: false, reason: 'multiple' };
+  return { present: true, valid: true, token: tokens[0] };
+}
+
 function decodeXml(value) {
   return value
     .replace(/&#x([0-9a-fA-F]+);/g, (_match, hex) => {
@@ -98,6 +128,17 @@ function decodeXml(value) {
     .replaceAll('&quot;', '"')
     .replaceAll('&apos;', "'")
     .replaceAll('&amp;', '&');
+}
+
+function validateXmlText(value) {
+  let index = 0;
+  while (index < value.length) {
+    const amp = value.indexOf('&', index);
+    if (amp === -1) return;
+    const match = /^&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/.exec(value.slice(amp));
+    if (match === null) throw new Error('invalid entity reference');
+    index = amp + match[0].length;
+  }
 }
 
 function escapeXml(value) {
@@ -131,6 +172,7 @@ function parseAttributes(text) {
     if (rawValue.includes('<') || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(rawValue)) {
       throw new Error('invalid attribute character');
     }
+    validateXmlText(rawValue);
     attributes[name] = decodeXml(rawValue);
     index = close + 1;
     if (index < text.length && !/\s/.test(text[index])) throw new Error('attributes must be separated');
@@ -160,7 +202,7 @@ function splitElementName(name) {
 
 function parseXmlTree(xml) {
   let text = xml;
-  const declaration = /^\s*<\?xml(?:\s+[^?]*)?\?>/i.exec(text);
+  const declaration = /^\s*<\?xml\s+version\s*=\s*("1\.0"|'1\.0')(?:\s+[^?]*)?\?>/i.exec(text);
   if (declaration !== null) {
     text = text.slice(declaration[0].length);
   } else if (/^\s*<\?/.test(text)) {
@@ -172,10 +214,16 @@ function parseXmlTree(xml) {
   while (index < text.length) {
     const open = text.indexOf('<', index);
     if (open === -1) {
-      stack.at(-1).node.text += decodeXml(text.slice(index));
+      const tail = text.slice(index);
+      validateXmlText(tail);
+      stack.at(-1).node.text += decodeXml(tail);
       break;
     }
-    if (open > index) stack.at(-1).node.text += decodeXml(text.slice(index, open));
+    if (open > index) {
+      const segment = text.slice(index, open);
+      validateXmlText(segment);
+      stack.at(-1).node.text += decodeXml(segment);
+    }
     if (text.startsWith('<!--', open)) {
       const close = text.indexOf('-->', open + 4);
       if (close === -1) throw new Error('unterminated comment');
@@ -193,9 +241,10 @@ function parseXmlTree(xml) {
     }
     if (text.startsWith('<!', open)) throw new Error('declaration not allowed');
     const close = tagEnd(text, open);
-    const raw = text.slice(open + 1, close).trim();
+    const raw = text.slice(open + 1, close).replace(/\s+$/, '');
     if (raw.startsWith('/')) {
-      const name = raw.slice(1).trim();
+      const name = raw.slice(1);
+      if (name === '' || /\s/.test(name[0])) throw new Error('whitespace in closing tag');
       if (stack.length === 1) throw new Error('unbalanced close');
       const current = stack.at(-1).node;
       const expected = `${current.prefix ?? ''}${current.prefix ? ':' : ''}${current.local}`;
@@ -443,7 +492,11 @@ function lockBody(owner) {
 
 function lockFromResponse(path, response, options) {
   const requestUrl = options.requestUrl ?? null;
-  const headerToken = parseLockTokenValue(headerValue(response, 'lock-token'));
+  const header = parseLockTokenHeader(headerValue(response, 'lock-token'));
+  if (header.present && !header.valid) {
+    return { status: 'ambiguous', reason: 'lock-token-header-invalid' };
+  }
+  const headerToken = header.present ? header.token : null;
   const xml = Buffer.isBuffer(response.bytes) ? response.bytes.toString('utf8') : '';
   if (xml.trim() === '' && headerToken === null) {
     return { status: 'unknown', reason: 'missing-lock-token' };
@@ -623,7 +676,8 @@ export async function refreshLock(lock, options = {}) {
       timeoutMs: options.timeoutMs,
     });
   } catch {
-    return { status: 'unknown', reason: 'refresh-transport' };
+    const cleanup = await releaseLock(lock);
+    return { status: 'unknown', reason: 'refresh-transport', cleanup: cleanup.status };
   }
   if (response.status === 200) {
     const parsed = lockFromResponse(lock.path, response, {
@@ -632,7 +686,12 @@ export async function refreshLock(lock, options = {}) {
       expectedToken: state.token,
     });
     if (parsed.status !== 'held') {
-      return { status: 'unknown', reason: parsed.reason ?? 'refresh-metadata-untrusted' };
+      const cleanup = await releaseLock(lock);
+      return {
+        status: 'unknown',
+        reason: parsed.reason ?? 'refresh-metadata-untrusted',
+        cleanup: cleanup.status,
+      };
     }
     const expiresAt = startedAt + parsed.timeoutSeconds * 1000;
     if (expiresAt <= state.now()) {
@@ -805,7 +864,11 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
   const newDigest = sha256Hex(body);
   const resourceUrl = resourceUrlFor(dav, target, options);
 
-  const freshness = await ensureLockFresh(options.lock, options);
+  const freshness = options.refresh === false
+    ? (options.lock.remainingMs > 0
+      ? { status: 'held' }
+      : { status: 'lost', reason: 'lease-exhausted-no-refresh' })
+    : await ensureLockFresh(options.lock, options);
   if (freshness.status !== 'held' && freshness.status !== 'refreshed') {
     if (freshness.status === 'lost') {
       return {
@@ -1214,12 +1277,13 @@ export async function probeLockWrites(dav, options = {}) {
       if (freshLock.status !== 'held') {
         detail.reasons.push(`guard-new-lock-${freshLock.status}`);
       } else {
-        const leaseLive = () => freshLock.lock.remainingMs > 0;
+        const leaseDeadline = freshLock.lock.expiresAt;
+        const leaseLive = () => now() < leaseDeadline;
         const positiveA = leaseLive()
           ? await writeUnderLock(dav, guardPath, PROBE_B, {
             lock: freshLock.lock,
             expectedDigest: sha256Hex(PROBE_A),
-            refreshLeadMs: 0,
+            refresh: false,
           })
           : { status: 'lock-lost', reason: 'guard-lease-exhausted' };
         if (positiveA.status !== 'applied') {
@@ -1260,7 +1324,7 @@ export async function probeLockWrites(dav, options = {}) {
           : await writeUnderLock(dav, guardPath, PROBE_C, {
             lock: freshLock.lock,
             expectedDigest: sha256Hex(PROBE_B),
-            refreshLeadMs: 0,
+            refresh: false,
           });
         if (positiveB.status !== 'applied') {
           detail.reasons.push(`guard-positive-after-negative-${positiveB.status}${positiveB.reason ? `-${positiveB.reason}` : ''}`);

@@ -125,6 +125,7 @@ export async function startLockDav(options = {}) {
   let ignoreLockIfMatch = options.ignoreLockIfMatch === true;
   const omitGetEtag = options.omitGetEtag === true;
   const lockBodyOverride = options.lockBodyOverride;
+  const lockTokenHeaderOverride = options.lockTokenHeaderOverride;
   const acceptInactiveTokens = options.acceptInactiveTokens === true;
   const omitLockRoot = options.omitLockRoot === true;
   let origin = '';
@@ -513,7 +514,12 @@ export async function startLockDav(options = {}) {
       });
       const status = lockReturnsCreated ? 201 : (exists ? 200 : (lockOnMissing === 'rfc' ? 201 : 200));
       const responseHeaders = { 'Content-Type': 'application/xml; charset=utf-8' };
-      if (lockTokenHeader === 'normal') responseHeaders['Lock-Token'] = `<${token}>`;
+      const headerOverride = typeof lockTokenHeaderOverride === 'function'
+        ? lockTokenHeaderOverride({ path: target, token })
+        : undefined;
+      if (headerOverride !== undefined) {
+        responseHeaders['Lock-Token'] = headerOverride;
+      } else if (lockTokenHeader === 'normal') responseHeaders['Lock-Token'] = `<${token}>`;
       if (lockTokenHeader === 'mismatch') responseHeaders['Lock-Token'] = `<opaquelocktoken:${randomUUID()}>`;
       const overrideBody = typeof lockBodyOverride === 'function'
         ? lockBodyOverride({ path: target, token })

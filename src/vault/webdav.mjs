@@ -1693,6 +1693,7 @@ export function createVaultStore(options = {}) {
         etag: result.etag,
         revisionToken: result.revisionToken,
         ...(result.reason ? { reason: result.reason } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
         ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       };
     }
@@ -1983,6 +1984,7 @@ export function createVaultStore(options = {}) {
         revisionToken: latest.token,
         expectedEtag: current.token,
         reason: headResult.reason ?? 'head-precondition-failed',
+        ...(headResult.lockRelease !== undefined ? { lockRelease: headResult.lockRelease } : {}),
         ...(headResult.lockCleanup !== undefined ? { lockCleanup: headResult.lockCleanup } : {}),
         ...(latest.invalid ? { invalidHead: { ...latest.invalid } } : {}),
       };
@@ -2193,12 +2195,15 @@ export function createVaultStore(options = {}) {
         etag: latest.etag,
         revisionToken: latest.token,
         reason: result.reason,
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
         ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       });
     }
     throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'repair head outcome could not be verified', {
       reason: result.reason,
       ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
     });
   }
 
