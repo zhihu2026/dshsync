@@ -1,0 +1,293 @@
+// Anchored portable-file writes owned by the transaction: no destination
+// component may be a symlink except the final file, whose link is backed up
+// inside the controlled root before a regular file replaces it.
+import { createHash } from 'node:crypto'
+import { lstat, mkdir, open, readFile, readlink, rename, rm, rmdir } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { CREDENTIAL_PATH_NAMES } from './constants.mjs'
+import { optionalLstat, sha256, within, writeFileAtomic } from './util.mjs'
+
+const MODES = new Set([0o644, 0o755])
+const DIGEST = /^sha256:[0-9a-f]{64}$/
+
+function portableBase(write, rootAbs) {
+  if (write.category === 'instruction') return rootAbs
+  if (write.category === 'skill') return join(rootAbs, 'skills')
+  return rootAbs
+}
+
+function normalizeRelative(value) {
+  if (typeof value !== 'string' || value.length === 0) return undefined
+  if (value.includes('\u0000') || value.startsWith('/') || value.includes('\\')) return undefined
+  const resolved = resolve('/', value).slice(1)
+  if (resolved !== value || value.split('/').some((segment) => segment === '..')) return undefined
+  return value
+}
+
+/**
+ * Inspect only the ancestors of a destination. A linked ancestor is returned,
+ * never followed: the transaction backs the link up and materializes a real
+ * directory inside the controlled root.
+ */
+async function inspectPathChain(rootAbs, targetAbs) {
+  const relativePath = relative(rootAbs, targetAbs)
+  if (relativePath === '' || relativePath.startsWith(`..${sep}`) || relativePath === '..') return { error: 'invalid-path' }
+  const segments = relativePath.split(sep)
+  const rootInfo = await optionalLstat(rootAbs)
+  if (rootInfo === undefined) return { error: 'root-missing' }
+  if (rootInfo.isSymbolicLink()) return { error: 'symlink-component' }
+  if (!rootInfo.isDirectory()) return { error: 'root-not-directory' }
+  const linkedAncestors = []
+  let current = rootAbs
+  for (const segment of segments.slice(0, -1)) {
+    current = join(current, segment)
+    const info = await optionalLstat(current)
+    if (info === undefined) break
+    if (info.isSymbolicLink()) {
+      linkedAncestors.push({ abs: current, rel: relative(rootAbs, current), target: await readlink(current) })
+      continue
+    }
+    if (!info.isDirectory()) return { error: 'path-collision' }
+  }
+  return { linkedAncestors }
+}
+
+async function backupChainReason(rootAbs, backupAbs) {
+  const relativePath = relative(rootAbs, backupAbs)
+  if (relativePath === '' || relativePath.startsWith(`..${sep}`) || relativePath === '..') return 'invalid-path'
+  let current = rootAbs
+  const rootInfo = await optionalLstat(current)
+  if (rootInfo?.isSymbolicLink() === true) return 'symlink-component'
+  for (const segment of relativePath.split(sep).slice(0, -1)) {
+    current = join(current, segment)
+    const info = await optionalLstat(current)
+    if (info === undefined) return null
+    if (info.isSymbolicLink()) return 'symlink-component'
+    if (!info.isDirectory()) return 'path-collision'
+  }
+  return null
+}
+
+function writeData(write, blobs) {
+  if (write.data !== undefined) {
+    if (Buffer.isBuffer(write.data) || write.data instanceof Uint8Array) return Buffer.from(write.data)
+    if (typeof write.data === 'string') return Buffer.from(write.data)
+    return undefined
+  }
+  if (typeof write.contentDigest === 'string' && blobs instanceof Map) {
+    const bytes = blobs.get(write.contentDigest)
+    if (bytes === undefined) return undefined
+    return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes)
+  }
+  return undefined
+}
+
+/** Read-only plan of the exact file effects; refusals leave the target untouched. */
+export async function planPortableWrites({ roots, writes, blobs, transactionId }) {
+  if (writes === null || writes === undefined) return { ok: true, effects: [] }
+  if (!Array.isArray(writes)) return { ok: false, code: 'invalid-request', message: 'files.writes must be an array' }
+  const effects = []
+  const seen = new Set()
+  for (const write of writes) {
+    if (write === null || typeof write !== 'object') return { ok: false, code: 'invalid-request', message: 'each portable write must be an object' }
+    const rootAbs = roots?.[write.root]
+    if (typeof rootAbs !== 'string' || rootAbs.length === 0) {
+      return { ok: false, code: 'invalid-path', message: `unknown portable root: ${String(write.root)}` }
+    }
+    const normalized = normalizeRelative(write.path)
+    if (normalized === undefined) return { ok: false, code: 'invalid-path', message: `invalid portable path: ${String(write.path)}` }
+    if (CREDENTIAL_PATH_NAMES.has(basename(normalized).toLowerCase())) {
+      return { ok: false, code: 'credential-path', message: `credential files stay device-local: ${normalized}` }
+    }
+    const mode = write.mode ?? 0o644
+    if (!MODES.has(mode)) return { ok: false, code: 'invalid-path', message: `portable file mode must be 644 or 755: ${normalized}` }
+    const baseAbs = portableBase(write, rootAbs)
+    const abs = resolve(baseAbs, normalized)
+    if (!within(rootAbs, abs)) return { ok: false, code: 'invalid-path', message: `path escapes its root: ${normalized}` }
+    if (seen.has(abs)) return { ok: false, code: 'path-collision', message: `duplicate portable destination: ${normalized}` }
+    seen.add(abs)
+    const chain = await inspectPathChain(rootAbs, abs)
+    if (chain.error !== undefined) {
+      const code = chain.error === 'root-missing' || chain.error === 'root-not-directory' ? 'invalid-path' : chain.error
+      return { ok: false, code, message: `${chain.error === 'symlink-component' ? 'the portable root is a symlink' : chain.error}: ${normalized}` }
+    }
+    const materialized = []
+    for (const ancestor of chain.linkedAncestors) {
+      const backupPath = join(rootAbs, '.dshsync-backups', transactionId, ancestor.rel)
+      const backupChain = await backupChainReason(rootAbs, backupPath)
+      if (backupChain !== null) {
+        return { ok: false, code: backupChain, message: `the backup location for ${ancestor.rel} is not writable` }
+      }
+      materialized.push({
+        abs: ancestor.abs, rel: ancestor.rel,
+        prior: { kind: 'symlink', target: ancestor.target, backupPath, backupRelative: relative(rootAbs, backupPath) },
+      })
+    }
+    const bytes = writeData(write, blobs)
+    if (bytes === undefined) return { ok: false, code: 'invalid-request', message: `portable write has no verified content: ${normalized}` }
+    if (typeof write.contentDigest === 'string' && DIGEST.test(write.contentDigest)) {
+      if (sha256(bytes) !== write.contentDigest) {
+        return { ok: false, code: 'invalid-request', message: `portable write content does not match its digest: ${normalized}` }
+      }
+    }
+    // A destination under a linked ancestor is unreachable inside the controlled
+    // tree: the link is backed up, a real directory materialized, and the logical
+    // path starts absent. Never lstat through the link.
+    const destination = materialized.length > 0 ? undefined : await optionalLstat(abs)
+    const rel = relative(rootAbs, abs)
+    if (destination?.isDirectory() === true) {
+      return { ok: false, code: 'destination-is-directory', message: `a directory is at ${normalized}` }
+    }
+    let prior
+    if (materialized.length > 0) {
+      prior = { kind: 'absent' }
+    } else if (destination === undefined) {
+      prior = { kind: 'absent' }
+    } else if (destination.isSymbolicLink()) {
+      const backupPath = join(rootAbs, '.dshsync-backups', transactionId, rel)
+      if (!within(rootAbs, backupPath)) {
+        return { ok: false, code: 'invalid-path', message: `backup path escapes its root: ${normalized}` }
+      }
+      const backupChain = await backupChainReason(rootAbs, backupPath)
+      if (backupChain !== null) {
+        return { ok: false, code: backupChain, message: `backup destination is not writable: ${normalized}` }
+      }
+      prior = {
+        kind: 'symlink', target: await readlink(abs), backupPath,
+        backupRelative: relative(rootAbs, backupPath),
+      }
+    } else if (destination.isFile()) {
+      prior = { kind: 'file', text: await readFile(abs, 'utf8'), mode: destination.mode & 0o777 }
+    } else {
+      return { ok: false, code: 'path-collision', message: `destination is not a regular file or symlink: ${normalized}` }
+    }
+    effects.push({
+      key: write.key ?? `file:${normalized}`,
+      root: write.root, rootAbs, abs, rel, mode,
+      digest: sha256(bytes), bytes,
+      prior, materialized,
+    })
+  }
+  return { ok: true, effects }
+}
+
+function digestOf(bytes) {
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+}
+
+/** Apply the planned effects; the caller holds whatever writer lock the mode requires. */
+export async function applyPortableWrites(effects) {
+  const applied = []
+  for (const effect of effects) {
+    for (const ancestor of effect.materialized ?? []) {
+      const info = await optionalLstat(ancestor.abs)
+      if (info === undefined) {
+        await mkdir(ancestor.abs, { recursive: true, mode: 0o755 })
+        continue
+      }
+      if (info.isDirectory()) continue
+      if (!info.isSymbolicLink()) throw new Error(`portable ancestor is neither a directory nor a symlink: ${ancestor.rel}`)
+      await mkdir(dirname(ancestor.prior.backupPath), { recursive: true, mode: 0o700 })
+      await rename(ancestor.abs, ancestor.prior.backupPath)
+      await mkdir(ancestor.abs, { recursive: true, mode: 0o755 })
+    }
+    const createdParents = []
+    let current = dirname(effect.abs)
+    const missing = []
+    while (current !== effect.rootAbs && !(await optionalLstat(current))) { missing.push(current); current = dirname(current) }
+    for (const directory of missing.reverse()) {
+      await mkdir(directory, { mode: 0o755 })
+      createdParents.push(directory)
+    }
+    if (effect.prior.kind === 'symlink') {
+      await mkdir(dirname(effect.prior.backupPath), { recursive: true, mode: 0o700 })
+      await rename(effect.abs, effect.prior.backupPath)
+    }
+    const temporary = join(dirname(effect.abs), `.${basename(effect.abs)}.dshsync-${String(process.pid)}`)
+    const handle = await open(temporary, 'wx', effect.mode)
+    try {
+      await handle.writeFile(effect.bytes)
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    try {
+      await rename(temporary, effect.abs)
+    } catch (error) {
+      await rm(temporary, { force: true })
+      throw error
+    }
+    const after = { digest: digestOf(effect.bytes), mode: effect.mode }
+    applied.push({ ...effect, after, createdParents })
+  }
+  return { ok: true, applied }
+}
+
+/** Undo/rollback restore; removes only files/directories this transaction created. */
+export async function restorePortableWrites(effects) {
+  for (const effect of [...effects].reverse()) {
+    const info = await optionalLstat(effect.abs)
+    if (effect.prior.kind === 'symlink') {
+      if (info !== undefined) await rm(effect.abs, { force: true })
+      const backup = await optionalLstat(effect.prior.backupPath)
+      if (backup !== undefined) await rename(effect.prior.backupPath, effect.abs)
+      else {
+        // The link itself is gone; recreate the recorded target at the same controlled path.
+        const { symlink } = await import('node:fs/promises')
+        await symlink(effect.prior.target, effect.abs)
+      }
+    } else if (effect.prior.kind === 'file') {
+      await writeFileAtomic(effect.abs, effect.prior.text, { mode: effect.prior.mode })
+    } else {
+      if (info !== undefined) await rm(effect.abs, { force: true })
+    }
+    for (const ancestor of [...(effect.materialized ?? [])].reverse()) {
+      await rmdir(ancestor.abs).catch(() => undefined)
+      await rmdir(dirname(ancestor.prior.backupPath)).catch(() => undefined)
+      const backup = await optionalLstat(ancestor.prior.backupPath)
+      if (backup !== undefined && (await optionalLstat(ancestor.abs)) === undefined) {
+        await rename(ancestor.prior.backupPath, ancestor.abs)
+      }
+    }
+  }
+  for (const effect of [...effects].reverse()) {
+    for (const directory of [...(effect.createdParents ?? [])].reverse()) {
+      await rmdir(directory).catch(() => undefined)
+    }
+    if (effect.prior.kind === 'symlink') {
+      const backupRoot = join(effect.rootAbs, '.dshsync-backups')
+      await rmdir(dirname(effect.prior.backupPath)).catch(() => undefined)
+      await rmdir(backupRoot).catch(() => undefined)
+    }
+  }
+}
+
+/** Whether every planned file effect is back in its prior state after rollback. */
+export async function portableWritesRestored(effects) {
+  for (const effect of effects) {
+    const info = await optionalLstat(effect.abs)
+    if (effect.prior.kind === 'absent') {
+      if (info !== undefined) return false
+    } else if (effect.prior.kind === 'symlink') {
+      if (info === undefined || !info.isSymbolicLink() || (await readlink(effect.abs)) !== effect.prior.target) return false
+    } else {
+      if (info === undefined || !info.isFile()) return false
+      if (sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.text))) return false
+    }
+    for (const ancestor of effect.materialized ?? []) {
+      const ancestorInfo = await optionalLstat(ancestor.abs)
+      if (ancestorInfo === undefined || !ancestorInfo.isSymbolicLink()) return false
+      if ((await readlink(ancestor.abs)) !== ancestor.prior.target) return false
+    }
+  }
+  return true
+}
+
+/** Compare a written file with the effect's recorded after-state before undo. */
+export async function portableWriteUnchanged(effect) {
+  const info = await optionalLstat(effect.abs)
+  if (info === undefined || !info.isFile()) return false
+  if ((info.mode & 0o777) !== effect.after.mode) return false
+  const digest = sha256(await readFile(effect.abs))
+  return digest === effect.after.digest
+}

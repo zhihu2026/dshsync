@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  makeFixture, makeLiveHost, createTransaction, requestWith, installAction, RELEASE, hashPackageTree,
+} from './helpers.mjs'
+import { createDesktopHostAdapter, createDesktopTransaction, HostAdapterError, PINNED_RELEASE } from '../../src/desktop/index.mjs'
+import { sourceFromDependencySpec } from '../../src/desktop/host-adapter.mjs'
+
+function packageName(moduleName) {
+  if (typeof moduleName !== 'string') return undefined
+  if (moduleName.startsWith('@')) return moduleName.split('/').slice(0, 2).join('/')
+  return moduleName.split('/')[0]
+}
+
+function makeAdapterServices(fixture, live) {
+  const rowIds = new Map([
+    ['entry:dsh-old-bundle', 'old-plugin'],
+    ['entry:dsh-new-bundle', 'new-row'],
+    ['entry:dshsync-plugin', 'dshsync-row'],
+  ])
+  const services = {
+    pluginInventory: {
+      async list() {
+        const manifest = JSON.parse(await fixture.file('package.json'))
+        const entries = [
+          { entryId: 'entry:@deepseek-ai/dsh-base', moduleName: '@deepseek-ai/dsh-base', enabled: true },
+          { entryId: 'entry:@deepseek-ai/dsh-web-app', moduleName: '@deepseek-ai/dsh-web-app', enabled: true },
+        ]
+        for (const name of Object.keys(manifest.dependencies ?? {})) {
+          const entryId = name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`
+          const disabled = name === 'dsh-old-bundle' && live.state.disabledRows.get('old-plugin') === true
+          entries.push({ entryId, moduleName: name, enabled: !disabled && manifest.dsh.profile.bundles.includes(name) })
+        }
+        return { entries }
+      },
+    },
+    configEditor: live.configEditor,
+    pluginManager: {
+      ...live.pluginManager,
+      async listBundles() {
+        const manifest = JSON.parse(await fixture.file('package.json'))
+        const bundles = manifest.dsh?.profile?.bundles ?? []
+        const records = [
+          { name: '@deepseek-ai/dsh-base', availability: 'installation', installed: true, enabled: bundles.includes('@deepseek-ai/dsh-base'), version: RELEASE.version },
+          { name: '@deepseek-ai/dsh-web-app', availability: 'installation', installed: true, enabled: bundles.includes('@deepseek-ai/dsh-web-app'), version: RELEASE.version },
+        ]
+        for (const [name, specifier] of Object.entries(manifest.dependencies ?? {})) {
+          let version
+          try { version = JSON.parse(await readFile(join(fixture.profileDir, 'node_modules', name, 'package.json'), 'utf8')).version } catch { version = undefined }
+          records.push({
+            name, availability: 'profile', installed: true, enabled: bundles.includes(name), version, source: `${name}@${specifier}`,
+          })
+        }
+        return records
+      },
+      async listPlugins() {
+        const manifest = JSON.parse(await fixture.file('package.json'))
+        const plugins = [
+          { entryId: 'entry:old-plugin', patchId: 'old-plugin', moduleName: 'dsh-old-bundle', enabled: true },
+          { entryId: 'entry:llm-pi-ai', patchId: 'llm-pi-ai', moduleName: '@deepseek-ai/dsh-llm-pi-ai', enabled: true },
+        ]
+        for (const name of Object.keys(manifest.dependencies ?? {})) {
+          const entryId = name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`
+          if (!rowIds.has(entryId)) continue
+          const disabled = name === 'dsh-old-bundle' && live.state.disabledRows.get('old-plugin') === true
+          plugins.push({ entryId, patchId: rowIds.get(entryId), moduleName: name, enabled: !disabled && manifest.dsh.profile.bundles.includes(name) })
+        }
+        return plugins
+      },
+    },
+  }
+  return services
+}
+
+function makeAdapter(fixture, live, overrides = {}) {
+  return createDesktopHostAdapter({
+    services: makeAdapterServices(fixture, live),
+    profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
+      installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    },
+    dshVersion: RELEASE.version,
+    hostProtocolVersion: RELEASE.hostProtocolVersion,
+    hmr: true,
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome },
+    fingerprintPackage: hashPackageTree,
+    ...overrides,
+  })
+}
+
+test('the Host adapter assembles the trusted inventory from real service shapes', async () => {
+  const fixture = await makeFixture({
+    packages: { 'dshsync-plugin': { name: 'dshsync-plugin', version: '0.1.0', bundle: true } },
+    initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dshsync-plugin': '0.1.0' },
+  })
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live)
+  const inventory = await adapter.readInventory()
+  assert.equal(inventory.dshVersion, RELEASE.version)
+  assert.deepEqual(inventory.bundleOrder, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle'])
+  assert.deepEqual(inventory.rowOrder, ['old-plugin'])
+  assert.deepEqual(inventory.rows.map((row) => row.id), ['old-plugin'])
+  assert.ok(inventory.plugins.some((plugin) => plugin.name === '@deepseek-ai/dsh-base' && plugin.source.kind === 'built-in'))
+  assert.ok(!inventory.plugins.some((plugin) => plugin.name === 'dshsync-plugin'), 'the sync plugin itself must be excluded')
+  const old = inventory.plugins.find((plugin) => plugin.name === 'dsh-old-bundle')
+  assert.deepEqual(old.source, { kind: 'registry', name: 'dsh-old-bundle', version: '1.0.0' })
+  assert.equal(old.contentFingerprint, await hashPackageTree(join(fixture.profileDir, 'node_modules', 'dsh-old-bundle')))
+  const configs = await adapter.pluginConfigs()
+  assert.ok(configs.some((config) => config.id === 'old-plugin' && config.config.deviceWidget === 'keep-me'))
+  assert.deepEqual(adapter.facts.roots, { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome })
+})
+
+test('the Host adapter refuses unvalidated facts and missing services', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  assert.throws(() => makeAdapter(fixture, live, { hostProtocolVersion: 3 }), (error) => error instanceof HostAdapterError && error.code === 'invalid-facts')
+  assert.throws(() => createDesktopHostAdapter({
+    services: { pluginManager: live.pluginManager, configEditor: live.configEditor },
+    profileContext: { dir: fixture.profileDir },
+    dshVersion: RELEASE.version, hostProtocolVersion: 4, hmr: true,
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome },
+  }), (error) => error instanceof HostAdapterError && error.code === 'missing-service')
+})
+
+test('a live apply through the production adapter reaches a verified commit', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live)
+  const tx = createDesktopTransaction(adapter.transactionOptions({ stageRoot: fixture.stageRoot, runner: fixture.runner }))
+  const request = requestWith({
+    dshVersion: PINNED_RELEASE.version,
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  })
+  const result = await tx.apply(request)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.status, 'committed')
+  assert.equal(result.application.application, 'applied')
+  const inventory = await adapter.readInventory()
+  const installed = inventory.plugins.find((plugin) => plugin.name === 'dsh-new-bundle')
+  assert.equal(installed.version, '2.0.0')
+  assert.deepEqual(installed.source, { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' })
+  // No direct profile write by M5: the Host manager was called and staging was isolated.
+  assert.ok(live.calls.some((call) => call.method === 'installBundle'))
+  assert.ok(fixture.runner.log().every((call) => call.cwd.startsWith(fixture.stageRoot)))
+})
+
+test('the offline rc.4/rc.5 release descriptor field names are both accepted', async () => {
+  const fixture = await makeFixture()
+  // rc.4/rc.5 packaged descriptors name pnpmVersion/nodeVersion; the fixture uses that shape.
+  const descriptor = JSON.parse(await readFile(fixture.descriptorPath, 'utf8'))
+  assert.equal(descriptor.release.pnpmVersion, RELEASE.pnpm)
+  assert.equal(descriptor.release.nodeVersion, '24.21.0')
+  const tx = await createTransaction(fixture)
+  const preflight = await tx.preflight(requestWith())
+  assert.equal(preflight.ok, true, JSON.stringify(preflight.refusals))
+})
+
+
+test('a lower rc.4 Host is reported truthfully and the transaction refuses to write', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  const rc4 = makeAdapter(fixture, live, { dshVersion: '0.2.2-rc.4' })
+  const inventory = await rc4.readInventory()
+  assert.equal(inventory.dshVersion, '0.2.2-rc.4')
+  const tx = createDesktopTransaction(rc4.transactionOptions({ stageRoot: fixture.stageRoot, runner: fixture.runner }))
+  const result = await tx.preflight(requestWith({ dshVersion: '0.2.2-rc.5' }))
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'version-mismatch')
+  assert.equal(fixture.runner.log().length, 0)
+})
+
+
+test('a managed row that is turned off stays captured and comes back in order when enabled', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  live.state.disabledRows.set('old-plugin', true)
+  const oldEntry = live.entries.find((entry) => entry.options.id === 'old-plugin')
+  oldEntry.options.disabled = true
+  const adapter = makeAdapter(fixture, live)
+
+  const off = await adapter.readInventory()
+  assert.deepEqual(off.rowOrder, [])
+  assert.deepEqual(off.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', name: 'dsh-old-bundle', disabled: true }])
+  const configsOff = await adapter.pluginConfigs()
+  const oldConfig = configsOff.find((config) => config.id === 'old-plugin')
+  assert.equal(oldConfig.config.deviceWidget, 'keep-me')
+  assert.equal(oldConfig.disabled, true)
+
+  live.state.disabledRows.delete('old-plugin')
+  oldEntry.options.disabled = false
+  const on = await adapter.readInventory()
+  assert.deepEqual(on.rowOrder, ['old-plugin'])
+  assert.deepEqual(on.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', name: 'dsh-old-bundle', disabled: false }])
+  const configsOn = await adapter.pluginConfigs()
+  assert.equal(configsOn.find((config) => config.id === 'old-plugin').disabled, false)
+})
+
+test('an unresolvable managed row is an explicit omission, never silently dropped', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live, {
+    services: {
+      pluginInventory: {
+        async list() {
+          return { entries: [{ entryId: 'entry:dsh-old-bundle', moduleName: 'dsh-old-bundle', enabled: true }] }
+        },
+      },
+      configEditor: live.configEditor,
+      pluginManager: {
+        ...live.pluginManager,
+        async listPlugins() { return [] },
+        async listBundles() {
+          return [
+            { name: 'dsh-old-bundle', availability: 'profile', installed: true, enabled: true, version: '1.0.0', source: 'dsh-old-bundle@1.0.0' },
+          ]
+        },
+      },
+    },
+  })
+  const inventory = await adapter.readInventory()
+  assert.deepEqual(inventory.rows, [])
+  assert.deepEqual(inventory.rowOrder, [])
+  assert.deepEqual(inventory.rowOmissions, [{ entryId: 'entry:dsh-old-bundle', name: 'dsh-old-bundle', reason: 'row-id-unresolved' }])
+})
+
+
+test('npm-aliased dependencies map their real module back to the profile dependency key', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  const aliasSpec = 'dsh-alias-bundle@npm:dsh-new-bundle@2.0.0'
+  assert.deepEqual(sourceFromDependencySpec(aliasSpec, 'dsh-alias-bundle'), {
+    kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'dsh-alias-bundle',
+  })
+  const adapter = makeAdapter(fixture, live, {
+    services: {
+      pluginInventory: {
+        async list() { return { entries: [{ entryId: 'entry:alias', moduleName: 'dsh-new-bundle', enabled: true }] } },
+      },
+      configEditor: live.configEditor,
+      pluginManager: {
+        ...live.pluginManager,
+        async listPlugins() { return [{ entryId: 'entry:alias', patchId: 'alias-row', moduleName: 'dsh-new-bundle', enabled: true }] },
+        async listBundles() {
+          return [{ name: 'dsh-alias-bundle', availability: 'profile', installed: true, enabled: true, version: '2.0.0', source: aliasSpec }]
+        },
+      },
+    },
+    excludePackages: [],
+  })
+  // The manifest must actually record the alias for the adapter to address it.
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dependencies = { 'dsh-alias-bundle': 'npm:dsh-new-bundle@2.0.0' }
+  manifest.dsh.profile.bundles = ['dsh-alias-bundle']
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const inventory = await adapter.readInventory()
+  const plugin = inventory.plugins.find((entry) => entry.name === 'dsh-alias-bundle')
+  assert.deepEqual(plugin.source, { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'dsh-alias-bundle' })
+  assert.deepEqual(inventory.rows, [{ id: 'alias-row', entryId: 'entry:alias', name: 'dsh-alias-bundle', disabled: false }])
+  assert.deepEqual(inventory.rowOrder, ['alias-row'])
+})

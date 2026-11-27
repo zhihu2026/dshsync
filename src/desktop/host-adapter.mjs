@@ -1,0 +1,347 @@
+// Thin production adapter from real Cordis Host facts/services to the M5 port.
+// Version and protocol are supplied by M7 from the validated Desktop bootstrap;
+// this adapter validates them but never invents or spoofs a release identity.
+import { execFile } from 'node:child_process'
+import { readFile, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { PINNED_RELEASE } from './constants.mjs'
+import { stagedPackageFingerprint } from './fingerprint.mjs'
+import { isPlainObject } from './util.mjs'
+
+const execFileAsync = promisify(execFile)
+const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+
+export class HostAdapterError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'HostAdapterError'
+    this.code = code
+  }
+}
+
+function packageName(moduleName) {
+  if (typeof moduleName !== 'string' || moduleName.length === 0) return undefined
+  if (moduleName.startsWith('@')) {
+    const parts = moduleName.split('/')
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : undefined
+  }
+    const first = moduleName.split('/')[0]
+  return first.length > 0 ? first : undefined
+}
+
+function exactVersion(value) {
+  return typeof value === 'string' && EXACT_VERSION.test(value) ? value : undefined
+}
+
+/** Parse a trusted profile dependency spec into an M4 source descriptor, without guessing. */
+export function sourceFromDependencySpec(spec, name, { requiresContentVerification = false } = {}) {
+  if (typeof spec !== 'string' || textEmpty(spec)) return null
+  if (/^git\+/.test(spec) || /^https:\/\/[^/]+\/[^/]+\/[^/#]+\.git(?:#|$)/.test(spec)) {
+    const hash = spec.indexOf('#')
+    const commit = hash === -1 ? '' : spec.slice(hash + 1).split('&')[0]
+    if (!/^[0-9a-f]{40,64}$/i.test(commit)) return null
+    const url = spec.slice(spec.startsWith('git+') ? 4 : 0, hash === -1 ? undefined : hash)
+    if (!/^https:\/\//i.test(url)) return null
+    return { kind: 'git', url, commit: commit.toLowerCase() }
+  }
+  if (/^https:\/\/.*\.(?:tgz|tar\.gz)$/i.test(spec)) {
+    return { kind: 'tarball', url: spec, requiresContentVerification: true }
+  }
+  if (/^(?:link|file):/.test(spec)) return { kind: 'local' }
+  const npmAlias = /^(?:@[^@/]+\/[^@]+|[^@]+)@npm:(@[^@/]+\/[^@]+|[^@]+)@([0-9A-Za-z.-]+)$/.exec(spec)
+  if (npmAlias !== null && exactVersion(npmAlias[2]) !== undefined) {
+    return { kind: 'registry', name: npmAlias[1], version: npmAlias[2], alias: name }
+  }
+  const at = spec.startsWith('@') ? spec.indexOf('@', 1) : spec.lastIndexOf('@')
+  if (at > 0) {
+    const version = spec.slice(at + 1)
+    const packageNameFromSpec = spec.slice(0, at)
+    if (exactVersion(version) !== undefined && (packageNameFromSpec === name || packageNameFromSpec.length > 0)) {
+      return { kind: 'registry', name: packageNameFromSpec, version, ...(packageNameFromSpec === name ? {} : { alias: packageNameFromSpec }) }
+    }
+  }
+  return null
+}
+
+function textEmpty(value) {
+  return value.trim().length === 0
+}
+
+async function readManifest(profileDir) {
+  try {
+    const manifest = JSON.parse(await readFile(join(profileDir, 'package.json'), 'utf8'))
+    return isPlainObject(manifest) ? manifest : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function installedVersion(profileDir, name) {
+  try {
+    const manifest = JSON.parse(await readFile(join(profileDir, 'node_modules', name, 'package.json'), 'utf8'))
+    return typeof manifest.version === 'string' ? manifest.version : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Assemble the trusted inventory and live Host port from actual rc.4/rc.5
+ * services. Required injected facts: exact `dshVersion` (validated by the host
+ * bootstrap), `hostProtocolVersion` (descriptor), `hmr`, `roots`, and the
+ * Desktop `profileContext`; required services: `pluginManager`, `configEditor`,
+ * and either `pluginInventory` or `inventoryEntries`.
+ */
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function createDesktopHostAdapter(options = {}) {
+  const { services, profileContext, roots, dshVersion, hostProtocolVersion, hmr } = options
+  const fingerprintPackage = options.fingerprintPackage ?? stagedPackageFingerprint
+  if (!isPlainObject(services)) throw new HostAdapterError('invalid-facts', 'services must be an object')
+  if (!isPlainObject(profileContext) || typeof profileContext.dir !== 'string') {
+    throw new HostAdapterError('invalid-facts', 'the Host profileContext with its profile directory is required')
+  }
+  if (exactVersion(dshVersion) === undefined) {
+    throw new HostAdapterError('invalid-facts', 'dshVersion must be the exact validated runtime version')
+  }
+  if (hostProtocolVersion !== PINNED_RELEASE.hostProtocolVersion) {
+    throw new HostAdapterError('invalid-facts', `hostProtocolVersion must be the validated ${String(PINNED_RELEASE.hostProtocolVersion)}`)
+  }
+  if (typeof hmr !== 'boolean') throw new HostAdapterError('invalid-facts', 'hmr availability must be a validated boolean fact')
+  if (!isPlainObject(roots) || typeof roots['dsh-home'] !== 'string' || typeof roots['agents-home'] !== 'string') {
+    throw new HostAdapterError('invalid-facts', 'roots must supply the Desktop dsh-home and agents-home paths')
+  }
+  if (!isPlainObject(services.pluginManager) || typeof services.pluginManager.installBundle !== 'function') {
+    throw new HostAdapterError('missing-service', 'the running Host must expose pluginManager.installBundle')
+  }
+  if (!isPlainObject(services.configEditor) || typeof services.configEditor.edit !== 'function') {
+    throw new HostAdapterError('missing-service', 'the running Host must expose configEditor.edit')
+  }
+  if (services.pluginInventory === undefined && !Array.isArray(options.inventoryEntries)) {
+    throw new HostAdapterError('missing-service', 'pluginInventory or inventoryEntries is required for trusted Loader order')
+  }
+  const exclusions = options.excludePackages ?? [/dshsync/i]
+  const excluded = (name) => exclusions.some((pattern) => (pattern instanceof RegExp ? pattern.test(name) : pattern === name))
+
+  async function readEntries() {
+    if (Array.isArray(options.inventoryEntries)) return options.inventoryEntries
+    const snapshot = await services.pluginInventory.list()
+    const entries = Array.isArray(snapshot) ? snapshot : snapshot?.entries
+    if (!Array.isArray(entries)) throw new HostAdapterError('inventory-invalid', 'pluginInventory returned no entries array')
+    return entries
+  }
+
+  async function readInventory() {
+    const manifest = await readManifest(profileContext.dir)
+    const dependencies = isPlainObject(manifest?.dependencies) ? manifest.dependencies : {}
+    const bundleOrder = (Array.isArray(manifest?.dsh?.profile?.bundles) ? [...manifest.dsh.profile.bundles] : [])
+      .filter((name) => typeof name === 'string' && !excluded(name))
+    // A dependency installed under an alias is still addressed by its profile key;
+    // its Loader module name may be the aliased package. Map only what the specs prove.
+    const dependencyByModule = new Map()
+    for (const [dependency, spec] of Object.entries(dependencies)) {
+      dependencyByModule.set(dependency, dependency)
+      if (typeof spec === 'string') {
+        const alias = /^npm:([^@]+)@[^@]+$/.exec(spec) ?? /^npm:(@[^@/]+\/[^@]+)@[^@]+$/.exec(spec)
+        if (alias !== null) dependencyByModule.set(alias[1], dependency)
+      }
+    }
+    const resolveDependency = (moduleName) => {
+      const pkg = packageName(moduleName)
+      if (pkg === undefined) return undefined
+      const resolved = dependencyByModule.get(pkg)
+      return resolved !== undefined && Object.hasOwn(dependencies, resolved) ? resolved : undefined
+    }
+    const entries = await readEntries()
+    const listPlugins = await services.pluginManager.listPlugins()
+    const bundles = await services.pluginManager.listBundles()
+    const rowByEntry = new Map()
+    for (const row of listPlugins ?? []) {
+      if (typeof row?.entryId === 'string' && typeof row?.patchId === 'string') rowByEntry.set(row.entryId, row)
+    }
+    const bundleByName = new Map()
+    for (const bundle of bundles ?? []) if (typeof bundle?.name === 'string') bundleByName.set(bundle.name, bundle)
+    const builtInNames = new Set()
+    for (const bundle of bundles ?? []) {
+      if (bundle?.availability === 'installation') builtInNames.add(bundle.name)
+    }
+    const plugins = []
+    for (const [name, record] of bundleByName) {
+      if (excluded(name)) continue
+      if (record.installed !== true && record.availability !== 'installation') continue
+      const builtIn = builtInNames.has(name)
+      const version = record.version ?? await installedVersion(profileContext.dir, name)
+      let contentFingerprint
+      if (!builtIn) {
+        try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', name))) } catch { contentFingerprint = undefined }
+      }
+      plugins.push({
+        name, version: version ?? null,
+        source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, name),
+        enabled: record.enabled === true,
+        entryId: [...rowByEntry.values()].find((row) => packageName(row.moduleName) === name)?.entryId,
+        patchId: [...rowByEntry.values()].find((row) => packageName(row.moduleName) === name)?.patchId,
+        contentFingerprint,
+      })
+    }
+    for (const [name, spec] of Object.entries(dependencies)) {
+      if (excluded(name) || plugins.some((plugin) => plugin.name === name) || builtInNames.has(name)) continue
+      plugins.push({
+        name, version: await installedVersion(profileContext.dir, name) ?? null,
+        source: null,
+        enabled: bundleOrder.includes(name),
+        entryId: undefined, patchId: undefined,
+        contentFingerprint: undefined,
+      })
+    }
+    const rowIds = []
+    const rows = []
+    const rowOmissions = []
+    for (const entry of entries) {
+      if (typeof entry?.entryId !== 'string') continue
+      const name = resolveDependency(entry.moduleName)
+      if (name === undefined || excluded(name) || builtInNames.has(name)) continue
+      const row = rowByEntry.get(entry.entryId)
+      if (row?.patchId === undefined) {
+        rowOmissions.push({ entryId: entry.entryId, name, reason: 'row-id-unresolved' })
+        continue
+      }
+      // Managed rows include disabled ones; only `rowOrder` is enabled-only, so a
+      // target device can turn an enabled row off and capture still sees the row.
+      rows.push({ id: row.patchId, entryId: entry.entryId, name, disabled: entry.enabled !== true })
+      if (entry.enabled === true) rowIds.push(row.patchId)
+    }
+    return {
+      dshVersion,
+      plugins,
+      bundleOrder,
+      rowOrder: rowIds,
+      rows,
+      rowOmissions,
+    }
+  }
+
+  async function pluginConfigs() {
+    const entries = services.configEditor.entries()
+    const manifest = await readManifest(profileContext.dir)
+    const dependencies = isPlainObject(manifest?.dependencies) ? Object.keys(manifest.dependencies) : []
+    const configs = []
+    for (const entry of entries) {
+      const id = entry?.options?.id
+      const moduleName = packageName(entry?.options?.name)
+      if (typeof id !== 'string' || moduleName === undefined) continue
+      const name = dependencies.find((dependency) => dependency === moduleName)
+        ?? dependencies.find((dependency) => new RegExp(`^npm:${escapeRegExp(moduleName)}@`).test(manifest.dependencies[dependency]))
+        ?? moduleName
+      if (excluded(name)) continue
+      configs.push({
+        id, name,
+        config: isPlainObject(entry.options.config) ? clone(entry.options.config) : {},
+        ...(typeof entry.options.disabled === 'boolean' ? { disabled: entry.options.disabled } : {}),
+      })
+    }
+    return configs
+  }
+
+  const host = {
+    inventory: readInventory,
+    hmr,
+    pluginManager: services.pluginManager,
+    configEditor: services.configEditor,
+  }
+
+  const facts = {
+    dshVersion, hostProtocolVersion, hmr,
+    profileDir: profileContext.dir,
+    roots: { 'dsh-home': roots['dsh-home'], 'agents-home': roots['agents-home'] },
+  }
+
+  function transactionOptions({ stageRoot, runner, timeoutMs, release } = {}) {
+    if (typeof stageRoot !== 'string' || stageRoot.length === 0) {
+      throw new HostAdapterError('missing-facts', 'a writable stageRoot is required for exact package staging')
+    }
+    const packageManager = profileContext.packageManager
+    const pnpmPath = packageManager?.command
+    if (typeof pnpmPath !== 'string' || pnpmPath.length === 0) {
+      throw new HostAdapterError('missing-facts', 'profileContext.packageManager does not name the bundled pnpm command')
+    }
+    return {
+      profileDir: profileContext.dir,
+      roots: { 'dsh-home': roots['dsh-home'], 'agents-home': roots['agents-home'] },
+      release: {
+        expected: release ?? PINNED_RELEASE,
+        pnpmPath,
+        cliPath: '',
+        descriptorPath: '',
+      },
+      stageRoot, timeoutMs,
+      runner: runner ?? createProfileRunner(packageManager),
+      readInventory, host,
+      fingerprintPackage,
+    }
+  }
+
+  return {
+    dshVersion,
+    hostProtocolVersion,
+    hmr,
+    facts,
+    readInventory,
+    pluginConfigs,
+    host,
+    fingerprintPackage,
+    transactionOptions,
+  }
+}
+
+/** Assemble from a live Cordis context; facts must come from validated bootstrap values. */
+export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, roots, agentsHome, hmr, ...rest }) {
+  if (!isPlainObject(ctx)) throw new HostAdapterError('invalid-facts', 'ctx is required')
+  const get = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : ctx[key])
+  return createDesktopHostAdapter({
+    ...rest,
+    services: {
+      pluginManager: get('pluginManager'), configEditor: get('configEditor'), pluginInventory: get('pluginInventory'),
+    },
+    profileContext: get('profileContext'),
+    roots: roots ?? { 'dsh-home': get('profileContext')?.home, 'agents-home': agentsHome },
+    dshVersion, hostProtocolVersion, hmr,
+  })
+}
+
+/** A no-shell runner over the Host's bundled package manager facts. */
+export function createProfileRunner(packageManager, { maxBuffer = 16 * 1024 * 1024 } = {}) {
+  if (!isPlainObject(packageManager) || typeof packageManager.command !== 'string') {
+    throw new HostAdapterError('missing-facts', 'a bundled package-manager command is required')
+  }
+  return {
+    async run({ command, args = [], cwd, env = {}, timeoutMs }) {
+      if (command !== packageManager.command) {
+        throw new HostAdapterError('package-manager-mismatch', `the staged run must use ${packageManager.command}, not ${String(command)}`)
+      }
+      const environment = { ...process.env }
+      for (const key of Object.keys(environment)) {
+        if (key.startsWith('DSH_') || key.startsWith('ELECTRON_')) delete environment[key]
+      }
+      Object.assign(environment, packageManager.env ?? {}, env)
+      try {
+        const result = await execFileAsync(command, [...(packageManager.args ?? []), ...args], {
+          cwd, env: environment, timeout: timeoutMs, maxBuffer,
+        })
+        return { exitCode: 0, stdout: result.stdout, stderr: result.stderr }
+      } catch (error) {
+        if (typeof error.code === 'number' || typeof error.code === 'string') {
+          return { exitCode: typeof error.code === 'number' ? error.code : 1, stdout: error.stdout ?? '', stderr: error.stderr ?? String(error.message ?? error) }
+        }
+        throw error
+      }
+    },
+  }
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value))
+}
