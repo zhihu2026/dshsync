@@ -113,5 +113,6 @@ export async function apply(ctx, config = {}) {
       await coordinator.coordinator?.dispose?.()
     }, 'dshsync: coordinator and follow scheduler disposal')
   }
-  return service
+  // An async Cordis plugin must return void; the Service registers itself in its constructor.
+  return undefined
 }

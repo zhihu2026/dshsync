@@ -274,3 +274,50 @@ so the packed artifact is a **pre-integration** package: the adapter correctly r
 `desktop-unavailable` until those modules are merged. A throwaway actual rc.5/rc.4 install
 + owner-transport smoke (M8-coordinated, no production data) is still required; M7 remains
 open until it passes.
+
+
+## 9. Independent actual Desktop mount (pre-integration, not product pass)
+
+Tarball: `npm pack --ignore-scripts` → `dshsync-0.1.0-rc.1.tgz`.
+Each run used a fresh `/tmp/dshsync-acc-*` root, the app's own CLI
+(`<app>/Contents/Resources/runtime/cli/bin/dsh plugin --profile desktop add <abs.tgz>`)
+with isolated `DSH_HOME`/`DSH_AGENTS_HOME`, app launched once for profile init,
+fully quit, installed, relaunched, and driven through the instance's own
+cookie-authenticated `POST /api/dshSync/<method>` owner transport. No user
+profile, saved credential, workspace or running Desktop was used.
+
+rc.5 (`/Applications/DeepSeek Harness.app`, 0.2.2-rc.5):
+
+```text
+profile init       ok under <home>/profiles/desktop
+plugin add         installed dshsync@0.1.0-rc.1; dependency + dsh.profile.bundles present
+pluginInventory    include:dshsync enabled=true fiberPhase=active
+dshSync/status     HTTP 200 {desktop:{profile:desktop,platform:darwin,version:0.2.2-rc.5,
+                   hostProtocolVersion:4,supported:true},coordinator:{available:false,reason:not-installed},sync:null}
+dshSync/preview    HTTP 200 result.ok=false code=DSHSYNC_COORDINATOR_UNAVAILABLE
+                   (payload {args:{input:{silent:true}}} proves named-input mapping)
+non-owner          POST /api/dshSync/status without cookie -> HTTP 401 unauthorized
+page boot graph    contains dshsync/client.js&rev=...
+client bundle      boot-graph combo URL -> HTTP 200, contains settings.plugins.tab
+                   and settings.dshsync (direct .../client.js without ?rev is 404 by design)
+```
+
+rc.4 (`/tmp/dsh-rc4/.../DeepSeek Harness.app`, 0.2.2-rc.4):
+
+```text
+plugin add         installed dshsync@0.1.0-rc.1 (engines ^0.2.2-rc.4 admits it)
+pluginInventory    include:dshsync enabled=true fiberPhase=active
+dshSync/status     HTTP 200 {version:0.2.2-rc.4, hostProtocolVersion:4, supported:true,
+                   coordinator unavailable}
+non-owner          HTTP 401
+client bundle      HTTP 200, settings.plugins.tab + settings.dshsync
+```
+
+The mount check caught a real blocker and it is fixed: `apply` was async and
+returned the Service instance, which Cordis rejected as `Invalid effect`
+(fiberPhase failed, status 404). The plugin now returns `void`; both versions
+show `active`. This is **not** a product pass: `src/sync` is absent, so
+`deviceId`, settings/category/apply effects and coordinator operations cannot be
+exercised; `status.sync` is null and preview is the explicit coordinator-
+unavailable result. The merged package must repeat this smoke with M6/M5/M4 and
+run actual operation effects.
