@@ -18,8 +18,9 @@ export function buildApprovedRootsFixture({ run, instance, skillName = 'acceptan
   const agentsSkills = join(instance.agents, 'skills')
   mkdirSync(agentsSkills, { recursive: true, mode: 0o700 })
   symlinkSync(skillDir, join(agentsSkills, skillName))
-  symlinkSync(join(instance.profilePath, 'cordis.patch.yml'), join(library, 'linked-profile.yml'))
-  symlinkSync(join(instance.home, '.credentials.yaml'), join(library, 'linked-credentials'))
+  // Protected links live inside the linked skill subtree so traversal is actually exercised.
+  symlinkSync(join(instance.profilePath, 'cordis.patch.yml'), join(skillDir, 'linked-profile.yml'))
+  symlinkSync(join(instance.home, '.credentials.yaml'), join(skillDir, 'linked-credentials'))
   return {
     library,
     skillName,

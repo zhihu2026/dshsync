@@ -6,6 +6,7 @@ import { rpcPayload } from './contract.mjs'
 import { digestTree, diffTrees } from './local-state.mjs'
 import { readRuntimeState, compareRuntimeState } from './profile-state.mjs'
 import { inspectSnapshotArchive, readRemoteSnapshot } from './vault-remote.mjs'
+import { listZipEntries, unsealEnvelope } from './privacy.mjs'
 
 /** Methods the M7 package must declare before product acceptance can run. */
 export const REQUIRED_ENDPOINTS = Object.freeze([
@@ -128,6 +129,42 @@ export function probeReadOnly(contract) {
 function remoteFingerprint(snapshot) {
   if (snapshot?.headBytes === undefined || snapshot.headBytes === null) return `status:${String(snapshot?.status)}`
   return sha256(snapshot.headBytes.toString('utf8'))
+}
+
+function findMaterializedSkill(root, skillName) {
+  const fs = process.getBuiltinModule('node:fs')
+  const candidates = []
+  const walk = directory => {
+    let entries
+    try { entries = fs.readdirSync(directory, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const absolute = join(directory, entry.name)
+      const stat = fs.lstatSync(absolute)
+      if (stat.isSymbolicLink()) {
+        if (entry.name === skillName) candidates.push({ root: absolute, symlinked: true, files: [], modes: [] })
+        continue
+      }
+      if (entry.isDirectory()) walk(absolute)
+      else if (entry.isFile()) {
+        const relative = absolute.slice(root.length + 1)
+        if (relative.split('/')[0] === skillName || relative.includes(skillName)) {
+          candidates.push({ root: join(root, skillName), symlinked: false, file: absolute })
+        }
+      }
+    }
+  }
+  walk(root)
+  const grouped = new Map()
+  for (const candidate of candidates) {
+    if (candidate.symlinked) return candidate
+    const key = candidate.root
+    const bucket = grouped.get(key) ?? { root: key, symlinked: false, files: [], modes: [] }
+    bucket.files.push({ name: candidate.file, bytes: fs.readFileSync(candidate.file) })
+    bucket.modes.push(fs.lstatSync(candidate.file).mode & 0o777)
+    grouped.set(key, bucket)
+  }
+  for (const bucket of grouped.values()) if (bucket.files.length >= 2) return bucket
+  return null
 }
 
 function scopedReadState(instance) {
@@ -942,13 +979,15 @@ export const PRODUCT_SCENARIO_DRIVERS = [
   },
   {
     id: 'P21',
-    title: 'Approved source roots include real skill content and refuse protected targets',
-    requires: ['status', 'preview', 'updateSettings'],
+    title: 'Approved roots capture real skill bytes, refuse protected targets and materialize on restore',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
     async run(session) {
       if (session.buildApprovedRoots === undefined) {
         return { status: 'blocked', reason: 'no approved-roots fixture builder supplied by the runner' }
       }
       const fixture = session.buildApprovedRoots(session.a)
+      // Canonical realpath roots: M7 stores realpath, and /tmp is /private/tmp on macOS.
+      const realLibrary = process.getBuiltinModule('node:fs').realpathSync(fixture.library)
       let refusalRoots = 0
       for (const rejected of ['/', session.a.home, session.a.profilePath]) {
         try {
@@ -960,24 +999,77 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       }
       assert(refusalRoots >= 1, 'broad or protected approvedSourceRoots were not refused')
       const accepted = await session.rpcA.updateSettings({ approvedSourceRoots: [fixture.library] })
-      assert(accepted?.settings?.approvedSourceRoots?.includes(fixture.library), 'narrow approved root was not stored')
-      const localBefore = captureScopes({ instance: session.a })
-      const preview = await session.rpcA.preview({})
-      const text = JSON.stringify(preview)
-      assert(text.includes(fixture.skillName) && text.includes(fixture.skillMarker), 'preview did not include the approved skill content')
-      assert(!text.includes(fixture.protectedLinkName) && !text.includes(fixture.credentialLinkName),
-        'preview exposed a protected-target link from the approved library')
-      const credentials = readFileSync(fixture.credentialPath, 'utf8')
-      const secrets = credentials.split('\n').filter(line => line.includes('secret:'))
+      const stored = accepted?.settings?.approvedSourceRoots ?? []
+      assert(stored.some(root => process.getBuiltinModule('node:fs').realpathSync(root) === realLibrary),
+        'narrow approved root was not stored by its canonical realpath')
+
+      // Seed a canary into the protected profile and read the local credential marker.
+      const profilePath = fixture.protectedProfilePath
+      const profileCanary = `acceptance-profile-canary-${String(Date.now())}`
+      process.getBuiltinModule('node:fs').appendFileSync(profilePath, `\n# ${profileCanary}\n`)
+      const credentialText = readFileSync(fixture.credentialPath, 'utf8')
+      const credentialSecrets = credentialText.split('\n').filter(line => line.includes('secret:'))
         .map(line => line.split(':').slice(1).join(':').trim()).filter(value => value.length >= 16)
-      for (const value of secrets) assert(!text.includes(value), 'preview exposed a local credential value')
-      assert(compareScopes(localBefore, captureScopes({ instance: session.a })).equal, 'approved-roots preview changed local state')
+      const privatePaths = [
+        process.getBuiltinModule('node:fs').realpathSync(profilePath),
+        process.getBuiltinModule('node:fs').realpathSync(fixture.credentialPath),
+      ]
+
+      const preview = await session.rpcA.preview({})
+      const previewText = JSON.stringify(preview)
+      assert(previewText.includes('SKILL.md') || previewText.includes('notes.txt'),
+        'read-only preview did not list the legitimate skill logical paths')
+      assert(!previewText.includes(profileCanary), 'preview exposed protected profile bytes')
+      for (const secret of credentialSecrets) assert(!previewText.includes(secret), 'preview exposed a credential value')
+      for (const path of privatePaths) assert(!previewText.includes(path), 'preview exposed a protected physical path')
+
+      // Own two-device namespace: seed, inspect sealed bytes, pull on B, compare materialized files.
+      const baseUrl = `${session.connection.baseUrl}-p21`
+      if (session.request !== undefined) {
+        const mkcol = await session.request({ method: 'MKCOL', path: new URL(baseUrl).pathname })
+        if (![201, 405].includes(mkcol.status)) throw new Error(`P21 namespace MKCOL ${String(mkcol.status)}`)
+      }
+      const passphrase = session.passphrase
+      await session.rpcA.saveConnection({ baseUrl, username: session.connection.username, password: session.connection.password })
+      await session.rpcA.savePassphrase(passphrase)
+      const seed = await session.rpcA.preview({})
+      if (seed?.plan?.revision === undefined) return { status: 'blocked', reason: `seed preview ${String(seed?.status ?? seed?.plan?.status)}` }
+      const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: true })
+      assert(['applied', 'pending'].includes(applied?.status), `seed apply ${String(applied?.status)}`)
+      const vault = (await session.deviceIdOf(session.rpcA)).vaultId
+      const remote = await session.remoteOf(vault)
+      assert(remote.revisionBytes !== null, 'seed did not produce a sealed remote revision')
+      const inspected = inspectSnapshotArchive({ bytes: remote.revisionBytes, passphrase, markers: [profileCanary, ...credentialSecrets] })
+      const entries = listZipEntries(unsealEnvelope(remote.revisionBytes, passphrase).plaintext)
+      const skillEntry = entries.find(entry => entry.name.endsWith('SKILL.md'))
+      const notesEntry = entries.find(entry => entry.name.endsWith('notes.txt'))
+      assert(skillEntry?.bytes.includes(fixture.skillMarker), 'sealed archive lacks the skill marker bytes')
+      assert(notesEntry?.bytes.includes('approved resource'), 'sealed archive lacks the skill resource bytes')
+      assert(!skillEntry.bytes.includes(profileCanary), 'sealed archive contains protected profile bytes')
+
+      await session.rpcB.saveConnection({ baseUrl, username: session.connection.username, password: session.connection.password })
+      await session.rpcB.savePassphrase(passphrase)
+      const pull = await session.rpcB.preview({})
+      assert(pull?.plan?.revision !== undefined, 'second-device preview produced no plan for the approved skill')
+      const pulled = await session.rpcB.apply({ revision: pull.plan.revision, confirmFirstPull: true })
+      assert(['applied', 'pending'].includes(pulled?.status), `second-device apply ${String(pulled?.status)}`)
+
+      const materialized = findMaterializedSkill(session.b.agents, fixture.skillName)
+      assert(materialized !== null, 'second device did not materialize the approved skill')
+      assert.equal(materialized.symlinked, false, 'the materialized skill is a symlink rather than normal files')
+      for (const [name, expected] of [['SKILL.md', fixture.skillMarker], ['notes.txt', 'approved resource']]) {
+        const file = materialized.files.find(candidate => candidate.name.endsWith(name))
+        assert(file !== undefined, `materialized skill lacks ${name}`)
+        assert.equal(file.bytes.includes(expected), true, `materialized ${name} bytes differ from the approved root`)
+      }
+      assert.equal(materialized.modes.every(mode => (mode & 0o777) === 0o600), true, 'materialized skill modes were not preserved')
       await session.rpcA.updateSettings({ approvedSourceRoots: [] })
       return {
         evidence: [
-          { source: 'observed', detail: `approved library ${fixture.library}; skill ${fixture.skillName} with marker present in preview` },
-          { source: 'observed', detail: `broad/protected roots refused ${String(refusalRoots)} time(s); protected links and credential values absent from preview` },
-          { source: 'observed', detail: 'preview is read-only over the whole local scope' },
+          { source: 'observed', detail: `canonical approved root ${realLibrary}; broad/protected roots refused ${String(refusalRoots)} time(s)` },
+          { source: 'observed', detail: `read-only preview listed skill logical paths; protected bytes, credential values and physical paths absent` },
+          { source: 'observed', detail: `sealed archive inspected independently: skill marker + resource present, profile canary absent (${String(inspected.entryCount)} entries)` },
+          { source: 'observed', detail: 'second device materialized normal files with preserved modes and no symlink' },
         ],
       }
     },

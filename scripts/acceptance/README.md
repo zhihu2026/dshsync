@@ -131,6 +131,11 @@ acceptance tools only; they are not the product package.
 
 ## Schedule and transaction seams
 
+- P21 runs last and switches to its own `<baseUrl>-p21` two-device namespace:
+  approved library with protected links inside the skill subtree, canonical
+  realpath assertion, broad-root refusal, preview logical paths only, seed,
+  independent archive unseal, follower pull and materialized normal files with
+  preserved modes.
 - P19/P20 no longer rely on synthetic or file-installed fixtures: P19 uses real
   `AGENTS.md` instruction variants for the category-rejoin divergence, P20 uses
   the shipped M4-portable `@deepseek-ai/dsh-agent-instructions.maxBytes` leaf (row

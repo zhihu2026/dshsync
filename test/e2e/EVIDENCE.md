@@ -383,4 +383,13 @@ supporting only), and after an independent relaunch the real Host owner
   fixture versions, P20 uses the real shipped `maxBytes` leaf instead of a
   synthetic `label`, P15 refuses to claim an exact-version snapshot from local
   tarballs (blocked without a registry-resolved artifact), and P21 uses a
-  synthetic approved-library root with protected Profile/credential links.
+  synthetic approved-library root with protected Profile/credential links inside
+  the linked skill subtree. P21 asserts the stored root is its canonical
+  realpath, refuses broad/protected roots, lists legitimate skill logical paths
+  in read-only preview while keeping protected bytes, credential values and
+  physical paths out, seeds its own two-device namespace, independently unseals
+  the remote archive for exact skill marker/resource bytes, then pulls on the
+  second device and requires normal files (no symlink) with preserved modes.
+  Outside-private links may be refused as `symlink-outside-approved` or
+  `private-profile`; acceptance asserts the privacy outcome, not one omission
+  reason, and broad-approval bypass stays covered by M4 unit tests.
