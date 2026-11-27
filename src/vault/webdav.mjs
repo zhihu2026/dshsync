@@ -1,0 +1,1038 @@
+import { createHash, randomUUID } from 'node:crypto';
+
+const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+const REVISION_ID_PATTERN = /^[a-f0-9]{64}$/;
+const HEAD_FORMAT = 'dshsync.head/1';
+const HEAD_KEYS = Object.freeze(['format', 'revision', 'parent', 'deviceId', 'createdAt']);
+const DEFAULT_TIMEOUT_MS = 15000;
+const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_HEAD_BYTES = 64 * 1024;
+const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const PROPFIND_BODY = Buffer.from(
+  '<?xml version="1.0" encoding="utf-8"?>'
+  + '<D:propfind xmlns:D="DAV:"><D:prop>'
+  + '<D:resourcetype/><D:getetag/><D:getcontentlength/>'
+  + '</D:prop></D:propfind>',
+  'utf8',
+);
+
+export class DavError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'DavError';
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+export class VaultError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'VaultError';
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+function isLoopbackHost(hostname) {
+  return hostname === 'localhost'
+    || hostname === '::1'
+    || hostname === '[::1]'
+    || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+function encodePathSegments(path) {
+  if (typeof path !== 'string' || !path.startsWith('/')) {
+    throw new DavError('INVALID_PATH', 'WebDAV path must be a string starting with /');
+  }
+  const trailingSlash = path.length > 1 && path.endsWith('/');
+  const segments = path.split('/').slice(1);
+  if (trailingSlash && segments.at(-1) === '') segments.pop();
+  const encoded = [];
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      throw new DavError('INVALID_PATH', `WebDAV path contains an unsafe segment: ${path}`);
+    }
+    if (/[\\\u0000-\u001f\u007f]/.test(segment)) {
+      throw new DavError('INVALID_PATH', `WebDAV path contains an unsafe character: ${path}`);
+    }
+    encoded.push(encodeURIComponent(segment));
+  }
+  return `/${encoded.join('/')}${trailingSlash ? '/' : ''}`;
+}
+
+export function davStatusError(response, method, path) {
+  const status = response?.status ?? 0;
+  const mapping = {
+    400: 'BAD_REQUEST',
+    401: 'AUTH',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    405: 'METHOD_NOT_ALLOWED',
+    408: 'TIMEOUT',
+    409: 'CONFLICT',
+    410: 'GONE',
+    412: 'PRECONDITION_FAILED',
+    413: 'PAYLOAD_TOO_LARGE',
+    423: 'LOCKED',
+    429: 'RATE_LIMITED',
+    507: 'INSUFFICIENT_STORAGE',
+  };
+  const code = mapping[status] ?? (status >= 500 ? 'SERVER' : 'UNEXPECTED_STATUS');
+  return new DavError(code, `${method} ${path} failed with HTTP ${status}`, {
+    status,
+    method,
+    path,
+    retryable: AMBIGUOUS_STATUSES.has(status),
+  });
+}
+
+function isSuccess(status) {
+  return status >= 200 && status < 300;
+}
+
+function isAmbiguousError(error) {
+  return error instanceof DavError && (error.code === 'NETWORK' || error.code === 'TIMEOUT');
+}
+
+function isAmbiguousStatus(status) {
+  return AMBIGUOUS_STATUSES.has(status);
+}
+
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function bytesEqual(left, right) {
+  return Buffer.isBuffer(left) && Buffer.isBuffer(right) && left.equals(right);
+}
+
+function validateVaultId(vaultId) {
+  if (typeof vaultId !== 'string' || !VAULT_ID_PATTERN.test(vaultId)) {
+    throw new VaultError('INVALID_VAULT_ID', 'vaultId must match [A-Za-z0-9][A-Za-z0-9._-]{2,63}');
+  }
+  return vaultId;
+}
+
+function validateDeviceId(deviceId) {
+  if (typeof deviceId !== 'string' || !DEVICE_ID_PATTERN.test(deviceId)) {
+    throw new VaultError('INVALID_DEVICE_ID', 'deviceId must match [A-Za-z0-9][A-Za-z0-9._-]{2,63}');
+  }
+  return deviceId;
+}
+
+function validateRevisionId(revisionId) {
+  if (typeof revisionId !== 'string' || !REVISION_ID_PATTERN.test(revisionId)) {
+    throw new VaultError('INVALID_REVISION_ID', 'revisionId must be a lowercase SHA-256 hex digest');
+  }
+  return revisionId;
+}
+
+function decodeXml(value) {
+  return value
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&');
+}
+
+function parseMultiStatus(xml) {
+  const blocks = xml.match(/<(?:D|d):response\b[\s\S]*?<\/(?:D|d):response>/g) ?? [];
+  const entries = [];
+  for (const block of blocks) {
+    const hrefMatch = block.match(/<(?:D|d):href>([\s\S]*?)<\/(?:D|d):href>/);
+    if (!hrefMatch) continue;
+    let href = decodeXml(hrefMatch[1]).trim();
+    if (/^https?:\/\//i.test(href)) {
+      href = new URL(href).pathname;
+    }
+    try {
+      href = decodeURIComponent(href);
+    } catch {
+      continue;
+    }
+    const etagMatch = block.match(/<(?:D|d):getetag>([\s\S]*?)<\/(?:D|d):getetag>/);
+    const sizeMatch = block.match(/<(?:D|d):getcontentlength>([\s\S]*?)<\/(?:D|d):getcontentlength>/);
+    entries.push({
+      href,
+      collection: href.endsWith('/'),
+      etag: etagMatch ? decodeXml(etagMatch[1]).trim() : null,
+      size: sizeMatch ? Number(decodeXml(sizeMatch[1]).trim()) : null,
+    });
+  }
+  return entries;
+}
+
+function publicError(error) {
+  if (error instanceof DavError) {
+    return {
+      code: error.code,
+      status: error.status,
+      message: error.message,
+      retryable: error.retryable === true,
+    };
+  }
+  if (error instanceof VaultError) {
+    return { code: error.code, message: error.message };
+  }
+  return { code: 'UNEXPECTED', message: 'unexpected vault error' };
+}
+
+export function createWebDavTransport(options = {}) {
+  if (!options.baseUrl) {
+    throw new DavError('INVALID_URL', 'baseUrl is required');
+  }
+  let base;
+  try {
+    base = new URL(options.baseUrl);
+  } catch {
+    throw new DavError('INVALID_URL', 'baseUrl must be a valid URL');
+  }
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') {
+    throw new DavError('INVALID_URL', 'WebDAV baseUrl must use http or https');
+  }
+  if (base.protocol === 'http:' && !isLoopbackHost(base.hostname) && options.allowInsecureHttp !== true) {
+    throw new DavError(
+      'INSECURE_TRANSPORT',
+      'plain http WebDAV is only allowed for loopback hosts or with allowInsecureHttp',
+    );
+  }
+
+  let authorization = null;
+  if (options.username !== undefined || options.password !== undefined) {
+    const username = options.username;
+    const password = options.password;
+    if (typeof username !== 'string' || typeof password !== 'string'
+      || username.length === 0 || /[\r\n]/.test(username) || /[\r\n]/.test(password)) {
+      throw new DavError('BAD_CREDENTIALS', 'WebDAV username and password must be safe non-empty strings');
+    }
+    authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+  }
+
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new DavError('INVALID_OPTION', 'a fetch implementation is required');
+  }
+  const timeoutMs = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : DEFAULT_TIMEOUT_MS;
+  const maxResponseBytes = Number.isSafeInteger(options.maxResponseBytes) && options.maxResponseBytes > 0
+    ? options.maxResponseBytes
+    : DEFAULT_MAX_RESPONSE_BYTES;
+  const basePath = base.pathname.endsWith('/') ? base.pathname : `${base.pathname}/`;
+  const origin = base.origin;
+
+  async function perform(method, path, url, requestOptions) {
+    const headers = { 'User-Agent': 'dshsync-vault/1' };
+    for (const [key, value] of Object.entries(requestOptions.headers ?? {})) {
+      headers[key] = value;
+    }
+    if (authorization !== null) headers.Authorization = authorization;
+    const body = requestOptions.body;
+    if (body !== undefined && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) {
+      throw new DavError('INVALID_OPTION', 'WebDAV request body must be a Buffer or Uint8Array');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), requestOptions.timeoutMs ?? timeoutMs);
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : Buffer.from(body),
+        signal: controller.signal,
+        redirect: 'manual',
+      });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new DavError('TIMEOUT', `${method} ${path} timed out`, { method, path });
+      }
+      throw new DavError('NETWORK', `${method} ${path} failed at the network layer`, {
+        method,
+        path,
+        cause: error?.message,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const limit = requestOptions.maxResponseBytes ?? maxResponseBytes;
+    const declaredLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(declaredLength) && declaredLength > limit) {
+      throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
+        method,
+        path,
+        status: response.status,
+      });
+    }
+    let bytes = Buffer.alloc(0);
+    if (method !== 'HEAD') {
+      bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.length > limit) {
+        throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
+          method,
+          path,
+          status: response.status,
+        });
+      }
+    }
+    return {
+      status: response.status,
+      ok: response.ok,
+      headers: response.headers,
+      etag: response.headers.get('etag'),
+      bytes,
+    };
+  }
+
+  function request(method, path, requestOptions = {}) {
+    const encoded = encodePathSegments(path);
+    const url = `${origin}${basePath === '/' ? '' : basePath.slice(0, -1)}${encoded}`;
+    return perform(method.toUpperCase(), path, url, requestOptions);
+  }
+
+  return {
+    request,
+    get(path, requestOptions) {
+      return request('GET', path, requestOptions);
+    },
+    head(path, requestOptions) {
+      return request('HEAD', path, requestOptions);
+    },
+    put(path, bytes, headers = {}, requestOptions = {}) {
+      return request('PUT', path, { ...requestOptions, headers, body: bytes });
+    },
+    delete(path, headers = {}, requestOptions = {}) {
+      return request('DELETE', path, { ...requestOptions, headers });
+    },
+    options(path, requestOptions) {
+      return request('OPTIONS', path, requestOptions);
+    },
+    mkcol(path, requestOptions) {
+      return request('MKCOL', path, requestOptions);
+    },
+    propfind(path, depth = '1', requestOptions = {}) {
+      return request('PROPFIND', path, {
+        ...requestOptions,
+        headers: {
+          Depth: depth,
+          'Content-Type': 'application/xml; charset=utf-8',
+          ...(requestOptions.headers ?? {}),
+        },
+        body: PROPFIND_BODY,
+      });
+    },
+  };
+}
+
+function validateHeadValue(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return 'not-an-object';
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== HEAD_KEYS.length || keys.some((key) => !HEAD_KEYS.includes(key))) {
+    return 'unexpected-fields';
+  }
+  if (value.format !== HEAD_FORMAT) return 'unsupported-format';
+  if (typeof value.revision !== 'string' || !REVISION_ID_PATTERN.test(value.revision)) {
+    return 'invalid-revision';
+  }
+  if (value.parent !== null && (typeof value.parent !== 'string' || !REVISION_ID_PATTERN.test(value.parent))) {
+    return 'invalid-parent';
+  }
+  if (typeof value.deviceId !== 'string' || !DEVICE_ID_PATTERN.test(value.deviceId)) {
+    return 'invalid-device-id';
+  }
+  if (typeof value.createdAt !== 'string') return 'invalid-created-at';
+  const timestamp = new Date(value.createdAt);
+  if (Number.isNaN(timestamp.getTime()) || timestamp.toISOString() !== value.createdAt) {
+    return 'invalid-created-at';
+  }
+  return null;
+}
+
+function conditionsHold(current, conditions) {
+  if (conditions.ifMatch !== undefined) {
+    if (conditions.ifMatch === '*') return current !== null;
+    return current !== null && current.etag === conditions.ifMatch;
+  }
+  if (conditions.ifNoneMatch !== undefined) {
+    if (conditions.ifNoneMatch === '*') return current === null;
+    return current === null || current.etag !== conditions.ifNoneMatch;
+  }
+  return false;
+}
+
+function conditionHeaders(conditions) {
+  const headers = {};
+  if (conditions.ifMatch !== undefined) headers['If-Match'] = conditions.ifMatch;
+  if (conditions.ifNoneMatch !== undefined) headers['If-None-Match'] = conditions.ifNoneMatch;
+  return headers;
+}
+
+export function createVaultStore(options = {}) {
+  const { transport } = options;
+  if (!transport || typeof transport.request !== 'function') {
+    throw new VaultError('INVALID_OPTION', 'a WebDAV transport is required');
+  }
+  const vaultId = validateVaultId(options.vaultId);
+  const deviceId = options.deviceId === undefined || options.deviceId === null
+    ? null
+    : validateDeviceId(options.deviceId);
+  const now = typeof options.now === 'function' ? options.now : () => new Date();
+  const requireConditionalWrites = options.requireConditionalWrites !== false;
+
+  const namespace = `dshsync/v1/${vaultId}`;
+  const base = `/${namespace}`;
+  const paths = Object.freeze({
+    root: `${base}/`,
+    head: `${base}/snapshots/head.json`,
+    snapshots: `${base}/snapshots/`,
+    revisions: `${base}/snapshots/revisions/`,
+    history: `${base}/snapshots/history/`,
+    peers: `${base}/peers/`,
+    quarantine: `${base}/quarantine/heads/`,
+    probe: `${base}/_probe/`,
+  });
+  const namespaceDirectories = [
+    '/dshsync/',
+    '/dshsync/v1/',
+    `${base}/`,
+    paths.snapshots,
+    paths.revisions,
+    paths.history,
+    paths.peers,
+    `${base}/quarantine/`,
+    paths.quarantine,
+    paths.probe,
+  ];
+
+  let capabilityCache = null;
+
+  async function requireSuccess(response, method, path) {
+    if (!isSuccess(response.status)) {
+      throw davStatusError(response, method, path);
+    }
+    return response;
+  }
+
+  async function ensureNamespace() {
+    for (const directory of namespaceDirectories) {
+      const response = await transport.mkcol(directory);
+      if (isSuccess(response.status) || response.status === 405) continue;
+      throw davStatusError(response, 'MKCOL', directory);
+    }
+  }
+
+  async function readRaw(path) {
+    const response = await transport.get(path);
+    if (response.status === 404) return null;
+    await requireSuccess(response, 'GET', path);
+    let etag = response.etag;
+    if (!etag) {
+      const head = await transport.head(path);
+      if (head.status === 404) return null;
+      await requireSuccess(head, 'HEAD', path);
+      etag = head.etag;
+    }
+    if (!etag) {
+      throw new DavError('CAPABILITY', `server did not expose an ETag for ${path}`, { path });
+    }
+    return { bytes: response.bytes, etag };
+  }
+
+  async function headEtag(path) {
+    const response = await transport.head(path);
+    if (response.status === 404) return null;
+    await requireSuccess(response, 'HEAD', path);
+    return response.etag ?? null;
+  }
+
+  async function etagOf(response, path) {
+    if (response.etag) return response.etag;
+    const etag = await headEtag(path);
+    if (!etag) {
+      throw new DavError('CAPABILITY', `server did not expose an ETag for ${path}`, { path });
+    }
+    return etag;
+  }
+
+  async function resolveAmbiguous(path, bytes, conditions) {
+    let current;
+    try {
+      current = await readRaw(path);
+    } catch {
+      return { status: 'unknown', reason: 'verification-failed' };
+    }
+    if (current !== null && bytesEqual(current.bytes, bytes)) {
+      return { status: 'applied', etag: current.etag, recovery: 'verified-applied' };
+    }
+    if (current !== null || conditions.ifMatch !== undefined) {
+      if (!conditionsHold(current, conditions)) {
+        return { status: 'precondition-failed', etag: current?.etag ?? null, recovery: 'verified-changed' };
+      }
+    }
+    return { status: 'not-applied', etag: current?.etag ?? null, recovery: 'verified-not-applied' };
+  }
+
+  async function putWithConditions(path, bytes, conditions) {
+    if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
+      throw new VaultError('INVALID_OPTION', 'conditional writes require If-Match or If-None-Match');
+    }
+    let retried = false;
+
+    const attempt = async () => {
+      let response;
+      try {
+        response = await transport.put(path, bytes, conditionHeaders(conditions));
+      } catch (error) {
+        if (!isAmbiguousError(error)) throw error;
+        const resolved = await resolveAmbiguous(path, bytes, conditions);
+        if (resolved.status === 'not-applied') {
+          if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
+          retried = true;
+          const retry = await attempt();
+          if (retry.status === 'applied') {
+            return { ...retry, recovery: 'verified-not-applied-retried' };
+          }
+          return retry;
+        }
+        return resolved;
+      }
+
+      if (isSuccess(response.status)) {
+        return { status: 'applied', etag: await etagOf(response, path) };
+      }
+      if (response.status === 412) {
+        return { status: 'precondition-failed', etag: response.etag ?? null };
+      }
+      if (isAmbiguousStatus(response.status)) {
+        const resolved = await resolveAmbiguous(path, bytes, conditions);
+        if (resolved.status === 'not-applied') {
+          if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
+          retried = true;
+          const retry = await attempt();
+          if (retry.status === 'applied') {
+            return { ...retry, recovery: 'verified-not-applied-retried' };
+          }
+          return retry;
+        }
+        return resolved;
+      }
+      throw davStatusError(response, 'PUT', path);
+    };
+
+    return attempt();
+  }
+
+  async function putImmutable(path, bytes) {
+    const result = await putWithConditions(path, bytes, { ifNoneMatch: '*' });
+    if (result.status === 'applied') {
+      return { status: 'created', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
+    }
+    if (result.status === 'precondition-failed') {
+      let existing;
+      try {
+        existing = await readRaw(path);
+      } catch {
+        return { status: 'unknown', reason: 'immutable-read-failed' };
+      }
+      if (existing === null) return { status: 'unknown', reason: 'immutable-read-missing' };
+      if (bytesEqual(existing.bytes, bytes)) return { status: 'exists', etag: existing.etag };
+      return { status: 'collision', etag: existing.etag };
+    }
+    return result;
+  }
+
+  async function readHead() {
+    const raw = await readRaw(paths.head);
+    if (raw === null) {
+      return { head: null, etag: null, raw: null, invalid: null };
+    }
+    if (raw.bytes.length > MAX_HEAD_BYTES) {
+      return {
+        head: null,
+        etag: raw.etag,
+        raw: raw.bytes,
+        invalid: { reason: 'head-too-large', bytes: raw.bytes, etag: raw.etag },
+      };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.bytes.toString('utf8'));
+    } catch {
+      return {
+        head: null,
+        etag: raw.etag,
+        raw: raw.bytes,
+        invalid: { reason: 'invalid-json', bytes: raw.bytes, etag: raw.etag },
+      };
+    }
+    const reason = validateHeadValue(parsed);
+    if (reason !== null) {
+      return {
+        head: null,
+        etag: raw.etag,
+        raw: raw.bytes,
+        invalid: { reason, bytes: raw.bytes, etag: raw.etag },
+      };
+    }
+    return { head: parsed, etag: raw.etag, raw: raw.bytes, invalid: null };
+  }
+
+  async function listCollection(path) {
+    const response = await transport.propfind(path, '1');
+    if (response.status === 404) return [];
+    await requireSuccess(response, 'PROPFIND', path);
+    return parseMultiStatus(response.bytes.toString('utf8'));
+  }
+
+  async function listRevisions() {
+    const entries = await listCollection(paths.revisions);
+    const revisions = [];
+    for (const entry of entries) {
+      if (entry.collection) continue;
+      const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
+      if (!name.endsWith('.seal')) continue;
+      const id = name.slice(0, -5);
+      if (!REVISION_ID_PATTERN.test(id)) continue;
+      revisions.push({ id, etag: entry.etag, size: entry.size });
+    }
+    return revisions.sort((left, right) => left.id.localeCompare(right.id));
+  }
+
+  async function listHistory() {
+    const entries = await listCollection(paths.history);
+    const records = [];
+    for (const entry of entries) {
+      if (entry.collection) continue;
+      const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      if (!REVISION_ID_PATTERN.test(id)) continue;
+      const record = { id, etag: entry.etag, bytes: null, head: null, invalidReason: null };
+      try {
+        const raw = await readRaw(`${paths.history}${id}.json`);
+        if (raw === null) {
+          record.invalidReason = 'missing';
+          records.push(record);
+          continue;
+        }
+        record.bytes = raw.bytes;
+        record.etag = raw.etag;
+        const parsed = JSON.parse(raw.bytes.toString('utf8'));
+        const reason = validateHeadValue(parsed);
+        if (reason === null) record.head = parsed;
+        else record.invalidReason = reason;
+      } catch (error) {
+        if (error instanceof VaultError || error instanceof DavError) {
+          record.invalidReason = error.code === 'AUTH' || error.code === 'FORBIDDEN' ? error.code : 'read-failed';
+        } else {
+          record.invalidReason = 'read-failed';
+        }
+      }
+      records.push(record);
+    }
+    return records.sort((left, right) => left.id.localeCompare(right.id));
+  }
+
+  async function listPeerIds() {
+    const entries = await listCollection(paths.peers);
+    const ids = [];
+    for (const entry of entries) {
+      if (entry.collection) continue;
+      const name = entry.href.slice(entry.href.lastIndexOf('/') + 1);
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -5);
+      if (!DEVICE_ID_PATTERN.test(id)) continue;
+      ids.push(id);
+    }
+    return ids.sort();
+  }
+
+  async function readRevision(revisionId) {
+    validateRevisionId(revisionId);
+    const raw = await readRaw(`${paths.revisions}${revisionId}.seal`);
+    if (raw === null) {
+      throw new VaultError('REVISION_NOT_FOUND', `remote revision ${revisionId} does not exist`);
+    }
+    if (sha256Hex(raw.bytes) !== revisionId) {
+      throw new VaultError('REVISION_INTEGRITY', `remote revision ${revisionId} does not match its content hash`);
+    }
+    return { id: revisionId, bytes: raw.bytes, etag: raw.etag };
+  }
+
+  async function readPeer(deviceIdToRead) {
+    validateDeviceId(deviceIdToRead);
+    return readRaw(`${paths.peers}${deviceIdToRead}.json`);
+  }
+
+  async function putPeer(deviceIdToWrite, bytes, conditions = {}) {
+    validateDeviceId(deviceIdToWrite);
+    if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
+      throw new VaultError('INVALID_OPTION', 'peer record must be a Buffer or Uint8Array');
+    }
+    if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
+      throw new VaultError('INVALID_OPTION', 'peer records require a conditional write');
+    }
+    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, Buffer.from(bytes), conditions);
+    if (result.status === 'applied') return { status: 'applied', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
+    if (result.status === 'precondition-failed') return { status: 'conflict', etag: result.etag };
+    return result;
+  }
+
+  async function probeConditionalWrites() {
+    await ensureNamespace();
+    const probePath = `${paths.probe}${randomUUID()}.probe`;
+    const reasons = [];
+    const wrongEtag = `"${'0'.repeat(64)}"`;
+    let immutableCreate = false;
+    let strongEtags = false;
+    let etagSource = null;
+    let create = null;
+    let update = null;
+
+    try {
+      create = await transport.put(probePath, Buffer.from('probe-1'), { 'If-None-Match': '*' });
+      if (create.status === 401 || create.status === 403) {
+        throw davStatusError(create, 'PUT', probePath);
+      }
+      if (!isSuccess(create.status)) {
+        reasons.push(`probe-create-${create.status}`);
+      } else {
+        let firstEtag = create.etag;
+        etagSource = firstEtag ? 'put' : null;
+        if (!firstEtag) {
+          firstEtag = await headEtag(probePath);
+          if (firstEtag) etagSource = 'head';
+        }
+        if (!firstEtag) {
+          reasons.push('etag-unavailable');
+        } else {
+          const duplicate = await transport.put(probePath, Buffer.from('probe-2'), { 'If-None-Match': '*' });
+          immutableCreate = duplicate.status === 412;
+          if (!immutableCreate) reasons.push(`if-none-match-not-enforced-${duplicate.status}`);
+
+          const wrong = await transport.put(probePath, Buffer.from('probe-3'), { 'If-Match': wrongEtag });
+          if (wrong.status !== 412) reasons.push(`if-match-not-enforced-${wrong.status}`);
+
+          update = await transport.put(probePath, Buffer.from('probe-4'), { 'If-Match': firstEtag });
+          if (!isSuccess(update.status)) {
+            reasons.push(`if-match-update-${update.status}`);
+          } else {
+            let secondEtag = update.etag;
+            if (!secondEtag) secondEtag = await headEtag(probePath);
+            if (!secondEtag) reasons.push('etag-refresh-unavailable');
+            else if (secondEtag === firstEtag) reasons.push('etag-not-refreshed');
+
+            const stale = await transport.put(probePath, Buffer.from('probe-5'), { 'If-Match': firstEtag });
+            if (stale.status !== 412) reasons.push(`stale-if-match-not-enforced-${stale.status}`);
+
+            strongEtags = !firstEtag.startsWith('W/') && (!secondEtag || !secondEtag.startsWith('W/'));
+          }
+        }
+      }
+    } finally {
+      try {
+        await transport.delete(probePath);
+      } catch {
+        // Best-effort cleanup; the probe is isolated and never carries snapshot data.
+      }
+    }
+
+    return {
+      conditionalWrites: reasons.length === 0 && create !== null && isSuccess(create.status),
+      immutableCreate,
+      strongEtags,
+      etagSource,
+      reasons,
+    };
+  }
+
+  async function ensureCapabilities() {
+    if (!requireConditionalWrites) return null;
+    if (capabilityCache !== null) return capabilityCache;
+    const capability = await probeConditionalWrites();
+    if (!capability.conditionalWrites) {
+      throw new VaultError(
+        'UNSUPPORTED_CONDITIONAL_WRITES',
+        'the WebDAV server does not enforce the conditional writes required by the vault',
+        { capability },
+      );
+    }
+    capabilityCache = capability;
+    return capability;
+  }
+
+  async function recordHistory(revisionId, headBytes) {
+    try {
+      const result = await putImmutable(`${paths.history}${revisionId}.json`, headBytes);
+      return result.status === 'created' || result.status === 'exists';
+    } catch {
+      return false;
+    }
+  }
+
+  async function publish(publishOptions = {}) {
+    if (!Buffer.isBuffer(publishOptions.sealedBytes) && !(publishOptions.sealedBytes instanceof Uint8Array)) {
+      throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes must be a Buffer or Uint8Array');
+    }
+    const sealedBytes = Buffer.from(publishOptions.sealedBytes);
+    if (sealedBytes.length === 0) {
+      throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes must not be empty');
+    }
+    const publisherDeviceId = publishOptions.deviceId === undefined
+      ? deviceId
+      : publishOptions.deviceId;
+    if (publisherDeviceId === null || publisherDeviceId === undefined) {
+      throw new VaultError('DEVICE_ID_REQUIRED', 'a stable deviceId is required to publish');
+    }
+    validateDeviceId(publisherDeviceId);
+    if (publishOptions.expectedEtag !== undefined && publishOptions.expectedEtag !== null
+      && typeof publishOptions.expectedEtag !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
+    }
+
+    await ensureNamespace();
+    await ensureCapabilities();
+
+    const current = await readHead();
+    if (current.invalid !== null) {
+      throw new VaultError(
+        'INVALID_HEAD',
+        'the remote head is invalid; explicit repair is required',
+        { invalid: { ...current.invalid } },
+      );
+    }
+    if (publishOptions.expectedEtag !== undefined) {
+      const expected = publishOptions.expectedEtag;
+      if ((expected === null && current.etag !== null) || (expected !== null && current.etag !== expected)) {
+        return {
+          status: 'conflict',
+          revisionId: null,
+          head: current.head,
+          etag: current.etag,
+          expectedEtag: expected,
+        };
+      }
+    }
+
+    const revisionId = sha256Hex(sealedBytes);
+    const revision = await putImmutable(`${paths.revisions}${revisionId}.seal`, sealedBytes);
+    if (revision.status === 'collision') {
+      throw new VaultError('REVISION_COLLISION', `remote revision ${revisionId} contains different bytes`);
+    }
+    if (revision.status === 'unknown') {
+      return {
+        status: 'unknown',
+        revisionId,
+        revision,
+        reason: revision.reason ?? 'revision-outcome-unknown',
+        head: current.head,
+        etag: current.etag,
+      };
+    }
+
+    const head = {
+      format: HEAD_FORMAT,
+      revision: revisionId,
+      parent: current.head === null ? null : current.head.revision,
+      deviceId: publisherDeviceId,
+      createdAt: now().toISOString(),
+    };
+    const invalidHead = validateHeadValue(head);
+    if (invalidHead !== null) {
+      throw new VaultError('INVALID_OPTION', `generated head is invalid: ${invalidHead}`);
+    }
+    const headBytes = Buffer.from(JSON.stringify(head), 'utf8');
+    const conditions = current.etag === null ? { ifNoneMatch: '*' } : { ifMatch: current.etag };
+    const headResult = await putWithConditions(paths.head, headBytes, conditions);
+
+    if (headResult.status === 'applied') {
+      const historyRecorded = await recordHistory(revisionId, headBytes);
+      return {
+        status: 'applied',
+        revisionId,
+        revision,
+        head,
+        etag: headResult.etag,
+        historyRecorded,
+        ...(headResult.recovery ? { recovery: headResult.recovery } : {}),
+      };
+    }
+    if (headResult.status === 'precondition-failed') {
+      const latest = await readHead();
+      return {
+        status: 'conflict',
+        revisionId,
+        revision,
+        head: latest.head,
+        etag: latest.etag,
+        expectedEtag: current.etag,
+        ...(latest.invalid ? { invalidHead: { ...latest.invalid } } : {}),
+      };
+    }
+    return {
+      status: 'unknown',
+      revisionId,
+      revision,
+      reason: headResult.reason ?? 'head-outcome-unknown',
+      head: current.head,
+      etag: current.etag,
+    };
+  }
+
+  async function verifyConnection() {
+    try {
+      const optionsResponse = await transport.options(paths.root);
+      if (!isSuccess(optionsResponse.status)) {
+        throw davStatusError(optionsResponse, 'OPTIONS', paths.root);
+      }
+      const dav = optionsResponse.headers.get('dav');
+      let namespaceReady = false;
+      const propfind = await transport.propfind(paths.root, '0');
+      if (isSuccess(propfind.status)) namespaceReady = true;
+      else if (propfind.status === 404 || propfind.status === 405) namespaceReady = false;
+      else throw davStatusError(propfind, 'PROPFIND', paths.root);
+
+      return {
+        ok: true,
+        vaultId,
+        namespace,
+        dav: dav ?? null,
+        davClasses: dav === null ? [] : [...dav.matchAll(/\b(\d)\b/g)].map((match) => Number(match[1])),
+        namespaceReady,
+      };
+    } catch (error) {
+      return { ok: false, vaultId, namespace, error: publicError(error) };
+    }
+  }
+
+  async function getStatus() {
+    const connection = await verifyConnection();
+    const status = {
+      ok: false,
+      connected: connection.ok,
+      vaultId,
+      namespace,
+      head: null,
+      invalidHead: null,
+      revisions: 0,
+      history: 0,
+      peers: 0,
+      capabilities: null,
+      connection: connection.ok
+        ? { dav: connection.dav, davClasses: connection.davClasses, namespaceReady: connection.namespaceReady }
+        : { error: connection.error },
+      error: null,
+    };
+    try {
+      const read = await readHead();
+      if (read.head !== null) status.head = { ...read.head };
+      if (read.invalid !== null) {
+        status.invalidHead = {
+          reason: read.invalid.reason,
+          etag: read.invalid.etag,
+          bytesLength: read.invalid.bytes.length,
+          sha256: sha256Hex(read.invalid.bytes),
+        };
+      }
+      status.revisions = (await listRevisions()).length;
+      status.history = (await listHistory()).length;
+      status.peers = (await listPeerIds()).length;
+      status.ok = connection.ok;
+    } catch (error) {
+      status.error = publicError(error);
+      status.ok = false;
+    }
+    if (!connection.ok && status.error === null) {
+      status.error = connection.error;
+    }
+    return status;
+  }
+
+  async function repairHead(repairOptions = {}) {
+    const invalid = repairOptions.invalid;
+    if (!invalid || !Buffer.isBuffer(invalid.bytes) || typeof invalid.etag !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes and ETag');
+    }
+    const newHead = repairOptions.newHead;
+    const invalidReason = validateHeadValue(newHead);
+    if (invalidReason !== null) {
+      throw new VaultError('INVALID_OPTION', `repair head is invalid: ${invalidReason}`);
+    }
+    await ensureNamespace();
+
+    const current = await readHead();
+    if (current.head !== null) {
+      throw new VaultError('HEAD_NOT_INVALID', 'refusing to repair a remote head that parses normally');
+    }
+    if (current.invalid === null) {
+      throw new VaultError('HEAD_NOT_INVALID', 'no invalid remote head is present to repair');
+    }
+    if (current.invalid.etag !== invalid.etag || !bytesEqual(current.invalid.bytes, invalid.bytes)) {
+      throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
+    }
+
+    await readRevision(newHead.revision);
+    if (newHead.parent !== null) await readRevision(newHead.parent);
+
+    const quarantinedId = sha256Hex(invalid.bytes);
+    const quarantine = await putImmutable(`${paths.quarantine}${quarantinedId}.json`, invalid.bytes);
+    if (quarantine.status === 'collision') {
+      throw new VaultError('QUARANTINE_COLLISION', 'quarantine object already contains different bytes');
+    }
+    if (quarantine.status === 'unknown') {
+      throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'quarantine outcome could not be verified', {
+        reason: quarantine.reason,
+      });
+    }
+
+    const headBytes = Buffer.from(JSON.stringify(newHead), 'utf8');
+    const result = await putWithConditions(paths.head, headBytes, { ifMatch: invalid.etag });
+    if (result.status === 'applied') {
+      const historyRecorded = await recordHistory(newHead.revision, headBytes);
+      return {
+        status: 'applied',
+        head: newHead,
+        etag: result.etag,
+        quarantinedId,
+        historyRecorded,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+      };
+    }
+    if (result.status === 'precondition-failed') {
+      const latest = await readHead();
+      throw new VaultError('HEAD_CONFLICT', 'the remote head changed during repair', {
+        head: latest.head,
+        etag: latest.etag,
+      });
+    }
+    throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'repair head outcome could not be verified', {
+      reason: result.reason,
+    });
+  }
+
+  return {
+    vaultId,
+    namespace,
+    deviceId,
+    paths,
+    ensureNamespace,
+    probeConditionalWrites,
+    verifyConnection,
+    getStatus,
+    readHead,
+    listRevisions,
+    listHistory,
+    listPeerIds,
+    readRevision,
+    readPeer,
+    putPeer,
+    publish,
+    repairHead,
+  };
+}
