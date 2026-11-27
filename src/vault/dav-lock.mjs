@@ -159,19 +159,35 @@ function parseLockDiscovery(xml) {
   return locks;
 }
 
-function hrefPath(href, origin) {
-  if (typeof href !== 'string') return null;
+function canonicalUrlPath(pathname) {
+  return pathname.split('/').map((segment) => {
+    let decoded = segment;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return segment;
+    }
+    return encodeURIComponent(decoded);
+  }).join('/');
+}
+
+function canonicalResourceUrl(value, base) {
+  if (typeof value !== 'string') return null;
   try {
-    const url = new URL(href, origin ?? 'http://dav.invalid');
-    return decodeURIComponent(url.pathname);
+    const url = new URL(value, base ?? 'http://dav.invalid');
+    return {
+      origin: url.origin.toLowerCase(),
+      path: canonicalUrlPath(url.pathname).replace(/\/$/, '') || '/',
+    };
   } catch {
     return null;
   }
 }
 
-function comparePath(left, right) {
-  const normalize = (value) => (value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value);
-  return normalize(left) === normalize(right);
+function sameResourceUrl(left, right) {
+  const a = canonicalResourceUrl(left, right);
+  const b = canonicalResourceUrl(right, right);
+  return a !== null && b !== null && a.origin === b.origin && a.path === b.path;
 }
 
 function parseTimeoutValue(value) {
@@ -194,7 +210,7 @@ function lockBody(owner) {
 }
 
 function lockFromResponse(path, response, options) {
-  const origin = options.origin ?? null;
+  const requestUrl = options.requestUrl ?? null;
   const headerToken = parseLockTokenValue(headerValue(response, 'lock-token'));
   const xml = Buffer.isBuffer(response.bytes) ? response.bytes.toString('utf8') : '';
   const locks = parseLockDiscovery(xml);
@@ -210,27 +226,39 @@ function lockFromResponse(path, response, options) {
   if (token === null) {
     return { status: 'unknown', reason: 'missing-lock-token' };
   }
-
-  let detail = locks.find((lock) => lock.token === token) ?? null;
-  if (detail !== null && detail.root !== null) {
-    const rootPath = hrefPath(detail.root, origin);
-    if (rootPath === null || !comparePath(rootPath, path)) {
-      return { status: 'ambiguous', reason: 'lock-root-mismatch' };
-    }
+  if (options.expectedToken !== undefined && token !== options.expectedToken) {
+    return { status: 'unknown', reason: 'lock-token-mismatch' };
   }
-  if (detail !== null && detail.scope === 'shared') {
+
+  const detail = locks.find((lock) => lock.token === token) ?? null;
+  if (detail === null) {
+    return { status: 'unknown', reason: 'missing-lock-metadata' };
+  }
+  if (detail.scope === 'shared') {
     return { status: 'ambiguous', reason: 'shared-lock-returned' };
   }
-  if (detail === null) {
-    detail = { scope: null, depth: null, timeout: null };
+  if (detail.root !== null) {
+    if (requestUrl === null || !sameResourceUrl(detail.root, requestUrl)) {
+      return { status: 'ambiguous', reason: 'lock-root-mismatch' };
+    }
+  } else if (headerToken === null && options.expectedToken === undefined) {
+    return { status: 'unknown', reason: 'missing-lockroot' };
   }
 
   const serverTimeout = parseTimeoutValue(detail.timeout);
-  const timeoutSeconds = serverTimeout ?? options.timeoutSeconds;
+  if (serverTimeout === null) {
+    return { status: 'ambiguous', reason: 'non-finite-lock-lease' };
+  }
+  if (serverTimeout < 1 || serverTimeout > MAX_LOCK_TIMEOUT_SECONDS) {
+    return { status: 'ambiguous', reason: 'invalid-lock-lease' };
+  }
+  const requested = options.requestedTimeoutSeconds ?? serverTimeout;
+  const granted = Math.min(serverTimeout, requested);
   return {
     status: 'held',
     token,
-    timeoutSeconds,
+    timeoutSeconds: granted,
+    serverTimeoutSeconds: serverTimeout,
     depth: detail.depth ?? null,
     lockNullCreated: response.status === 201,
   };
@@ -238,7 +266,8 @@ function lockFromResponse(path, response, options) {
 
 function makeLock(dav, path, token, detail, options) {
   const now = options.now;
-  let expiresAt = now() + detail.timeoutSeconds * 1000;
+  const startedAt = options.startedAt ?? now();
+  let expiresAt = startedAt + detail.timeoutSeconds * 1000;
   const lock = {
     path,
     scope: 'exclusive',
@@ -264,7 +293,7 @@ function makeLock(dav, path, token, detail, options) {
       expiresAt = value;
     },
   };
-  LOCK_STATE.set(lock, { token, dav, closed: false, now });
+  LOCK_STATE.set(lock, { token, dav, closed: false, now, requestUrl: options.requestUrl ?? null });
   return lock;
 }
 
@@ -274,6 +303,10 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
   const now = options.now ?? Date.now;
   const owner = options.owner ?? 'dshsync-vault-lock';
   const body = lockBody(owner);
+  const startedAt = now();
+  const requestUrl = options.requestUrl
+    ?? (typeof dav.urlFor === 'function' ? dav.urlFor(target) : null)
+    ?? (typeof dav.origin === 'string' ? `${dav.origin}${target}` : null);
 
   let response;
   try {
@@ -294,13 +327,13 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
   const status = response.status;
   if (status === 200 || status === 201) {
     const parsed = lockFromResponse(target, response, {
-      origin: options.origin ?? dav.origin,
-      timeoutSeconds,
+      requestUrl,
+      requestedTimeoutSeconds: timeoutSeconds,
     });
     if (parsed.status !== 'held') return parsed;
     return {
       status: 'held',
-      lock: makeLock(dav, target, parsed.token, parsed, { now }),
+      lock: makeLock(dav, target, parsed.token, parsed, { now, startedAt, requestUrl }),
     };
   }
   if (status === 423) return { status: 'locked', httpStatus: status };
@@ -317,6 +350,7 @@ export async function refreshLock(lock, options = {}) {
   const state = LOCK_STATE.get(lock);
   if (!state || state.closed) return { status: 'lost', reason: 'closed' };
   const timeoutSeconds = normalizeTimeout(options.timeoutSeconds ?? lock.timeoutSeconds ?? DEFAULT_LOCK_TIMEOUT_SECONDS);
+  const startedAt = state.now();
   let response;
   try {
     response = await state.dav.request('LOCK', lock.path, {
@@ -331,13 +365,18 @@ export async function refreshLock(lock, options = {}) {
     return { status: 'unknown', reason: 'refresh-transport' };
   }
   if (isSuccess(response.status)) {
-    const expiresAt = state.now() + timeoutSeconds * 1000;
-    lock.setExpiry(expiresAt);
-    const headerToken = parseLockTokenValue(headerValue(response, 'lock-token'));
-    if (headerToken !== null && headerToken !== state.token) {
-      return { status: 'unknown', reason: 'refresh-token-mismatch', expiresAt };
+    const parsed = lockFromResponse(lock.path, response, {
+      requestUrl: state.requestUrl,
+      requestedTimeoutSeconds: timeoutSeconds,
+      expectedToken: state.token,
+    });
+    if (parsed.status !== 'held') {
+      return { status: 'unknown', reason: parsed.reason ?? 'refresh-metadata-untrusted' };
     }
-    return { status: 'refreshed', timeoutSeconds, expiresAt };
+    const expiresAt = startedAt + parsed.timeoutSeconds * 1000;
+    lock.setExpiry(expiresAt);
+    lock.timeoutSeconds = parsed.timeoutSeconds;
+    return { status: 'refreshed', timeoutSeconds: parsed.timeoutSeconds, expiresAt };
   }
   if (response.status === 412) {
     state.closed = true;
@@ -415,6 +454,11 @@ export async function readUnderLock(dav, path, options = {}) {
   }
   if (response.status === 404) return { status: 'missing' };
   if (!isSuccess(response.status)) return { status: 'failed', httpStatus: response.status };
+  if (response.status !== 200) return { status: 'incomplete', httpStatus: response.status };
+  const contentRange = headerValue(response, 'content-range');
+  if (contentRange !== null) {
+    return { status: 'incomplete', httpStatus: 200, contentRange };
+  }
   if (!Buffer.isBuffer(response.bytes)) return { status: 'unknown', reason: 'read-body-unavailable' };
   const digest = sha256Hex(response.bytes);
   if (options.expectedDigest !== undefined && digest !== options.expectedDigest) {
@@ -447,13 +491,12 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
   }
   const body = Buffer.from(bytes);
   const expected = options.expectedDigest ?? null;
-  if (expected !== null) {
-    if (typeof expected !== 'string' || !DIGEST_PATTERN.test(expected)) {
-      throw new DavLockError('INVALID_DIGEST', 'expectedDigest must be a lowercase SHA-256 hex digest');
-    }
+  if (expected !== null && (typeof expected !== 'string' || !DIGEST_PATTERN.test(expected))) {
+    throw new DavLockError('INVALID_DIGEST', 'expectedDigest must be a lowercase SHA-256 hex digest');
   }
   const state = LOCK_STATE.get(options.lock);
   if (!state || state.closed) return { status: 'lock-lost', reason: 'no-lock' };
+
   const before = await readUnderLock(dav, target, expected === null ? {} : { expectedDigest: expected });
   if (before.status === 'missing') return { status: 'missing' };
   if (before.status === 'stale') {
@@ -463,101 +506,97 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
   const baseline = before.digest;
   const newDigest = sha256Hex(body);
   const resourceUrl = resourceUrlFor(dav, target, options);
-  const attempts = options.retryOnce === false ? 1 : 2;
 
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const freshness = await ensureLockFresh(options.lock, options);
-    if (freshness.status !== 'held' && freshness.status !== 'refreshed') {
-      if (freshness.status === 'lost') return { status: 'lock-lost', reason: freshness.reason ?? 'lock-lost' };
-      return {
-        status: 'lock-unknown',
-        reason: freshness.reason ?? 'lock-not-proven',
-        httpStatus: freshness.httpStatus ?? null,
-      };
-    }
-    const current = LOCK_STATE.get(options.lock);
-    if (!current || current.closed) return { status: 'lock-lost', reason: 'no-lock' };
+  const freshness = await ensureLockFresh(options.lock, options);
+  if (freshness.status !== 'held' && freshness.status !== 'refreshed') {
+    if (freshness.status === 'lost') return { status: 'lock-lost', reason: freshness.reason ?? 'lock-lost' };
+    return {
+      status: 'lock-unknown',
+      reason: freshness.reason ?? 'lock-not-proven',
+      httpStatus: freshness.httpStatus ?? null,
+    };
+  }
+  const current = LOCK_STATE.get(options.lock);
+  if (!current || current.closed) return { status: 'lock-lost', reason: 'no-lock' };
 
-    const headers = { 'Content-Type': 'application/octet-stream' };
-    headers.If = davConditionalHeader(options.lock, resourceUrl);
+  const headers = { 'Content-Type': 'application/octet-stream' };
+  headers.If = davConditionalHeader(options.lock, resourceUrl);
 
-    let response;
-    let transportFailure = false;
-    try {
-      response = await dav.request('PUT', target, { headers, body, timeoutMs: options.timeoutMs });
-    } catch {
-      transportFailure = true;
-    }
-
-    if (!transportFailure && isSuccess(response.status)) {
-      const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
-      if (verified.outcome === 'applied') {
-        return {
-          status: 'applied',
-          digest: newDigest,
-          etag: verified.after.etag ?? null,
-          recovery: attempt === 0 ? 'verified' : 'verified-after-retry',
-        };
-      }
-      if (verified.outcome === 'superseded') {
-        return { status: 'unknown', reason: 'verification-mismatch', digest: verified.after.digest };
-      }
-      return { status: 'unknown', reason: `verification-${verified.outcome}` };
-    }
-
-    const httpStatus = transportFailure ? null : response.status;
-    const ambiguous = transportFailure || AMBIGUOUS_STATUSES.has(httpStatus);
-    if (ambiguous) {
-      const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
-      if (verified.outcome === 'applied') {
-        return {
-          status: 'applied',
-          digest: newDigest,
-          etag: verified.after.etag ?? null,
-          recovery: 'verified-after-ambiguous-put',
-        };
-      }
-      if (verified.outcome === 'not-applied') {
-        if (attempt + 1 < attempts) continue;
-        return {
-          status: 'not-applied',
-          verified: true,
-          reason: 'ambiguous-write-not-landed',
-          httpStatus,
-        };
-      }
-      if (verified.outcome === 'superseded') {
-        return { status: 'unknown', reason: 'superseded-during-retry', digest: verified.after.digest, httpStatus };
-      }
-      return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
-    }
-
-    if (httpStatus === 412) {
-      const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
-      if (verified.outcome === 'not-applied') {
-        return { status: 'lock-lost', reason: 'conditional-token-rejected', httpStatus };
-      }
-      if (verified.outcome === 'applied') {
-        return { status: 'applied', digest: newDigest, etag: verified.after.etag ?? null, recovery: 'verified-after-rejection' };
-      }
-      return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
-    }
-
-    if (httpStatus === 423) {
-      const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
-      if (verified.outcome === 'not-applied') {
-        return { status: 'locked', reason: 'resource-locked', httpStatus };
-      }
-      if (verified.outcome === 'applied') {
-        return { status: 'applied', digest: newDigest, etag: verified.after.etag ?? null, recovery: 'verified-after-rejection' };
-      }
-      return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
-    }
-
-    return { status: 'failed', httpStatus, reason: 'put-rejected' };
+  let response;
+  let transportFailure = false;
+  try {
+    response = await dav.request('PUT', target, { headers, body, timeoutMs: options.timeoutMs });
+  } catch {
+    transportFailure = true;
   }
 
-  return { status: 'not-applied', verified: true, reason: 'ambiguous-write-not-landed' };
+  const httpStatus = transportFailure ? null : response.status;
+  const ambiguous = transportFailure || AMBIGUOUS_STATUSES.has(httpStatus);
+
+  if (!ambiguous && isSuccess(httpStatus)) {
+    const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
+    if (verified.outcome === 'applied') {
+      return {
+        status: 'applied',
+        digest: newDigest,
+        etag: verified.after.etag ?? null,
+        recovery: 'verified',
+      };
+    }
+    return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
+  }
+
+  if (ambiguous) {
+    const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
+    if (verified.outcome === 'applied') {
+      return {
+        status: 'applied',
+        digest: newDigest,
+        etag: verified.after.etag ?? null,
+        recovery: 'verified-after-ambiguous-put',
+      };
+    }
+    const reason = verified.outcome === 'unverifiable'
+      ? 'verification-unverifiable'
+      : (verified.outcome === 'missing' ? 'verification-missing' : 'ambiguous-write-unresolved');
+    return {
+      status: 'unknown',
+      reason,
+      httpStatus,
+      ...(verified.after?.digest ? { digest: verified.after.digest } : {}),
+    };
+  }
+
+  if (httpStatus === 412) {
+    const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
+    if (verified.outcome === 'applied') {
+      return { status: 'applied', digest: newDigest, etag: verified.after.etag ?? null, recovery: 'verified-after-rejection' };
+    }
+    if (verified.outcome === 'not-applied') {
+      return { status: 'lock-lost', reason: 'conditional-token-rejected', httpStatus };
+    }
+    return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
+  }
+
+  if (httpStatus === 423) {
+    const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
+    if (verified.outcome === 'applied') {
+      return { status: 'applied', digest: newDigest, etag: verified.after.etag ?? null, recovery: 'verified-after-rejection' };
+    }
+    if (verified.outcome === 'not-applied') {
+      return { status: 'locked', reason: 'resource-locked', httpStatus };
+    }
+    return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
+  }
+
+  const verified = await verifyAfterWrite(dav, target, baseline, newDigest);
+  if (verified.outcome === 'applied') {
+    return { status: 'applied', digest: newDigest, etag: verified.after.etag ?? null, recovery: 'verified-after-terminal' };
+  }
+  if (verified.outcome === 'not-applied') {
+    return { status: 'failed', httpStatus, reason: 'put-rejected' };
+  }
+  return { status: 'unknown', reason: `verification-${verified.outcome}`, httpStatus };
 }
 
 export async function createIfAbsent(dav, path, bytes, options = {}) {
@@ -581,19 +620,22 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
 
   const verify = async (ambiguous) => {
     const current = await readUnderLock(dav, target);
-    if (current.status === 'read') {
-      if (current.digest === newDigest) {
-        return {
-          status: 'created',
-          digest: newDigest,
-          etag: current.etag ?? null,
-          ...(ambiguous ? { recovery: 'verified-after-ambiguous-create' } : {}),
-        };
-      }
-      return { status: 'collision', digest: current.digest, etag: current.etag ?? null };
+    if (current.status === 'read' && current.digest === newDigest) {
+      return {
+        status: 'created',
+        digest: newDigest,
+        etag: current.etag ?? null,
+        ...(ambiguous ? { recovery: 'verified-after-ambiguous-create' } : {}),
+      };
+    }
+    if (ambiguous) {
+      return { status: 'unknown', reason: 'ambiguous-create-unresolved' };
     }
     if (current.status === 'missing') {
       return { status: 'unknown', reason: 'create-not-observable' };
+    }
+    if (current.status === 'read') {
+      return { status: 'collision', digest: current.digest, etag: current.etag ?? null };
     }
     return { status: 'unknown', reason: 'create-verification-unavailable' };
   };
@@ -608,13 +650,8 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
     }
     return { status: 'unknown', reason: 'rejected-create-not-observable', httpStatus: 412 };
   }
-  if (AMBIGUOUS_STATUSES.has(response.status)) {
-    const verified = await verify(true);
-    if (verified.status === 'created') return verified;
-    if (verified.status === 'collision') {
-      return { status: 'unknown', reason: 'ambiguous-create-collision', httpStatus: response.status };
-    }
-    return verified;
+  if (AMBIGUOUS_STATUSES.has(response.status) || response.status >= 500) {
+    return verify(true);
   }
   if (response.status === 401 || response.status === 403) {
     return { status: 'denied', httpStatus: response.status };
@@ -640,6 +677,8 @@ export async function probeLockWrites(dav, options = {}) {
     rejectionPreservesBytes: false,
     tokenWrite: false,
     stalePreviewRejection: false,
+    inactiveTokenRejected: false,
+    inactiveTokenPreservesBytes: false,
     releaseWorks: false,
     immutableCreate: false,
     lockNullCreated: false,
@@ -724,7 +763,6 @@ export async function probeLockWrites(dav, options = {}) {
       const stale = await writeUnderLock(dav, lockPath, PROBE_D, {
         lock,
         expectedDigest: baseline.digest,
-        retryOnce: false,
         refreshLeadMs: 0,
       });
       if (stale.status === 'stale') {
@@ -734,9 +772,42 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
+    let inactiveHeader = null;
+    try {
+      inactiveHeader = davConditionalHeader(lock, resourceUrlFor(dav, lockPath, options));
+    } catch {
+      inactiveHeader = null;
+    }
     const released = await releaseLock(lock);
     lock = null;
     if (released.status === 'released' || released.status === 'not-held') {
+      if (inactiveHeader !== null) {
+        let inactive = null;
+        try {
+          inactive = await dav.request('PUT', lockPath, {
+            headers: { If: inactiveHeader, 'Content-Type': 'application/octet-stream' },
+            body: PROBE_E,
+          });
+        } catch {
+          inactive = null;
+        }
+        if (inactive === null) {
+          detail.reasons.push('inactive-token-write-ambiguous');
+        } else if (inactive.status !== 412 && inactive.status !== 423) {
+          detail.reasons.push(`inactive-token-accepted-${inactive.status}`);
+        } else {
+          const unchanged = await readUnderLock(dav, lockPath, { expectedDigest: sha256Hex(PROBE_C) });
+          if (unchanged.status === 'read') {
+            detail.inactiveTokenRejected = true;
+            detail.inactiveTokenPreservesBytes = true;
+          } else {
+            detail.reasons.push('inactive-token-mutated');
+          }
+        }
+      } else {
+        detail.reasons.push('inactive-token-unavailable');
+      }
+
       let afterRelease = null;
       try {
         afterRelease = await dav.request('PUT', lockPath, {
@@ -784,24 +855,30 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
+    return detail;
+  } finally {
+    if (lock !== null) await releaseLock(lock);
+    for (const path of [lockPath, createPath]) {
+      try {
+        const cleanup = await dav.request('DELETE', path, {});
+        if (cleanup !== null && cleanup.status !== undefined
+          && !isSuccess(cleanup.status) && cleanup.status !== 404) {
+          detail.reasons.push(`probe-cleanup-${cleanup.status}`);
+        }
+      } catch {
+        detail.reasons.push('probe-cleanup-failed');
+      }
+    }
     detail.supported = detail.reasons.length === 0
       && detail.exclusiveLock
       && detail.rejectsUntokenedWrites
       && detail.rejectionPreservesBytes
       && detail.tokenWrite
       && detail.stalePreviewRejection
+      && detail.inactiveTokenRejected
+      && detail.inactiveTokenPreservesBytes
       && detail.releaseWorks
       && detail.immutableCreate
       && detail.lockNullCreated === false;
-    return detail;
-  } finally {
-    if (lock !== null) await releaseLock(lock);
-    for (const path of [lockPath, createPath]) {
-      try {
-        await dav.request('DELETE', path, {});
-      } catch {
-        // Probe cleanup is best effort; probe objects contain no vault data.
-      }
-    }
   }
 }

@@ -46,6 +46,8 @@ test('stock Apache mod_dav qualifies through exclusive locks and preserves stale
   assert.equal(selection.capability.supported, true, JSON.stringify(selection.capability));
   assert.equal(selection.capability.exclusiveLock, true);
   assert.equal(selection.capability.rejectionPreservesBytes, true);
+  assert.equal(selection.capability.inactiveTokenRejected, true);
+  assert.equal(selection.capability.inactiveTokenPreservesBytes, true);
   assert.equal(selection.capability.immutableCreate, true);
   assert.deepEqual(selection.capability.reasons, []);
 
@@ -79,6 +81,9 @@ test('stock Apache mod_dav qualifies through exclusive locks and preserves stale
 
   const held = await acquireExclusiveLock(transport, headPath, { timeoutSeconds: 60 });
   assert.equal(held.status, 'held');
+  const refreshed = await held.lock.refresh({ timeoutSeconds: 60 });
+  assert.equal(refreshed.status, 'refreshed');
+  assert.ok(held.lock.timeoutSeconds <= 60);
   const contended = await store.publish({ sealedBytes: sealText('apache contended revision') });
   assert.equal(contended.status, 'conflict');
   assert.equal(contended.reason, 'locked-by-other');

@@ -807,41 +807,53 @@ export function createVaultStore(options = {}) {
     const rawEtag = isStrongEtag(response.etag) || (typeof response.etag === 'string' && response.etag.startsWith('W/'))
       ? response.etag
       : null;
-    if (writeState?.strategy !== 'lock') {
-      if (!isStrongEtag(rawEtag)) {
-        if (readOptions.allowWeakEtag !== true) {
-          throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
-            path,
-            etag: rawEtag,
-          });
-        }
-        return {
-          bytes,
-          etag: rawEtag,
-          rawEtag,
-          digest,
-          token: `digest:${digest}`,
-          strongEtag: false,
-        };
-      }
+    const strong = isStrongEtag(rawEtag);
+    const weak = typeof rawEtag === 'string' && rawEtag.startsWith('W/');
+    if (writeState?.strategy === 'etag' && !strong) {
+      throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
+        path,
+        etag: rawEtag,
+      });
+    }
+    if (writeState?.strategy === 'lock') {
+      return {
+        bytes,
+        etag: `"sha256-${digest}"`,
+        rawEtag,
+        serverEtag: rawEtag,
+        digest,
+        token: `digest:${digest}`,
+        revisionToken: `digest:${digest}`,
+        strongEtag: true,
+      };
+    }
+    if (strong) {
       return {
         bytes,
         etag: rawEtag,
         rawEtag,
         digest,
         token: `etag:${rawEtag}`,
+        revisionToken: `etag:${rawEtag}`,
         strongEtag: true,
       };
     }
-    return {
-      bytes,
-      etag: `"sha256-${digest}"`,
-      rawEtag,
-      serverEtag: rawEtag,
-      digest,
-      token: `digest:${digest}`,
-      strongEtag: true,
-    };
+    if ((weak && readOptions.allowWeakEtag !== false) || readOptions.allowMissingEtag === true) {
+      return {
+        bytes,
+        etag: `"sha256-${digest}"`,
+        rawEtag,
+        serverEtag: rawEtag,
+        digest,
+        token: `digest:${digest}`,
+        revisionToken: `digest:${digest}`,
+        strongEtag: false,
+      };
+    }
+    throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
+      path,
+      etag: rawEtag,
+    });
   }
 
   async function resolveAmbiguous(path, bytes, conditions) {
@@ -969,6 +981,7 @@ export function createVaultStore(options = {}) {
     }
     if (writeSelection === null) {
       writeSelection = (async () => {
+        await ensureNamespace();
         let etagCapability = null;
         if (requestedStrategy === 'auto' || requestedStrategy === 'etag') {
           etagCapability = await probeConditionalWrites();
@@ -1070,7 +1083,7 @@ export function createVaultStore(options = {}) {
       const digest = sha256Hex(body);
       return {
         status: 'applied',
-        etag: result.etag ?? null,
+        etag: `"sha256-${digest}"`,
         digest,
         revisionToken: `digest:${digest}`,
         ...(result.recovery ? { recovery: result.recovery } : {}),
@@ -1080,7 +1093,7 @@ export function createVaultStore(options = {}) {
     if (result.status === 'collision') {
       return {
         status: 'precondition-failed',
-        etag: result.etag ?? null,
+        etag: `"sha256-${result.digest}"`,
         digest: result.digest,
         revisionToken: `digest:${result.digest}`,
         reason: 'representation-collision',
@@ -1138,7 +1151,7 @@ export function createVaultStore(options = {}) {
       } else if (under.status === 'stale') {
         result = {
           status: 'precondition-failed',
-          etag: under.etag ?? null,
+          etag: `"sha256-${under.digest}"`,
           digest: under.digest,
           revisionToken: `digest:${under.digest}`,
           reason: 'stale-preview',
@@ -1156,7 +1169,7 @@ export function createVaultStore(options = {}) {
           const digest = written.digest ?? sha256Hex(body);
           result = {
             status: 'applied',
-            etag: written.etag ?? null,
+            etag: `"sha256-${digest}"`,
             digest,
             revisionToken: `digest:${digest}`,
             ...(written.recovery ? { recovery: written.recovery } : {}),
@@ -1164,7 +1177,7 @@ export function createVaultStore(options = {}) {
         } else if (written.status === 'stale') {
           result = {
             status: 'precondition-failed',
-            etag: written.etag ?? null,
+            etag: written.digest ? `"sha256-${written.digest}"` : null,
             reason: 'stale-preview',
             ...(written.digest ? { digest: written.digest, revisionToken: `digest:${written.digest}` } : {}),
           };
@@ -1201,8 +1214,11 @@ export function createVaultStore(options = {}) {
         if (expectation.token.startsWith('etag:')) etag = expectation.token.slice('etag:'.length);
         else if (!REVISION_TOKEN_PATTERN.test(expectation.token)) etag = expectation.token;
       }
-      if (typeof etag !== 'string') {
-        throw new VaultError('INVALID_OPTION', 'conditional writes require a same-representation validator');
+      if (!isStrongEtag(etag)) {
+        throw new VaultError(
+          'INVALID_VALIDATOR',
+          'conditional writes require a strong same-representation validator',
+        );
       }
       conditions = { ifMatch: etag };
     }
@@ -1226,19 +1242,20 @@ export function createVaultStore(options = {}) {
         const digest = sha256Hex(body);
         return {
           status: 'created',
-          etag: locked.etag ?? null,
+          etag: `"sha256-${digest}"`,
           digest,
           revisionToken: `digest:${digest}`,
           ...(locked.recovery ? { recovery: locked.recovery } : {}),
         };
       }
       if (locked.status === 'exists') {
-        return { status: 'exists', etag: locked.etag ?? null, digest: sha256Hex(body) };
+        const digest = sha256Hex(body);
+        return { status: 'exists', etag: `"sha256-${digest}"`, digest };
       }
       if (locked.status === 'collision') {
         return {
           status: 'collision',
-          etag: locked.etag ?? null,
+          etag: `"sha256-${locked.digest}"`,
           digest: locked.digest,
           revisionToken: `digest:${locked.digest}`,
         };
@@ -1274,13 +1291,14 @@ export function createVaultStore(options = {}) {
   async function readHead(readOptions = {}) {
     const raw = await readRaw(paths.head, readOptions);
     if (raw === null) {
-      return { head: null, etag: null, token: null, raw: null, invalid: null };
+      return { head: null, etag: null, token: null, revisionToken: null, raw: null, invalid: null };
     }
     if (raw.bytes.length > MAX_HEAD_BYTES) {
       return {
         head: null,
         etag: raw.etag,
         token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
         invalid: {
           reason: 'head-too-large',
@@ -1288,6 +1306,7 @@ export function createVaultStore(options = {}) {
           etag: raw.etag,
           digest: raw.digest,
           token: raw.token,
+          revisionToken: raw.revisionToken,
         },
       };
     }
@@ -1299,6 +1318,7 @@ export function createVaultStore(options = {}) {
         head: null,
         etag: raw.etag,
         token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
         invalid: {
           reason: 'invalid-json',
@@ -1306,6 +1326,7 @@ export function createVaultStore(options = {}) {
           etag: raw.etag,
           digest: raw.digest,
           token: raw.token,
+          revisionToken: raw.revisionToken,
         },
       };
     }
@@ -1315,6 +1336,7 @@ export function createVaultStore(options = {}) {
         head: null,
         etag: raw.etag,
         token: raw.token,
+        revisionToken: raw.revisionToken,
         raw: raw.bytes,
         invalid: {
           reason,
@@ -1322,10 +1344,19 @@ export function createVaultStore(options = {}) {
           etag: raw.etag,
           digest: raw.digest,
           token: raw.token,
+          revisionToken: raw.revisionToken,
         },
       };
     }
-    return { head: parsed, etag: raw.etag, token: raw.token, digest: raw.digest, raw: raw.bytes, invalid: null };
+    return {
+      head: parsed,
+      etag: raw.etag,
+      token: raw.token,
+      revisionToken: raw.revisionToken,
+      digest: raw.digest,
+      raw: raw.bytes,
+      invalid: null,
+    };
   }
 
   async function listCollection(path) {
@@ -1437,7 +1468,7 @@ export function createVaultStore(options = {}) {
 
   async function readRevision(revisionId) {
     validateRevisionId(revisionId);
-    const raw = await readRaw(`${paths.revisions}${revisionId}.seal`);
+    const raw = await readRaw(`${paths.revisions}${revisionId}.seal`, { allowMissingEtag: true });
     if (raw === null) {
       throw new VaultError('REVISION_NOT_FOUND', `remote revision ${revisionId} does not exist`);
     }
@@ -1455,7 +1486,7 @@ export function createVaultStore(options = {}) {
 
   async function readPeer(deviceIdToRead) {
     validateDeviceId(deviceIdToRead);
-    return readRaw(`${paths.peers}${deviceIdToRead}.json`);
+    return readRaw(`${paths.peers}${deviceIdToRead}.json`, { allowMissingEtag: true });
   }
 
   async function putPeer(deviceIdToWrite, bytes, conditions = {}) {
@@ -1842,7 +1873,7 @@ export function createVaultStore(options = {}) {
       error: null,
     };
     try {
-      const read = await readHead({ allowWeakEtag: true });
+      const read = await readHead({ allowMissingEtag: true });
       if (read.head !== null) status.head = { ...read.head, revisionToken: read.token };
       if (read.invalid !== null) {
         status.invalidHead = {

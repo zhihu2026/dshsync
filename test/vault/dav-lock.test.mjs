@@ -216,7 +216,7 @@ test('verifies an ambiguous token write that landed on the server', async (t) =>
   await releaseLock(held.lock);
 });
 
-test('retries an ambiguous token write only after proving it did not land', async (t) => {
+test('never retries an ambiguous token write and keeps its outcome unknown', async (t) => {
   const { server, dav } = await setup(t);
   const held = await acquireExclusiveLock(dav, FILE);
   let dropped = false;
@@ -231,10 +231,10 @@ test('retries an ambiguous token write only after proving it did not land', asyn
     lock: held.lock,
     expectedDigest: sha256Hex(Buffer.from('head-one')),
   });
-  assert.equal(result.status, 'applied');
-  assert.equal(result.recovery, 'verified-after-retry');
-  assert.equal(quickly(server, 'PUT').length, 2);
-  assert.equal(server.read(FILE).toString('utf8'), 'head-two');
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.reason, 'ambiguous-write-unresolved');
+  assert.equal(quickly(server, 'PUT').length, 1);
+  assert.equal(server.read(FILE).toString('utf8'), 'head-one');
   await releaseLock(held.lock);
 });
 

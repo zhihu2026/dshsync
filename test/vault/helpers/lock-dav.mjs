@@ -111,7 +111,32 @@ export async function startLockDav(options = {}) {
   const ignoreLockEnforcement = options.ignoreLockEnforcement === true;
   const mutateOnLockedRejection = options.mutateOnLockedRejection === true;
   const lockReturnsCreated = options.lockReturnsCreated === true;
+  const basePath = typeof options.basePath === 'string' && options.basePath !== '/'
+    ? options.basePath.replace(/\/$/, '')
+    : '';
+  const lockTimeoutValue = options.lockTimeoutValue;
+  const acceptInactiveTokens = options.acceptInactiveTokens === true;
+  const omitLockRoot = options.omitLockRoot === true;
   let origin = '';
+
+  function externalPath(path) {
+    return `${basePath}${path}`;
+  }
+
+  function timeoutXmlSeconds(seconds) {
+    if (seconds >= 10 * 365 * 24 * 3600) return '<D:timeout>Infinite</D:timeout>';
+    return `<D:timeout>Second-${seconds}</D:timeout>`;
+  }
+
+  function lockTimeoutXml() {
+    if (lockTimeoutValue === undefined) return null;
+    if (lockTimeoutValue === null) return '';
+    return `<D:timeout>${escapeXml(String(lockTimeoutValue))}</D:timeout>`;
+  }
+
+  function grantedTimeoutSeconds(requested) {
+    return typeof lockTimeoutValue === 'number' ? lockTimeoutValue : requested;
+  }
 
   function purgeExpired() {
     const time = now();
@@ -134,22 +159,22 @@ export async function startLockDav(options = {}) {
 
   function lockAuthorized(path, headers, urlForLock) {
     const active = locksFor(path);
-    if (active.length === 0) return { ok: true };
     const conditional = parseIfHeader(headers.if);
     const candidates = [...conditional.untagged];
     for (const tagged of conditional.tagged) {
       const taggedPath = tagged.url.startsWith('http')
-        ? new URL(tagged.url).pathname
+        ? decodeURIComponent(new URL(tagged.url).pathname)
         : tagged.url;
-      if (taggedPath === path || taggedPath === asCollection(path) || path.startsWith(asCollection(taggedPath))) {
+      if (taggedPath === externalPath(path)) {
         candidates.push(...tagged.tokens);
       }
     }
+    if (active.length === 0) {
+      if (candidates.length > 0 && !acceptInactiveTokens) return { ok: false, status: 412 };
+      return { ok: true };
+    }
     if (candidates.length === 0) return { ok: false, status: 423 };
     if (active.some((lock) => candidates.includes(lock.token))) {
-      if (conditional.tagged.length > 0 && conditional.untagged.length === 0 && urlForLock === 'tagged') {
-        return { ok: true };
-      }
       return { ok: true };
     }
     return { ok: false, status: 412 };
@@ -185,8 +210,8 @@ export async function startLockDav(options = {}) {
       + `<D:lockscope><D:${lock.scope === 'shared' ? 'shared' : 'exclusive'}/></D:lockscope>`
       + `<D:depth>${escapeXml(lock.depth)}</D:depth>`
       + `<D:locktoken><D:href>${escapeXml(lock.token)}</D:href></D:locktoken>`
-      + `<D:lockroot><D:href>${escapeXml(`${origin}${encodeHref(path)}`)}</D:href></D:lockroot>`
-      + `<D:timeout>Second-${lock.timeoutSeconds}</D:timeout>`
+      + (omitLockRoot ? '' : `<D:lockroot><D:href>${escapeXml(`${origin}${encodeHref(externalPath(path))}`)}</D:href></D:lockroot>`)
+      + (lockTimeoutXml() === null ? timeoutXmlSeconds(lock.timeoutSeconds) : lockTimeoutXml())
       + '</D:activelock>'
     ));
     return `<D:lockdiscovery>${entries.join('')}</D:lockdiscovery>`;
@@ -206,7 +231,7 @@ export async function startLockDav(options = {}) {
     const parts = ['<?xml version="1.0" encoding="utf-8"?>', '<D:multistatus xmlns:D="DAV:">'];
     for (const entry of entries) {
       parts.push('<D:response>');
-      parts.push(`<D:href>${escapeXml(encodeHref(entry.href))}</D:href>`);
+      parts.push(`<D:href>${escapeXml(encodeHref(externalPath(entry.href)))}</D:href>`);
       parts.push('<D:propstat><D:prop>');
       if (entry.collection) {
         parts.push('<D:resourcetype><D:collection/></D:resourcetype>');
@@ -238,7 +263,12 @@ export async function startLockDav(options = {}) {
 
   async function handle(request, response) {
     const url = new URL(request.url, 'http://127.0.0.1');
-    const path = decodeURIComponent(url.pathname);
+    const fullPath = decodeURIComponent(url.pathname);
+    if (basePath !== '' && fullPath !== `${basePath}/` && !fullPath.startsWith(`${basePath}/`)) {
+      send(response, 404);
+      return;
+    }
+    const path = basePath === '' ? fullPath : (fullPath.slice(basePath.length) || '/');
     const method = request.method.toUpperCase();
     const headers = request.headers;
     const record = { method, path, headers };
@@ -269,7 +299,10 @@ export async function startLockDav(options = {}) {
         return;
       }
       const finalStatus = fault?.apply === true && fault?.status !== undefined ? fault.status : status;
-      send(response, finalStatus, responseHeaders, responseBody);
+      const headers = fault?.apply === true && fault?.headers !== undefined
+        ? { ...responseHeaders, ...fault.headers }
+        : responseHeaders;
+      send(response, finalStatus, headers, responseBody);
     };
 
     if (fault?.status !== undefined && fault?.apply !== true) {
@@ -417,8 +450,9 @@ export async function startLockDav(options = {}) {
           return;
         }
         const [token, lock] = match;
-        lock.timeoutSeconds = timeoutSeconds;
-        lock.expiresAt = now() + timeoutSeconds * 1000;
+        const granted = grantedTimeoutSeconds(timeoutSeconds);
+        lock.timeoutSeconds = granted;
+        lock.expiresAt = now() + granted * 1000;
         locks.set(token, lock);
         respond(200, { 'Content-Type': 'application/xml; charset=utf-8' }, lockDiscoveryBody(target));
         return;
@@ -437,12 +471,13 @@ export async function startLockDav(options = {}) {
         storeFile(target, Buffer.alloc(0));
       }
       const token = `opaquelocktoken:${randomUUID()}`;
+      const granted = grantedTimeoutSeconds(timeoutSeconds);
       locks.set(token, {
         path: target,
         scope: 'exclusive',
         depth: headers.depth === 'infinity' ? 'infinity' : '0',
-        timeoutSeconds,
-        expiresAt: now() + timeoutSeconds * 1000,
+        timeoutSeconds: granted,
+        expiresAt: now() + granted * 1000,
       });
       const status = lockReturnsCreated ? 201 : (exists ? 200 : (lockOnMissing === 'rfc' ? 201 : 200));
       const responseHeaders = { 'Content-Type': 'application/xml; charset=utf-8' };
@@ -495,7 +530,7 @@ export async function startLockDav(options = {}) {
   origin = `http://127.0.0.1:${server.address().port}`;
 
   const serverApi = {
-    url: `${origin}/`,
+    url: `${origin}${basePath}/`,
     origin,
     files,
     dirs,

@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 196
-# pass 194
+# tests 210
+# pass 208
 # fail 0
 # skipped 2
 ```
@@ -415,29 +415,33 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (196 pass / 0 fail). The M2 suite is
+qualification container below, both pass (212 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
 ### Stock Apache mod_dav qualification
 
-- Disposable `local/webdav:2.4.69` container on `127.0.0.1:18117`, temporary
-  config/data/lock/htpasswd under `/tmp/dshsync-dav-lock`, generated Basic-auth
-  user, synthetic bytes only. No production or user DAV was contacted.
+- Disposable `local/webdav:2.4.69` containers on `127.0.0.1:18117` and
+  `127.0.0.1:18118` (root and `/dav-test/` base path), temporary
+  config/data/lock/htpasswd under `/tmp`, generated Basic-auth user, synthetic
+  bytes only. No production or user DAV was contacted.
 - `mod_dav` + `mod_dav_fs` + `mod_dav_lock`, `DavLockDB`, `Dav On`,
   `Require valid-user`; GET/PROPFIND only expose `W/"..."`.
 - `qualifyWriteStrategy()` returns `strategy: "lock"` with reasons `[]`. The probe
   proved a second exclusive LOCK receives 423, an untokened PUT receives 423
   with bytes unchanged, a `If: (<token>)` PUT (tagged with the resource URL)
   changes the same-size representation, `If-None-Match: *` rejects a duplicate
-  with 412 and preserves bytes, and UNLOCK restores an untokened write.
+  with 412 and preserves bytes, UNLOCK restores an untokened write, and a PUT
+  carrying the now-inactive token receives 412 with bytes unchanged.
 - `probeConditionalWrites()` on the same server reports `conditionalWrites:
   false` with `weak-etags`; weak validators are never sent as HTTP `If-Match`.
 - End-to-end through the store: two publications, stale `revisionToken` conflict
   after a head change (the weak ETag cannot distinguish it), external lock
   contention reported as `locked-by-other` with no head change, peer create /
-  update / stale conflict, invalid-head repair with quarantine, and read-only
-  diagnostics before qualification. The container was removed after the run.
+  update / stale conflict, invalid-head repair with quarantine, a same-token
+  refresh with a finite grant, and read-only diagnostics before qualification.
+  Both root and `/dav-test/` base paths pass. The containers were removed after
+  the run.
 
 ### Adapter contract for M6/M7/M8
 
@@ -466,6 +470,58 @@ retry reconciliation and partial-read refusal.
   `refreshLeadMs`.
 - Store options: `writeStrategy: "auto" | "etag" | "lock"` (default `auto`),
   `lockTimeoutSeconds` (default 120, finite), `refreshLeadMs` (default 30000).
+
+### R1 review fixes (reviewer-a on d0510a2)
+
+Behavior-level RED was recorded before product fixes with
+`test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
+modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
+fixes: **16 pass / 0 fail**. Full scoped suite: **208 pass / 2 skipped**
+without the Apache env, **212 pass / 0 fail** with it.
+
+- Lease: acquisition now requires an explicit finite server grant
+  (`Timeout: Second-N` in the LOCK response body, 1..3600), caps the client
+  lease at `min(server grant, requested)`, and starts the expiry at the request
+  send time, not at response receipt. `Infinite`, missing, malformed, or
+  out-of-bounds grants are `ambiguous`/`unknown`, never `held`.
+- Refresh re-proves the same token: a 2xx refresh must carry one exclusive
+  activelock for our token with a finite grant (lockroot optional, but if
+  present it must match the request URL); a token mismatch or missing lease
+  returns `unknown` without extending the expiry.
+- Qualification now proves the fence after release: a PUT carrying the inactive
+  token must be rejected (412/423) and leave bytes unchanged. The loopback
+  server rejects inactive tokens by default (a permissive simulation is used in
+  the RED test), and Apache returns 412 with unchanged bytes.
+- Every under-lock read (pre-write, post-write, create verification, probe
+  baseline) requires HTTP 200 with no `Content-Range`; 206 or partial evidence
+  is `incomplete`/`unknown` and blocks the update or the applied claim.
+- Ambiguous PUT/POST outcomes are never retried. One complete readback decides:
+  exact new bytes -> `applied` with a verification recovery; anything else ->
+  `unknown` (`ambiguous-write-unresolved`). A later 507/412/423 or refresh
+  failure cannot downgrade the first unknown to `failed`/`conflict`. Immutable
+  create follows the same rule and no longer maps a dropped response followed
+  by different bytes to `collision`.
+- `writeStrategy: "lock"` now initializes the namespace before qualification;
+  previews/status remain read-only.
+- Public contract: `readHead`/`readPeer` expose `revisionToken`; weak-ETag heads
+  and peer records preview read-only before any write qualification (digest
+  token + synthetic validator, no GET/HEAD mix). A fully no-ETag head preview is
+  available read-only via `readHead({ allowMissingEtag: true })` or
+  `getStatus()`; `readPeer` is always tolerant so the pre-write peer version gate
+  works on such a vault. Default `readHead` still refuses a missing ETag, which
+  preserves the M2 same-representation invariant and keeps CAS writes safe.
+- Lock-mode results (`publish`, `repairHead`, `putPeer`, immutable create)
+  return the content-bound `"sha256-<digest>"` validator as `etag`; the raw
+  server weak ETag is never exposed as a reusable HTTP validator. The strong
+  path rejects any weak `ifMatch` before sending it (`INVALID_VALIDATOR`).
+- Lockroot is compared to the actual canonical request URL including origin and
+  base path; body-only tokens require lockroot metadata. Apache LOCK/refresh
+  bodies omit lockroot, so a header token (or the refresh token) with one
+  exclusive, finite-timeout activelock is accepted without a root, and a body
+  root when present must match.
+- Probe cleanup failures are reported (`probe-cleanup-<status>` /
+  `probe-cleanup-failed`) and clear `supported`; observation is still
+  best-effort but no longer silent.
 
 ### Limits / follow-ups
 
