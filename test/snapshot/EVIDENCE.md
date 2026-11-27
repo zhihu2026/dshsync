@@ -45,12 +45,17 @@ node --test 'test/snapshot/*.test.mjs'
    control roots under a broad approval, self alias in bundle order, order
    shape/identity/duplicate validation, target-aware projected order, unlistable
    directories, and M5 single-segment/whitespace source parity.
-8. After reviewer-g, `test/snapshot/review-g.test.mjs` added 6 tests; all 6 failed
-   on reviewed tip ed6c520 when run from Git archive modules
-   (`/tmp/m4-reviewg-ed6-red.log`): linked Profile control backing files, target
-   installed self aliases/conditions in projected order, absent-vs-empty order,
-   rc.5/M5 single-segment Git + alias descriptors + WHATWG rejection, refused
-   dependency slots in bundle order, and structured row-order consistency.
+8. After reviewer-g, `test/snapshot/review-g.test.mjs` added 6 tests. The exact
+   reviewer-g baseline **6894cf7** was checked with a reconstructed overlay: the
+   tests (authored after the review) were copied into a Git-archive checkout and
+   run there. All 6 failed with ordinary `ERR_ASSERTION` behavior failures — no
+   missing exports/API stubs — in `/tmp/m4-reviewg-6894-red.log`:
+   linked Profile control backing files; target-installed self aliases/conditions
+   in projected order; absent-vs-empty order (`present`); rc.5/M5 single-segment
+   Git + alias descriptors + WHATWG rejection; refused dependency slots in bundle
+   order; structured row identity/enablement and duplicate order keys. Reviewer-g's
+   original findings were independently reproduced by the reviewer; this overlay
+   is reconstructed for worker-side provenance, not contemporaneous with 6894cf7.
 9. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
