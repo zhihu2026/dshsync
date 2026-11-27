@@ -193,3 +193,14 @@ export async function pathExists(path) {
     throw error;
   }
 }
+
+
+export function snapshotWith(items, blobs) {
+  return {
+    schema: 'dshsync/snapshot@1',
+    source: { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'darwin', profile: 'desktop' },
+    items,
+    omissions: [],
+    blobs,
+  };
+}

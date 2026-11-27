@@ -6,29 +6,43 @@ import {
   SnapshotError,
 } from './canonical.mjs';
 import { SNAPSHOT_SCHEMA } from './capture.mjs';
+import { validateSnapshotFiles } from './layout.mjs';
 
 const ROOT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-const FILE_CATEGORIES = new Set(['instruction', 'skill']);
+function archivePathFor(file) {
+  const { category, value, path } = file;
+  if (!ROOT_PATTERN.test(value.root)) throw new SnapshotError('INVALID_FILE_LAYOUT', 'unsupported root id');
+  const archivePath = `files/${category}/${value.root}/${path}`;
+  assertSafeRelativePath(archivePath);
+  return archivePath;
+}
 
-function archivePathFor(item) {
-  if (!FILE_CATEGORIES.has(item.category)) {
-    throw new SnapshotError('INVALID_FILE_ITEM', `unsupported file category: ${String(item.category)}`);
+function validateItems(items) {
+  if (!Array.isArray(items)) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot items must be an array');
+  const keys = new Set();
+  for (const item of items) {
+    if (typeof item?.key !== 'string' || item.key.length === 0) {
+      throw new SnapshotError('INVALID_SNAPSHOT', 'each snapshot item needs a logical key');
+    }
+    if (keys.has(item.key)) throw new SnapshotError('DUPLICATE_KEY', `duplicate snapshot item key: ${item.key}`);
+    keys.add(item.key);
+    if (typeof item.kind !== 'string' || item.kind.length === 0) {
+      throw new SnapshotError('INVALID_SNAPSHOT', `item ${item.key} has no kind`);
+    }
+    if (typeof item.fingerprint !== 'string' || item.fingerprint.length === 0) {
+      throw new SnapshotError('MISSING_FINGERPRINT', `item ${item.key} has no fingerprint`);
+    }
+    if (item.fingerprint !== itemFingerprint(item.kind, item.value)) {
+      throw new SnapshotError('FINGERPRINT_MISMATCH', `item ${item.key} fingerprint does not match its value`);
+    }
   }
-  const value = item.value;
-  if (value === null || typeof value !== 'object'
-    || typeof value.root !== 'string' || !ROOT_PATTERN.test(value.root)
-    || typeof value.path !== 'string') {
-    throw new SnapshotError('INVALID_FILE_ITEM', `invalid file item ${item.key}`);
-  }
-  assertSafeRelativePath(value.path);
-  const path = `files/${item.category}/${value.root}/${value.path}`;
-  assertSafeRelativePath(path);
-  return path;
+  return validateSnapshotFiles(items);
 }
 
 /** JSON-safe snapshot manifest; file bytes live in archive entries, not here. */
@@ -39,17 +53,11 @@ export function snapshotManifest(snapshot) {
   if (snapshot.source === null || typeof snapshot.source !== 'object') {
     throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot source metadata is required');
   }
-  if (!Array.isArray(snapshot.items)) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot items must be an array');
-  if (!Array.isArray(snapshot.omissions ?? [])) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot omissions must be an array');
-  const items = cloneJson(snapshot.items);
-  const keys = new Set();
-  for (const item of items) {
-    if (typeof item?.key !== 'string' || item.key.length === 0) {
-      throw new SnapshotError('INVALID_SNAPSHOT', 'each snapshot item needs a logical key');
-    }
-    if (keys.has(item.key)) throw new SnapshotError('DUPLICATE_KEY', `duplicate snapshot item key: ${item.key}`);
-    keys.add(item.key);
+  validateItems(snapshot.items);
+  if (!Array.isArray(snapshot.omissions ?? [])) {
+    throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot omissions must be an array');
   }
+  const items = cloneJson(snapshot.items);
   const omissions = cloneJson(snapshot.omissions ?? []);
   return {
     schema: snapshot.schema ?? SNAPSHOT_SCHEMA,
@@ -67,40 +75,40 @@ export function snapshotManifest(snapshot) {
 
 /**
  * Archive entries consumable by the vault ZIP writer: one JSON manifest plus
- * relative-path file bytes with minimal modes.
+ * exactly the validated relative file bytes with minimal modes.
  */
 export function snapshotEntries(snapshot) {
   if (!(snapshot?.blobs instanceof Map)) {
     throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.blobs must be a Map');
   }
   const manifest = snapshotManifest(snapshot);
+  const files = validateSnapshotFiles(snapshot.items);
   const entries = [{
     path: 'snapshot.json',
     data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8'),
     mode: 0o644,
   }];
   const seen = new Set(['snapshot.json']);
-  for (const item of snapshot.items) {
-    if (item?.kind !== 'file') continue;
-    const path = archivePathFor(item);
+  for (const file of files) {
+    const path = archivePathFor(file);
     if (seen.has(path)) throw new SnapshotError('DUPLICATE_ENTRY', `duplicate archive path: ${path}`);
     seen.add(path);
-    const contentDigest = item.value?.contentDigest;
-    if (typeof contentDigest !== 'string' || !contentDigest.startsWith('sha256:')) {
-      throw new SnapshotError('MISSING_CONTENT_DIGEST', `file item ${item.key} has no content digest`);
+    const contentDigest = file.value.contentDigest;
+    if (!DIGEST_PATTERN.test(contentDigest)) {
+      throw new SnapshotError('INVALID_FILE_LAYOUT', `file item ${file.item.key} has no content digest`);
     }
     const bytes = snapshot.blobs.get(contentDigest);
     if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
-      throw new SnapshotError('MISSING_BLOB', `missing file bytes for ${item.key}`);
+      throw new SnapshotError('MISSING_BLOB', `missing file bytes for ${file.item.key}`);
     }
     const buffer = Buffer.from(bytes);
     if (sha256Digest(buffer) !== contentDigest) {
-      throw new SnapshotError('DIGEST_MISMATCH', `file bytes do not match ${item.key}`);
+      throw new SnapshotError('DIGEST_MISMATCH', `file bytes do not match ${file.item.key}`);
     }
     entries.push({
       path,
       data: buffer,
-      mode: normalizeMode(item.value?.mode ?? 0o644),
+      mode: normalizeMode(file.value.mode),
     });
   }
   return entries;
@@ -110,7 +118,7 @@ function invalid(message) {
   return new SnapshotError('INVALID_ARCHIVE', message);
 }
 
-/** Restore a snapshot from archive entries, verifying every file digest. */
+/** Restore a snapshot from archive entries, verifying the entire layout. */
 export async function snapshotFromEntries(entries) {
   if (!Array.isArray(entries)) throw invalid('archive entries must be an array');
   const byPath = new Map();
@@ -124,6 +132,9 @@ export async function snapshotFromEntries(entries) {
       throw invalid(`archive entry ${entry.path} has no bytes`);
     }
     if (!Number.isSafeInteger(entry.mode)) throw invalid(`archive entry ${entry.path} has no mode`);
+    if (entry.mode !== 0o644 && entry.mode !== 0o755) {
+      throw new SnapshotError('MODE_MISMATCH', `unsupported archive mode for ${entry.path}`);
+    }
     byPath.set(entry.path, entry);
   }
   const manifestEntry = byPath.get('snapshot.json');
@@ -140,48 +151,30 @@ export async function snapshotFromEntries(entries) {
   if (manifest.source === null || typeof manifest.source !== 'object') {
     throw new SnapshotError('INVALID_MANIFEST', 'snapshot source metadata is missing');
   }
-  if (!Array.isArray(manifest.items)) throw new SnapshotError('INVALID_MANIFEST', 'snapshot items must be an array');
-  if (!Array.isArray(manifest.omissions ?? [])) throw new SnapshotError('INVALID_MANIFEST', 'snapshot omissions must be an array');
-  const keys = new Set();
-  for (const item of manifest.items) {
-    if (typeof item?.key !== 'string' || item.key.length === 0) {
-      throw new SnapshotError('INVALID_MANIFEST', 'each snapshot item needs a logical key');
-    }
-    if (keys.has(item.key)) throw new SnapshotError('INVALID_MANIFEST', `duplicate snapshot item key: ${item.key}`);
-    keys.add(item.key);
+  const files = validateItems(manifest.items);
+  if (!Array.isArray(manifest.omissions ?? [])) {
+    throw new SnapshotError('INVALID_MANIFEST', 'snapshot omissions must be an array');
   }
 
+  const expected = new Set(['snapshot.json']);
   const blobs = new Map();
-  const referenced = new Set(['snapshot.json']);
-  for (const item of manifest.items) {
-    if (item !== null && typeof item === 'object' && typeof item.fingerprint === 'string') {
-      const fingerprint = itemFingerprint(item.kind, item.value);
-      if (fingerprint !== item.fingerprint) {
-        throw new SnapshotError('FINGERPRINT_MISMATCH', `item fingerprint does not match ${item.key}`);
-      }
-    }
-    if (item?.kind !== 'file') continue;
-    const path = archivePathFor(item);
-    referenced.add(path);
+  for (const file of files) {
+    const path = archivePathFor(file);
+    expected.add(path);
     const entry = byPath.get(path);
-    if (entry === undefined) throw new SnapshotError('MISSING_BLOB', `missing archive entry for ${item.key}`);
-    const contentDigest = item.value?.contentDigest;
-    if (typeof contentDigest !== 'string' || !contentDigest.startsWith('sha256:')) {
-      throw new SnapshotError('INVALID_MANIFEST', `file item ${item.key} has no content digest`);
-    }
+    if (entry === undefined) throw new SnapshotError('MISSING_BLOB', `missing archive entry for ${file.item.key}`);
     const bytes = Buffer.from(entry.data);
+    const contentDigest = file.value.contentDigest;
     if (sha256Digest(bytes) !== contentDigest) {
-      throw new SnapshotError('DIGEST_MISMATCH', `file bytes do not match ${item.key}`);
+      throw new SnapshotError('DIGEST_MISMATCH', `file bytes do not match ${file.item.key}`);
     }
-    if (normalizeMode(entry.mode) !== normalizeMode(item.value?.mode ?? 0o644)) {
-      throw new SnapshotError('MODE_MISMATCH', `file mode does not match ${item.key}`);
+    if (normalizeMode(entry.mode) !== file.value.mode) {
+      throw new SnapshotError('MODE_MISMATCH', `file mode does not match ${file.item.key}`);
     }
     blobs.set(contentDigest, bytes);
   }
   for (const path of byPath.keys()) {
-    if (path.startsWith('files/') && !referenced.has(path)) {
-      throw new SnapshotError('UNEXPECTED_ENTRY', `archive entry ${path} is not referenced by the manifest`);
-    }
+    if (!expected.has(path)) throw new SnapshotError('UNEXPECTED_ENTRY', `unexpected archive entry: ${path}`);
   }
   return {
     schema: manifest.schema,

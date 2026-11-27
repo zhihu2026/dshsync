@@ -120,6 +120,7 @@ test('applies bounded safe traversal and reports omissions without content', asy
   await writeText(join(alpha, 'small.txt'), 'ok\n');
   await writeText(join(alpha, 'big.txt'), '0123456789');
   await writeText(join(alpha, 'deep', 'nested', 'file.txt'), 'deep\n');
+  await writeText(join(alpha, 'extra.txt'), 'extra\n');
 
   const sizeLimited = await captureHome(home, { limits: { maxFileBytes: 5 } });
   assert.equal(byKey(sizeLimited.items, 'file:skill/dsh-home/alpha/small.txt').value.mode, 0o644);
@@ -136,7 +137,7 @@ test('applies bounded safe traversal and reports omissions without content', asy
   assert.ok(countLimited.omissions.some((omission) => omission.reason === 'too-many-files'));
 
   const totalLimited = await captureHome(home, { limits: { maxTotalBytes: 20 } });
-  assert.equal(byKey(totalLimited.items, 'file:skill/dsh-home/alpha/small.txt') !== undefined, true);
+  assert.equal(byKey(totalLimited.items, 'file:skill/dsh-home/alpha/big.txt') !== undefined, true);
   assert.ok(totalLimited.omissions.some((omission) => omission.reason === 'total-too-large'));
 
   for (const omission of totalLimited.omissions) {
@@ -157,7 +158,7 @@ test('refuses symlinks that leave an approved root and survives inside-root loop
 
   const snapshot = await captureHome(home);
   assert.equal(byKey(snapshot.items, 'file:skill/dsh-home/alpha/leak.txt'), undefined);
-  assert.ok(snapshot.omissions.some((omission) => omission.reason === 'symlink-outside-root'));
+  assert.ok(snapshot.omissions.some((omission) => omission.reason === 'symlink-outside-approved'));
   assert.equal(jsonText(snapshot.items).includes(CANARY.outsideLink), false);
   const hits = scanForStrings(snapshotEntries(snapshot), [CANARY.outsideLink]);
   assert.deepEqual(hits, []);
@@ -267,7 +268,7 @@ test('refuses an instruction root that links outside its approved home', async (
 
   const snapshot = await captureHome(home);
   assert.equal(byKey(snapshot.items, 'file:instruction/dsh-home/AGENTS.md'), undefined);
-  assert.ok(snapshot.omissions.some((omission) => omission.reason === 'symlink-outside-root'));
+  assert.ok(snapshot.omissions.some((omission) => omission.reason === 'symlink-outside-approved'));
   assert.equal(jsonText(snapshot.items).includes(CANARY.outsideLink), false);
 });
 

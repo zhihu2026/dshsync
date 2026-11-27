@@ -16,15 +16,19 @@ export {
   collectPortableConfig,
   isSensitiveFieldName,
   isDynamicValue,
+  validatePortableValue,
   parsePackageSource,
+  validatePackageSource,
+  sanitizePackageSource,
 } from './policy.mjs';
-export { captureSnapshot, SNAPSHOT_SCHEMA } from './capture.mjs';
+export { PACKAGE_TREE_ALGORITHM, stagedPackageFingerprint } from './package.mjs';
+export { captureSnapshot, SNAPSHOT_SCHEMA, isDshSyncPackage } from './capture.mjs';
 export {
   SNAPSHOT_CATEGORIES,
   captureGlobalFiles,
   planSnapshotFiles,
-  writeSnapshotFiles,
 } from './files.mjs';
+export { validateSnapshotFiles } from './layout.mjs';
 export { snapshotManifest, snapshotEntries, snapshotFromEntries } from './archive.mjs';
 export {
   projectPluginRows,

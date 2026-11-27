@@ -3,6 +3,9 @@ import {
   createPortablePolicy,
   isDynamicValue,
   classifyField,
+  validatePortableValue,
+  validatePackageSource,
+  sanitizePackageSource,
   FIELD_PORTABILITY,
 } from './policy.mjs';
 import { planSnapshotFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
@@ -100,9 +103,8 @@ function targetRows(target) {
 
 /**
  * Merge portable per-row configuration and enablement into caller-resolved
- * effective target rows. Rows are identified by their stable row id, so two
- * instances of one plugin stay independent; every unrelated row, private row
- * field and unrelated config field is retained exactly as supplied.
+ * effective target rows. Values are validated before any row can be created;
+ * only authorized leaves are written; unrelated rows/fields stay untouched.
  */
 export function projectPluginRows({ items, policy, target } = {}) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
@@ -130,14 +132,11 @@ export function projectPluginRows({ items, policy, target } = {}) {
 
   const applied = [];
   const refused = [];
-  const rowFor = (id, plugin) => {
-    let row = byId.get(id);
-    if (row === undefined) {
-      row = { id, name: plugin, config: {} };
-      byId.set(id, row);
-      rows.push(row);
-      changes.set(id, { id, changed: true, patch: 'create' });
-    }
+  const createRow = (id, plugin) => {
+    const row = { id, name: plugin, config: {} };
+    byId.set(id, row);
+    rows.push(row);
+    changes.set(id, { id, changed: true, patch: 'create' });
     return row;
   };
   const markChanged = (id) => {
@@ -154,11 +153,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
       refused.push({ key: item.key, reason: 'invalid-key' });
       continue;
     }
-    const row = rowFor(parsed.id, parsed.plugin);
-    if (row.name !== parsed.plugin) {
-      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
-      continue;
-    }
+
     if (parsed.kind === 'row') {
       const disabled = typeof item.value === 'boolean'
         ? item.value
@@ -171,6 +166,18 @@ export function projectPluginRows({ items, policy, target } = {}) {
       }
       if (item.value !== null && typeof item.value === 'object'
         && typeof item.value.name === 'string' && item.value.name !== parsed.plugin) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
+        continue;
+      }
+      let row = byId.get(parsed.id);
+      const created = row === undefined;
+      if (created) row = createRow(parsed.id, parsed.plugin);
+      if (row.name !== parsed.plugin) {
+        if (created) {
+          byId.delete(parsed.id);
+          rows.splice(rows.indexOf(row), 1);
+          changes.delete(parsed.id);
+        }
         refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
         continue;
       }
@@ -200,13 +207,42 @@ export function projectPluginRows({ items, policy, target } = {}) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'dynamic-value' });
       continue;
     }
-    const portability = classifyField(effectivePolicy, parsed.plugin, parsed.field);
-    if (portability !== FIELD_PORTABILITY.PORTABLE) {
+    const descriptor = classifyField(effectivePolicy, parsed.plugin, parsed.field);
+    if (descriptor.portability !== FIELD_PORTABILITY.PORTABLE) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'nonportable-field' });
+      continue;
+    }
+    const validated = validatePortableValue(descriptor, item.value);
+    if (!validated.ok) {
+      refused.push({
+        key: item.key,
+        rowId: parsed.id,
+        plugin: parsed.plugin,
+        field: parsed.field,
+        reason: validated.reason,
+      });
+      continue;
+    }
+
+    let row = byId.get(parsed.id);
+    const created = row === undefined;
+    if (created) row = createRow(parsed.id, parsed.plugin);
+    if (row.name !== parsed.plugin) {
+      if (created) {
+        byId.delete(parsed.id);
+        rows.splice(rows.indexOf(row), 1);
+        changes.delete(parsed.id);
+      }
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
       continue;
     }
     const result = setField(row.config, segments, item.value);
     if (result.error !== undefined) {
+      if (created) {
+        byId.delete(parsed.id);
+        rows.splice(rows.indexOf(row), 1);
+        changes.delete(parsed.id);
+      }
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: result.error });
       continue;
     }
@@ -245,25 +281,8 @@ function indexByName(records) {
   return map;
 }
 
-function portableSource(source) {
-  if (source === null || typeof source !== 'object') return false;
-  if (source.kind === 'registry') {
-    return typeof source.name === 'string' && source.name.length > 0
-      && typeof source.version === 'string' && source.version.length > 0;
-  }
-  if (source.kind === 'git') {
-    return typeof source.url === 'string' && source.url.length > 0
-      && typeof source.commit === 'string' && /^[0-9a-f]{40,64}$/i.test(source.commit);
-  }
-  if (source.kind === 'tarball') {
-    return typeof source.url === 'string' && source.url.length > 0
-      && source.requiresContentVerification === true;
-  }
-  return false;
-}
-
 /**
- * Decide how each portable plugin descriptor reaches the target. A target
+ * Decide how each validated plugin descriptor reaches the target. A target
  * local mapping with the same full content hash is kept, never replaced; a
  * mapping with a different hash blocks instead of overwriting device state.
  */
@@ -281,8 +300,20 @@ export function projectPluginPackages({ items, target } = {}) {
       actions.push({ name, action: 'blocked', reason: 'invalid-plugin-item' });
       continue;
     }
-    if (typeof value.contentFingerprint !== 'string' || !value.contentFingerprint.startsWith('sha256:')) {
-      actions.push({ name, action: 'blocked', reason: 'missing-fingerprint', version: value.version });
+    const validation = validatePackageSource({
+      name,
+      version: value.version,
+      source: value.source,
+      contentFingerprint: value.contentFingerprint,
+      alias: value.source?.alias,
+    });
+    if (!validation.ok) {
+      actions.push({
+        name,
+        action: 'blocked',
+        reason: validation.reason,
+        version: value.version,
+      });
       continue;
     }
     const local = localMappings.get(name);
@@ -313,23 +344,15 @@ export function projectPluginPackages({ items, target } = {}) {
       });
       continue;
     }
-    if (value.source === null || value.source === undefined) {
-      actions.push({ name, action: 'blocked', reason: 'nonportable-source', version: value.version });
-      continue;
-    }
     if (value.source.kind === 'local') {
       actions.push({ name, action: 'blocked', reason: 'local-mapping-missing', version: value.version });
-      continue;
-    }
-    if (!portableSource(value.source)) {
-      actions.push({ name, action: 'blocked', reason: 'nonportable-source', version: value.version });
       continue;
     }
     actions.push({
       name,
       action: 'install',
       version: value.version,
-      source: cloneJson(value.source),
+      source: sanitizePackageSource(value.source),
       contentFingerprint: value.contentFingerprint,
       verifyStagedContent: true,
       ...(current === undefined ? {} : {
@@ -345,7 +368,7 @@ export function projectPluginPackages({ items, target } = {}) {
   return { actions, blocked: actions.some((action) => action.action === 'blocked') };
 }
 
-/** Combined read-only projection: files, plugin packages and plugin config. */
+/** Combined read-only projection: file plan, package decisions and config rows. */
 export function projectSnapshot({ snapshot, target = {}, policy } = {}) {
   if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.items)) {
     throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.items must be an array');
@@ -353,7 +376,7 @@ export function projectSnapshot({ snapshot, target = {}, policy } = {}) {
   const effectivePolicy = policy ?? createPortablePolicy();
   const files = planSnapshotFiles({ snapshot, roots: target.roots ?? {} });
   const plugins = projectPluginPackages({ items: snapshot.items, target });
-  const configs = projectPluginConfigs({ items: snapshot.items, policy: effectivePolicy, target });
+  const configs = projectPluginRows({ items: snapshot.items, policy: effectivePolicy, target });
   return {
     files,
     plugins,

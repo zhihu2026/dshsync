@@ -1,5 +1,5 @@
-import { constants, lstatSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeRelativePath,
@@ -11,6 +11,15 @@ import {
   SnapshotError,
 } from './canonical.mjs';
 import { createPortablePolicy } from './policy.mjs';
+import {
+  EXCLUDED_FILES,
+  credentialPathReason,
+  isCredentialDirectory,
+  isCredentialFile,
+  isExcludedDirectory,
+  isWithin,
+} from './paths.mjs';
+import { validateSnapshotFiles } from './layout.mjs';
 
 export const SNAPSHOT_CATEGORIES = Object.freeze({
   PLUGIN: 'plugin',
@@ -18,31 +27,7 @@ export const SNAPSHOT_CATEGORIES = Object.freeze({
   SKILL: 'skill',
 });
 
-const EXCLUDED_DIRECTORIES = new Set([
-  'node_modules', '.git', '.ssh', '.aws', '.gnupg', '.docker', '.kube', '.hg', '.svn',
-]);
-
-const EXCLUDED_FILES = new Set(['.DS_Store']);
-
-const CREDENTIAL_BASENAMES = new Set([
-  '.netrc', '.npmrc', '.pypirc', '.git-credentials', '.htpasswd', '.dockercfg',
-  'auth.json', 'credentials.json', 'secrets.json', 'cookies.json', 'login.json',
-  'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_rsa.pub', 'id_ed25519.pub',
-]);
-
-function isCredentialFile(name) {
-  const lower = name.toLowerCase();
-  if (lower.startsWith('.env')) return true;
-  if (CREDENTIAL_BASENAMES.has(lower)) return true;
-  if (/\.(pem|key|p12|pfx|kdbx|jks|ppk)$/i.test(lower)) return true;
-  if (/(^|\.)(credentials|secrets|cookies|auth)\.(json|yml|yaml|toml|ini)$/i.test(lower)) return true;
-  return false;
-}
-
-function isWithin(root, candidate) {
-  const rel = relative(root, candidate);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith(`../`));
-}
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 function resolveLimits(policy, overrides = {}) {
   const base = policy?.limits ?? createPortablePolicy().limits;
@@ -51,11 +36,16 @@ function resolveLimits(policy, overrides = {}) {
     maxTotalBytes: overrides.maxTotalBytes ?? base.maxTotalBytes,
     maxFiles: overrides.maxFiles ?? base.maxFiles,
     maxDepth: overrides.maxDepth ?? base.maxDepth,
+    maxVisitedEntries: overrides.maxVisitedEntries ?? base.maxVisitedEntries,
+    maxOmissions: overrides.maxOmissions ?? base.maxOmissions,
   };
   for (const [name, value] of Object.entries(limits)) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new SnapshotError('INVALID_LIMIT', `${name} must be a non-negative integer`);
     }
+  }
+  for (const name of ['maxVisitedEntries', 'maxOmissions']) {
+    if (limits[name] < 1) throw new SnapshotError('INVALID_LIMIT', `${name} must be at least 1`);
   }
   return limits;
 }
@@ -69,7 +59,81 @@ async function lstatOrNull(path) {
   }
 }
 
-async function resolveEntry(absolutePath, rootReal) {
+function sortEntries(entries) {
+  return entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+}
+
+function addOmission(state, category, scope, path, reason) {
+  if (state.omissions.length >= state.limits.maxOmissions - 1) {
+    if (!state.omissionsCapped) {
+      state.omissions.push({ category: 'global', scope: '$', reason: 'omissions-truncated' });
+      state.omissionsCapped = true;
+    }
+    return;
+  }
+  state.omissions.push({ category, scope, path, reason });
+}
+
+function enterWork(state) {
+  if (state.workExhausted) return false;
+  if (state.visitedEntries >= state.limits.maxVisitedEntries) {
+    state.workExhausted = true;
+    addOmission(state, 'global', '$', undefined, 'work-limit');
+    return false;
+  }
+  state.visitedEntries += 1;
+  return true;
+}
+
+async function listDirBounded(state, directory) {
+  const entries = [];
+  const dir = await opendir(directory);
+  try {
+    for await (const entry of dir) {
+      if (state.workExhausted) break;
+      if (!enterWork(state)) break;
+      entries.push(entry);
+    }
+  } finally {
+    try {
+      await dir.close();
+    } catch (error) {
+      if (error?.code !== 'ERR_DIR_CLOSED') throw error;
+    }
+  }
+  return sortEntries(entries);
+}
+
+async function canonicalApprovedRoots(paths) {
+  if (paths === undefined) return [];
+  if (!Array.isArray(paths)) throw new SnapshotError('INVALID_APPROVED_ROOT', 'approvedSourceRoots must be an array');
+  const roots = [];
+  for (const path of paths) {
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+      throw new SnapshotError('INVALID_APPROVED_ROOT', 'approved source roots must be absolute paths');
+    }
+    let real;
+    try {
+      real = await realpath(path);
+    } catch {
+      throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root does not exist');
+    }
+    const info = await stat(real);
+    if (!info.isDirectory()) throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root is not a directory');
+    if (!roots.includes(real)) roots.push(real);
+  }
+  return roots;
+}
+
+function containingRoot(roots, candidate) {
+  let selected;
+  for (const root of roots) {
+    if (isWithin(root, candidate) && (selected === undefined || root.length > selected.length)) selected = root;
+  }
+  return selected;
+}
+
+async function resolveEntry(absolutePath, allowedRoots) {
   const info = await lstat(absolutePath);
   if (info.isSymbolicLink()) {
     let realPath;
@@ -78,7 +142,7 @@ async function resolveEntry(absolutePath, rootReal) {
     } catch {
       return { kind: 'broken-link' };
     }
-    if (!isWithin(rootReal, realPath)) return { kind: 'outside' };
+    if (containingRoot(allowedRoots, realPath) === undefined) return { kind: 'outside' };
     const target = await stat(realPath);
     return {
       kind: target.isDirectory() ? 'directory' : target.isFile() ? 'file' : 'other',
@@ -87,15 +151,23 @@ async function resolveEntry(absolutePath, rootReal) {
       symlink: true,
     };
   }
-  if (info.isDirectory()) {
-    return { kind: 'directory', realPath: await realpath(absolutePath), info };
-  }
+  if (info.isDirectory()) return { kind: 'directory', realPath: await realpath(absolutePath), info };
   if (info.isFile()) return { kind: 'file', realPath: absolutePath, info };
   return { kind: 'other', info };
 }
 
-function addOmission(state, category, scope, path, reason) {
-  state.omissions.push({ category, scope, path, reason });
+function targetCredentialReason(realPath, allowedRoots, kind) {
+  const root = containingRoot(allowedRoots, realPath);
+  if (root === undefined) return 'symlink-outside-approved';
+  const segments = relative(root, realPath).split(sep).filter((segment) => segment.length > 0);
+  for (const [index, segment] of segments.entries()) {
+    const final = index === segments.length - 1;
+    if (isCredentialFile(segment)) {
+      return final && kind === 'file' ? 'credential-file' : 'credential-ancestry';
+    }
+    if (isExcludedDirectory(segment) || isCredentialDirectory(segment)) return 'credential-ancestry';
+  }
+  return undefined;
 }
 
 function reserveLogicalPath(state, category, rootId, logicalPath) {
@@ -108,22 +180,63 @@ function reserveLogicalPath(state, category, rootId, logicalPath) {
   return true;
 }
 
-async function captureFile(state, limits, options) {
-  const { absolutePath, realPath, logicalPath, category, rootId } = options;
-  const info = options.info ?? await stat(realPath);
-  if (info.size > limits.maxFileBytes) {
+async function readFileBounded(realPath, maxBytes) {
+  const handle = await open(realPath, 'r');
+  try {
+    const info = await handle.stat();
+    if (info.size > maxBytes) return { tooLarge: true, size: info.size };
+    const chunks = [];
+    let total = 0;
+    while (total <= maxBytes) {
+      const size = Math.min(64 * 1024, maxBytes + 1 - total);
+      if (size <= 0) break;
+      const chunk = Buffer.allocUnsafe(size);
+      const { bytesRead } = await handle.read(chunk, 0, size, null);
+      if (bytesRead === 0) break;
+      chunks.push(chunk.subarray(0, bytesRead));
+      total += bytesRead;
+      if (total > maxBytes) return { tooLarge: true, size: total };
+    }
+    if (total !== info.size) return { tooLarge: true, size: total };
+    return { bytes: Buffer.concat(chunks), size: total };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function captureFile(state, options) {
+  const { realPath, logicalPath, category, rootId, info } = options;
+  if (state.outputExhausted || state.workExhausted) return;
+  if (info.size > state.limits.maxFileBytes) {
     addOmission(state, category, rootId, logicalPath, 'file-too-large');
     return;
   }
-  if (state.fileCount + 1 > limits.maxFiles) {
+  if (state.fileCount + 1 > state.limits.maxFiles) {
     addOmission(state, category, rootId, logicalPath, 'too-many-files');
+    state.outputExhausted = true;
     return;
   }
-  if (state.totalBytes + info.size > limits.maxTotalBytes) {
+  const remainingTotal = state.limits.maxTotalBytes - state.totalBytes;
+  if (remainingTotal <= 0) {
     addOmission(state, category, rootId, logicalPath, 'total-too-large');
+    state.outputExhausted = true;
     return;
   }
-  const bytes = await readFile(realPath);
+  const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
+  let read;
+  try {
+    read = await readFileBounded(realPath, cap);
+  } catch {
+    addOmission(state, category, rootId, logicalPath, 'read-failed');
+    return;
+  }
+  if (read.tooLarge) {
+    addOmission(state, category, rootId, logicalPath, read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large');
+    if (read.size > state.limits.maxFileBytes) return;
+    state.outputExhausted = true;
+    return;
+  }
+  const bytes = read.bytes;
   const mode = normalizeMode(info.mode);
   const contentDigest = sha256Digest(bytes);
   const value = { root: rootId, path: logicalPath, mode, contentDigest };
@@ -142,9 +255,10 @@ async function captureFile(state, limits, options) {
   state.totalBytes += bytes.length;
 }
 
-async function captureSkillTree(state, limits, options) {
+async function captureSkillTree(state, options) {
   const { directoryReal, rootReal, rootId, logicalPrefix, depth } = options;
-  if (depth > limits.maxDepth) {
+  if (state.outputExhausted || state.workExhausted) return;
+  if (depth > state.limits.maxDepth) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, 'too-deep');
     return;
   }
@@ -158,20 +272,31 @@ async function captureSkillTree(state, limits, options) {
   }
   state.activeDirectories.add(directoryReal);
   state.traversedDirectories.add(directoryReal);
-  const entries = (await readdir(directoryReal, { withFileTypes: true }))
-    .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  const entries = await listDirBounded(state, directoryReal);
 
   for (const entry of entries) {
+    if (state.outputExhausted || state.workExhausted) break;
     if (EXCLUDED_FILES.has(entry.name)) continue;
     const absolutePath = join(directoryReal, entry.name);
     const logicalPath = `${logicalPrefix}/${entry.name}`;
-    if (isCredentialFile(entry.name)) {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'credential-file');
+    if (isExcludedDirectory(entry.name)) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'excluded-directory');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, rootReal);
+    const logicalCredentialReason = credentialPathReason(logicalPath);
+    if (logicalCredentialReason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, logicalCredentialReason);
+      continue;
+    }
+    try {
+      assertSafeRelativePath(logicalPath);
+    } catch {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsafe-path');
+      continue;
+    }
+    const resolved = await resolveEntry(absolutePath, state.allowedRoots);
     if (resolved.kind === 'outside') {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'symlink-outside-root');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'symlink-outside-approved');
       continue;
     }
     if (resolved.kind === 'broken-link') {
@@ -182,13 +307,14 @@ async function captureSkillTree(state, limits, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsupported-entry');
       continue;
     }
-    if (resolved.kind === 'directory' && EXCLUDED_DIRECTORIES.has(entry.name)) {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'excluded-directory');
+    const targetReason = targetCredentialReason(resolved.realPath, state.allowedRoots, resolved.kind);
+    if (targetReason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, targetReason);
       continue;
     }
     if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath)) continue;
     if (resolved.kind === 'directory') {
-      await captureSkillTree(state, limits, {
+      await captureSkillTree(state, {
         directoryReal: resolved.realPath,
         rootReal,
         rootId,
@@ -196,8 +322,7 @@ async function captureSkillTree(state, limits, options) {
         depth: depth + 1,
       });
     } else {
-      await captureFile(state, limits, {
-        absolutePath,
+      await captureFile(state, {
         realPath: resolved.realPath,
         logicalPath,
         category: SNAPSHOT_CATEGORIES.SKILL,
@@ -209,32 +334,52 @@ async function captureSkillTree(state, limits, options) {
   state.activeDirectories.delete(directoryReal);
 }
 
-async function captureSkillRoot(state, limits, options) {
+async function captureSkillRoot(state, options) {
   const { rootId, rootDir } = options;
+  const rootInfo = await lstatOrNull(rootDir);
+  if (rootInfo === null) return;
   let rootReal;
   try {
     rootReal = await realpath(rootDir);
-  } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
-    throw error;
+  } catch {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-unreadable');
+    return;
   }
-  const rootInfo = await stat(rootReal);
-  if (!rootInfo.isDirectory()) {
+  if (rootInfo.isSymbolicLink() && containingRoot(state.approvedRoots, rootReal) === undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-outside-approved');
+    return;
+  }
+  const info = await stat(rootReal);
+  if (!info.isDirectory()) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
-  const entries = (await readdir(rootReal, { withFileTypes: true }))
-    .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  const scopedRoots = [rootReal, ...state.approvedRoots];
+  const previousAllowed = state.allowedRoots;
+  state.allowedRoots = scopedRoots;
+  const entries = await listDirBounded(state, rootReal);
   for (const entry of entries) {
+    if (state.outputExhausted || state.workExhausted) break;
     if (EXCLUDED_FILES.has(entry.name)) continue;
     const absolutePath = join(rootDir, entry.name);
-    if (isCredentialFile(entry.name)) {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'credential-file');
+    if (isExcludedDirectory(entry.name)) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'excluded-directory');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, rootReal);
+    const entryCredentialReason = credentialPathReason(entry.name);
+    if (entryCredentialReason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, entryCredentialReason);
+      continue;
+    }
+    try {
+      assertSafeRelativePath(entry.name);
+    } catch {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'unsafe-path');
+      continue;
+    }
+    const resolved = await resolveEntry(absolutePath, scopedRoots);
     if (resolved.kind === 'outside') {
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'symlink-outside-root');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'symlink-outside-approved');
       continue;
     }
     if (resolved.kind === 'broken-link') {
@@ -242,13 +387,18 @@ async function captureSkillRoot(state, limits, options) {
       continue;
     }
     if (resolved.kind !== 'directory' && resolved.kind !== 'file') continue;
+    const targetReason = targetCredentialReason(resolved.realPath, scopedRoots, resolved.kind);
+    if (targetReason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, targetReason);
+      continue;
+    }
     if (resolved.kind === 'directory') {
-      if (EXCLUDED_DIRECTORIES.has(entry.name)) continue;
+      if (isExcludedDirectory(entry.name)) continue;
       const skillFile = join(resolved.realPath, 'SKILL.md');
-      const skillResolved = await resolveEntry(skillFile, rootReal).catch(() => ({ kind: 'missing' }));
+      const skillResolved = await resolveEntry(skillFile, scopedRoots).catch(() => ({ kind: 'missing' }));
       if (skillResolved.kind !== 'file') continue;
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
-      await captureSkillTree(state, limits, {
+      await captureSkillTree(state, {
         directoryReal: resolved.realPath,
         rootReal,
         rootId,
@@ -257,8 +407,7 @@ async function captureSkillRoot(state, limits, options) {
       });
     } else if (entry.name.toLowerCase().endsWith('.md')) {
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
-      await captureFile(state, limits, {
-        absolutePath,
+      await captureFile(state, {
         realPath: resolved.realPath,
         logicalPath: entry.name,
         category: SNAPSHOT_CATEGORIES.SKILL,
@@ -267,9 +416,10 @@ async function captureSkillRoot(state, limits, options) {
       });
     }
   }
+  state.allowedRoots = previousAllowed;
 }
 
-async function captureInstruction(state, limits, options) {
+async function captureInstruction(state, options) {
   const { rootId, home } = options;
   const path = join(home, 'AGENTS.md');
   let homeReal;
@@ -281,9 +431,10 @@ async function captureInstruction(state, limits, options) {
   }
   const info = await lstatOrNull(path);
   if (info === null) return;
-  const resolved = await resolveEntry(path, homeReal);
+  const allowed = [homeReal, ...state.approvedRoots];
+  const resolved = await resolveEntry(path, allowed);
   if (resolved.kind === 'outside') {
-    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'symlink-outside-root');
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'symlink-outside-approved');
     return;
   }
   if (resolved.kind === 'broken-link') {
@@ -294,9 +445,13 @@ async function captureInstruction(state, limits, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'not-a-file');
     return;
   }
+  const targetReason = targetCredentialReason(resolved.realPath, allowed, 'file');
+  if (targetReason !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', targetReason);
+    return;
+  }
   if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md')) return;
-  await captureFile(state, limits, {
-    absolutePath: path,
+  await captureFile(state, {
     realPath: resolved.realPath,
     logicalPath: 'AGENTS.md',
     category: SNAPSHOT_CATEGORIES.INSTRUCTION,
@@ -306,9 +461,9 @@ async function captureInstruction(state, limits, options) {
 }
 
 /**
- * Capture the two user-global instruction files and both user-global skill
- * roots with bounded traversal, root containment, credential exclusion,
- * collision detection and minimal mode preservation.
+ * Capture the two user-global instruction files and both skill roots using
+ * bounded work, approved canonical link targets, credential exclusions on
+ * logical and target paths, and binary-safe minimal modes.
  */
 export async function captureGlobalFiles(options) {
   if (typeof options?.dshHome !== 'string' || options.dshHome.length === 0) {
@@ -317,8 +472,12 @@ export async function captureGlobalFiles(options) {
   if (typeof options.agentsHome !== 'string' || options.agentsHome.length === 0) {
     throw new SnapshotError('INVALID_HOME', 'agentsHome is required');
   }
+  if (!isAbsolute(options.dshHome) || !isAbsolute(options.agentsHome)) {
+    throw new SnapshotError('INVALID_HOME', 'user-global homes must be absolute paths');
+  }
   const policy = options.policy ?? createPortablePolicy();
   const limits = resolveLimits(policy, options.limits);
+  const approvedRoots = await canonicalApprovedRoots(options.approvedSourceRoots);
   const state = {
     items: [],
     blobs: new Map(),
@@ -326,23 +485,31 @@ export async function captureGlobalFiles(options) {
     paths: new Set(),
     activeDirectories: new Set(),
     traversedDirectories: new Set(),
+    allowedRoots: [],
+    approvedRoots,
+    limits,
     fileCount: 0,
     totalBytes: 0,
+    visitedEntries: 0,
+    workExhausted: false,
+    outputExhausted: false,
+    omissionsCapped: false,
   };
 
-  await captureInstruction(state, limits, { rootId: 'dsh-home', home: options.dshHome });
-  await captureInstruction(state, limits, { rootId: 'agents-home', home: options.agentsHome });
-  await captureSkillRoot(state, limits, {
+  await captureInstruction(state, { rootId: 'dsh-home', home: options.dshHome });
+  await captureInstruction(state, { rootId: 'agents-home', home: options.agentsHome });
+  await captureSkillRoot(state, {
     rootId: 'dsh-home',
     rootDir: join(options.dshHome, 'skills'),
   });
-  await captureSkillRoot(state, limits, {
+  await captureSkillRoot(state, {
     rootId: 'agents-home',
     rootDir: join(options.agentsHome, 'skills'),
   });
 
   state.items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
-  state.omissions.sort(compareOmissions);
+  state.omissions.sort((left, right) => `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
+    .localeCompare(`${right.category}\u0000${right.scope}\u0000${right.path ?? ''}\u0000${right.reason}`));
   return {
     items: state.items,
     blobs: state.blobs,
@@ -351,108 +518,30 @@ export async function captureGlobalFiles(options) {
   };
 }
 
-function compareOmissions(left, right) {
-  return `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
-    .localeCompare(`${right.category}\u0000${right.scope}\u0000${right.path ?? ''}\u0000${right.reason}`);
-}
-
 function baseForCategory(category, rootAbs) {
   if (category === SNAPSHOT_CATEGORIES.INSTRUCTION) return rootAbs;
   if (category === SNAPSHOT_CATEGORIES.SKILL) return join(rootAbs, 'skills');
   throw new SnapshotError('UNSUPPORTED_CATEGORY', `unsupported file category: ${category}`);
 }
 
-/**
- * Pure file restore plan. Every destination component is checked for symlinks
- * and non-files before any write; unrelated target files are never listed.
- */
-export function planSnapshotFiles({ snapshot, roots } = {}) {
-  if (snapshot === undefined || !Array.isArray(snapshot.items)) {
-    throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.items must be an array');
-  }
-  if (roots === null || typeof roots !== 'object') {
-    throw new SnapshotError('INVALID_ROOTS', 'roots must map root ids to directories');
-  }
-  const blobs = snapshot.blobs;
-  if (!(blobs instanceof Map)) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.blobs must be a Map');
-  const writes = [];
-  const omissions = [];
-  const destinations = new Map();
-  const rootCache = new Map();
-
-  for (const item of snapshot.items) {
-    if (item?.kind !== 'file') continue;
-    const category = item.category;
-    if (category !== SNAPSHOT_CATEGORIES.INSTRUCTION && category !== SNAPSHOT_CATEGORIES.SKILL) {
-      omissions.push({ category, scope: item.key, path: item.key, reason: 'unsupported-category' });
-      continue;
-    }
-    const value = item.value;
-    if (value === null || typeof value !== 'object' || typeof value.root !== 'string'
-      || typeof value.path !== 'string' || !Number.isSafeInteger(value.mode)) {
-      omissions.push({ category, scope: item.key, path: item.key, reason: 'invalid-file-item' });
-      continue;
-    }
-    let safePath;
+function rootChainReason(rootAbs) {
+  const segments = rootAbs.split(sep).filter((segment) => segment.length > 0);
+  let current = sep;
+  for (const [index, segment] of segments.entries()) {
+    current = join(current, segment);
+    let info;
     try {
-      safePath = assertSafeRelativePath(value.path);
-    } catch {
-      omissions.push({ category, scope: value.root, path: value.path, reason: 'unsafe-path' });
-      continue;
+      info = lstatSync(current);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 'root-missing';
+      return 'root-unreadable';
     }
-    const root = roots[value.root];
-    if (typeof root !== 'string' || root.length === 0) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'unknown-root' });
-      continue;
+    if (info.isSymbolicLink()) {
+      return index === segments.length - 1 ? 'root-symlink' : 'root-ancestor-symlink';
     }
-    if (!isAbsolute(root)) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'root-not-absolute' });
-      continue;
-    }
-    let rootAbs = rootCache.get(value.root);
-    if (rootAbs === undefined) {
-      rootAbs = resolve(root);
-      rootCache.set(value.root, rootAbs);
-    }
-    const contentDigest = value.contentDigest;
-    if (typeof contentDigest !== 'string' || !contentDigest.startsWith('sha256:')) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'missing-content-digest' });
-      continue;
-    }
-    const bytes = blobs.get(contentDigest);
-    if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'missing-blob' });
-      continue;
-    }
-    const buffer = Buffer.from(bytes);
-    if (sha256Digest(buffer) !== contentDigest) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'blob-mismatch' });
-      continue;
-    }
-    const baseAbs = baseForCategory(category, rootAbs);
-    const destAbs = resolve(baseAbs, safePath);
-    const collisionKey = logicalPathKey(`${category}/${value.root}/${safePath}`);
-    if (destinations.has(collisionKey)) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: 'destination-collision' });
-      continue;
-    }
-    const refusal = checkDestinationChain(rootAbs, destAbs);
-    if (refusal !== null) {
-      omissions.push({ category, scope: value.root, path: safePath, reason: refusal.reason });
-      continue;
-    }
-    destinations.set(collisionKey, destAbs);
-    writes.push({
-      key: item.key,
-      category,
-      root: value.root,
-      path: safePath,
-      mode: normalizeMode(value.mode),
-      fingerprint: item.fingerprint,
-      contentDigest,
-    });
+    if (!info.isDirectory()) return 'root-not-directory';
   }
-  return { writes, omissions };
+  return undefined;
 }
 
 function checkDestinationChain(rootAbs, destinationPath) {
@@ -479,62 +568,77 @@ function checkDestinationChain(rootAbs, destinationPath) {
   return null;
 }
 
-async function ensureDirectoryChain(rootAbs, directoryPath) {
-  const relPath = relative(rootAbs, directoryPath);
-  if (relPath.startsWith('..')) throw new SnapshotError('UNSAFE_PATH', 'directory escapes the approved root');
-  const segments = relPath.split(sep).filter((segment) => segment.length > 0);
-  let current = rootAbs;
-  for (const segment of segments) {
-    current = join(current, segment);
-    let info;
-    try {
-      info = await lstat(current);
-    } catch (error) {
-      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
-      try {
-        await mkdir(current, 0o755);
-      } catch (mkdirError) {
-        if (mkdirError?.code !== 'EEXIST') throw mkdirError;
-      }
-      info = await lstat(current);
-    }
-    if (info.isSymbolicLink()) throw new SnapshotError('DESTINATION_SYMLINK', 'destination component is a link');
-    if (!info.isDirectory()) throw new SnapshotError('DESTINATION_NOT_DIRECTORY', 'destination component is not a directory');
+/**
+ * Strictly read-only restore plan. The whole snapshot file layout is validated
+ * first; then each destination root/ancestor and component is checked for
+ * links. M4 never mutates the target; M5 owns anchored writes and rollback.
+ */
+export function planSnapshotFiles({ snapshot, roots } = {}) {
+  if (snapshot === undefined || !Array.isArray(snapshot.items)) {
+    throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.items must be an array');
   }
-}
+  if (roots === null || typeof roots !== 'object') {
+    throw new SnapshotError('INVALID_ROOTS', 'roots must map root ids to directories');
+  }
+  const blobs = snapshot.blobs;
+  if (!(blobs instanceof Map)) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.blobs must be a Map');
+  const files = validateSnapshotFiles(snapshot.items);
+  const writes = [];
+  const omissions = [];
+  const rootReasons = new Map();
 
-/** Apply the plan with O_NOFOLLOW final opens; no destination link is followed. */
-export async function writeSnapshotFiles({ snapshot, roots } = {}) {
-  const plan = planSnapshotFiles({ snapshot, roots });
-  const omissions = [...plan.omissions];
-  const written = [];
-  for (const write of plan.writes) {
-    const rootAbs = resolve(roots[write.root]);
-    const baseAbs = baseForCategory(write.category, rootAbs);
-    const destAbs = resolve(baseAbs, write.path);
-    const bytes = snapshot.blobs.get(write.contentDigest);
-    try {
-      await ensureDirectoryChain(rootAbs, dirname(destAbs));
-      const handle = await open(
-        destAbs,
-        constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
-        write.mode,
-      );
-      try {
-        await handle.writeFile(bytes);
-        await handle.chmod(write.mode);
-      } finally {
-        await handle.close();
-      }
-      written.push(write);
-    } catch (error) {
-      const reason = error?.code === 'ELOOP' || error?.code === 'DESTINATION_SYMLINK'
-        ? 'destination-symlink'
-        : error?.code === 'DESTINATION_NOT_DIRECTORY'
-          ? 'destination-not-directory'
-          : 'write-failed';
-      omissions.push({ category: write.category, scope: write.root, path: write.path, reason });
+  for (const file of files) {
+    const { item, value, category, path } = file;
+    const root = roots[value.root];
+    if (typeof root !== 'string' || root.length === 0) {
+      omissions.push({ category, scope: value.root, path, reason: 'unknown-root' });
+      continue;
     }
+    if (!isAbsolute(root)) {
+      omissions.push({ category, scope: value.root, path, reason: 'root-not-absolute' });
+      continue;
+    }
+    const rootAbs = resolve(root);
+    let rootReason = rootReasons.get(rootAbs);
+    if (rootReason === undefined) {
+      rootReason = rootChainReason(rootAbs) ?? null;
+      rootReasons.set(rootAbs, rootReason);
+    }
+    if (rootReason !== null) {
+      omissions.push({ category, scope: value.root, path, reason: rootReason });
+      continue;
+    }
+    const contentDigest = value.contentDigest;
+    if (!DIGEST_PATTERN.test(contentDigest)) {
+      omissions.push({ category, scope: value.root, path, reason: 'invalid-content-digest' });
+      continue;
+    }
+    const bytes = blobs.get(contentDigest);
+    if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
+      omissions.push({ category, scope: value.root, path, reason: 'missing-blob' });
+      continue;
+    }
+    const buffer = Buffer.from(bytes);
+    if (sha256Digest(buffer) !== contentDigest) {
+      omissions.push({ category, scope: value.root, path, reason: 'blob-mismatch' });
+      continue;
+    }
+    const baseAbs = baseForCategory(category, rootAbs);
+    const destAbs = resolve(baseAbs, path);
+    const refusal = checkDestinationChain(rootAbs, destAbs);
+    if (refusal !== null) {
+      omissions.push({ category, scope: value.root, path, reason: refusal.reason });
+      continue;
+    }
+    writes.push({
+      key: item.key,
+      category,
+      root: value.root,
+      path,
+      mode: normalizeMode(value.mode),
+      fingerprint: item.fingerprint,
+      contentDigest,
+    });
   }
-  return { written, omissions };
+  return { writes, omissions };
 }

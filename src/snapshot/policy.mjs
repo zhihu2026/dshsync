@@ -11,63 +11,81 @@ export const FIELD_PORTABILITY = Object.freeze({
 const PORTABLE = FIELD_PORTABILITY.PORTABLE;
 const DEVICE_LOCAL = FIELD_PORTABILITY.DEVICE_LOCAL;
 const SECRET = FIELD_PORTABILITY.SECRET;
+const UNKNOWN = FIELD_PORTABILITY.UNKNOWN;
+
+function portable(type, extra = {}) {
+  return Object.freeze({ portability: PORTABLE, type, ...extra });
+}
+
+function deviceLocal() {
+  return Object.freeze({ portability: DEVICE_LOCAL });
+}
+
+function secret() {
+  return Object.freeze({ portability: SECRET });
+}
+
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/;
+
+function stringArray(extra = {}) {
+  return portable('string[]', {
+    maxItems: 32,
+    maxItemLength: 256,
+    maxTotalLength: 2048,
+    itemPattern: SAFE_SEGMENT,
+    ...extra,
+  });
+}
 
 /**
- * Default positive allowlists for the plugins whose configuration DSHSYNC
- * claims to understand. Any field absent here is denied, including fields of
- * plugins without an entry.
+ * Default positive allowlists for plugins whose configuration DSHSYNC claims
+ * to understand. Portable leaves are typed and range-checked; complex objects
+ * (`compat`, `models`, retry policies) are deliberately not portable and stay
+ * device-local until a leaf schema is reviewed.
  */
 export const DEFAULT_PLUGIN_SCHEMAS = deepFreeze({
   '@deepseek-ai/dsh-skill-filesystem': {
     fields: {
-      providerName: PORTABLE,
-      includeDefaultRoots: PORTABLE,
-      watch: PORTABLE,
-      watchUsePolling: PORTABLE,
-      watchStabilityThresholdMs: PORTABLE,
-      watchPollIntervalMs: PORTABLE,
-      watchMaxProjects: PORTABLE,
-      watchFollowSymlinks: PORTABLE,
-      dshHome: DEVICE_LOCAL,
-      agentsHome: DEVICE_LOCAL,
-      customSkillDirs: DEVICE_LOCAL,
-      bundledSkillDir: DEVICE_LOCAL,
+      providerName: portable('string', { maxLength: 64, pattern: SAFE_ID }),
+      includeDefaultRoots: portable('boolean'),
+      watch: portable('boolean'),
+      watchUsePolling: portable('boolean'),
+      watchFollowSymlinks: portable('boolean'),
+      watchStabilityThresholdMs: portable('integer', { min: 0, max: 60_000 }),
+      watchPollIntervalMs: portable('integer', { min: 25, max: 60_000 }),
+      watchMaxProjects: portable('integer', { min: 1, max: 1024 }),
+      dshHome: deviceLocal(),
+      agentsHome: deviceLocal(),
+      customSkillDirs: deviceLocal(),
+      bundledSkillDir: deviceLocal(),
     },
   },
   '@deepseek-ai/dsh-agent-instructions': {
     fields: {
-      projectRootMarkers: PORTABLE,
-      maxBytes: PORTABLE,
-      maxSourceBytes: PORTABLE,
-      instructionFileCandidates: PORTABLE,
-      localInstructionFileCandidates: PORTABLE,
+      projectRootMarkers: stringArray({ maxItems: 16, maxItemLength: 128 }),
+      maxBytes: portable('integer', { min: 1, max: 10_000_000 }),
+      maxSourceBytes: portable('integer', { min: 1, max: 1_048_576 }),
+      instructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64 }),
+      localInstructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64 }),
     },
   },
   '@deepseek-ai/dsh-llm-pi-ai': {
     fields: {
       providers: {
         '*': {
-          displayName: PORTABLE,
-          api: PORTABLE,
-          baseURL: PORTABLE,
-          models: PORTABLE,
-          compat: PORTABLE,
-          retryPolicy: PORTABLE,
-          reasoningEfforts: PORTABLE,
-          apiKey: SECRET,
-          apiKeyEnv: DEVICE_LOCAL,
-          requestHeaders: SECRET,
-          headers: SECRET,
+          displayName: portable('string', { maxLength: 128 }),
+          api: portable('string', { maxLength: 64, pattern: SAFE_ID }),
+          baseURL: portable('url', { maxLength: 2048 }),
+          apiKey: secret(),
+          apiKeyEnv: deviceLocal(),
+          requestHeaders: secret(),
+          headers: secret(),
         },
       },
     },
   },
 });
-
-const DEVICE_NAME_HINTS = new Set([
-  'home', 'path', 'paths', 'dir', 'dirs', 'directory', 'directories', 'cwd', 'root', 'roots',
-  'profilehome', 'profiledir', 'profilepath', 'device', 'deviceid', 'host', 'hostname', 'local',
-]);
 
 const SECRET_NAME_HINTS = new Set([
   'apikey', 'apikeys', 'token', 'tokens', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken',
@@ -98,8 +116,7 @@ function deepFreeze(value) {
 
 /**
  * Build a frozen policy. Supplied schemas replace the matching default
- * schema; `denyUnknown` is always true, so an omission is the only outcome
- * for a field no schema names.
+ * schema; a field no schema names is always denied.
  */
 export function createPortablePolicy(options = {}) {
   const pluginSchemas = { ...DEFAULT_PLUGIN_SCHEMAS, ...(options.pluginSchemas ?? {}) };
@@ -111,6 +128,8 @@ export function createPortablePolicy(options = {}) {
       maxTotalBytes: options.limits?.maxTotalBytes ?? 16 * 1024 * 1024,
       maxFiles: options.limits?.maxFiles ?? 2000,
       maxDepth: options.limits?.maxDepth ?? 12,
+      maxVisitedEntries: options.limits?.maxVisitedEntries ?? 5000,
+      maxOmissions: options.limits?.maxOmissions ?? 200,
     },
   });
 }
@@ -121,26 +140,27 @@ function schemaFields(policy, pluginName) {
 
 function childSchema(node, segment) {
   if (node === null || typeof node !== 'object') return undefined;
+  if (node.portability !== undefined) return undefined;
   if (Object.hasOwn(node, segment)) return node[segment];
   if (Object.hasOwn(node, '*')) return node['*'];
   return undefined;
 }
 
+const UNKNOWN_DESCRIPTOR = Object.freeze({ portability: UNKNOWN });
+const SECRET_DESCRIPTOR = secret();
+
 /** Classify one dotted configuration path against a plugin schema. */
 export function classifyField(policy, pluginName, fieldPath) {
   const segments = Array.isArray(fieldPath) ? fieldPath : String(fieldPath).split('.');
   let node = schemaFields(policy, pluginName);
-  if (node === undefined) return FIELD_PORTABILITY.UNKNOWN;
-  for (const [index, segment] of segments.entries()) {
-    if (node === null || typeof node !== 'object') {
-      return typeof node === 'string' ? node : FIELD_PORTABILITY.UNKNOWN;
-    }
-    if (isSensitiveFieldName(segment)) return FIELD_PORTABILITY.SECRET;
+  if (node === undefined) return UNKNOWN_DESCRIPTOR;
+  for (const segment of segments) {
+    if (isSensitiveFieldName(segment)) return SECRET_DESCRIPTOR;
     node = childSchema(node, segment);
-    if (node === undefined) return FIELD_PORTABILITY.UNKNOWN;
-    if (typeof node === 'string' && index < segments.length - 1) return node;
+    if (node === undefined) return UNKNOWN_DESCRIPTOR;
+    if (typeof node.portability === 'string') return node;
   }
-  return typeof node === 'string' ? node : FIELD_PORTABILITY.UNKNOWN;
+  return typeof node?.portability === 'string' ? node : UNKNOWN_DESCRIPTOR;
 }
 
 function isPlainObject(value) {
@@ -154,82 +174,81 @@ export function isDynamicValue(value) {
   return isPlainObject(value) && Object.hasOwn(value, '__jsExpr') && typeof value.__jsExpr === 'string';
 }
 
-function containsSensitiveName(value, depth = 0) {
-  if (depth > 8) return true;
-  if (Array.isArray(value)) return value.some((entry) => containsSensitiveName(entry, depth + 1));
-  if (!isPlainObject(value)) return false;
-  for (const [key, child] of Object.entries(value)) {
-    if (isSensitiveFieldName(key)) return true;
-    if (containsSensitiveName(child, depth + 1)) return true;
-  }
-  return false;
+function validString(value, descriptor) {
+  if (typeof value !== 'string') return false;
+  if (descriptor.maxLength !== undefined && value.length > descriptor.maxLength) return false;
+  if (descriptor.values !== undefined && !descriptor.values.includes(value)) return false;
+  if (descriptor.pattern !== undefined && !descriptor.pattern.test(value)) return false;
+  return true;
 }
 
-function schemaNodeAt(fields, segments) {
-  let node = fields;
-  for (const segment of segments) {
-    if (node === null || typeof node !== 'object') return node;
-    node = childSchema(node, segment);
-    if (node === undefined) return undefined;
+function validUrl(value, descriptor) {
+  if (!validString(value, descriptor)) return false;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
   }
-  return node;
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.search !== '' || parsed.hash !== '') return false;
+  return true;
 }
 
 /**
- * Extract only explicitly portable fields. Omissions carry paths and reasons,
- * never field values, so a caller can report them without leaking a secret.
+ * One value validator used by both capture and projection. Only explicit
+ * scalar/list/URL descriptors pass; objects and untyped portable fields fail.
  */
-export function collectPortableConfig({ pluginName, config, policy }) {
-  if (!isPlainObject(config)) {
-    return { fields: [], omissions: [{ path: '$', reason: 'invalid-config' }] };
+export function validatePortableValue(descriptor, value) {
+  if (descriptor === undefined || descriptor === null || descriptor.portability !== PORTABLE) {
+    return { ok: false, reason: 'nonportable-field' };
   }
-  const fieldsSchema = schemaFields(policy, pluginName);
-  const fields = [];
-  const omissions = [];
-
-  const walk = (value, segments) => {
-    const path = segments.join('.');
-    if (isDynamicValue(value)) {
-      omissions.push({ path, reason: 'dynamic-value' });
-      return;
-    }
-    const node = fieldsSchema === undefined ? undefined : schemaNodeAt(fieldsSchema, segments);
-    const last = segments.at(-1);
-
-    if (isPlainObject(value) && node !== null && typeof node === 'object' && node !== undefined) {
-      if (isSensitiveFieldName(last)) {
-        omissions.push({ path, reason: 'secret-field' });
-        return;
+  switch (descriptor.type) {
+    case 'boolean':
+      return typeof value === 'boolean' ? { ok: true } : { ok: false, reason: 'invalid-value' };
+    case 'integer':
+      if (!Number.isInteger(value)) return { ok: false, reason: 'invalid-value' };
+      if (descriptor.min !== undefined && value < descriptor.min) return { ok: false, reason: 'invalid-value' };
+      if (descriptor.max !== undefined && value > descriptor.max) return { ok: false, reason: 'invalid-value' };
+      return { ok: true };
+    case 'number':
+      if (typeof value !== 'number' || !Number.isFinite(value)) return { ok: false, reason: 'invalid-value' };
+      if (descriptor.min !== undefined && value < descriptor.min) return { ok: false, reason: 'invalid-value' };
+      if (descriptor.max !== undefined && value > descriptor.max) return { ok: false, reason: 'invalid-value' };
+      return { ok: true };
+    case 'string':
+      return validString(value, descriptor) ? { ok: true } : { ok: false, reason: 'invalid-value' };
+    case 'url':
+      return validUrl(value, descriptor) ? { ok: true } : { ok: false, reason: 'invalid-value' };
+    case 'string[]': {
+      if (!Array.isArray(value)) return { ok: false, reason: 'invalid-value' };
+      if (descriptor.maxItems !== undefined && value.length > descriptor.maxItems) {
+        return { ok: false, reason: 'invalid-value' };
       }
-      for (const key of Object.keys(value).sort()) walk(value[key], [...segments, key]);
-      return;
+      if (!value.every((entry) => (
+        typeof entry === 'string'
+        && (descriptor.maxItemLength === undefined || entry.length <= descriptor.maxItemLength)
+        && (descriptor.itemPattern === undefined || descriptor.itemPattern.test(entry))
+      ))) return { ok: false, reason: 'invalid-value' };
+      const total = value.reduce((sum, entry) => sum + entry.length, 0);
+      if (descriptor.maxTotalLength !== undefined && total > descriptor.maxTotalLength) {
+        return { ok: false, reason: 'invalid-value' };
+      }
+      return { ok: true };
     }
-
-    const portability = isSensitiveFieldName(last)
-      ? FIELD_PORTABILITY.SECRET
-      : typeof node === 'string' ? node : FIELD_PORTABILITY.UNKNOWN;
-
-    if (portability === FIELD_PORTABILITY.SECRET) {
-      omissions.push({ path, reason: 'secret-field' });
-      return;
+    case 'integer[]': {
+      if (!Array.isArray(value) || !value.every((entry) => Number.isInteger(entry))) {
+        return { ok: false, reason: 'invalid-value' };
+      }
+      if (descriptor.maxItems !== undefined && value.length > descriptor.maxItems) {
+        return { ok: false, reason: 'invalid-value' };
+      }
+      return { ok: true };
     }
-    if (portability === FIELD_PORTABILITY.DEVICE_LOCAL) {
-      omissions.push({ path, reason: 'device-local-field' });
-      return;
-    }
-    if (portability !== FIELD_PORTABILITY.PORTABLE) {
-      omissions.push({ path, reason: 'unknown-field' });
-      return;
-    }
-    if (containsSensitiveName(value)) {
-      omissions.push({ path, reason: 'secret-field' });
-      return;
-    }
-    fields.push({ path, value: cloneJson(value, path) });
-  };
-
-  for (const key of Object.keys(config).sort()) walk(config[key], [key]);
-  return { fields, omissions };
+    default:
+      return { ok: false, reason: 'invalid-value' };
+  }
 }
 
 function cloneJson(value, path) {
@@ -252,63 +271,69 @@ function cloneJson(value, path) {
   throw new SnapshotError('INVALID_VALUE', `${path} is not JSON-compatible`);
 }
 
-const LOCAL_SPEC_PREFIXES = ['file:', 'link:', 'workspace:', 'portal:'];
+/**
+ * Extract only explicitly portable, typed and valid leaves. Omissions carry
+ * paths and reasons, never values.
+ */
+export function collectPortableConfig({ pluginName, config, policy }) {
+  if (!isPlainObject(config)) {
+    return { fields: [], omissions: [{ path: '$', reason: 'invalid-config' }] };
+  }
+  const fieldsSchema = schemaFields(policy, pluginName);
+  const fields = [];
+  const omissions = [];
 
-function blockedLocal(reason) {
-  return { source: { kind: 'local' }, reason };
-}
-
-function authBearingUrl(rawUrl) {
-  const authority = rawUrl.match(/^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)/);
-  if (authority !== null && authority[2].includes('@')) return true;
-  if (/^git@[^:]+:/.test(rawUrl)) return true;
-  return rawUrl.includes('?');
-}
-
-function immutableCommit(ref) {
-  return typeof ref === 'string' && /^[0-9a-f]{40,64}$/i.test(ref) ? ref : undefined;
-}
-
-function splitGitRef(spec) {
-  const hashIndex = spec.lastIndexOf('#');
-  if (hashIndex === -1) return { base: spec, ref: undefined };
-  return { base: spec.slice(0, hashIndex), ref: spec.slice(hashIndex + 1) };
-}
-
-function normalizedGitUrl(base) {
-  let url = base.startsWith('git+') ? base.slice(4) : base;
-  if (url.startsWith('github:')) url = `https://github.com/${url.slice('github:'.length)}.git`;
-  else if (url.startsWith('gitlab:')) url = `https://gitlab.com/${url.slice('gitlab:'.length)}.git`;
-  else if (url.startsWith('bitbucket:')) url = `https://bitbucket.org/${url.slice('bitbucket:'.length)}.git`;
-  else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(url)) url = `https://github.com/${url}.git`;
-  return url;
-}
-
-function gitSource(rawSpec) {
-  const { base, ref } = splitGitRef(rawSpec);
-  if (/^(git\+ssh:|ssh:|git@)/.test(base)) return blockedLocal('auth-bearing-source');
-  if (authBearingUrl(base)) return blockedLocal('auth-bearing-source');
-  const commit = immutableCommit(ref);
-  if (commit === undefined) return blockedLocal('mutable-source');
-  return {
-    source: {
-      kind: 'git',
-      url: normalizedGitUrl(base),
-      commit,
-    },
+  const walk = (value, segments, node) => {
+    const path = segments.join('.');
+    if (isDynamicValue(value)) {
+      omissions.push({ path, reason: 'dynamic-value' });
+      return;
+    }
+    if (isSensitiveFieldName(segments.at(-1))) {
+      omissions.push({ path, reason: 'secret-field' });
+      return;
+    }
+    if (node === undefined) {
+      omissions.push({ path, reason: 'unknown-field' });
+      return;
+    }
+    if (typeof node?.portability === 'string') {
+      if (node.portability === SECRET) omissions.push({ path, reason: 'secret-field' });
+      else if (node.portability === DEVICE_LOCAL) omissions.push({ path, reason: 'device-local-field' });
+      else if (node.portability !== PORTABLE) omissions.push({ path, reason: 'unknown-field' });
+      else {
+        const result = validatePortableValue(node, value);
+        if (!result.ok) omissions.push({ path, reason: result.reason });
+        else fields.push({ path, value: cloneJson(value, path) });
+      }
+      return;
+    }
+    if (typeof node !== 'object' || node === null) {
+      omissions.push({ path, reason: 'unknown-field' });
+      return;
+    }
+    if (!isPlainObject(value)) {
+      omissions.push({ path, reason: 'invalid-value' });
+      return;
+    }
+    for (const key of Object.keys(value).sort()) {
+      walk(value[key], [...segments, key], childSchema(node, key));
+    }
   };
+
+  for (const key of Object.keys(config).sort()) {
+    walk(config[key], [key], fieldsSchema === undefined ? undefined : childSchema({ ...fieldsSchema }, key));
+  }
+  return { fields, omissions };
 }
 
 /**
- * Parse a dependency spec into a portable source descriptor.
- *
- * Registry entries retain the exact installed version. Git sources must name a
- * full immutable commit and use an HTTPS URL without credentials. Every URL
- * that embeds credentials, carries any query, uses SSH, or cannot be classified
- * becomes a blocked local mapping: the raw URL is not archived, so the target
- * can only keep a matching local package, never install a different source.
- * A plain tarball URL is explicitly mutable and requires content verification
- * before activation.
+ * Parse a dependency spec into a portable source descriptor. Registry keeps the
+ * exact installed version. Git accepts only HTTPS with a full commit and at
+ * most one safe `path:` subdirectory. Tarballs require HTTPS and staged
+ * content verification. Local paths never serialize their path. Credentials,
+ * SSH/SCP, HTTP, queries, fragments and unrecognized specs become blocked
+ * local mappings with no raw URL.
  */
 export function parsePackageSource({ name, spec, actualName, actualVersion }) {
   if (typeof spec !== 'string' || spec.trim().length === 0) {
@@ -331,18 +356,39 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
     }
     return registry();
   }
-  if (LOCAL_SPEC_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
-    || trimmed.startsWith('.') || trimmed.startsWith('/') || trimmed.startsWith('~')) {
+  if (/^(file:|link:)/.test(trimmed)) {
+    const path = trimmed.replace(/^(file:|link:)/, '');
+    if (!path.startsWith('/')) return { source: { kind: 'local' }, reason: 'invalid-path-source' };
     return { source: { kind: 'local' } };
   }
-  if (/^(git\+ssh:|ssh:|git@)/.test(trimmed)) return blockedLocal('auth-bearing-source');
-  if (/^(git\+|github:|gitlab:|bitbucket:)/.test(trimmed)
+  if (trimmed.startsWith('/')) {
+    return { source: { kind: 'local' } };
+  }
+  if (trimmed.startsWith('.') || trimmed.startsWith('~')) {
+    return { source: { kind: 'local' }, reason: 'invalid-path-source' };
+  }
+  if (/^(git\+ssh:|ssh:|git@)/.test(trimmed)) return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
+  if (/^(git:\/\/)/.test(trimmed)) return { source: { kind: 'local' }, reason: 'insecure-source' };
+  if (/^(git\+|github:|gitlab:|bitbucket:|gist:)/.test(trimmed)
     || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(#.*)?$/.test(trimmed)
-    || /^https?:\/\/[^?#]*\.git(#.*)?$/i.test(trimmed)) {
-    return gitSource(trimmed);
+    || /^https?:\/\/[^?#]*\.git(#.*)?$/i.test(trimmed)
+    || /^https?:\/\/(?:github\.com|gitlab\.com|bitbucket\.org)\/[^?#]+(#.*)?$/i.test(trimmed)) {
+    return parseGitSource(trimmed);
   }
   if (/^https?:\/\//i.test(trimmed)) {
-    if (authBearingUrl(trimmed) || trimmed.includes('#')) return blockedLocal('auth-bearing-source');
+    if (!trimmed.startsWith('https://')) return { source: { kind: 'local' }, reason: 'insecure-source' };
+    if (/^https:\/\/[^/]*@/.test(trimmed) || trimmed.includes('?') || trimmed.includes('#')) {
+      return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { source: { kind: 'local' }, reason: 'unverified-source' };
+    }
+    if (!/^\/.+\.(tgz|tar\.gz|tar)$/i.test(parsed.pathname)) {
+      return { source: { kind: 'local' }, reason: 'unverified-source' };
+    }
     return {
       source: {
         kind: 'tarball',
@@ -352,8 +398,164 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
     };
   }
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) {
-    return blockedLocal('unverified-source');
+    return { source: { kind: 'local' }, reason: 'unverified-source' };
   }
   if (typeof actualVersion === 'string' && actualVersion.length > 0) return registry();
   return { source: null, reason: 'invalid-source' };
+}
+
+function parseGitSource(rawSpec) {
+  const hashIndex = rawSpec.lastIndexOf('#');
+  const base = hashIndex === -1 ? rawSpec : rawSpec.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? '' : rawSpec.slice(hashIndex + 1);
+  if (/^(git\+ssh:|ssh:|git@)/.test(base)) return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
+  if (base.startsWith('git://') || base.startsWith('http://') || base.startsWith('git+http://')) {
+    return { source: { kind: 'local' }, reason: 'insecure-source' };
+  }
+  const parameters = fragment.length === 0 ? [] : fragment.split('&');
+  const commits = parameters.filter((part) => /^[0-9a-f]{40,64}$/i.test(part));
+  const paths = parameters.filter((part) => part.startsWith('path:'));
+  const others = parameters.filter((part) => !/^[0-9a-f]{40,64}$/i.test(part) && !part.startsWith('path:'));
+  if (commits.length !== 1 || paths.length > 1 || others.length > 0) {
+    return { source: { kind: 'local' }, reason: 'mutable-source' };
+  }
+  let subdirectory;
+  if (paths.length === 1) {
+    subdirectory = paths[0].slice('path:'.length).replace(/^\/+|\/+$/g, '');
+    if (subdirectory.length === 0 || subdirectory.split('/').some((segment) => (
+      segment.length === 0 || segment === '.' || segment === '..' || segment.includes('\\')
+    ))) {
+      return { source: { kind: 'local' }, reason: 'invalid-source' };
+    }
+  }
+  let url;
+  if (base.startsWith('github:')) url = `https://github.com/${base.slice('github:'.length)}.git`;
+  else if (base.startsWith('gitlab:')) url = `https://gitlab.com/${base.slice('gitlab:'.length)}.git`;
+  else if (base.startsWith('bitbucket:')) url = `https://bitbucket.org/${base.slice('bitbucket:'.length)}.git`;
+  else if (base.startsWith('gist:')) url = `https://gist.github.com/${base.slice('gist:'.length)}.git`;
+  else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(base)) url = `https://github.com/${base}.git`;
+  else url = base.startsWith('git+') ? base.slice(4) : base;
+  if (!/^https:\/\//i.test(url) || /^https:\/\/[^/]*@/.test(url)) {
+    return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
+  }
+  return {
+    source: {
+      kind: 'git',
+      url,
+      commit: commits[0],
+      ...(subdirectory === undefined ? {} : { subdirectory }),
+    },
+  };
+}
+
+function urlValidationReason(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'invalid-source';
+  }
+  if (parsed.protocol !== 'https:') return 'insecure-source';
+  if (parsed.username !== '' || parsed.password !== '') return 'auth-bearing-source';
+  if (parsed.search !== '' || parsed.hash !== '') return 'auth-bearing-source';
+  return undefined;
+}
+
+/**
+ * Validate a source descriptor in both directions: capture loaded it and
+ * projection must re-check it before any install. Name/version agreement and
+ * staged fingerprint are required for every installable kind.
+ */
+export function validatePackageSource({ name, version, source, contentFingerprint, alias }) {
+  if (typeof name !== 'string' || name.length === 0) return { ok: false, reason: 'missing-name' };
+  if (typeof version !== 'string' || version.length === 0) return { ok: false, reason: 'missing-version' };
+  if (typeof contentFingerprint !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(contentFingerprint)) {
+    return { ok: false, reason: 'missing-content-fingerprint' };
+  }
+  if (source === null || typeof source !== 'object') return { ok: false, reason: 'unsupported-source' };
+  if (source.kind === 'local'
+    && (Object.hasOwn(source, 'path') || Object.hasOwn(source, 'url') || Object.hasOwn(source, 'location'))) {
+    return { ok: false, reason: 'local-source-has-path' };
+  }
+  const allowedFields = {
+    registry: ['kind', 'name', 'version', 'alias'],
+    git: ['kind', 'url', 'commit', 'subdirectory'],
+    tarball: ['kind', 'url', 'requiresContentVerification'],
+    local: ['kind'],
+  };
+  const allowed = allowedFields[source.kind];
+  if (allowed !== undefined && Object.keys(source).some((key) => !allowed.includes(key))) {
+    return { ok: false, reason: 'unexpected-source-field' };
+  }
+  switch (source.kind) {
+    case 'built-in':
+      return { ok: false, reason: 'built-in-not-portable' };
+    case 'registry':
+      if (typeof source.name !== 'string' || source.name.length === 0) {
+        return { ok: false, reason: 'missing-source-name' };
+      }
+      if (source.name !== name && (typeof alias !== 'string' || alias !== name)) {
+        return { ok: false, reason: 'source-name-mismatch' };
+      }
+      if (source.version !== version) return { ok: false, reason: 'source-version-mismatch' };
+      return { ok: true };
+    case 'git': {
+      const urlReason = typeof source.url === 'string' ? urlValidationReason(source.url) : 'invalid-source';
+      if (urlReason !== undefined) return { ok: false, reason: urlReason };
+      if (typeof source.commit !== 'string' || !/^[0-9a-f]{40,64}$/i.test(source.commit)) {
+        return { ok: false, reason: 'mutable-source' };
+      }
+      if (source.subdirectory !== undefined) {
+        if (typeof source.subdirectory !== 'string' || source.subdirectory.length === 0
+          || source.subdirectory.startsWith('/')
+          || source.subdirectory.split('/').some((segment) => (
+            segment.length === 0 || segment === '.' || segment === '..' || segment.includes('\\')
+          ))) return { ok: false, reason: 'invalid-source' };
+      }
+      return { ok: true };
+    }
+    case 'tarball': {
+      const urlReason = typeof source.url === 'string' ? urlValidationReason(source.url) : 'invalid-source';
+      if (urlReason !== undefined) return { ok: false, reason: urlReason };
+      if (source.requiresContentVerification !== true) return { ok: false, reason: 'unverified-source' };
+      return { ok: true };
+    }
+    case 'local':
+      if (Object.hasOwn(source, 'path') || Object.hasOwn(source, 'url') || Object.hasOwn(source, 'location')) {
+        return { ok: false, reason: 'local-source-has-path' };
+      }
+      return { ok: true };
+    default:
+      return { ok: false, reason: 'unsupported-source' };
+  }
+}
+
+/** Keep only reviewed descriptor fields so trusted metadata cannot smuggle paths or extra state. */
+export function sanitizePackageSource(source) {
+  switch (source?.kind) {
+    case 'registry':
+      return {
+        kind: 'registry',
+        name: source.name,
+        version: source.version,
+        ...(typeof source.alias === 'string' ? { alias: source.alias } : {}),
+      };
+    case 'git':
+      return {
+        kind: 'git',
+        url: source.url,
+        commit: source.commit,
+        ...(typeof source.subdirectory === 'string' ? { subdirectory: source.subdirectory } : {}),
+      };
+    case 'tarball':
+      return {
+        kind: 'tarball',
+        url: source.url,
+        requiresContentVerification: true,
+      };
+    case 'local':
+      return { kind: 'local' };
+    default:
+      return null;
+  }
 }

@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import {
   createPortablePolicy,
   itemFingerprint,
+  SnapshotError,
   planSnapshotFiles,
   projectPluginConfigs,
   projectPluginPackages,
   projectPluginRows,
   sha256Digest,
-  writeSnapshotFiles,
 } from '../../src/snapshot/index.mjs';
 import {
   CANARY,
@@ -25,13 +25,17 @@ import {
   writeText,
 } from './helpers.mjs';
 
+function fullDigest(label) {
+  return `sha256:${Buffer.from(label).toString('hex').padEnd(64, '0').slice(0, 64)}`;
+}
+
 const CONFIG_POLICY = createPortablePolicy({
   pluginSchemas: {
     '@acme/plugin-a': {
       fields: {
-        mode: 'portable',
-        endpoint: 'portable',
-        featureFlags: { '*': 'portable' },
+        mode: { portability: 'portable', type: 'string' },
+        endpoint: { portability: 'portable', type: 'url' },
+        featureFlags: { '*': { portability: 'portable', type: 'boolean' } },
       },
     },
   },
@@ -189,35 +193,35 @@ test('plugin package projection keeps matching local mappings and blocks mismatc
     name: '@acme/registry',
     version: '1.2.3',
     source: { kind: 'registry', name: '@acme/registry', version: '1.2.3' },
-    contentFingerprint: 'sha256:registry-content',
+    contentFingerprint: fullDigest('registry-content'),
   });
   const local = pluginItem('@acme/local', {
     name: '@acme/local',
     version: '2.0.0',
     source: { kind: 'local' },
-    contentFingerprint: 'sha256:local-content',
+    contentFingerprint: fullDigest('local-content'),
   });
   const mismatch = pluginItem('@acme/mismatch', {
     name: '@acme/mismatch',
     version: '3.0.0',
     source: { kind: 'registry', name: '@acme/mismatch', version: '3.0.0' },
-    contentFingerprint: 'sha256:expected',
+    contentFingerprint: fullDigest('expected'),
   });
   const mutable = pluginItem('@acme/mutable', {
     name: '@acme/mutable',
     version: '1.0.0',
     source: { kind: 'local' },
-    contentFingerprint: 'sha256:mutable',
+    contentFingerprint: fullDigest('mutable'),
   });
 
   const target = {
     installed: [
-      { name: '@acme/registry', version: '1.2.3', contentFingerprint: 'sha256:registry-content' },
-      { name: '@acme/mutable', version: '1.0.0', contentFingerprint: 'sha256:other' },
+      { name: '@acme/registry', version: '1.2.3', contentFingerprint: fullDigest('registry-content') },
+      { name: '@acme/mutable', version: '1.0.0', contentFingerprint: fullDigest('other') },
     ],
     localMappings: [
-      { name: '@acme/local', version: '2.0.0', contentFingerprint: 'sha256:local-content' },
-      { name: '@acme/mismatch', version: '3.0.0', contentFingerprint: 'sha256:different-local' },
+      { name: '@acme/local', version: '2.0.0', contentFingerprint: fullDigest('local-content') },
+      { name: '@acme/mismatch', version: '3.0.0', contentFingerprint: fullDigest('different-local') },
     ],
   };
 
@@ -239,13 +243,13 @@ test('installs exact registry and pinned sources with staged content verificatio
       name: '@acme/registry',
       version: '4.5.6',
       source: { kind: 'registry', name: '@acme/registry', version: '4.5.6' },
-      contentFingerprint: 'sha256:r',
+      contentFingerprint: fullDigest('r'),
     }),
     pluginItem('@acme/git', {
       name: '@acme/git',
       version: '1.0.0',
       source: { kind: 'git', url: 'https://example.com/acme/git.git', commit: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678' },
-      contentFingerprint: 'sha256:g',
+      contentFingerprint: fullDigest('g'),
     }),
     pluginItem('@acme/tarball', {
       name: '@acme/tarball',
@@ -255,19 +259,19 @@ test('installs exact registry and pinned sources with staged content verificatio
         url: 'https://registry.example.com/tarball.tgz',
         requiresContentVerification: true,
       },
-      contentFingerprint: 'sha256:t',
+      contentFingerprint: fullDigest('t'),
     }),
     pluginItem('@acme/tarball-unverified', {
       name: '@acme/tarball-unverified',
       version: '1.0.0',
       source: { kind: 'tarball', url: 'https://registry.example.com/unverified.tgz' },
-      contentFingerprint: 'sha256:u',
+      contentFingerprint: fullDigest('u'),
     }),
     pluginItem('@acme/local', {
       name: '@acme/local',
       version: '2.0.0',
       source: { kind: 'local' },
-      contentFingerprint: 'sha256:l',
+      contentFingerprint: fullDigest('l'),
     }),
   ];
   const result = projectPluginPackages({ items, target: { installed: [], localMappings: [] } });
@@ -276,7 +280,7 @@ test('installs exact registry and pinned sources with staged content verificatio
   assert.equal(registry.action, 'install');
   assert.equal(registry.version, '4.5.6');
   assert.equal(registry.verifyStagedContent, true);
-  assert.equal(registry.contentFingerprint, 'sha256:r');
+  assert.equal(registry.contentFingerprint, fullDigest('r'));
   assert.deepEqual(registry.source, { kind: 'registry', name: '@acme/registry', version: '4.5.6' });
   const git = result.actions.find((entry) => entry.name === '@acme/git');
   assert.equal(git.action, 'install');
@@ -286,7 +290,7 @@ test('installs exact registry and pinned sources with staged content verificatio
   assert.equal(tarball.verifyStagedContent, true);
   const unverified = result.actions.find((entry) => entry.name === '@acme/tarball-unverified');
   assert.equal(unverified.action, 'blocked');
-  assert.equal(unverified.reason, 'nonportable-source');
+  assert.equal(unverified.reason, 'unverified-source');
   const local = result.actions.find((entry) => entry.name === '@acme/local');
   assert.equal(local.action, 'blocked');
   assert.equal(local.reason, 'local-mapping-missing');
@@ -314,20 +318,9 @@ test('file projection writes only inside approved roots, preserves modes and lea
   add('skill', 'dsh-home', 'alpha/SKILL.md', 'new skill body\n', 0o644);
   add('skill', 'dsh-home', 'alpha/run.sh', '#!/bin/sh\necho new\n', 0o755);
   add('skill', 'agents-home', 'beta/SKILL.md', 'must not overwrite a link\n', 0o644);
+  add('skill', 'dsh-home', 'gamma/SKILL.md', 'gamma skill\n', 0o644);
   add('skill', 'dsh-home', 'gamma/new.txt', 'blocked by parent link\n', 0o644);
   add('skill', 'dsh-home', 'foo.md', 'first\n', 0o644);
-  add('skill', 'dsh-home', 'Foo.md', 'collision\n', 0o644);
-  const escapeBytes = Buffer.from('escape\n');
-  const escapeValue = { root: 'dsh-home', path: '../escape.txt', mode: 0o644, contentDigest: sha256Digest(escapeBytes) };
-  blobs.set(escapeValue.contentDigest, escapeBytes);
-  items.push(fileItem({
-    category: 'skill',
-    root: 'dsh-home',
-    path: '../escape.txt',
-    fingerprint: itemFingerprint('file', escapeValue),
-    contentDigest: escapeValue.contentDigest,
-    mode: 0o644,
-  }));
 
   await writeText(join(home.dshHome, 'AGENTS.md'), 'old root rule\n');
   await writeText(join(home.dshHome, 'skills', 'alpha', 'notes.txt'), 'unrelated\n');
@@ -346,65 +339,86 @@ test('file projection writes only inside approved roots, preserves modes and lea
 
   const plan = planSnapshotFiles({ snapshot, roots, policy });
   assert.equal(plan.writes.length, 4);
+  assert.equal(plan.writes.find((write) => write.path === 'alpha/run.sh').mode, 0o755);
   assert.deepEqual(plan.omissions.map((omission) => omission.reason).sort(), [
-    'destination-collision',
     'destination-symlink',
     'destination-symlink',
-    'unsafe-path',
+    'destination-symlink',
   ]);
+  assert.equal(plan.writes.length, 4);
 
-  const result = await writeSnapshotFiles({ snapshot, roots, policy });
-  assert.equal(result.written.length, 4);
-  assert.equal(await readFile(join(home.dshHome, 'AGENTS.md'), 'utf8'), 'new dsh rule\n');
+  assert.equal(await readFile(join(home.dshHome, 'AGENTS.md'), 'utf8'), 'old root rule\n');
   assert.equal(await readFile(join(home.dshHome, 'skills', 'alpha', 'notes.txt'), 'utf8'), 'unrelated\n');
-  assert.equal(await readFile(join(home.dshHome, 'skills', 'alpha', 'SKILL.md'), 'utf8'), 'new skill body\n');
-  const script = await lstat(join(home.dshHome, 'skills', 'alpha', 'run.sh'));
-  assert.equal((script.mode & 0o111) !== 0, true);
+  assert.equal(await readFile(join(home.dshHome, 'skills', 'alpha', 'SKILL.md'), 'utf8'), 'old skill\n');
   assert.equal(await readFile(join(outside, 'SKILL.md'), 'utf8'), CANARY.outsideLink);
   assert.equal((await lstat(join(home.agentsHome, 'skills', 'beta', 'SKILL.md'))).isSymbolicLink(), true);
-  assert.equal(await readFile(join(home.dshHome, 'skills', 'foo.md'), 'utf8'), 'first\n');
-  assert.equal(jsonText(result).includes(home.home), false);
+  assert.equal(jsonText(plan).includes(home.home), false);
 });
 
-test('file planning rejects unsafe paths, unknown roots, and missing blobs without blocking good files', async (t) => {
+test('file planning reports missing blobs without blocking valid files and rejects structural invalid items', async (t) => {
   const home = await makeProfile(t);
   const blobs = new Map();
   const contentDigest = sha256Digest(Buffer.from('ok\n'));
-  const value = { root: 'dsh-home', path: 'ok.txt', mode: 0o644, contentDigest };
+  const value = { root: 'dsh-home', path: 'ok.md', mode: 0o644, contentDigest };
   blobs.set(contentDigest, Buffer.from('ok\n'));
   const good = fileItem({
     category: 'skill',
     root: 'dsh-home',
-    path: 'ok.txt',
+    path: 'ok.md',
     fingerprint: itemFingerprint('file', value),
     contentDigest,
     mode: 0o644,
   });
+  const missingDigest = `sha256:${'0'.repeat(64)}`;
+  const missingValue = { root: 'dsh-home', path: 'missing.md', mode: 0o644, contentDigest: missingDigest };
   const missing = fileItem({
     category: 'skill',
     root: 'dsh-home',
-    path: 'missing.txt',
-    fingerprint: 'sha256:missing',
-    contentDigest: 'sha256:missing',
-    mode: 0o644,
-  });
-  const badRoot = fileItem({
-    category: 'skill',
-    root: 'unknown-home',
-    path: 'x.txt',
-    fingerprint: good.fingerprint,
-    contentDigest,
+    path: 'missing.md',
+    fingerprint: itemFingerprint('file', missingValue),
+    contentDigest: missingDigest,
     mode: 0o644,
   });
 
   const plan = planSnapshotFiles({
-    snapshot: { items: [good, missing, badRoot], blobs },
+    snapshot: { items: [good, missing], blobs },
     roots: { 'dsh-home': home.dshHome, 'agents-home': home.agentsHome },
     policy: createPortablePolicy(),
   });
   assert.equal(plan.writes.length, 1);
-  assert.deepEqual(plan.omissions.map((omission) => omission.reason).sort(), [
-    'missing-blob',
-    'unknown-root',
-  ]);
+  assert.deepEqual(plan.omissions.map((omission) => omission.reason), ['missing-blob']);
+
+  const badRootValue = { root: 'unknown-home', path: 'x.md', mode: 0o644, contentDigest };
+  const badRoot = fileItem({
+    category: 'skill',
+    root: 'unknown-home',
+    path: 'x.md',
+    fingerprint: itemFingerprint('file', badRootValue),
+    contentDigest,
+    mode: 0o644,
+  });
+  assert.throws(
+    () => planSnapshotFiles({
+      snapshot: { items: [badRoot], blobs },
+      roots: { 'dsh-home': home.dshHome, 'agents-home': home.agentsHome },
+    }),
+    (error) => error instanceof SnapshotError && error.code === 'INVALID_FILE_LAYOUT',
+  );
+
+  const unsafeValue = { root: 'dsh-home', path: '../escape.md', mode: 0o644, contentDigest };
+  const unsafe = fileItem({
+    category: 'skill',
+    root: 'dsh-home',
+    path: '../escape.md',
+    fingerprint: itemFingerprint('file', unsafeValue),
+    contentDigest,
+    mode: 0o644,
+  });
+  assert.throws(
+    () => planSnapshotFiles({
+      snapshot: { items: [unsafe], blobs },
+      roots: { 'dsh-home': home.dshHome, 'agents-home': home.agentsHome },
+    }),
+    (error) => error instanceof SnapshotError && error.code === 'INVALID_FILE_LAYOUT',
+  );
 });

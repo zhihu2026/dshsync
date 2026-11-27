@@ -1,29 +1,32 @@
-import { createHash } from 'node:crypto';
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { itemFingerprint, SnapshotError } from './canonical.mjs';
+import { stagedPackageFingerprint } from './package.mjs';
 import {
   collectPortableConfig,
   createPortablePolicy,
-  parsePackageSource,
+  sanitizePackageSource,
+  validatePackageSource,
 } from './policy.mjs';
 import { captureGlobalFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
 
 export const SNAPSHOT_SCHEMA = 'dshsync/snapshot@1';
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
-function packageNameFromModule(moduleName) {
-  if (typeof moduleName !== 'string' || moduleName.length === 0) return undefined;
-  if (moduleName.startsWith('@')) {
-    const parts = moduleName.split('/');
-    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : undefined;
-  }
-  return moduleName.split('/')[0];
+/** DSHSYNC must never sync, install, configure or reorder itself. */
+export function isDshSyncPackage(name) {
+  return typeof name === 'string' && /dshsync/i.test(name);
 }
 
-function installedPath(profileDir, name) {
-  return join(profileDir, 'node_modules', ...name.split('/'));
+function excludedPackage(name, extra = []) {
+  return isDshSyncPackage(name) || extra.includes(name);
+}
+
+function compareOmissions(left, right) {
+  return `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
+    .localeCompare(`${right.category}\u0000${right.scope}\u0000${right.path ?? ''}\u0000${right.reason}`);
 }
 
 async function lstatOrNull(path) {
@@ -50,131 +53,181 @@ async function readJson(path) {
   }
 }
 
-async function hashDirectory(root) {
-  const hash = createHash('sha256');
-  const walk = async (directory, prefix) => {
-    const entries = (await readdir(directory, { withFileTypes: true }))
-      .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    for (const entry of entries) {
-      if (entry.name === 'node_modules' || entry.name === '.git') continue;
-      const absolutePath = join(directory, entry.name);
-      const relativePath = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`;
-      const info = await lstat(absolutePath);
-      if (info.isSymbolicLink()) continue;
-      if (info.isDirectory()) {
-        await walk(absolutePath, relativePath);
-      } else if (info.isFile()) {
-        hash.update(relativePath);
-        hash.update('\u0000');
-        hash.update((info.mode & 0o111) === 0 ? '644' : '755');
-        hash.update('\u0000');
-        hash.update(await readFile(absolutePath));
-        hash.update('\u0000');
-      }
-    }
+async function installedPackage(profileDir, name) {
+  const path = join(profileDir, 'node_modules', ...name.split('/'));
+  const info = await lstatOrNull(path);
+  if (info === null) return undefined;
+  const local = info.isSymbolicLink();
+  if (!local && !info.isDirectory()) return undefined;
+  let packageDir;
+  try {
+    packageDir = local ? await realpath(path) : path;
+  } catch {
+    return { unreadable: true };
+  }
+  const manifest = await readJson(join(packageDir, 'package.json'));
+  if (manifest === undefined || manifest === null || typeof manifest !== 'object') {
+    return { unreadable: true };
+  }
+  return {
+    local,
+    packageDir,
+    name: typeof manifest.name === 'string' ? manifest.name : name,
+    version: typeof manifest.version === 'string' ? manifest.version : undefined,
+    fingerprint: await stagedPackageFingerprint(packageDir),
   };
-  await walk(root, '');
-  return `sha256:${hash.digest('hex')}`;
 }
 
-function compareOmissions(left, right) {
-  return `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
-    .localeCompare(`${right.category}\u0000${right.scope}\u0000${right.path ?? ''}\u0000${right.reason}`);
+function validFingerprint(value) {
+  return typeof value === 'string' && DIGEST_PATTERN.test(value);
 }
 
-function enabledOrderRows({ manifest, inventory, dependencyNames }) {
-  const rows = new Map();
-  const order = [];
-  const entries = Array.isArray(inventory) ? inventory : inventory?.entries;
-  if (Array.isArray(entries) && entries.length > 0) {
-    for (const entry of entries) {
-      if (typeof entry?.entryId !== 'string' || entry.entryId.length === 0) continue;
-      const name = packageNameFromModule(entry.moduleName);
-      if (name === undefined || !dependencyNames.has(name)) continue;
-      if (!rows.has(entry.entryId)) rows.set(entry.entryId, { id: entry.entryId, name, disabled: entry.enabled !== true });
-      if (entry.enabled === true) order.push(entry.entryId);
-    }
-  } else {
-    const bundles = manifest?.dsh?.profile?.bundles;
-    if (Array.isArray(bundles)) {
-      for (const bundle of bundles) {
-        if (typeof bundle !== 'string' || !dependencyNames.has(bundle) || rows.has(bundle)) continue;
-        rows.set(bundle, { id: bundle, name: bundle, disabled: false });
-        order.push(bundle);
-      }
-    }
-  }
-  return { rows, order: [...new Set(order)] };
-}
-
-async function capturePlugins({ profileDir, manifest, inventory, omissions }) {
-  const dependencies = manifest.dependencies;
-  if (dependencies !== undefined && (dependencies === null || typeof dependencies !== 'object')) {
-    throw new SnapshotError('INVALID_PROFILE', 'profile dependencies must be an object');
-  }
-  const names = Object.keys(dependencies ?? {}).sort();
-  const dependencyNames = new Set(names);
+async function trustedPluginItems({ profileDir, inventory, omissions, excluded }) {
   const items = [];
+  const seenNames = new Set();
+  const managed = new Map();
+  const builtIn = new Set();
+  for (const record of inventory.plugins ?? []) {
+    if (record === null || typeof record !== 'object' || typeof record.name !== 'string') continue;
+    if (excluded(record.name)) continue;
+    if (record.source?.kind === 'built-in') {
+      if (typeof record.patchId === 'string' && record.patchId.length > 0) builtIn.add(record.patchId);
+      continue;
+    }
+    if (typeof record.version !== 'string' || record.version.length === 0) {
+      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: record.name, reason: 'plugin-version-missing' });
+      continue;
+    }
+    const installKey = record.source?.kind === 'registry' && typeof record.source.alias === 'string'
+      ? record.source.alias
+      : record.name;
+    const installed = await installedPackage(profileDir, installKey);
+    let contentFingerprint = record.contentFingerprint;
+    if (installed !== undefined && !installed.unreadable) {
+      if (installed.name !== record.name || installed.version !== record.version) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: record.name,
+          reason: 'installed-metadata-mismatch',
+        });
+        continue;
+      }
+      if (validFingerprint(contentFingerprint) && contentFingerprint !== installed.fingerprint) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: record.name,
+          reason: 'content-fingerprint-mismatch',
+        });
+        continue;
+      }
+      contentFingerprint = installed.fingerprint;
+    }
+    if (!validFingerprint(contentFingerprint)) {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        reason: 'content-fingerprint-missing',
+      });
+      continue;
+    }
+    const validation = validatePackageSource({
+      name: record.name,
+      version: record.version,
+      source: record.source,
+      contentFingerprint,
+      alias: record.source?.alias,
+    });
+    if (!validation.ok) {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        path: record.name,
+        reason: validation.reason,
+      });
+      continue;
+    }
+    const value = {
+      name: record.name,
+      version: record.version,
+      source: sanitizePackageSource(record.source),
+      contentFingerprint,
+    };
+    if (!seenNames.has(record.name)) {
+      seenNames.add(record.name);
+      items.push({
+        key: `plugin:${record.name}`,
+        kind: 'plugin',
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        value,
+        fingerprint: itemFingerprint('plugin', value),
+      });
+    }
+    if (typeof record.patchId === 'string' && record.patchId.length > 0) {
+      managed.set(record.patchId, {
+        id: record.patchId,
+        name: record.name,
+        disabled: record.enabled === false,
+      });
+    } else {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        path: record.name,
+        reason: 'row-id-unresolved',
+      });
+    }
+  }
+  return { items, managed, builtIn };
+}
 
-  for (const name of names) {
-    const spec = dependencies[name];
-    const path = installedPath(profileDir, name);
-    const linkInfo = await lstatOrNull(path);
-    if (linkInfo === null) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: 'plugin-not-installed' });
+async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }) {
+  const items = [];
+  const dependencies = manifest.dependencies ?? {};
+  for (const name of Object.keys(dependencies).sort()) {
+    if (excluded(name)) continue;
+    const installed = await installedPackage(profileDir, name);
+    if (installed === undefined) {
+      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'plugin-not-installed' });
       continue;
     }
-    const localMapping = linkInfo.isSymbolicLink();
-    if (!localMapping && !linkInfo.isDirectory()) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: 'plugin-not-a-directory' });
+    if (installed.unreadable || typeof installed.version !== 'string' || !installed.name) {
+      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'plugin-manifest-unreadable' });
       continue;
     }
-    let packageDir;
-    try {
-      packageDir = localMapping ? await realpath(path) : path;
-    } catch {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: 'local-mapping-unreadable' });
-      continue;
-    }
-    let packageManifest;
-    try {
-      packageManifest = await readJson(join(packageDir, 'package.json'));
-    } catch (error) {
-      const reason = error?.code === 'MANIFEST_INVALID' ? 'plugin-manifest-invalid' : 'plugin-manifest-unreadable';
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason });
-      continue;
-    }
-    if (packageManifest === undefined || typeof packageManifest !== 'object') {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: 'plugin-manifest-missing' });
-      continue;
-    }
-    const actualName = typeof packageManifest.name === 'string' ? packageManifest.name : name;
-    const alias = typeof spec === 'string' && spec.startsWith('npm:');
-    if (actualName !== name && !alias) {
+    if (!installed.local) {
       omissions.push({
         category: SNAPSHOT_CATEGORIES.PLUGIN,
         scope: name,
         path: name,
-        reason: localMapping ? 'local-mapping-mismatch' : 'plugin-manifest-mismatch',
+        reason: 'provenance-unverified',
       });
       continue;
     }
-    const version = packageManifest.version;
-    if (typeof version !== 'string' || version.length === 0) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: 'plugin-version-missing' });
+    if (installed.name !== name) {
+      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'local-mapping-mismatch' });
       continue;
     }
-    const contentFingerprint = await hashDirectory(packageDir);
-    const parsed = parsePackageSource({ name, spec, actualName, actualVersion: version });
-    if (parsed.reason !== undefined) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, path: name, reason: parsed.reason });
+    const source = { kind: 'local' };
+    const validation = validatePackageSource({
+      name: installed.name,
+      version: installed.version,
+      source,
+      contentFingerprint: installed.fingerprint,
+    });
+    if (!validation.ok) {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: name,
+        path: name,
+        reason: validation.reason,
+      });
+      continue;
     }
     const value = {
-      name: actualName,
-      version,
-      source: parsed.source,
-      contentFingerprint,
-      ...(actualName === name ? {} : { alias: name }),
+      name: installed.name,
+      version: installed.version,
+      source,
+      contentFingerprint: installed.fingerprint,
     };
     items.push({
       key: `plugin:${name}`,
@@ -184,17 +237,7 @@ async function capturePlugins({ profileDir, manifest, inventory, omissions }) {
       fingerprint: itemFingerprint('plugin', value),
     });
   }
-
-  const rowState = enabledOrderRows({ manifest, inventory, dependencyNames });
-  items.push({
-    key: 'order:enabled-plugins',
-    kind: 'order',
-    category: SNAPSHOT_CATEGORIES.PLUGIN,
-    value: rowState.order,
-    fingerprint: itemFingerprint('order', rowState.order),
-  });
-
-  return { items, rows: rowState.rows, order: rowState.order };
+  return items;
 }
 
 function encodeRowId(id) {
@@ -209,7 +252,7 @@ function keysForRow(id, name) {
   };
 }
 
-function captureConfigs({ pluginConfigs, policy, omissions, rows }) {
+function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded }) {
   const items = [];
   if (pluginConfigs === undefined) return items;
   if (!Array.isArray(pluginConfigs)) {
@@ -231,6 +274,7 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows }) {
   }
   records.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   for (const record of records) {
+    if (excluded(record.name)) continue;
     const existing = rows.get(record.id);
     if (existing !== undefined && existing.name !== record.name) {
       omissions.push({
@@ -270,22 +314,49 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows }) {
   return items;
 }
 
+function selectedBundleOrder(manifest, inventory, excluded) {
+  const source = Array.isArray(inventory?.bundleOrder) ? inventory.bundleOrder : manifest?.dsh?.profile?.bundles;
+  if (!Array.isArray(source)) return [];
+  const order = [];
+  for (const name of source) {
+    if (typeof name !== 'string' || excluded(name) || order.includes(name)) continue;
+    order.push(name);
+  }
+  return order;
+}
+
+function enabledRowOrder(inventory, rows) {
+  const source = Array.isArray(inventory?.rowOrder)
+    ? inventory.rowOrder
+    : [...rows.values()].filter((row) => row.disabled === false).map((row) => row.id);
+  const order = [];
+  for (const id of source) {
+    if (typeof id !== 'string' || order.includes(id)) continue;
+    const row = rows.get(id);
+    if (row === undefined || row.disabled === true) continue;
+    order.push(id);
+  }
+  return order;
+}
+
 /**
- * Capture one Desktop user-global profile: exact third-party plugin versions,
- * immutable sources, enabled order, explicitly portable configuration fields,
- * the two AGENTS.md roots and both skill roots.
- *
- * Credentials, login state, device-private fields and inventory runtime state
- * never enter the returned items, omissions or blobs.
+ * Capture one Desktop user-global profile using trusted Desktop metadata.
+ * Exact versions/sources, selected bundle order, effective row order, portable
+ * typed leaves, both AGENTS.md roots and skill content are included; runtime
+ * state, credentials, device-private fields and DSHSYNC itself never are.
  */
 export async function captureSnapshot(options = {}) {
   if (typeof options.profileDir !== 'string' || options.profileDir.length === 0) {
     throw new SnapshotError('INVALID_PROFILE', 'profileDir is required');
   }
-  if (typeof options.dshVersion !== 'string' || !VERSION_PATTERN.test(options.dshVersion)) {
+  const inventory = options.inventory;
+  const dshVersion = options.dshVersion ?? inventory?.dshVersion;
+  if (typeof dshVersion !== 'string' || !VERSION_PATTERN.test(dshVersion)) {
     throw new SnapshotError('INVALID_VERSION', 'dshVersion must be the exact trusted Desktop version');
   }
   const policy = options.policy ?? createPortablePolicy();
+  const extraExclusions = Array.isArray(options.excludePackages) ? options.excludePackages : [];
+  const excluded = (name) => excludedPackage(name, extraExclusions);
   const omissions = [];
 
   let manifest;
@@ -298,25 +369,90 @@ export async function captureSnapshot(options = {}) {
     throw new SnapshotError('INVALID_PROFILE', 'profile package.json is missing');
   }
 
-  const plugins = await capturePlugins({
-    profileDir: options.profileDir,
-    manifest,
-    inventory: options.inventory,
-    omissions,
-  });
+  let pluginItems;
+  const rows = new Map();
+  if (inventory !== undefined) {
+    if (inventory === null || typeof inventory !== 'object') {
+      throw new SnapshotError('INVALID_INVENTORY', 'inventory must be trusted Desktop metadata');
+    }
+    const trusted = await trustedPluginItems({
+      profileDir: options.profileDir,
+      inventory,
+      omissions,
+      excluded,
+    });
+    pluginItems = trusted.items;
+    for (const row of trusted.managed.values()) {
+      if (!rows.has(row.id)) rows.set(row.id, row);
+    }
+    const builtInRows = trusted.builtIn;
+    const orderedManagedIds = new Set(
+      Array.isArray(inventory.rowOrder) ? inventory.rowOrder.filter((id) => typeof id === 'string') : [],
+    );
+    for (const row of inventory.rows ?? []) {
+      if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) {
+        if (typeof row?.name === 'string') {
+          omissions.push({
+            category: SNAPSHOT_CATEGORIES.PLUGIN,
+            scope: row.name,
+            reason: 'row-id-unresolved',
+          });
+        }
+        continue;
+      }
+      if (excluded(row.name) || builtInRows.has(row.id)) continue;
+      if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)) continue;
+      const current = rows.get(row.id);
+      if (current !== undefined && current.name !== row.name) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: row.name,
+          path: row.id,
+          reason: 'row-name-mismatch',
+        });
+        continue;
+      }
+      rows.set(row.id, {
+        id: row.id,
+        name: row.name,
+        disabled: typeof row.disabled === 'boolean' ? row.disabled : current?.disabled,
+      });
+    }
+  } else {
+    pluginItems = await fallbackPluginItems({
+      profileDir: options.profileDir,
+      manifest,
+      omissions,
+      excluded,
+    });
+  }
+
   const configItems = captureConfigs({
     pluginConfigs: options.pluginConfigs,
     policy,
     omissions,
-    rows: plugins.rows,
+    rows,
+    excluded,
   });
-  const orderItem = plugins.items.find((item) => item.key === 'order:enabled-plugins');
-  const enabledRowIds = plugins.order.filter((id) => plugins.rows.get(id)?.disabled !== true);
-  orderItem.value = enabledRowIds;
-  orderItem.fingerprint = itemFingerprint('order', enabledRowIds);
 
-  const rowItems = [...plugins.rows.values()]
-    .filter((row) => typeof row.disabled === 'boolean')
+  const bundles = selectedBundleOrder(manifest, inventory, excluded);
+  const bundleItem = {
+    key: 'order:bundles',
+    kind: 'order',
+    category: SNAPSHOT_CATEGORIES.PLUGIN,
+    value: bundles,
+    fingerprint: itemFingerprint('order', bundles),
+  };
+  const rowOrder = enabledRowOrder(inventory, rows);
+  const rowOrderItem = {
+    key: 'order:rows',
+    kind: 'order',
+    category: SNAPSHOT_CATEGORIES.PLUGIN,
+    value: rowOrder,
+    fingerprint: itemFingerprint('order', rowOrder),
+  };
+  const rowItems = [...rows.values()]
+    .filter((row) => typeof row.disabled === 'boolean' && !excluded(row.name))
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
     .map((row) => {
       const value = { name: row.name, disabled: row.disabled };
@@ -328,24 +464,25 @@ export async function captureSnapshot(options = {}) {
         fingerprint: itemFingerprint('setting', value),
       };
     });
+
   const fileCapture = await captureGlobalFiles({
     dshHome: options.dshHome,
     agentsHome: options.agentsHome,
     policy,
     limits: options.limits,
+    approvedSourceRoots: options.approvedSourceRoots,
   });
   omissions.push(...fileCapture.omissions);
 
-  const items = [...plugins.items, ...rowItems, ...configItems, ...fileCapture.items]
+  const items = [...pluginItems, bundleItem, rowOrderItem, ...rowItems, ...configItems, ...fileCapture.items]
     .sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   omissions.sort(compareOmissions);
 
-  const fileItems = items.filter((item) => item.kind === 'file');
   return {
     schema: SNAPSHOT_SCHEMA,
     source: {
       kind: 'dsh-desktop',
-      dshVersion: options.dshVersion,
+      dshVersion,
       os: options.os ?? process.platform,
       profile: options.profile ?? 'desktop',
     },
@@ -354,7 +491,7 @@ export async function captureSnapshot(options = {}) {
     blobs: fileCapture.blobs,
     stats: {
       itemCount: items.length,
-      fileCount: fileItems.length,
+      fileCount: items.filter((item) => item.kind === 'file').length,
       totalFileBytes: fileCapture.stats.totalBytes,
       omissionCount: omissions.length,
     },

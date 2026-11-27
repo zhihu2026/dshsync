@@ -15,7 +15,6 @@ import {
   byKey,
   configItem,
   installPackage,
-  inventory,
   makeProfile,
   makeTemp,
   scanForStrings,
@@ -28,12 +27,12 @@ const PORTABLE_POLICY = createPortablePolicy({
   pluginSchemas: {
     '@acme/plugin-a': {
       fields: {
-        mode: 'portable',
-        endpoint: 'portable',
-        apiKey: 'secret',
-        requestHeaders: 'secret',
-        devicePath: 'device-local',
-        featureFlags: { '*': 'portable' },
+        mode: { portability: 'portable', type: 'string' },
+        endpoint: { portability: 'portable', type: 'url' },
+        apiKey: { portability: 'secret' },
+        requestHeaders: { portability: 'secret' },
+        devicePath: { portability: 'device-local' },
+        featureFlags: { '*': { portability: 'portable', type: 'boolean' } },
       },
     },
   },
@@ -63,12 +62,44 @@ async function pluginScenario(t) {
 }
 
 function pluginInventory() {
-  return inventory([
-    { entryId: 'row-base', moduleName: '@deepseek-ai/dsh-base', enabled: true, fiberPhase: CANARY.fiber },
-    { entryId: 'row-a', moduleName: '@acme/plugin-a', enabled: true, diagnostic: CANARY.diagnostic },
-    { entryId: 'row-b', moduleName: '@acme/plugin-b/tools', enabled: true },
-    { entryId: 'row-local', moduleName: '@acme/plugin-local', enabled: false },
-  ]);
+  return {
+    dshVersion: '0.2.2-rc.5',
+    plugins: [
+      {
+        name: '@acme/plugin-a',
+        version: '1.2.3',
+        source: { kind: 'registry', name: '@acme/plugin-a', version: '1.2.3' },
+        enabled: true,
+        entryId: 'loader-a',
+        patchId: 'row-a',
+        fiberPhase: CANARY.fiber,
+        diagnostic: CANARY.diagnostic,
+      },
+      {
+        name: '@acme/plugin-b',
+        version: '0.4.0',
+        source: { kind: 'git', url: 'https://example.com/acme/plugin-b.git', commit: GIT_COMMIT },
+        enabled: true,
+        entryId: 'loader-b',
+        patchId: 'row-b',
+      },
+      {
+        name: '@acme/plugin-local',
+        version: '2.0.0',
+        source: { kind: 'local' },
+        enabled: false,
+        entryId: 'loader-local',
+        patchId: 'row-local',
+      },
+    ],
+    bundleOrder: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@acme/plugin-a', '@acme/plugin-b', '@acme/plugin-local'],
+    rowOrder: ['row-a', 'row-b'],
+    rows: [
+      { id: 'row-a', entryId: 'loader-a', name: '@acme/plugin-a', disabled: false },
+      { id: 'row-b', entryId: 'loader-b', name: '@acme/plugin-b', disabled: false },
+      { id: 'row-local', entryId: 'loader-local', name: '@acme/plugin-local', disabled: true },
+    ],
+  };
 }
 
 async function capture(profile, extra = {}) {
@@ -136,9 +167,14 @@ test('captures exact versions, immutable sources, enabled order and portable fie
   assert.deepEqual(pluginLocal.value.source, { kind: 'local' });
   assert.match(pluginLocal.value.contentFingerprint, /^sha256:/);
 
-  const order = byKey(snapshot.items, 'order:enabled-plugins');
-  assert.equal(order.kind, 'order');
-  assert.deepEqual(order.value, ['row-a', 'row-b']);
+  assert.deepEqual(byKey(snapshot.items, 'order:rows').value, ['row-a', 'row-b']);
+  assert.deepEqual(byKey(snapshot.items, 'order:bundles').value, [
+    '@deepseek-ai/dsh-base',
+    '@deepseek-ai/dsh-web-app',
+    '@acme/plugin-a',
+    '@acme/plugin-b',
+    '@acme/plugin-local',
+  ]);
 
   const rowA = byKey(snapshot.items, 'plugin-row:row-a#@acme/plugin-a');
   assert.deepEqual(rowA.value, { name: '@acme/plugin-a', disabled: false });
@@ -175,38 +211,65 @@ test('captures exact versions, immutable sources, enabled order and portable fie
   assert.equal(serialized.includes('file:../local-package'), false);
 });
 
-test('strips credentials from tarball sources and refuses mutable git refs', async (t) => {
-  const profile = await makeProfile(t, {
+test('trusted source validation blocks auth-bearing, incomplete tarball and path-bearing local records', async (t) => {
+  const profile = await makeProfile(t);
+  const fingerprint = `sha256:${'b'.repeat(64)}`;
+  const inventory = {
+    dshVersion: '0.2.2-rc.5',
     plugins: [
       {
         name: '@acme/plugin-tarball',
-        spec: `https://alice:${CANARY.apiKey}@registry.example.com/plugin-tarball.tgz?token=${CANARY.tarballExtra}`,
         version: '3.1.0',
+        source: {
+          kind: 'tarball',
+          url: `https://alice:${CANARY.apiKey}@registry.example.com/plugin-tarball.tgz?token=${CANARY.tarballExtra}`,
+          requiresContentVerification: true,
+        },
+        enabled: true,
+        entryId: 'loader-tarball',
+        patchId: 'row-tarball',
+        contentFingerprint: fingerprint,
       },
       {
-        name: '@acme/plugin-branch',
-        spec: 'git+https://example.com/acme/plugin-branch.git#main',
+        name: '@acme/plugin-local-path',
         version: '1.1.0',
+        source: { kind: 'local', path: '/private/plugin' },
+        enabled: true,
+        entryId: 'loader-local-path',
+        patchId: 'row-local-path',
+        contentFingerprint: fingerprint,
       },
       {
         name: '@acme/plugin-tarball-plain',
-        spec: 'https://registry.example.com/plugin-tarball-plain.tgz',
         version: '1.0.0',
+        source: {
+          kind: 'tarball',
+          url: 'https://registry.example.com/plugin-tarball-plain.tgz',
+          requiresContentVerification: true,
+        },
+        enabled: true,
+        entryId: 'loader-plain',
+        patchId: 'row-plain',
+        contentFingerprint: fingerprint,
       },
     ],
-  });
-  const snapshot = await capture(profile);
+    bundleOrder: ['@acme/plugin-tarball', '@acme/plugin-local-path', '@acme/plugin-tarball-plain'],
+    rowOrder: ['row-tarball', 'row-local-path', 'row-plain'],
+    rows: [
+      { id: 'row-tarball', entryId: 'loader-tarball', name: '@acme/plugin-tarball', disabled: false },
+      { id: 'row-local-path', entryId: 'loader-local-path', name: '@acme/plugin-local-path', disabled: false },
+      { id: 'row-plain', entryId: 'loader-plain', name: '@acme/plugin-tarball-plain', disabled: false },
+    ],
+  };
+  const snapshot = await capture(profile, { inventory });
 
-  const tarball = byKey(snapshot.items, 'plugin:@acme/plugin-tarball');
-  assert.deepEqual(tarball.value.source, { kind: 'local' });
+  assert.equal(byKey(snapshot.items, 'plugin:@acme/plugin-tarball'), undefined);
   assert.ok(snapshot.omissions.some((omission) => (
     omission.scope === '@acme/plugin-tarball' && omission.reason === 'auth-bearing-source'
   )));
-
-  const branch = byKey(snapshot.items, 'plugin:@acme/plugin-branch');
-  assert.deepEqual(branch.value.source, { kind: 'local' });
+  assert.equal(byKey(snapshot.items, 'plugin:@acme/plugin-local-path'), undefined);
   assert.ok(snapshot.omissions.some((omission) => (
-    omission.scope === '@acme/plugin-branch' && omission.reason === 'mutable-source'
+    omission.scope === '@acme/plugin-local-path' && omission.reason === 'local-source-has-path'
   )));
 
   const plain = byKey(snapshot.items, 'plugin:@acme/plugin-tarball-plain');
@@ -221,7 +284,7 @@ test('strips credentials from tarball sources and refuses mutable git refs', asy
   assert.equal(serialized.includes(CANARY.apiKey), false);
   assert.equal(serialized.includes(CANARY.tarballExtra), false);
   assert.equal(serialized.includes('alice:'), false);
-  assert.equal(serialized.includes('?token'), false);
+  assert.equal(serialized.includes('/private/plugin'), false);
 });
 
 test('verifies the local package mapping and never serializes its absolute path', async (t) => {
@@ -326,11 +389,39 @@ test('records the actual installed version instead of a range and keeps npm alia
     ],
   });
 
+  const fingerprint = `sha256:${'c'.repeat(64)}`;
   const snapshot = await captureSnapshot({
     profileDir: profile.profileDir,
     dshHome: profile.dshHome,
     agentsHome: profile.agentsHome,
     dshVersion: '0.2.2-rc.5',
+    inventory: {
+      dshVersion: '0.2.2-rc.5',
+      plugins: [
+        {
+          name: '@acme/plugin-range',
+          version: '1.2.4',
+          source: { kind: 'registry', name: '@acme/plugin-range', version: '1.2.4' },
+          enabled: true,
+          entryId: 'loader-range',
+          patchId: 'row-range',
+        },
+        {
+          name: '@acme/core',
+          version: '1.0.0',
+          source: { kind: 'registry', name: '@acme/core', version: '1.0.0', alias: '@acme/plugin-alias' },
+          enabled: true,
+          entryId: 'loader-alias',
+          patchId: 'row-alias',
+        },
+      ],
+      bundleOrder: ['@acme/plugin-range', '@acme/plugin-alias'],
+      rowOrder: ['row-range', 'row-alias'],
+      rows: [
+        { id: 'row-range', entryId: 'loader-range', name: '@acme/plugin-range', disabled: false },
+        { id: 'row-alias', entryId: 'loader-alias', name: '@acme/core', disabled: false },
+      ],
+    },
   });
 
   const range = byKey(snapshot.items, 'plugin:@acme/plugin-range');
@@ -341,9 +432,8 @@ test('records the actual installed version instead of a range and keeps npm alia
     version: '1.2.4',
   });
 
-  const alias = byKey(snapshot.items, 'plugin:@acme/plugin-alias');
+  const alias = byKey(snapshot.items, 'plugin:@acme/core');
   assert.equal(alias.value.name, '@acme/core');
-  assert.equal(alias.value.alias, '@acme/plugin-alias');
   assert.equal(alias.value.version, '1.0.0');
   assert.deepEqual(alias.value.source, {
     kind: 'registry',
@@ -352,8 +442,8 @@ test('records the actual installed version instead of a range and keeps npm alia
     alias: '@acme/plugin-alias',
   });
 
-  const order = byKey(snapshot.items, 'order:enabled-plugins');
-  assert.deepEqual(order.value, ['@acme/plugin-range', '@acme/plugin-alias']);
+  assert.deepEqual(byKey(snapshot.items, 'order:bundles').value, ['@acme/plugin-range', '@acme/plugin-alias']);
+  assert.deepEqual(byKey(snapshot.items, 'order:rows').value, ['row-range', 'row-alias']);
 });
 
 test('keeps multiple instances of one plugin separate and syncs row enablement per row', async (t) => {
@@ -366,17 +456,40 @@ test('keeps multiple instances of one plugin separate and syncs row enablement p
     agentsHome: profile.agentsHome,
     dshVersion: '0.2.2-rc.5',
     policy: PORTABLE_POLICY,
-    inventory: inventory([
-      { entryId: 'row-one', moduleName: '@acme/plugin-a', enabled: true },
-      { entryId: 'row-two', moduleName: '@acme/plugin-a', enabled: true },
-    ]),
+    inventory: {
+      dshVersion: '0.2.2-rc.5',
+      plugins: [
+        {
+          name: '@acme/plugin-a',
+          version: '1.2.3',
+          source: { kind: 'registry', name: '@acme/plugin-a', version: '1.2.3' },
+          enabled: true,
+          entryId: 'loader-one',
+          patchId: 'row-one',
+        },
+        {
+          name: '@acme/plugin-a',
+          version: '1.2.3',
+          source: { kind: 'registry', name: '@acme/plugin-a', version: '1.2.3' },
+          enabled: true,
+          entryId: 'loader-two',
+          patchId: 'row-two',
+        },
+      ],
+      bundleOrder: ['@acme/plugin-a'],
+      rowOrder: ['row-one', 'row-two'],
+      rows: [
+        { id: 'row-one', entryId: 'loader-one', name: '@acme/plugin-a', disabled: false },
+        { id: 'row-two', entryId: 'loader-two', name: '@acme/plugin-a', disabled: false },
+      ],
+    },
     pluginConfigs: [
       { id: 'row-one', name: '@acme/plugin-a', disabled: false, config: { mode: 'one', apiKey: CANARY.apiKey } },
       { id: 'row-two', name: '@acme/plugin-a', disabled: true, config: { mode: 'two' } },
     ],
   });
 
-  assert.deepEqual(byKey(snapshot.items, 'order:enabled-plugins').value, ['row-one']);
+  assert.deepEqual(byKey(snapshot.items, 'order:rows').value, ['row-one']);
   assert.deepEqual(byKey(snapshot.items, 'plugin-row:row-one#@acme/plugin-a').value, {
     name: '@acme/plugin-a',
     disabled: false,

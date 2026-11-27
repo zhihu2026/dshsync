@@ -1,10 +1,9 @@
-# M4 evidence — portable snapshot and privacy boundary
+# M4 evidence — portable snapshot and privacy boundary (review round 2)
 
-Environment: Node v22.22.3 on macOS, no package manifest and no third-party
-dependencies. Module sources are `src/snapshot/*.mjs`; behavior tests are
-`test/snapshot/*.test.mjs`.
+Environment: Node v22.22.3 on macOS. No package manifest, no third-party
+dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
 
-Scoped command (also the one Tower requested):
+Scoped command (also Tower’s requested form):
 
 ```sh
 cd .tower/worktrees/wt-4
@@ -13,105 +12,104 @@ node --test 'test/snapshot/*.test.mjs'
 
 ## RED
 
-1. Before any implementation, all three behavior files failed at import with
-   `ERR_MODULE_NOT_FOUND` for `src/snapshot/index.mjs` (`/tmp/m4-red-capture.log`,
-   `/tmp/m4-red-files.log`, `/tmp/m4-red-restore.log`).
-2. With only the pure utilities (`canonical.mjs`, `policy.mjs`) implemented and
-   capture/archive/restore stubbed, the behavior tests failed individually:
-   capture 0/5, files 1/7 (only the `logicalPathKey` utility test), restore 0/7
-   (`/tmp/m4-red2-*.log`).
-3. After the tower review added per-row identity, blocked-source and mode-binding
-   requirements, the new tests failed against the earlier by-name/bare-URL
-   implementation: capture 2 failures (`/tmp/m4-rowcap.log`), restore 2 failures
-   (`/tmp/m4-restore-new2.log`). They went green after the row-keyed capture and
-   blocked-local source rules.
-4. The chmod-only test (`file fingerprint binds executable mode and the roundtrip
-   keeps it`) pins the previous bytes-only fingerprint behavior; the current
-   fingerprint hashes `kind + value` where the file value contains `mode` and
-   `contentDigest`. Raw bytes are keyed separately by `contentDigest` and
-   `ref: blob:<contentDigest>`.
+1. Before implementation, behavior files failed at import
+   (`ERR_MODULE_NOT_FOUND`; `/tmp/m4-red-*.log`); with utility-only stubs,
+   capture 0/5, files 1/7, restore 0/7 (`/tmp/m4-red2-*.log`).
+2. After review round 1, `test/snapshot/review.test.mjs` was added with 17
+   assertion-level tests against the then-current implementation. All 17 failed
+   (`/tmp/m4-review-red.log`) before the code changes: typed default rc.5 leaves,
+   unsafe provider URL values, object subtree replacement, inventory/patch-id
+   ordering, DSHSYNC self-exclusion, approved Magpie roots, read-only plan only,
+   root/ancestor link reporting, archive layout, work/omission budgets, refused
+   row creation, shared source validation and the versioned staged fingerprint.
+3. A few existing tests were updated for the intentional API changes (removed
+   writer, `order:bundles`/`order:rows`, removed manifest-spec provenance fallback,
+   typed descriptors, `symlink-outside-approved`). Their failures were reviewed
+   as API-delta assertions, not product regressions.
 
 ## GREEN
 
-Final run: **28 tests, 28 pass, 0 fail** (`/tmp/m4-full-green8.log`).
+Final run: **46 tests, 46 pass, 0 fail** (`/tmp/m4-final-round2b.log`).
 
-| File | Tests | What they pin |
+| File | Tests | Coverage |
 | --- | --- | --- |
-| `capture.test.mjs` | 7 | exact installed versions, registry/pinned-git sources, npm alias, enabled row order, portable fields, all secret/device/unknown omissions, canary absence, local mapping mismatch, mutable/auth-bearing/tarball source rules, two instances of one plugin, deterministic output, trusted full version |
-| `files.test.mjs` | 12 | two AGENTS roots separately, directory + flat skills, binary resources, 755/644 modes, max bytes/files/total/depth, credential and excluded-directory omissions, outside/loop/duplicate symlink handling, collision keys, archive roundtrip with digest/mode/fingerprint checks, chmod-only fingerprint change |
-| `restore.test.mjs` | 9 | per-row config merge retaining unrelated fields/rows, two instances independent, `disabled` per row, refusal of non-portable/dynamic/secret fields, row creation, local mapping match/mismatch, staged content verification for tarball/registry/git, symlink-refusing safe file writes, unrelated target files retained |
-| `helpers.mjs` | 0 | fixture/canary helpers only |
+| `capture.test.mjs` | 7 | trusted exact versions/sources, pinned Git, npm alias, split bundle/row order, portable typed fields, multiple instances, trusted source rejection, deterministic output |
+| `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
+| `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
+| `review.test.mjs` | 18 | every round-1 P1/P2, typed default rc.5 schemas, required bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `helpers.mjs` | 0 | synthetic fixtures/canaries only |
 
-Notable assertions:
+Evidence highlights:
 
-- Canary values (API key, Cookie header, login state, device path, inventory
-  fiber phase/diagnostic, credential-file body, outside-symlink body, tarball
-  auth) are searched in the serialized manifest and every archive entry; all
-  searches are empty.
-- No fixture absolute path (`/Users/...` or temp home) appears in items,
-  omissions or projection results.
-- `snapshotFromEntries` verifies item fingerprints, raw content digests, modes,
-  missing/extra entries, and rejects a manifest whose file value no longer
-  matches its fingerprint.
-- `writeSnapshotFiles` opens final files with `O_NOFOLLOW`, refuses symlink
-  destination components, and leaves unrelated target files untouched.
+- Canary scans cover API keys, Cookie headers, login state, device paths,
+  inventory runtime diagnostics, credential files, outside-link bytes and
+  tarball auth; ZIP-ready manifest and bytes contain none. No absolute fixture
+  path appears in items, omissions, plan or projection results.
+- `stagedPackageFingerprint` is length framed and versioned; a file containing
+  the old NUL/mode/path text cannot collide with two separate files, and adding
+  a symlink changes the fingerprint.
+- `planSnapshotFiles` checks the root and every ancestor for symlinks before
+  considering a destination; M4 exports no mutator. M5 owns anchored writes.
+- An entirely refused set of settings returns no rows and no `create` patch.
+- Work and omission budgets stop traversal/read growth; capture reports unsafe
+  file names instead of deferring them to archive time.
+- Archive creation, archive reading and direct planning share one layout
+  validator: instruction only `AGENTS.md`, skills flat `<name>.md` or
+  `<dir>/...` with `<dir>/SKILL.md`, exact 644/755 modes, required semantic
+  fingerprints for every item, key/ref consistency, credential/excluded
+  components, collision-free paths, exact top-level entries.
 
-RED/GREEN logs are under `/tmp/m4-*.log`; they are deliberately not committed.
+## Final public API
 
-## Final public contract
+`src/snapshot/index.mjs`:
 
-`src/snapshot/index.mjs` exports:
+- `captureSnapshot({profileDir,dshHome,agentsHome,dshVersion?,inventory,
+  pluginConfigs,policy,approvedSourceRoots,excludePackages,limits})` →
+  `{schema:'dshsync/snapshot@1', source:{kind:'dsh-desktop',dshVersion,os,
+  profile}, items, omissions, blobs:Map<contentDigest,Buffer>, stats}`.
+- `inventory` (trusted Desktop metadata):
+  `{dshVersion, plugins:[{name,version,source,enabled,entryId,patchId,
+  contentFingerprint?}], bundleOrder, rowOrder, rows:[{id,entryId,name,disabled}]}`.
+  Row identity is persisted `patchId`; `entryId` is never serialized.
+- Items (M3-compatible `{key,kind,category?,value?,fingerprint?,ref?}`, categories
+  `plugin|instruction|skill`):
+  - `plugin:<packageName>` → `{name,version,source,contentFingerprint,alias?}`.
+    `source` is `{kind:'registry',name,version,alias?}`,
+    `{kind:'git',url,commit,subdirectory?}`, `{kind:'tarball',url,
+    requiresContentVerification:true}` or `{kind:'local'}`; extra trusted fields
+    are never serialized. Built-in sources and DSHSYNC itself are excluded.
+  - `plugin-row:<enc patchId>#<name>` → `{name,disabled}`.
+  - `plugin-config:<enc patchId>#<name>#<field>` → validated typed leaf.
+  - `order:bundles` → filtered `bundleOrder`; `order:rows` → filtered enabled
+    `rowOrder`; bundle order is never derived from rows.
+  - `file:instruction/<root>/AGENTS.md`, `file:skill/<root>/<relative>` →
+    `{root,path,mode,contentDigest}`; fingerprint includes mode + content,
+    `ref` is `blob:<contentDigest>`.
+- `createPortablePolicy`, `collectPortableConfig`, `validatePortableValue`:
+  typed leaf descriptors; default `providers.*` allows only typed
+  `displayName`/`api`/safe `baseURL`; `apiKey`/headers are secret; `apiKeyEnv`
+  is device-local; `compat`/`models`/retry objects are not portable.
+- `parsePackageSource`, `validatePackageSource`, `sanitizePackageSource`:
+  exact registry version/name/alias agreement; HTTPS-only Git with full commit
+  and at most one safe `path:` subdirectory; HTTPS tarball with required staged
+  verification; absolute local paths become path-free local sources; SSH/SCP,
+  HTTP, userinfo, query/fragment, mutable refs, unrecognized URLs become
+  blocked local mappings with no raw URL.
+- `stagedPackageFingerprint` / `PACKAGE_TREE_ALGORITHM`:
+  `sha256('dshsync-package-tree@1\n' + records)` with sorted, length-framed
+  `F`/`L` records; file payload carries mode + content length + content bytes;
+  symlink target is length framed; `node_modules`/`.git` excluded.
+- `snapshotEntries` / `snapshotFromEntries`: validate layout, require
+  fingerprints, match refs/digests/modes, reject duplicate/colliding paths,
+  missing/extra entries and any top-level entry other than `snapshot.json`.
+- `projectPluginRows` → `{rows, changes, applied, refused, blocked}`: validates
+  leaves before any row creation, creates a row only from successful operations,
+  and retains every unrelated row/field.
+- `projectPluginPackages` → `{actions, blocked}`: revalidates each descriptor,
+  keeps matching target local mappings, blocks mismatches, and emits installs
+  with `verifyStagedContent:true` + `contentFingerprint`.
+- `planSnapshotFiles` → `{writes, omissions}` only. It validates the full
+  snapshot layout first and reports linked roots/ancestors and destination
+  links; M4 has no writer.
 
-- `captureSnapshot({profileDir, dshHome, agentsHome, dshVersion, os, profile,
-  policy, inventory, pluginConfigs, limits})`
-  → `{schema:'dshsync/snapshot@1', source:{kind, dshVersion, os, profile},
-  items, omissions, blobs:Map<contentDigest, Buffer>, stats}`.
-  - `inventory` is the trusted Desktop plugin inventory (`entryId`,
-    `moduleName`, `enabled`, `fiberPhase`, `diagnostic`); runtime state is never
-    serialized.
-  - `pluginConfigs` is caller-parsed effective row state:
-    `[{id, name, config, disabled?}]`. `id` is the stable Loader row id.
-- Items remain M3-compatible `{key, kind, category?, value?, fingerprint?, ref?}`
-  with categories `plugin`, `instruction`, `skill`:
-  - `plugin:<dependencyName>` kind `plugin` →
-    `{name, version, source, contentFingerprint, alias?}`.
-    `source`: `{kind:'registry', name, version}`, `{kind:'git', url, commit}`
-    (full 40–64 hex commit only), `{kind:'tarball', url,
-    requiresContentVerification:true}`, `{kind:'local'}`, or `null`.
-  - `plugin-row:<encoded rowId>#<plugin>` kind `setting` →
-    `{name, disabled}`.
-  - `plugin-config:<encoded rowId>#<plugin>#<dotted.field>` kind `setting` →
-    the portable leaf value.
-  - `order:enabled-plugins` kind `order` → ordered enabled stable row ids.
-  - `file:instruction/<root>/AGENTS.md` and
-    `file:skill/<root>/<relativePath>` kind `file` →
-    `{root, path, mode, contentDigest}`; `fingerprint` includes mode + content
-    digest; `ref` is `blob:<contentDigest>`.
-- Omissions are `{category, scope, path?, reason}` and never carry values.
-- `snapshotEntries(snapshot)` → ZIP-ready `[{path, data, mode}]` with
-  `snapshot.json` and `files/<category>/<root>/<rel>`.
-- `snapshotFromEntries(entries)` verifies fingerprints, digests, modes and
-  references and returns the snapshot with blobs.
-- `projectPluginRows({items, policy, target:{rows}})` →
-  `{rows, changes:[{id, changed, patch:'keep'|'update'|'create'}], applied,
-  refused, blocked}`. Rows keep every private/unrelated field; row ids
-  disambiguate multiple instances; `disabled` is portable per row.
-- `projectPluginPackages({items, target:{installed, localMappings}})` →
-  `{actions:[{name, action:'install'|'keep'|'keep-local'|'blocked', version,
-  source?, verifyStagedContent?, contentFingerprint?, reason?}], blocked}`.
-- `planSnapshotFiles({snapshot, roots})` → pure writes/omissions;
-  `writeSnapshotFiles(...)` applies them safely.
-- `createPortablePolicy({pluginSchemas})`, `DEFAULT_PLUGIN_SCHEMAS`,
-  `collectPortableConfig`, `parsePackageSource`, `itemFingerprint`,
-  `sha256Digest`, `SnapshotError`.
-
-Source rules:
-
-- Registry keeps the actual installed exact version (range specs are resolved).
-- Git must name an immutable full commit on an HTTPS URL without credentials.
-- Userinfo, SSH/SCP, any query, any tarball fragment, unrecognized protocols and
-  mutable git refs become `{kind:'local'}` with an omission reason and no raw
-  URL. The target can only keep a matching local package.
-- A plain tarball URL stays portable only with
-  `requiresContentVerification:true`; installation is blocked unless M5 verifies
-  the staged package against `contentFingerprint` before activation.
+RED/GREEN logs stay in `/tmp/m4-*.log` and are not committed.
