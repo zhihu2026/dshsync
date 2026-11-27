@@ -458,3 +458,30 @@ test('a recognized provider route named like an inherited property applies as an
   assert.equal(Object.hasOwn(providers, 'toString'), true);
   assert.equal(providers.toString.displayName, 'Prototype-safe label');
 });
+
+test('an inventory row slot is enough to apply negative membership without a package record', async (t) => {
+  const profile = await makeProfile(t);
+  const rowId = 'row-slot-only';
+  const inventory = trustedInventory({
+    plugins: [],
+    bundleOrder: [],
+    rowOrder: [rowId],
+    rows: [{
+      id: rowId,
+      entryId: 'loader-slot-only',
+      slot: '@acme/bad-slot',
+      name: '@acme/core',
+      managed: true,
+      disabled: false,
+    }],
+  });
+  const snapshot = await capture(profile, {
+    inventory,
+    excludePackages: ['@acme/bad-slot'],
+    pluginConfigs: [{ id: rowId, slot: '@acme/bad-slot', name: '@acme/core', config: { maxBytes: 0 } }],
+  });
+  assert.equal(snapshot.items.some((item) => item.key.startsWith('plugin-row:')), false);
+  assert.equal(snapshot.items.some((item) => item.key.startsWith('plugin-config:')), false);
+  assert.deepEqual(byKey(snapshot.items, 'order:rows').value, []);
+  assert.ok(snapshot.omissions.some((omission) => omission.path === rowId && omission.reason === 'row-excluded'));
+});

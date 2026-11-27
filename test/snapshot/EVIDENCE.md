@@ -41,7 +41,7 @@ node --test 'test/snapshot/*.test.mjs'
 
 ## GREEN
 
-Final run: **81 tests, 81 pass, 0 fail** (`/tmp/m4-alld3.log`).
+Final run: **82 tests, 82 pass, 0 fail** (`/tmp/m4-alld4.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ Final run: **81 tests, 81 pass, 0 fail** (`/tmp/m4-alld3.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
-| `review-d.test.mjs` | 12 | round-4 reviewer: both-home approval and canonical volume aliases, case-insensitive protected dirs and M2 ZIP, slot-aware negative membership, conditional omissions/target raw conditions, protected/unverified occupants, canonical source/target provenance, category ownership + M3 filter, rejected-marker omissions, prototype-named provider route |
+| `review-d.test.mjs` | 13 | round-4 reviewer: both-home approval and canonical volume aliases, case-insensitive protected dirs and M2 ZIP, slot-aware negative membership, conditional omissions/target raw conditions, protected/unverified occupants, canonical source/target provenance, category ownership + M3 filter, rejected-marker omissions, prototype-named provider route |
 | `review-c.test.mjs` | 12 | round-3 reviewer: one canonical admission for marker/flat/homes and protected M2 ZIP markers, raw conditional rows/config-root expressions, managed disabled rows, self/protected projection, exact source agreement/semver/commit, decoded provider dictionary routes, archive directory spellings and manifest mode |
 | `review-b.test.mjs` | 11 | round-2 reviewer: endpoint/API device-local, expression-safe leaf merge, marker-first admission, canonical flat containment + root-credential boundary, exact semver/tarball-first/custom-forge sources, slot identity, adapter row omissions, alias-keyed records, unified membership, rc.5 defaults/field encoding, `.system`/case eligibility |
 | `helpers.mjs` | 0 | synthetic fixtures/canaries only |

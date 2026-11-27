@@ -518,6 +518,9 @@ export async function captureSnapshot(options = {}) {
     }
     for (const row of Array.isArray(inventory.rows) ? inventory.rows : []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) continue;
+      if (typeof row.slot === 'string' && row.slot.length > 0 && !slotById.has(row.id)) {
+        slotById.set(row.id, { slot: row.slot, name: row.name });
+      }
       const meta = slotById.get(row.id);
       if (row.managed === false || row.local === true || row.deviceLocal === true) {
         negativeRowIds.add(row.id);
