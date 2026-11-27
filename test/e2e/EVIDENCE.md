@@ -363,3 +363,24 @@ supporting only), and after an independent relaunch the real Host owner
 - With the current pre-integration tarball all coordinator cases, including
   P17–P19, remain blocked as `package-failure`; no schedule or rejoin effect is
   claimed as verified.
+
+## Fixture suitability preflight (before any product case)
+
+`policy-fixture.live.test.mjs` (3/3 pass against the installed app + M4 policy):
+
+- Shipped policy: `@deepseek-ai/dsh-agent-instructions.maxBytes` is `portable/integer`
+  (0..10,000,000), and `collectPortableConfig` (the exact collector
+  `captureSnapshot` uses) returns `maxBytes` with the value; `11,000,000` is
+  rejected as `invalid-value`. `@deepseek-ai/dsh-skill-filesystem.watch` is a
+  portable boolean and `dshHome` is omitted as `device-local-field`.
+- Real runtime row: the app.asar bundle patch mounts
+  `@deepseek-ai/dsh-agent-instructions` at patch row id `agent-instructions`
+  (found via a minimal asar reader); a profile `- update:` composes to the
+  overridden `maxBytes` value.
+- Source portability: `file:/…tgz` classifies as `local` (nonportable) while a
+  registry spec with an exact version classifies as `registry` with that version.
+  Consequence: P19 uses real `AGENTS.md` variants instead of file-installed
+  fixture versions, P20 uses the real shipped `maxBytes` leaf instead of a
+  synthetic `label`, P15 refuses to claim an exact-version snapshot from local
+  tarballs (blocked without a registry-resolved artifact), and P21 uses a
+  synthetic approved-library root with protected Profile/credential links.

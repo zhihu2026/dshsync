@@ -17,6 +17,12 @@ import { installExactTarball } from './lib/install.mjs'
 import { runTransactionFixtureDriver } from './lib/transaction-fixture.mjs'
 import { buildFixturePackage, packFixturePackage } from './lib/fixture-package.mjs'
 import { readFixtureLabel, writeFixtureLabelOverride } from './lib/fixture-field.mjs'
+import { buildApprovedRootsFixture } from './lib/approved-roots.mjs'
+import {
+  loadSnapshotModule, assertPortableLeaf, assertNonPortableFileSource, assertPortableRegistrySource,
+  findManagedRow, effectiveLeafValue,
+} from './lib/policy-fixture.mjs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import {
   createProductRpc, createProductSession, runProductDrivers,
   PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, PLANNED_SCENARIO_IDS, REQUIRED_ENDPOINTS, probeContractReadOnly,
@@ -329,6 +335,35 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   const fixtureSecond = packFixturePackage(buildFixturePackage({
     directory: join(run.root, 'fixture-v2'), name: 'dshsync-fixture', version: '2.0.0', rowId: 'dshsync-fixture', rowConfig: { label: 'server-a' },
   }), fixtureDir)
+  const snapshotModulePath = process.env.DSH_SYNC_ACCEPTANCE_SNAPSHOT_MODULE
+    ?? '/Users/orion/Documents/AI项目/同步/.tower/worktrees/wt-4/src/snapshot/index.mjs'
+  let managedLeaf
+  let portableSourceVerified = false
+  try {
+    const snapshot = await loadSnapshotModule(snapshotModulePath)
+    const policy = snapshot.createPortablePolicy()
+    assertPortableLeaf({ snapshot, policy, pluginName: '@deepseek-ai/dsh-agent-instructions', field: 'maxBytes', expectedType: 'integer', value: 8_000_000 })
+    const row = findManagedRow({ appPath: instances[0].appPath, moduleName: '@deepseek-ai/dsh-agent-instructions' })
+    managedLeaf = {
+      pluginName: '@deepseek-ai/dsh-agent-instructions', field: 'maxBytes', patchId: row.patchId,
+      runtimeConfig: row.config, values: { server: 8_000_000, local: 2_000_000 },
+      policyVerified: true,
+    }
+    portableSourceVerified = process.env.DSH_SYNC_ACCEPTANCE_PORTABLE_ARTIFACT !== undefined
+  } catch (error) {
+    managedLeaf = { unavailable: error instanceof Error ? error.message : String(error) }
+  }
+  const writeRowOverride = (instance, patchId, field, value) => {
+    appendFileSync(join(instance.profilePath, 'cordis.patch.yml'),
+      `\n- update:\n    - id: ${patchId}\n      config:\n        ${field}: ${String(value)}\n`, { mode: 0o600 })
+    return true
+  }
+  const readEffectiveLeaf = (instance, leaf) => effectiveLeafValue({
+    runtimeConfig: leaf.runtimeConfig,
+    profilePatchText: readFileSync(join(instance.profilePath, 'cordis.patch.yml'), 'utf8'),
+    patchId: leaf.patchId,
+    field: leaf.field,
+  })
   const installFixture = async (instance, tarball) => {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
@@ -370,6 +405,11 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       fixtureV1Local: fixtureLocal,
       fixtureV2: fixtureSecond,
       installFixture,
+      managedLeaf,
+      writeRowOverride,
+      readEffectiveLeaf,
+      buildApprovedRoots: instance => buildApprovedRootsFixture({ run, instance }),
+      portableSourceVerified,
       readFixtureLabel: (instance, name) => readFixtureLabel(instance.profilePath, name),
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })

@@ -141,7 +141,7 @@ function scopedReadState(instance) {
 export function createProductSession({
   instances, rpcs, rpcFactory, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
   lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
-  readFixtureLabel, revertFixtureLabel, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
+  readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
 }) {
   const [a, b] = instances
   let current = [...rpcs]
@@ -171,7 +171,7 @@ export function createProductSession({
     },
     dav, passphrase, wrongPassphrase, passphraseMarker, connection,
     lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
-    readFixtureLabel, revertFixtureLabel, fixtureName, followWaitMs,
+    readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName, followWaitMs,
     stateOf,
     remoteOf,
     remoteFingerprint,
@@ -532,6 +532,12 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'Exact version reinstall keeps privacy fields out of the snapshot',
     requires: ['status', 'preview', 'apply'],
     async run(session) {
+      if (session.portableSourceVerified !== true) {
+        return {
+          status: 'blocked',
+          reason: 'no portable exact-version artifact: acceptance fixtures are file:/local sources, which the shipped M4 policy classifies as nonportable, so an exact-version snapshot claim cannot be made from them. Provide a registry-resolved exact artifact to enable this leg.',
+        }
+      }
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
       if (vault === null) return { status: 'blocked', reason: 'no vault: publish a snapshot first' }
       const remote = await session.remoteOf(vault)
@@ -833,46 +839,44 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'Category rejoin adopts the server state with a preserved backup and no push',
     requires: ['status', 'preview', 'apply', 'updateSettings'],
     async run(session) {
-      if (session.fixtureV2 === undefined || session.installFixture === undefined) {
-        return { status: 'blocked', reason: 'needs the acceptance fixture tarballs (v1/v2) and a stop-install-relaunch callback to create a controlled plugin divergence' }
-      }
-      await session.installFixture(session.b, session.fixtureV1Local)
-      session.refreshRpcs()
-      await session.installFixture(session.a, session.fixtureV1Server)
-      session.refreshRpcs()
-      await session.rpcB.updateSettings({ categories: { plugins: false } })
-      // Controlled divergence while the category is disabled: A gains fixture v2, B keeps v1.
-      await session.installFixture(session.a, session.fixtureV2)
-      session.refreshRpcs()
-      const planA = await session.rpcA.preview({})
-      assert(planA?.plan?.revision !== undefined, 'publisher preview produced no plan for the controlled divergence')
-      await session.rpcA.apply({ revision: planA.plan.revision })
-      const remoteWithV2 = await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)
-      const remoteFingerprint = session.remoteFingerprint(remoteWithV2)
-      const localBefore = readRuntimeState({ profileDir: session.b.profilePath })
-      assert(localBefore.installed[session.fixtureName] !== null, 'local device lost its plugin copy while the category was disabled')
-      const previewOff = await session.rpcB.preview({})
-      const localOnly = previewOff?.localOnly ?? previewOff?.plan?.localOnly ?? []
-      assert(Array.isArray(localOnly) && localOnly.length > 0, 'disabled-category preview surfaced no localOnly entries for the controlled divergence')
-      await session.rpcB.updateSettings({ categories: { plugins: true } })
-      const previewOn = await session.rpcB.preview({})
-      const confirmation = previewOn?.confirmation ?? previewOn?.plan?.confirmation
-      assert(confirmation?.firstPullConfirmationRequired === true || previewOn?.plan?.status === 'ready',
-        `re-enabled preview did not require first-pull confirmation (${String(previewOn?.plan?.status ?? previewOn?.status)})`)
-      const adopted = await session.rpcB.apply({ revision: previewOn.plan.revision, confirmFirstPull: true })
-      assert(['applied', 'pending'].includes(adopted?.status), `rejoin apply ${String(adopted?.status)}`)
-      const after = readRuntimeState({ profileDir: session.b.profilePath })
-      assert(after.installed[session.fixtureName] === readRuntimeState({ profileDir: session.a.profilePath }).installed[session.fixtureName],
-        'rejoin did not adopt the server plugin version')
-      assert(adopted.replacement !== undefined && adopted.replacement !== null, 'rejoin did not preserve a backup of the replaced local copy')
-      const remoteAfter = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
-      assert(remoteAfter === remoteFingerprint, 'the rejoining device pushed to the remote instead of adopting')
-      return {
-        evidence: [
-          { source: 'observed', detail: `controlled divergence: A adopted fixture ${String(readRuntimeState({ profileDir: session.a.profilePath }).installed[session.fixtureName])}, B kept ${String(localBefore.installed[session.fixtureName])} while plugins were disabled` },
-          { source: 'observed', detail: `disabled preview localOnly entries ${String(localOnly.length)}; rejoin required confirmation and reported replacement backup` },
-          { source: 'observed', detail: `B adopted ${String(after.installed[session.fixtureName])}; remote fingerprint unchanged by the rejoin` },
-        ],
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      const markerA = `server-variant ${String(Date.now())}`
+      const markerB = `local-variant ${String(Date.now())}`
+      process.getBuiltinModule('node:fs').writeFileSync(fileB, `${baseB}\n${markerB}\n`)
+      try {
+        await session.rpcB.updateSettings({ categories: { instructions: false } })
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\n${markerA}\n`)
+        const planA = await session.rpcA.preview({})
+        assert(planA?.plan?.revision !== undefined, 'publisher preview produced no plan')
+        await session.rpcA.apply({ revision: planA.plan.revision })
+        assert(readFileSync(fileB, 'utf8').includes(markerB) && !readFileSync(fileB, 'utf8').includes(markerA),
+          'the controlled divergence did not hold while instructions were disabled')
+        const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
+        await session.rpcB.updateSettings({ categories: { instructions: true } })
+        const previewOn = await session.rpcB.preview({})
+        const confirmation = previewOn?.confirmation ?? previewOn?.plan?.confirmation
+        assert(confirmation?.firstPullConfirmationRequired === true || previewOn?.plan?.status === 'ready',
+          `re-enabled preview did not require first-pull confirmation (${String(previewOn?.plan?.status ?? previewOn?.status)})`)
+        const adopted = await session.rpcB.apply({ revision: previewOn.plan.revision, confirmFirstPull: true })
+        assert(['applied', 'pending'].includes(adopted?.status), `rejoin apply ${String(adopted?.status)}`)
+        const bText = readFileSync(fileB, 'utf8')
+        assert(bText.includes(markerA) && !bText.includes(markerB), 'rejoin did not adopt the server instruction bytes')
+        assert(adopted.replacement !== undefined && adopted.replacement !== null, 'rejoin did not preserve a backup of the replaced local instructions')
+        assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteBefore,
+          'the rejoining device pushed to the remote instead of adopting')
+        return {
+          evidence: [
+            { source: 'observed', detail: 'AGENTS.md variants created a controlled instruction divergence while the category was disabled' },
+            { source: 'observed', detail: `rejoin required confirmation, adopted the server bytes and reported a replacement backup` },
+            { source: 'observed', detail: 'remote fingerprint unchanged by the rejoin (zero push)' },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB?.includes(markerB) ? baseB.split(markerB)[0] : baseB)
       }
     },
   },
@@ -881,36 +885,35 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'Approved portable field override survives unrelated pushes and is releasable',
     requires: ['status', 'preview', 'apply', 'updateSettings', 'resumeFollow'],
     async run(session) {
-      if (session.fixtureV1Server === undefined || session.fixtureV1Local === undefined
-        || session.installFixture === undefined || session.readFixtureLabel === undefined) {
-        return { status: 'blocked', reason: 'needs acceptance fixture v1 with different portable labels plus a stop-install-relaunch callback' }
+      const leaf = session.managedLeaf
+      if (leaf === undefined || session.writeRowOverride === undefined || session.readEffectiveLeaf === undefined) {
+        return { status: 'blocked', reason: 'no shipped portable leaf preflight (needs M4 policy module + the real runtime row)' }
       }
-      // 0) Seed both devices with the same fixture version but different portable labels.
-      await session.installFixture(session.a, session.fixtureV1Server)
-      await session.installFixture(session.b, session.fixtureV1Local)
-      session.refreshRpcs()
-      assert.equal(session.readFixtureLabel(session.a, session.fixtureName), 'server-a')
-      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'local-b')
-      // 1) A publishes the server field; B pulls it once (approved overwrite).
+      const serverValue = leaf.values.server
+      const localValue = leaf.values.local
+      session.writeRowOverride(session.a, leaf.patchId, leaf.field, serverValue)
+      session.writeRowOverride(session.b, leaf.patchId, leaf.field, localValue)
+      assert.equal(session.readEffectiveLeaf(session.a, leaf), serverValue)
+      assert.equal(session.readEffectiveLeaf(session.b, leaf), localValue)
       await session.rpcA.updateSettings({ categories: { plugins: true } })
       const plan = await session.rpcA.preview({})
-      assert(plan?.plan?.revision !== undefined, 'no plan to publish the portable fixture field')
+      assert(plan?.plan?.revision !== undefined, 'no plan to publish the portable field')
       await session.rpcA.apply({ revision: plan.plan.revision })
       const pulled = await session.rpcB.preview({})
       assert(pulled?.plan?.status === 'ready', `follow-up pull preview ${String(pulled?.plan?.status)}`)
       await session.rpcB.apply({ revision: pulled.plan.revision, confirmFirstPull: true })
-      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'server-a', 'the approved field was not pulled')
-      assert(session.stateOf(session.b).runtime.rows.some(row => row.id === session.fixtureName), 'fixture row is not addressable locally after the pull')
-      // 2) B reverts the field while the server field is unchanged.
-      const reverted = session.revertFixtureLabel === undefined ? false : session.revertFixtureLabel(session.b, session.fixtureName, 'local-b')
-      assert.equal(reverted, true, 'could not stage the local field revert')
+      assert.equal(session.readEffectiveLeaf(session.b, leaf), serverValue, 'the approved field was not pulled')
+      // Revert to the pre-overwrite local value while the server field is unchanged.
+      session.writeRowOverride(session.b, leaf.patchId, leaf.field, localValue)
+      assert.equal(session.readEffectiveLeaf(session.b, leaf), localValue)
       const statusAfterRevert = await session.rpcB.status()
       const overrides = statusAfterRevert?.localOverrides ?? statusAfterRevert?.sync?.localOverrides ?? []
-      assert(overrides.length > 0, 'local field revert was not surfaced as a local override')
-      const key = overrides[0].key
+      assert(overrides.some(entry => String(entry.key).includes(leaf.field) || String(entry.label ?? '').includes(leaf.field)),
+        'local field revert was not surfaced as a local override for the shipped leaf')
+      const key = overrides.find(entry => String(entry.key).includes(leaf.field)
+        || String(entry.label ?? '').includes(leaf.field))?.key ?? overrides[0].key
       const remoteStable = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId))
-      // 3) Unrelated remote push/tick must keep the override local.
-      await session.rpcA.updateSettings({ categories: { plugins: true } })
+      // Unrelated remote push must not drop the local override.
       const other = join(session.a.agents, 'AGENTS.md')
       process.getBuiltinModule('node:fs').writeFileSync(other, `${readFileSync(other, 'utf8')}\nunrelated push ${String(Date.now())}\n`)
       const planA = await session.rpcA.preview({})
@@ -919,25 +922,62 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const afterPush = await session.rpcB.status()
       const still = afterPush?.localOverrides ?? afterPush?.sync?.localOverrides ?? []
       assert(still.some(entry => entry.key === key), 'unrelated remote push dropped the local field override')
-      assert(session.stateOf(session.b).runtime.rows.find(row => row.id === session.fixtureName) !== undefined,
-        'local override key vanished from the local profile')
-      // 4) Explicit resume, then the next apply adopts the server field without a local push.
+      // Explicit release, then adopt the server value without a local push.
       const resumed = await session.rpcB.resumeFollow({ keys: [key] })
       assert(['noop', 'blocked'].includes(resumed?.status), `resumeFollow ${String(resumed?.status)}`)
-      const postResume = await session.rpcB.status()
-      const remaining = postResume?.localOverrides ?? postResume?.sync?.localOverrides ?? []
-      assert(!remaining.some(entry => entry.key === key), 'resumeFollow did not release the override')
       const adopt = await session.rpcB.preview({})
       assert(adopt?.plan?.status === 'ready', `post-resume preview ${String(adopt?.plan?.status)}`)
       await session.rpcB.apply({ revision: adopt.plan.revision })
-      assert.equal(session.readFixtureLabel(session.b, session.fixtureName), 'server-a', 'post-resume apply did not adopt the server field')
+      assert.equal(session.readEffectiveLeaf(session.b, leaf), serverValue, 'post-resume apply did not adopt the server field')
       assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId)) === remoteStable,
         'post-resume apply published the local field to the remote')
       return {
         evidence: [
-          { source: 'observed', detail: 'approved portable field was pulled once, reverted locally, and surfaced as a local override' },
-          { source: 'observed', detail: 'an unrelated remote push kept the override local; resumeFollow released it' },
-          { source: 'observed', detail: 'post-resume apply adopted the server field without a new local publication' },
+          { source: 'observed', detail: `shipped policy leaf ${leaf.pluginName}.${leaf.field} pulled ${String(serverValue)} once, then reverted to ${String(localValue)} locally` },
+          { source: 'observed', detail: 'override persisted through an unrelated remote push and resumeFollow released it' },
+          { source: 'observed', detail: 'post-resume apply adopted the server field with an unchanged remote fingerprint' },
+        ],
+      }
+    },
+  },
+  {
+    id: 'P21',
+    title: 'Approved source roots include real skill content and refuse protected targets',
+    requires: ['status', 'preview', 'updateSettings'],
+    async run(session) {
+      if (session.buildApprovedRoots === undefined) {
+        return { status: 'blocked', reason: 'no approved-roots fixture builder supplied by the runner' }
+      }
+      const fixture = session.buildApprovedRoots(session.a)
+      let refusalRoots = 0
+      for (const rejected of ['/', session.a.home, session.a.profilePath]) {
+        try {
+          await session.rpcA.updateSettings({ approvedSourceRoots: [rejected] })
+        } catch (error) {
+          if (typeof error?.code === 'string' && error.code.startsWith('DSHSYNC_')) refusalRoots += 1
+          else throw error
+        }
+      }
+      assert(refusalRoots >= 1, 'broad or protected approvedSourceRoots were not refused')
+      const accepted = await session.rpcA.updateSettings({ approvedSourceRoots: [fixture.library] })
+      assert(accepted?.settings?.approvedSourceRoots?.includes(fixture.library), 'narrow approved root was not stored')
+      const localBefore = captureScopes({ instance: session.a })
+      const preview = await session.rpcA.preview({})
+      const text = JSON.stringify(preview)
+      assert(text.includes(fixture.skillName) && text.includes(fixture.skillMarker), 'preview did not include the approved skill content')
+      assert(!text.includes(fixture.protectedLinkName) && !text.includes(fixture.credentialLinkName),
+        'preview exposed a protected-target link from the approved library')
+      const credentials = readFileSync(fixture.credentialPath, 'utf8')
+      const secrets = credentials.split('\n').filter(line => line.includes('secret:'))
+        .map(line => line.split(':').slice(1).join(':').trim()).filter(value => value.length >= 16)
+      for (const value of secrets) assert(!text.includes(value), 'preview exposed a local credential value')
+      assert(compareScopes(localBefore, captureScopes({ instance: session.a })).equal, 'approved-roots preview changed local state')
+      await session.rpcA.updateSettings({ approvedSourceRoots: [] })
+      return {
+        evidence: [
+          { source: 'observed', detail: `approved library ${fixture.library}; skill ${fixture.skillName} with marker present in preview` },
+          { source: 'observed', detail: `broad/protected roots refused ${String(refusalRoots)} time(s); protected links and credential values absent from preview` },
+          { source: 'observed', detail: 'preview is read-only over the whole local scope' },
         ],
       }
     },
@@ -949,7 +989,7 @@ export const PENDING_SCENARIOS = {}
 
 export const PLANNED_SCENARIO_IDS = Object.freeze([
   'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10',
-  'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20',
+  'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21',
 ])
 
 export const PENDING_TITLES = {

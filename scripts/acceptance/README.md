@@ -131,7 +131,14 @@ acceptance tools only; they are not the product package.
 
 ## Schedule and transaction seams
 
-- P19/P20 use acceptance fixture bundles with a portable `label` row config:
+- P19/P20 no longer rely on synthetic or file-installed fixtures: P19 uses real
+  `AGENTS.md` instruction variants for the category-rejoin divergence, P20 uses
+  the shipped M4-portable `@deepseek-ai/dsh-agent-instructions.maxBytes` leaf (row
+  id `agent-instructions` found in the app.asar) with the collectPortableConfig
+  preflight, and P21 uses a synthetic approved-library root with protected
+  Profile/credential links. P15 stays blocked without a registry-resolved exact
+  artifact because `file:` sources are nonportable.
+- Legacy description: P19/P20 use acceptance fixture bundles with a portable `label` row config:
   P19 creates a real plugin divergence while the category is disabled and
   requires adoption + backup + zero remote writes; P20 creates a real portable
   field override, keeps it through an unrelated push and requires
