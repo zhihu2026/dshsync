@@ -138,3 +138,14 @@ Fresh empty loopback DAV.
   the same profile/roots returns 5 items, so the local capture items are lost
   between M4 capture and the M6 plan (or M6 first-seed is noop).
 - F2/P2 aborted; no mutations. Next assembly planned with M6 `f662646`.
+
+
+### f662646 rerun (same blocker)
+
+M6 `f662646` with M7 `b30cb99`, M4 `24d6842`, M5 `f6dc728`, M10 main `f727960`,
+plan `ff10882`; tarball SHA-256
+`ca343a9d5b724e760e00343d8e55c94fcc8f5199cad20f17f50d5ce767973853`.
+F0 still passes; F1 preview/apply still `noop` with `plan.items=0` and
+`seed:true` apply `changed:{local:0,remote:0}`, while direct M4 capture on the
+same profile/roots yields 5 items. Same exact owner DTO as b9e7103; no
+mutations beyond the seed attempt.
