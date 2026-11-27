@@ -103,3 +103,19 @@ Clean namespace absent before connect (PROPFIND 404).
   rc.5 Host loaded-origin install/rollback and fixture SHA-256
   `5856dd9aeb2d284efbab3f98fb4e43665a73ec401cc645c445c5ef9570722cca`; use it
   in the next assembly once M7 preview fixing lands.
+
+
+## Fourth focused run (M7 preview projection fix)
+
+Pins: M7 `dd14c13`, M4 `4377cbf`, M5 `f6dc728` (final review pending), M6
+`b9e7103`, M10 main `f727960`, plan `ff10882`; tarball SHA-256
+`0a651ad7705d7e28b1917f1249715f7c2e019629684af9defcd44819030f08df`.
+
+- PASS F0 (clean namespace, default vaultId/namespace, pair trusted, etag).
+- F1 preview now exposes the real blocked envelope (projection fixed):
+  `{schemaVersion:1,status:'blocked',operation:'preview',code:'invalid-settings',message:'categories must be an array'}`.
+  This is an M7→M6 contract mismatch: M7 passes its settings flags object
+  (`{plugins,instructions,skills}`) while M6 expects a category array
+  (`normalizeCategories` rejects the object). F2/P2 aborted, no mutations.
+- Expected fix: M7 map flags through M6's `categoriesFromSettings` (or M6 accept
+  the flags object) before preview/apply; then re-run.
