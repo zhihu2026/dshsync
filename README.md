@@ -54,7 +54,7 @@ npm pack
 ## 兼容性与限制
 
 - 仅 `darwin` + `profileContext.name === 'desktop'` 挂载；`dsh.bundle.platforms` 在安装/组合阶段就会拒绝其他平台。
-- `engines.dsh: ^0.2.2-rc.4`；peer `@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 由 Host 的运行时解析提供，插件包自身没有运行时依赖。rc.4/rc.5 的 Host protocol 都是 4，`hostProtocolVersion` 从安装的 `desktop-runtime.json` 读取，不用 PATH `dsh` 或 `dshBuildCommit` 猜版本。
+- `engines.dsh: >=0.2.2-rc.4 <=0.2.2-rc.5`（仅声明已实际验证过的 rc.4/rc.5；更晚的版本需重新验证后再放宽）；peer `@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 由 Host 的运行时解析提供，插件包自身没有运行时依赖。rc.4/rc.5 的 Host protocol 都是 4，`hostProtocolVersion` 从安装的 `desktop-runtime.json` 读取，不用 PATH `dsh` 或 `dshBuildCommit` 猜版本。
 - 同步引擎（暂存、WebDAV I/O、跟随轮询、冲突执行、撤销/恢复、设备记录）由 `src/sync/index.mjs` 的 `createSyncCoordinator` 提供。缺少该模块时，页面会明确显示“同步协调器不可用”，不会伪装成功。
 - 若应用以“禁用插件”从启动失败中恢复，`dsh.profile.bundles` 可能被重写为 base+web-app，需要重新安装本插件。
 - 测试使用模拟凭据与临时目录，不访问真实 WebDAV、不修改系统设置或现有应用。
