@@ -1,0 +1,385 @@
+# M2 vault TDD evidence
+
+Node 22.22.3 on macOS. No repository root manifest and no third-party dependencies
+were used; everything runs on `node:` standard modules.
+
+## Test command
+
+```
+node --test 'test/vault/*.test.mjs'
+```
+
+`node --test test/vault` is not accepted by this Node version: it treats the
+directory argument as a module path (`Cannot find module .../test/vault`). The
+quoted glob is Node's own test-file glob expansion and is equivalent in scope.
+
+## RED evidence (tests written before implementation, each slice failed first)
+
+The first run of each slice failed at import because the production module did
+not exist; a signature-only stub that threw `NOT_IMPLEMENTED` was then added so
+the real assertion failures were observable. Counts below are from that second
+run.
+
+| Slice | Tests | Result | First failing test |
+| --- | --- | --- | --- |
+| ZIP | 11 | 0 pass / 11 fail | `roundtrips real ZIP bytes with UTF-8 paths, empty files and executable mode` |
+| Seal | 9 | 0 pass / 9 fail | `seals with PBKDF2-SHA256 600000 and AES-256-GCM and roundtrips the payload` |
+| WebDAV transport + store | 27 | 0 pass / 27 fail | `publishes an immutable revision and a conditional head without leaking content into metadata` |
+| Peer + snapshot | 16 | 0 pass / 16 fail | `registers an authenticated peer record and keeps it out of snapshot metadata` |
+
+TDD corrections made while watching failures, without weakening assertions:
+
+- Writer directories now require explicit `type: 'directory'`; a bare trailing
+  slash is rejected as an ambiguous path.
+- The ambiguity retry test expects HTTP 204 because the head object already
+  existed before the dropped write; 201 only applies to first creation.
+- `repairHead` creates the namespace before quarantine, which is required when
+  repair is the first operation on a fresh server.
+
+## GREEN evidence
+
+Current scoped suite (round 1 complete):
+
+```
+# tests 103
+# pass 103
+# fail 0
+# skipped 0
+# duration_ms ~2.1s
+```
+
+All slices, the loopback WebDAV service, and the review-regression suite pass together.
+
+Real ZIP interoperability is exercised against macOS binaries:
+
+- `unzip -t` reports `No errors detected` for a vault-created ZIP.
+- `unzip -p` extracts exact bytes.
+- `unzip -Z -1` lists the expected entry names.
+- A ZIP produced by `/usr/bin/zip` is read back with contents and executable
+  bits intact (skipped automatically when the binary is absent).
+
+## Covered behaviors
+
+ZIP (`src/vault/zip.mjs`)
+- Real ZIP bytes (local headers, deflate/store, CRC-32, central directory, EOCD).
+- UTF-8 paths, empty files, executable mode, directory records.
+- Rejection of absolute paths, `..`, `.` segments, backslashes, drive letters,
+  NUL/control characters, trailing-dot/space ambiguity, and duplicates.
+- Entry count, path byte, per-entry, total-size and compression-ratio bounds on
+  both write and read; reader allowlists by prefix or exact path.
+- CRC corruption, truncation, unsupported compression, encrypted entries and
+  data descriptors are rejected.
+
+Seal (`src/vault/seal.mjs`)
+- PBKDF2-SHA256, 600000 iterations, 16-byte salt; AES-256-GCM with 12-byte IV
+  and 16-byte tag; the header (including length) is authenticated as GCM AAD.
+- Fresh salt/IV per seal; empty payload supported.
+- Wrong passphrase and any header/ciphertext/tag tampering fail as
+  `AUTH_FAILED` (indistinguishable by design) without exposing payload or
+  passphrase.
+- Iteration downgrade, wrong version/KDF/cipher, truncation and plaintext
+  bounds are rejected.
+
+WebDAV (`src/vault/webdav.mjs`)
+- One isolated namespace per vault: `dshsync/v1/<vaultId>/`.
+  Layout: `snapshots/head.json`, `snapshots/revisions/<sha256>.seal`,
+  `snapshots/history/<sha256>.json`, `peers/<deviceId>.json`,
+  `quarantine/heads/<sha256>.json`, `_probe/*`.
+- Conditional writes are mandatory. The capability probe proves
+  `If-None-Match: *`, `If-Match`, stale-ETag rejection and ETag refresh before
+  publish; it writes only under `_probe/` and cleans up.
+- Immutable revisions are created with `If-None-Match: *`; an existing equal
+  object is idempotent, different bytes are a collision.
+- Head updates use `If-Match: <etag>` or `If-None-Match: *`, with stale ETags
+  reported as conflicts and no clobbering.
+- Ambiguous write outcomes (network/timeout/5xx/408/429) are resolved by
+  re-reading: applied writes are not retried, verified-not-landed writes are
+  retried once with the same condition, unverifiable outcomes return `unknown`
+  without a blind retry.
+- Old revisions and history records are never deleted.
+- Auth failures, 403/404/409/412/423/507/5xx are mapped to stable codes without
+  exposing credentials.
+- Invalid heads return exact bytes and ETag (`readHead().invalid`); publish
+  refuses them. `repairHead` is explicit only, re-reads the head, requires the
+  same invalid bytes/ETag, writes the bad original to the immutable quarantine
+  path, then CASes the new head with the original ETag. It refuses a head that
+  parses normally, so auth/integrity/version failures cannot be overwritten.
+- Preview/diagnostic calls (`readHead`, `listRevisions`, `listHistory`,
+  `readRevision`, `peer list`, `getStatus`, `verifyConnection`) make no
+  content writes and mutate nothing.
+
+Peers (`src/vault/peer.mjs`)
+- Records are never trusted because they carry an Ed25519-style self-signature.
+- Authentication is HMAC-SHA256 under a key derived from the vault passphrase
+  with domain separation:
+  `PBKDF2-SHA256(passphrase, SHA-256("dshsync.peer-auth.v1\0" + vaultId), 600000, 32)`.
+  MAC input binds `format, vaultId, deviceId, version, dshVersion, updatedAt, displayName`.
+- Registration requires a locally paired device ID. Records from another vault
+  directory, a wrong passphrase, or a forged MAC are rejected.
+- `getVersionFloor()` considers only MAC-valid, vault-bound, paired records;
+  unpaired/foreign/forged records cannot raise it.
+- Updates are conditional (`If-Match`) and stale writes conflict.
+- Peer records live under `peers/`, separate from snapshot metadata.
+
+Snapshot (`src/vault/snapshot.mjs`)
+- `packSnapshot` = ZIP then seal; `publishSnapshot` stores the sealed bytes as an
+  immutable revision and CASes the head; `readSnapshot` verifies the remote
+  content hash, unseals, then applies ZIP path/allowlist validation.
+- Older revisions remain readable after newer publications.
+- Source paths/content and the passphrase do not appear in head, history or
+  revision bytes; the plaintext ZIP is never uploaded.
+
+## Public interface
+
+`src/vault/index.mjs` exports:
+
+- ZIP: `createZip`, `readZip`, `ZipError`, `ZIP_LIMITS`
+- Seal: `seal`, `unseal`, `inspectSealHeader`, `SealError`, `SEAL_PARAMETERS`, `SEAL_LIMITS`
+- WebDAV: `createWebDavTransport`, `createVaultStore`, `davStatusError`, `DavError`, `VaultError`
+- Peers: `createDeviceIdentity`, `createPeerRegistry`, `derivePeerAuthKey`, `PEER_FORMAT`, `PeerError`
+- Snapshot: `packSnapshot`, `unpackSnapshot`, `publishSnapshot`, `readSnapshot`, `SnapshotError`
+
+Store methods: `ensureNamespace`, `probeConditionalWrites`, `verifyConnection`,
+`getStatus`, `readHead`, `listRevisions`, `listHistory`, `listPeerIds`,
+`readRevision`, `readPeer`, `putPeer`, `publish`, `repairHead`.
+Store options: `transport`, `vaultId`, `deviceId`, `maxRevisionBytes` (clamped
+to the transport read limit), `maxDiscoveryBytes` (independent DAV listing
+budget, default 8 MiB), `now`.
+`store.limits` exposes `maxRevisionBytes`, `maxMetadataBytes`,
+`maxDiscoveryBytes`.
+`publish` accepts only a valid sealed envelope; a head has
+`format, generation, revision, parent, deviceId, createdAt`, where `generation`
+is a fresh UUID per publication and is stable across write retries. Repair
+always assigns a fresh generation. History object names are the SHA-256 of
+head-generation bytes; repeating the current head revision returns
+`{ status: "unchanged" }` with `historyRecorded` verified by reading the
+corresponding history row. Unknown/retry outcomes carry `retryStatus` when a
+terminal retry response was observed.
+
+Peer registry methods: `register`, `list`, `getVersionFloor`, `getDshVersions`.
+Records require `dshVersion` (exact SemVer 2.0.0, prerelease/build preserved);
+the integer `version` is the record counter, not the DSH version. The HMAC
+payload includes `dshVersion`, so changing it alone invalidates the record.
+`getDshVersions()` returns exact versions only for MAC-valid, vault-bound,
+paired, trusted records; `getVersionFloor()` remains the integer counter floor.
+`register` requires the store's configured local `deviceId`, that identity to
+be paired, and a verified conditional-write server; `list` is read-only. The
+vault-wide HMAC proves vault membership (possession of the passphrase), while
+the paired-ID and local-store binding decide who may write locally.
+
+## Review round 1 evidence
+
+A dedicated behavior suite (`test/vault/review-round1.test.mjs`, 38 tests) was
+written before implementation changes and run against commit 5d70587:
+
+```
+# tests 38
+# pass 1
+# fail 37
+```
+
+RED examples observed:
+
+- 1 MiB of repeated text was written deflated and failed to reopen with
+  `ZIP_BOMB`.
+- A 2 KiB snapshot published under a 1 KiB transport read limit returned
+  `applied`.
+- `repairHead` and peer registration wrote to a server that ignored conditional
+  headers; weak ETags still passed capability probing.
+- `readHead` combined GET bytes with a later HEAD ETag; a PUT without ETag was
+  attributed to a superseding writer.
+- Stalled and endless response bodies bypassed the timeout/limit; a cut-off PUT
+  body escaped recovery.
+- `{ executable: true }` came back as `false`; malformed central/local framing
+  passed; a newer-format head was repairable.
+- Default-namespace DAV multistatus returned zero revisions.
+- Republishing the same envelope self-parented and returned `applied`;
+  plaintext bytes were accepted by `store.publish`.
+
+After the fixes, the full scoped suite is `103 pass / 0 fail`, including the
+previous macOS ZIP interoperability and all round-1 regressions.
+
+Round-1 behavior now enforced:
+
+- ZIP writer stores entries when deflate would exceed the reader ratio limit,
+  enforces `maxArchiveBytes`, and the store rejects envelopes larger than its
+  readable revision limit (`REVISION_TOO_LARGE`) before any write.
+- Every conditional mutation (`publish`, `putPeer`, `repairHead`) runs the
+  capability probe; weak/invalid ETags fail; the probe verifies representation
+  bytes and ETags through the production GET path.
+- GET reads require the strong ETag on the same representation; PUT ETag
+  fallback verifies the submitted bytes, and superseded outcomes are `unknown`.
+- Response-body timeout/limit stays active through body streaming; bodies are
+  read with a hard byte cap; PUT/DELETE bodies are not needed for status and are
+  skipped; ambiguous superseded writes stay `unknown`.
+- Logical `executable` is accepted and must agree with any explicit `mode`.
+- ZIP central range, local CRC/sizes/flags, strict UTF-8 names, Unix file kinds,
+  path tree conflicts and declared inflation size are validated.
+- Seal envelope and ciphertext sizes are bounded before copying/PBKDF2;
+  framing mismatches are `BAD_ENVELOPE`.
+- DAV multistatus is parsed by namespace, not prefix; only successful propstat
+  blocks are used; unusable XML is `DAV_DISCOVERY_INVALID`.
+- Unsupported head formats are `unsupported-format` and are not repairable.
+- Repeated publication of the current revision is `unchanged`; history uses
+  head-generation digests so revert/republish creates distinct history rows.
+- Peer register/list share one verifier requiring device-path, vault and MAC
+  agreement.
+- `store.publish` validates supported seal framing, so plaintext cannot enter
+  the revision namespace.
+
+## Review round 2 evidence
+
+`test/vault/review-round2.test.mjs` (22 tests) was run against 57a8863 before
+these fixes: **1 pass / 21 fail**. The pass was the valid absolute-authority
+control.
+
+Round-2 behavior now enforced:
+
+- Explicit `maxRevisionBytes` is clamped to `transport.maxResponseBytes`, so a
+  publication can never exceed the read path.
+- Writer and reader share path-tree rejection, the ZIP entry-count sentinel is
+  rejected, writer-side allowlist is applied, seal honors `maxEnvelopeBytes`,
+  and leading U+FEFF names survive (TextDecoder `ignoreBOM`).
+- After an ambiguous PUT, a retry 412 re-reads the attempted bytes; equal bytes
+  are `applied` with `verified-applied-after-retry`, otherwise the result stays
+  `unknown` / `retry-precondition`. A late original commit is no longer
+  reported as a conflict.
+- A 2xx PUT is completed only for 200/201/204; 202/207 require verified
+  readback, otherwise `unknown` / `not-completed`. GET/PROPFIND error statuses
+  are classified before body size, so a 401 is `AUTH` even with an oversized
+  body.
+- Head generations are UUIDs stable across retries; `unchanged` verifies the
+  history row; `listHistory` rejects filename/content digest mismatches.
+- Repair refuses over-limit heads (`HEAD_NOT_REPAIRABLE`) and repair targets
+  without supported seal framing (`INVALID_SEALED_BYTES`).
+- DAV multistatus supports numeric character references and validates href
+  authority, requested collection, depth and canonical duplicates.
+- Peer registration is bound to the store's local `deviceId`; the paired-ID
+  test uses separate stores for the two identities.
+
+Full scoped suite after round 2: **125 pass / 0 fail**.
+
+## Review round 3 evidence
+
+`test/vault/review-round3.test.mjs` (12 tests: 3 P1 + 3 P2 cases, some
+parameterized) and `test/vault/peer-dsh-version.test.mjs` (5 tests for Tower's
+DSH-version requirement) were run before implementation. The exact-parent
+replay was **1 pass / 16 fail**; the only pass was the well-formed astral-name
+control. The earlier intermediate count of 3 pass / 14 fail included changes
+made while the shared metadata limit was landing and is not the exact-parent
+replay.
+
+Round-3 behavior now enforced:
+
+- `maxMetadataBytes = min(transport.maxResponseBytes, 64 KiB)`. Publish
+  validates head bytes before the revision write; repair validates replacement
+  head bytes before quarantine/CAS; peer writes validate record bytes before
+  the capability probe. Over-limit => `METADATA_TOO_LARGE` with no content
+  mutation.
+- Every terminal retry failure after an ambiguous first PUT (401/412/507/etc.)
+  is reconciled with exact attempted bytes: equal => `applied` with
+  `verified-applied-after-retry` and `retryStatus`; otherwise `unknown` with
+  `reason: retry-terminal`. The more specific recovery is preserved through the
+  outer retry branch.
+- The capability probe verifies bytes and strong ETag after each rejected
+  conditional write. A server that mutates on a stale 412 fails qualification
+  (`stale-if-match-mutated`).
+- Escaped DAV base paths are compared as canonical encoded path segments, so
+  spaces and non-ASCII prefixes no longer break discovery.
+- ZIP writer rejects ill-formed Unicode (unpaired surrogates) before path,
+  allowlist and duplicate checks; valid astral names roundtrip.
+- ZIP reader requires EOCD per-disk and total entry counts to agree.
+- Peer records require exact `dshVersion` SemVer, bind it in the HMAC, and
+  expose `getDshVersions()` for M6. Missing/invalid values are rejected and
+  never ordered as DSH versions.
+
+Full scoped suite after round 3: **142 pass / 0 fail**.
+
+## Review round 4 evidence
+
+`test/vault/review-round4.test.mjs` (12 tests) was run against 1e5ef0d before
+implementation: **0 pass / 12 fail**. The exact-parent replay was 0/12 because
+all round-four cases were new behavior.
+
+Round-4 behavior now enforced:
+
+- Repair snapshots and freezes one candidate (`{...input, generation: fresh
+  UUID}`), revalidates its serialized bytes, copies the invalid head bytes and
+  ETag before the first await, and uses that candidate for target validation,
+  quarantine, CAS, history and the returned head. A caller mutating the
+  original object cannot change what is validated or written.
+- Repair always assigns a fresh generation, even when replaying a previously
+  valid head; history gets a new generation row and a new ETag.
+- `readRaw` (the foundation for head/revision/peer/history reads, CAS recovery
+  and repair) requires a complete `200` response and rejects any Content-Range,
+  including a 206 with a strong ETag. A partial response can no longer make
+  repair replace a valid head.
+- `retryStatus` is preserved in public publish unknown/applied outcomes and
+  propagated through peer registration and repair wrappers, alongside
+  `verified-applied-after-retry` where exact readback proves application.
+- Discovery has an independent `maxDiscoveryBytes` budget (default 8 MiB),
+  exposed in `store.limits`. A small transport cap no longer breaks listing,
+  and aggregate overflow is `DAV_DISCOVERY_TOO_LARGE`.
+- Peer schema rejects non-string vault/device IDs before regex coercion, so a
+  malformed object-valued ID cannot abort enumeration or hide valid peers.
+- DAV depth scope rejects noncanonical slash aliases (for example an extra
+  slash before a revision basename), rejects `.`/`..` segments, and refuses
+  duplicate IDs after basename extraction.
+- ZIP central entries must declare disk 0 in a supported single-disk archive.
+
+Full scoped suite after round 4: **154 pass / 0 fail**.
+
+## Review round 5 evidence
+
+`test/vault/review-round5.test.mjs` (4 tests) was run against 9bed77e before
+implementation: **0 pass / 4 fail**.
+
+Round-5 behavior now enforced:
+
+- Public writes own their CAS inputs before the first await. `publish` captures
+  `expectedEtag`, `putPeer` captures conditional headers, and
+  `putWithConditions` snapshots/freezes conditions for qualification, retries
+  and readback. Mutating the caller's options after invocation cannot turn a
+  stale conflict into an applied write.
+- Absolute DAV hrefs validate raw path segments before `new URL` normalization;
+  `./`, `../`, encoded dot segments and interior empty segments are rejected
+  consistently for path-only and absolute forms.
+- The ZIP reader omits `executable` on directory entries, matching the writer's
+  logical input shape; unpack→pack with a directory and executable child
+  succeeds.
+- General input ownership covers head/peer writes rather than only the tested
+  probes; repair already snapshots its candidate and invalid bytes.
+
+Full scoped suite after round 5: **158 pass / 0 fail**.
+
+## Known limits / follow-ups
+
+- ZIP64 and data-descriptor archives are deliberately unsupported.
+- Metadata read/write limits are shared: a transport cap too small for a head
+  or peer record makes those mutations fail `METADATA_TOO_LARGE` rather than
+  writing unreadable metadata.
+- `getVersionFloor()` is the integer peer-record counter floor, not a DSH
+  version ordering. M6 must consume exact `getDshVersions()`/record values and
+  apply its own SemVer policy.
+- A crash after the head CAS but before the history record leaves the revision
+  and head correct but no history record for that generation; diagnostics can
+  show the count gap. Revisions are still retained.
+- Strong same-response ETags are required. Stock Apache `mod_dav` exposes only
+  weak ETags on GET/PROPFIND and is refused by this transport; Tower keeps a
+  separately qualified LOCK/If-token path out of scope for M2. The current
+  capability probe intentionally uses same-sized bodies and no sleeps, per
+  Tower.
+- Stock WsgiDAV's ETag is inode+mtime-seconds+size, so a same-second,
+  same-size probe update can reuse the ETag; that server is refused rather than
+  weakening CAS. A stock WsgiDAV core with a content-hash ETag passes.
+- WsgiDAV PROPFIND `getetag` is unquoted while GET is quoted; listing ETags are
+  not compared to GET ETags, and callers that need CAS read via GET.
+- `repairHead` refuses newer head schema versions and over-limit heads rather
+  than migrating them.
+- Peer `list()` and head CAS are independent reads: M6 must compare complete
+  paired-device versions and revalidate immediately before application. Making
+  that view atomic across both version writers is outside M2; no unrelated lock
+  system is added here.
+- Peer records authenticate vault membership; they are not a substitute for the
+  M6 coordination/version policy, which consumes exact `dshVersion` values from
+  `getDshVersions()`/`list()` and applies its own SemVer policy.
