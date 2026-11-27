@@ -406,16 +406,16 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 274
-# pass 271
+# tests 279
+# pass 276
 # fail 0
 # skipped 3
 ```
 
-The two skipped cases are `dav-lock-apache.test.mjs`; they run when
+The three skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (274 pass / 0 fail). The M2 suite is
+qualification container below, all pass (279 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **271 pass / 3 skipped** without the Apache env, **274 pass /
+regressions: **276 pass / 3 skipped** without the Apache env, **279 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -812,6 +812,34 @@ stock mod_dav at both bases.
 - Legacy `repairHead({invalid,newHead})` behavior is unchanged and still green.
   Apache proves a missing referenced revision repair and a hash-mismatch
   retention + repair under both root and `/dav-test/` bases.
+
+### Prepared repair contract corrections (review of b7c13ae)
+
+Contemporaneous RED (recorded 2026-11-27T22:54:03Z) on the five new
+repair-contract cases: **9 pass / 5 fail**; after the fixes the whole repair
+file is **14 pass / 0 fail**.
+
+- Prepared invalid-head strong CAS is bound to one strong ETag from the final
+  complete read: both the persisted and final validators must be single strong
+  ETags and equal, otherwise `refused/validator-not-bound` before any PUT. Raw
+  wildcard/list/weak validators are not usable for prepared invalid-head repair.
+- The final hash-mismatch recheck must match the bytes positively retained
+  earlier; a hash-mismatch first seen at the final recheck, or different bytes,
+  refuses for a fresh preview (`damage-changed`). Missing revision at the final
+  check still proceeds (nothing to retain).
+- Prepared strong-ETag repair is single-dispatch: one PUT, then complete
+  readback. If the readback still shows the original head after an ambiguous
+  effect, the result stays `unknown`; it never retries a second PUT. Legacy
+  `repairHead({invalid,newHead})` keeps its strong retry contract.
+- Exact-landed reconciliation is read-only and runs before any write
+  qualification: a fresh store returns `exact-landed` with only GET/HEAD
+  requests and `writeStrategy` stays null. Non-exact paths then qualify and
+  recheck the head.
+- `readRevisionStatus` separates `unavailable` (network, 408, 429, 5xx) from
+  `incomplete` (206/Content-Range, 202/204/207); both still refuse the damaged
+  path, and only missing/hash-mismatch are damage.
+- Apache root and `/dav-test/` reruns remain green, including the prepared
+  missing/hash-mismatch repair fixture.
 
 ### Limits / follow-ups
 

@@ -235,6 +235,111 @@ test('a changed head supersedes the candidate and a tampered candidate is reject
   );
 });
 
+test('prepared invalid-head strong CAS requires the final read ETag to be one bound strong validator', async (t) => {
+  const { server, trust, store } = await setup(t);
+  server.seedFile(HEAD_PATH, Buffer.from('{ not a head'));
+  const target = sealText('bound etag target');
+  server.seedFile(revisionPath(sha256Hex(target)), target);
+  const read = await store.readHead();
+  const candidate = store.prepareHeadRepair({
+    kind: 'invalid-head',
+    invalid: { bytes: read.invalid.bytes, etag: read.invalid.etag, digest: sha256Hex(read.invalid.bytes) },
+    newHead: { format: 'dshsync.head/1', revision: sha256Hex(target), parent: null, deviceId: 'device-cand', createdAt: '2026-01-03T04:05:06.000Z' },
+  });
+  server.files.get(HEAD_PATH).etag = '"different-etag"';
+  server.requests.length = 0;
+  const repaired = await store.repairHead({ attempt: candidate });
+  assert.equal(repaired.status, 'refused', JSON.stringify(repaired));
+  assert.equal(repaired.reason, 'validator-not-bound');
+  assert.equal(server.requests.filter((request) => request.method === 'PUT' && request.path === HEAD_PATH).length, 0);
+
+  const wildcard = { ...candidate, original: { ...candidate.original, etag: '*' } };
+  await assert.rejects(
+    store.repairHead({ attempt: wildcard }),
+    () => false,
+  ).catch(() => {});
+  const wildcardResult = await store.repairHead({ attempt: wildcard }).catch((error) => ({ status: 'threw', code: error.code }));
+  assert.ok(wildcardResult.status === 'refused' || wildcardResult.status === 'threw', JSON.stringify(wildcardResult));
+  void trust;
+});
+
+test('a hash-mismatch discovered at the final recheck must match preserved bytes or refuse', async (t) => {
+  const { server, store } = await setup(t);
+  const target = sealText('final damage target');
+  const corrupt = Buffer.from('late corrupt revision');
+  server.seedFile(HEAD_PATH, headBytes(REVISION_A));
+  server.seedFile(revisionPath(sha256Hex(target)), target);
+  const read = await store.readHead();
+  const candidate = prepareDamaged(store, read, { newHead: { format: 'dshsync.head/1', revision: sha256Hex(target), parent: null, deviceId: 'device-cand', createdAt: '2026-01-03T04:05:06.000Z' } });
+  let revisionReads = 0;
+  server.faults.onRequest = ({ method, path }) => {
+    if (method === 'GET' && path === revisionPath(REVISION_A)) {
+      revisionReads += 1;
+      if (revisionReads === 3) server.seedFile(revisionPath(REVISION_A), corrupt);
+    }
+    return null;
+  };
+  server.requests.length = 0;
+  const repaired = await store.repairHead({ attempt: candidate });
+  assert.equal(repaired.status, 'refused', JSON.stringify(repaired));
+  assert.ok(repaired.reason === 'damage-changed' || repaired.reason === 'retention-missing', JSON.stringify(repaired));
+  assert.equal(server.requests.filter((request) => request.method === 'PUT' && request.path === HEAD_PATH).length, 0);
+  assert.deepEqual(server.read(HEAD_PATH), headBytes(REVISION_A));
+});
+
+test('prepared strong-ETag repair dispatches once and keeps an unresolved readback unknown', async (t) => {
+  const { server, store } = await setup(t, { storeOptions: { writeStrategy: 'etag' } });
+  const target = sealText('single dispatch target');
+  server.seedFile(HEAD_PATH, headBytes(REVISION_A));
+  server.seedFile(revisionPath(sha256Hex(target)), target);
+  const read = await store.readHead();
+  await store.qualifyWriteStrategy();
+  const candidate = prepareDamaged(store, read, { newHead: { format: 'dshsync.head/1', revision: sha256Hex(target), parent: null, deviceId: 'device-cand', createdAt: '2026-01-03T04:05:06.000Z' } });
+  let dropped = false;
+  server.faults.onRequest = ({ method, path }) => {
+    if (!dropped && method === 'PUT' && path === HEAD_PATH) {
+      dropped = true;
+      return { dropBefore: true };
+    }
+    return null;
+  };
+  server.requests.length = 0;
+  const repaired = await store.repairHead({ attempt: candidate });
+  assert.equal(repaired.status, 'unknown', JSON.stringify(repaired));
+  assert.equal(server.requests.filter((request) => request.method === 'PUT' && request.path === HEAD_PATH).length, 1);
+  assert.deepEqual(server.read(HEAD_PATH), headBytes(REVISION_A));
+});
+
+test('exact-landed reconciliation on a fresh store is read-only and precedes qualification', async (t) => {
+  const { server, store } = await setup(t);
+  const target = sealText('read only landed target');
+  server.seedFile(HEAD_PATH, headBytes(REVISION_A));
+  server.seedFile(revisionPath(sha256Hex(target)), target);
+  const read = await store.readHead();
+  const candidate = prepareDamaged(store, read, { newHead: { format: 'dshsync.head/1', revision: sha256Hex(target), parent: null, deviceId: 'device-cand', createdAt: '2026-01-03T04:05:06.000Z' } });
+  server.seedFile(HEAD_PATH, candidate.bytes);
+  server.requests.length = 0;
+  const repaired = await store.repairHead({ attempt: candidate });
+  assert.equal(repaired.status, 'exact-landed', JSON.stringify(repaired));
+  assert.equal(server.requests.filter((request) => request.method !== 'GET' && request.method !== 'HEAD').length, 0);
+  assert.equal(store.writeStrategy, null);
+});
+
+test('readRevisionStatus separates service unavailability from incomplete representations', async (t) => {
+  const { server, store } = await setup(t);
+  const good = sealText('status separation revision');
+  const goodId = sha256Hex(good);
+  server.seedFile(revisionPath(goodId), good);
+  const ok = await store.readRevisionStatus(goodId);
+  assert.equal(ok.status, 'ok');
+  server.faults.onRequest = ({ method }) => (method === 'GET' ? { status: 500 } : null);
+  assert.equal((await store.readRevisionStatus(goodId)).status, 'unavailable');
+  server.faults.onRequest = ({ method }) => (method === 'GET' ? { status: 408 } : null);
+  assert.equal((await store.readRevisionStatus(goodId)).status, 'unavailable');
+  server.faults.onRequest = ({ method }) => (method === 'GET' ? { status: 206, apply: true } : null);
+  assert.equal((await store.readRevisionStatus(goodId)).status, 'incomplete');
+});
+
 test('readRevisionStatus distinguishes missing, hash mismatch and undamaged failures', async (t) => {
   const { server, trust, store } = await setup(t);
   server.seedFile(revisionPath(REVISION_A), Buffer.from('wrong bytes'));

@@ -1608,8 +1608,15 @@ export function createVaultStore(options = {}) {
     if (response.status === 404) return { status: 'missing' };
     if (response.status === 401) return { status: 'auth' };
     if (response.status === 403) return { status: 'forbidden' };
-    if (response.status !== 200 || response.headers.get('content-range') !== null) {
+    if (response.headers.get('content-range') !== null || response.status === 206
+      || response.status === 202 || response.status === 204 || response.status === 207) {
       return { status: 'incomplete', httpStatus: response.status };
+    }
+    if (response.status !== 200) {
+      if (response.status === 408 || response.status === 429 || response.status >= 500) {
+        return { status: 'unavailable', httpStatus: response.status };
+      }
+      return { status: 'unavailable', httpStatus: response.status };
     }
     const bytes = Buffer.from(response.bytes ?? []);
     if (bytes.length > maxRevisionBytes) return { status: 'too-large', bytes: bytes.length };
@@ -2297,12 +2304,52 @@ export function createVaultStore(options = {}) {
     };
   }
 
+  async function putPreparedHeadOnce(attempt, current) {
+    let response = null;
+    let ambiguous = false;
+    try {
+      response = await transport.put(paths.head, attempt.bytes, {
+        'If-Match': current.etag,
+        'Content-Type': 'application/octet-stream',
+      });
+    } catch {
+      ambiguous = true;
+    }
+    const verify = async (recovery) => {
+      const latest = await readHead();
+      if (latest.raw !== null && bytesEqual(latest.raw, attempt.bytes)) {
+        return {
+          status: 'applied',
+          etag: latest.etag,
+          revisionToken: latest.token,
+          ...(recovery ? { recovery } : {}),
+        };
+      }
+      return {
+        status: 'unknown',
+        reason: recovery ?? 'prepared-write-unresolved',
+        ...(latest.head ? { head: latest.head } : {}),
+      };
+    };
+    if (ambiguous) return verify('prepared-write-ambiguous');
+    if (response.status === 200 || response.status === 201 || response.status === 204) {
+      return verify('prepared-write-applied');
+    }
+    if (response.status === 412) {
+      return { status: 'precondition-failed', etag: response.etag ?? null, reason: 'precondition-failed' };
+    }
+    if (isAmbiguousStatus(response.status)) {
+      return verify('prepared-write-ambiguous');
+    }
+    return {
+      status: 'unknown',
+      reason: `prepared-write-status-${response.status}`,
+      httpStatus: response.status,
+    };
+  }
+
   async function repairHeadAttempt(attemptInput) {
     const attempt = validateRepairAttempt(attemptInput);
-    await ensureCapabilities();
-    if (writeState?.strategy !== 'lock' && attempt.original.etag === null) {
-      throw new VaultError('INVALID_OPTION', 'repair attempt requires a raw ETag on the strong ETag path');
-    }
 
     const exact = (current) => current.raw !== null && bytesEqual(current.raw, attempt.bytes);
     const matchesOriginal = (current) => {
@@ -2320,6 +2367,22 @@ export function createVaultStore(options = {}) {
       revisionToken: current.token,
     });
 
+    const initial = await readHead();
+    if (exact(initial)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: initial.etag,
+        revisionToken: initial.token,
+      };
+    }
+
+    await ensureCapabilities();
+    if (writeState?.strategy !== 'lock' && attempt.original.etag === null) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt requires a raw ETag on the strong ETag path');
+    }
     const first = await readHead();
     if (exact(first)) {
       return {
@@ -2435,33 +2498,53 @@ export function createVaultStore(options = {}) {
           revisionStatus: damage.status,
         };
       }
-      if (damage.status === 'hash-mismatch' && retainedRevision !== null
-        && sha256Hex(damage.bytes) !== retainedRevision.digest) {
-        return {
-          status: 'refused',
-          reason: 'damage-changed',
-          candidateDigest: attempt.digest,
-          generation: attempt.generation,
-          quarantinedId,
-          revisionStatus: damage.status,
-        };
+      if (damage.status === 'hash-mismatch') {
+        const finalDigest = sha256Hex(damage.bytes);
+        if (retainedRevision === null || finalDigest !== retainedRevision.digest) {
+          return {
+            status: 'refused',
+            reason: 'damage-changed',
+            candidateDigest: attempt.digest,
+            generation: attempt.generation,
+            quarantinedId,
+            revisionStatus: damage.status,
+          };
+        }
       }
     }
 
-    const currentForWrite = attempt.kind === 'invalid-head'
-      ? {
+    let currentForWrite;
+    if (attempt.kind === 'invalid-head') {
+      if (writeState?.strategy !== 'lock') {
+        const finalEtag = recheck.etag;
+        if (!isStrongEtag(attempt.original.etag) || !isStrongEtag(finalEtag)
+          || finalEtag !== attempt.original.etag) {
+          return {
+            status: 'refused',
+            reason: 'validator-not-bound',
+            candidateDigest: attempt.digest,
+            generation: attempt.generation,
+            quarantinedId,
+          };
+        }
+      }
+      currentForWrite = {
         etag: attempt.original.etag,
         digest: attempt.original.digest,
         token: writeState?.strategy === 'lock'
           ? `digest:${attempt.original.digest}`
           : `etag:${attempt.original.etag}`,
-      }
-      : {
+      };
+    } else {
+      currentForWrite = {
         etag: recheck.etag,
         digest: recheck.digest,
         token: recheck.token,
       };
-    const result = await putMutable(paths.head, attempt.bytes, { current: currentForWrite });
+    }
+    const result = writeState?.strategy === 'lock'
+      ? await putMutable(paths.head, attempt.bytes, { current: currentForWrite })
+      : await putPreparedHeadOnce(attempt, currentForWrite);
     if (result.status === 'applied') {
       const historyRecorded = await recordHistory(attempt.bytes);
       return {
