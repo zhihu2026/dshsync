@@ -13,6 +13,7 @@ export async function loadDefaultPorts() {
     compareDshVersions: plan.compareDshVersions,
     sameItem: plan.sameItem,
     itemCategory: plan.itemCategory,
+    digestOf: plan.digestOf,
     createWebDavTransport: vault.createWebDavTransport,
     createVaultStore: vault.createVaultStore,
     createPeerRegistry: vault.createPeerRegistry,

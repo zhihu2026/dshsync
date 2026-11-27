@@ -133,6 +133,45 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - 文件条目按路径与模式原样保留/复制；`readBlob` 优先使用本机/远端既有 blob，避免重复内容；
 - 跟随模式永不组合远端条目。
 
+## R1 可靠性改造
+
+### 持久化 write-ahead operation（唯一写状态机）
+
+所有会改变远端或本机的操作在效果前写入本机 `state.operation`（非凭据）：
+
+```
+{ id, kind, phase, planRevision, mode, categories, choices,
+  approvedSnapshotDigest, approvedLocalDigest, approvedTransactionDigest,
+  expectedAfterDigest, expectedAfterSnapshotDigest,
+  remoteBefore:{generation,revision,validator,peerFingerprint},
+  target:{revisionId}, committed:{generation,revision,validator},
+  localActions, undo:{record,revision,blobs}, reason, transaction }
+```
+
+- phase：`prepared` → `remote-pending` → `remote-committed` → `local-pending` → `local-unknown` → 完成/回滚；在效果前持久化，崩溃后由 `recover()` 按 phase 核对，绝不重复发布。
+- 有未完成 operation 时，apply/follow/automaticTick/undo/restore/restoreUndo/repair 全部 `blocked operation-pending`；automatic tick 不会覆盖 pending 状态；只有 `recover()` 能推进。
+- 发布前重读 head token/generation/revision 与全部认证 peer 记录，发布后再次核对；提交后、本机应用前再核对 head/peers 与完整本机快照摘要；任何变化都保留 operation 并停止后续效果。
+- `approvedSnapshotDigest` 覆盖完整 items（含文件 mode/fingerprint）与 blob 内容；Desktop adapter 在写锁前再次比较，因此“预览后本机改动”不会被 M5 重采样掩盖。M5 的 `localDigest`（四控制文件）另行作为期望摘要传入。
+- 本地写入结果：只有 `committed/applied` 且应用后完整快照匹配才完成；`restart-pending`/`activation-deferred` 保持 pending；`rolled-back` 明确回滚；`unknown` 重新捕获判定；M5 `needs-attention`/`invalid-journal` 保持 unknown。
+- `recover()`：已提交但本机未应用时，可从已提交修订读取 bytes 并仅执行一次本地补齐；匹配应用后快照则完成并恢复撤销记录；head 未变判定未应用；head 被其他修订取代则清除并 stale；本机又被编辑则拒绝自动覆盖。
+- undo 记录持久化原始 M3 record，并额外保存被替换文件的 blob（base64）到设备本地，重启后仍可恢复旧文件字节。
+
+### 分类重开、字段台账与快照来源迁移
+
+- 重新启用分类会持久化 `rejoinCategories`；本次计划对该分类使用 `base:null` + `follow-server` 的服务器权威首同步（单独与普通分类计划合并），要求 `confirmFirstPull:true`（`confirmation.kind='category-rejoin'`），保留本机历史于撤销/副本，不影响同时启用的其他分类。
+- 字段“仅本机保留”改用独立 `fieldOverrides` 台账（不再依赖最后一次 undo）：仅可移植 `setting`（category plugin，排除 `plugin-row:`），记录 before/after；无关远端改动/仅推送应用不会清除；`resumeFollow` 标记 released，下次计划对该字段 forced server pull（合并进计划），成功后从台账移除。
+- 远端快照 `source.dshVersion` 与本地/对端完整版本不一致时，预览暴露 `migration`，需要 `confirmFirstPull:true`（`kind='snapshot-source-migration'`）后以本地 source 重建快照，避免升级后 head 仍标旧版本。
+
+### 捕获 omissions 与安全删除
+
+- 任何 capture omission 若可能覆盖 base/remote 中已有键（按 category/scope/path），整次同步 `blocked local-capture-incomplete`，绝不把未观察项当作缺席删除；undo 仅对确认缺席的受影响键生成 `absentKeys`，覆盖到 omission 的键拒绝撤销。
+- 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 c71d8fb 已提供 `planPortableDeletes`。
+
+### M5 / M10 契约
+
+- Desktop 请求包含 `planRevision`、`expectedLocalDigest`（M5 四文件摘要）、`approvedLocalDigest`、`approvedSnapshotDigest`、`affected[{key,kind,action,beforeFingerprint,afterFingerprint}]`、`packages`、`rows{rows,changes,applied,blocked}`、`order{bundles,rows}`、`files{writes,blobs,deletes}`、`approvals`、`target{roots,installed,localMappings,rows}`。效果前调用 `desktop.recover()`；M5 journal pending 时禁止新写入。
+- M10：`readHead().revisionToken`（`digest:<sha256>`）与 `readPeer().etag` 是内容绑定 validator；协调层从不解析/拼接原始弱 ETag；prequalification 预览只读，`qualifyWriteStrategy()` 只在 `connect`/首次实际写入；facade 缓存已限定策略的 store，预览/应用复用同一对象；token 命名空间变化在效果前重读并拒绝 stale，不自动切换。
+
 ## 正确性边界（必须明确）
 
 - 协调层不直接使用 HTTP `If-Match`，也不构造/比较原始弱 ETag。head 的 `revisionToken`（M10：`etag:<strong-etag>` 或 `digest:<sha256>`）优先作为不透明 validator；只有弱 ETag 且无 token → `blocked` `weak-etag`。

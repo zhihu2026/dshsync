@@ -71,6 +71,7 @@ function pickPlan(ports) {
       compareDshVersions: source.compareDshVersions,
       sameItem: source.sameItem,
       itemCategory: source.itemCategory,
+      digestOf: source.digestOf,
     },
   };
 }
@@ -165,7 +166,7 @@ function statusFromState(state, identity) {
     mode: settings.mode,
     follow: { enabled: settings.follow, intervalMinutes: settings.intervalMinutes },
     devices: [],
-    upgradeFirst: true,
+    upgradeFirst: false,
     version: { local: identity.dshVersion, remote: null, comparison: null, equal: false, lowerDevice: null },
     remote: { valid: true, headGeneration: null, invalid: null },
     transaction,
@@ -211,6 +212,7 @@ export async function createSyncCoordinator(input = {}) {
 
   let engine = null;
   let engineSignature = null;
+  let cachedPorts = null;
   let disposed = false;
 
   async function currentState() {
@@ -231,7 +233,8 @@ export async function createSyncCoordinator(input = {}) {
         vaultId: current.vaultId,
         paired: current.pairedDeviceIds,
       });
-      return {
+      if (cachedPorts && cachedPorts.signature === signature) return cachedPorts;
+      const ports = {
         plan: pickPlan({ plan: planPorts }).plan,
         store: providedPorts.store,
         peers: providedPorts.peers,
@@ -246,6 +249,8 @@ export async function createSyncCoordinator(input = {}) {
         peerRecordVersion: providedPorts.peerRecordVersion ?? 1,
         signature,
       };
+      cachedPorts = ports;
+      return ports;
     }
 
     const defaults = await loadDefaultPorts();
@@ -288,7 +293,8 @@ export async function createSyncCoordinator(input = {}) {
       deviceId,
       paired,
     });
-    return {
+    if (cachedPorts && cachedPorts.signature === signature) return cachedPorts;
+    const ports = {
       plan: pickPlan({ plan: defaults }).plan,
       store,
       peers,
@@ -303,6 +309,8 @@ export async function createSyncCoordinator(input = {}) {
       peerRecordVersion: providedPorts?.peerRecordVersion ?? 1,
       signature,
     };
+    cachedPorts = ports;
+    return ports;
   }
 
   async function getEngine(force = false) {
@@ -356,23 +364,23 @@ export async function createSyncCoordinator(input = {}) {
     if (typeof passphrase !== 'string' || passphrase.length === 0) {
       throw new SyncError('passphrase', '口令缺失。');
     }
-    const defaults = await loadDefaultPorts();
     const webdav = validateWebdav(await secrets.webdav());
-    const transport = defaults.createWebDavTransport({
-      baseUrl: webdav.baseUrl,
-      ...(webdav.username === undefined ? {} : { username: webdav.username, password: webdav.password }),
-      ...(webdav.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
+    const nextState = normalizeState({
+      ...current,
+      vaultId: webdav.vaultId,
+      pairedDeviceIds: paired,
     });
-    const store = defaults.createVaultStore({ transport, vaultId: webdav.vaultId, deviceId: current.deviceId });
-    const registry = defaults.createPeerRegistry({ store, passphrase, pairedDeviceIds: paired });
+    const ports = await resolvePorts(nextState);
+    const store = ports.store;
+    const registry = ports.peers;
     const connection = await store.verifyConnection();
     if (!connection.ok) {
       throw new SyncError('connection', '无法连接 WebDAV 同步目录，请检查地址与账号。', {
         reason: connection.error?.code ?? null,
       });
     }
-    let writeStrategy = null;
-    if (typeof store.qualifyWriteStrategy === 'function') {
+    let writeStrategy = store.writeStrategy ?? null;
+    if (store.writeStrategy === null && typeof store.qualifyWriteStrategy === 'function') {
       const qualification = await store.qualifyWriteStrategy();
       writeStrategy = qualification?.strategy ?? null;
       if (writeStrategy === 'unsupported') {
@@ -429,6 +437,7 @@ export async function createSyncCoordinator(input = {}) {
     if (options.expectedHeadGeneration !== undefined
       && result.observation
       && result.observation.headGeneration !== options.expectedHeadGeneration) {
+      if (typeof active.invalidatePreview === 'function') await active.invalidatePreview();
       return stamp({ status: 'stale-preview', operation: 'preview', code: 'head-generation-mismatch' });
     }
     return stamp(result);

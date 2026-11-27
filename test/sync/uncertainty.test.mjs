@@ -21,8 +21,8 @@ const HEAD_PATH = (vaultId) => `/dshsync/v1/${vaultId}/snapshots/head.json`;
 
 function alphaItems() {
   const plugin = pluginItem('alpha', '1.0.0');
-  const order = orderItem('order:enabled-plugins', ['alpha']);
-  const setting = settingItem('setting:alpha#color', 'blue');
+  const order = orderItem('order:bundles', ['alpha']);
+  const setting = settingItem('plugin-config:row-1#alpha#color', 'blue');
   const file = fileItem('instruction', 'agents-home', 'AGENTS.md', 'alpha instructions v1\n');
   return { items: [plugin, order, setting, file.item], file };
 }
@@ -32,8 +32,8 @@ function seedAlpha(world, options = {}) {
   const data = {
     items: [
       pluginItem('alpha', options.version ?? '1.0.0'),
-      orderItem('order:enabled-plugins', ['alpha']),
-      settingItem('setting:alpha#color', options.color ?? 'blue'),
+      orderItem('order:bundles', ['alpha']),
+      settingItem('plugin-config:row-1#alpha#color', options.color ?? 'blue'),
       file.item,
     ],
   };
@@ -145,7 +145,7 @@ test('uncertain publish that did not land stays pending, does not retry blindly,
 test('local apply unknown with a real side effect is verified, not assumed lost', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
   assert.equal(pushed.status, 'applied');
   const preview = await world.engines[DEVICE_B].preview({});
@@ -154,13 +154,13 @@ test('local apply unknown with a real side effect is verified, not assumed lost'
   const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
   assert.equal(applied.status, 'applied', JSON.stringify(applied));
   assert.equal(applied.changed.local, 1);
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'green');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
 });
 
 test('known local rollback is explicit and leaves the profile usable', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   await world.engines[DEVICE_A].syncNow({});
   const preview = await world.engines[DEVICE_B].preview({});
   const before = world.desktops[DEVICE_B].stateBytes();
@@ -176,7 +176,7 @@ test('restart-pending stays pending until a later verified sync resolves it', { 
   const world = await setupWorld(t);
   await bootstrap(world);
   const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   await world.engines[DEVICE_A].syncNow({});
   const preview = await world.engines[DEVICE_B].preview({});
   world.desktops[DEVICE_B].failNextApply({ status: 'restart-pending', mutate: true });
@@ -189,11 +189,14 @@ test('restart-pending stays pending until a later verified sync resolves it', { 
   const status = await world.engines[DEVICE_B].status();
   assert.equal(status.transaction.state, 'pending');
   assert.equal(status.transaction.restartRequired, true);
+  const recovered = await world.engines[DEVICE_B].recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'local-verified-applied');
   const nextPreview = await world.engines[DEVICE_B].preview({});
   assert.equal(nextPreview.status, 'noop', JSON.stringify(nextPreview));
   const completed = await world.engines[DEVICE_B].apply({ revision: nextPreview.observation.planRevision });
   assert.equal(completed.status, 'noop');
-  assert.equal((await world.stateOf(DEVICE_B)).pending, null);
+  assert.equal((await world.stateOf(DEVICE_B)).operation, null);
   assert.equal((await world.stateOf(DEVICE_B)).localTransaction, null);
 });
 
@@ -202,7 +205,7 @@ test('a concurrent remote edit makes the old preview stale with no local write',
   await bootstrap(world);
   const preview = await world.engines[DEVICE_B].preview({});
   const localBefore = world.desktops[DEVICE_B].stateBytes();
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
   assert.equal(pushed.status, 'applied');
   const headBefore = await world.stores[DEVICE_B].readHead();
@@ -307,7 +310,7 @@ test('automatic tick obeys the configured mode and never promotes first join', {
     revision: (await world.engines[DEVICE_B].preview({})).observation.planRevision,
     confirmFirstPull: true,
   });
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   await world.engines[DEVICE_A].syncNow({});
   world.server.requests.length = 0;
   const followed = await world.engines[DEVICE_B].automaticTick();
@@ -320,7 +323,7 @@ test('automatic tick obeys the configured mode and never promotes first join', {
 
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
   world.desktops[DEVICE_B].setItem(pluginItem('alpha', '1.1.0'));
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'violet'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'violet'));
   await world.engines[DEVICE_A].syncNow({});
   const merged = await world.engines[DEVICE_B].automaticTick();
   assert.equal(merged.status, 'applied', JSON.stringify(merged));
@@ -332,9 +335,9 @@ test('automatic tick pauses on same-item conflict and duplicate ticks serialize'
   const world = await setupWorld(t);
   await bootstrap(world);
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   await world.engines[DEVICE_A].syncNow({});
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'red'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
   const headBefore = await world.stores[DEVICE_B].readHead();
   const tick = await world.engines[DEVICE_B].automaticTick();
   assert.equal(tick.status, 'conflict', JSON.stringify(tick));
@@ -350,7 +353,7 @@ test('automatic tick pauses on same-item conflict and duplicate ticks serialize'
   assert.equal(idle.code, 'schedule-disabled');
 
   await world.engines[DEVICE_B].follow({ enabled: true, intervalMinutes: 3 });
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'blue'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'blue'));
   const [first, second] = await Promise.all([
     world.engines[DEVICE_B].automaticTick(),
     world.engines[DEVICE_B].automaticTick(),
@@ -364,7 +367,7 @@ test('M7 facade exposes the agreed surface, persists the opaque undo record, and
   await bootstrap(world);
   const dir = await mkdtemp(join(tmpdir(), 'dshsync-m6-'));
   const stateFile = join(dir, 'coordinator.json');
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
   assert.equal(pushed.status, 'applied');
   const stateStore = await createFileStateStore({ directory: dir });
@@ -428,5 +431,5 @@ test('M7 facade exposes the agreed surface, persists the opaque undo record, and
   });
   const undone = await reopened.undo({ revision: applied.undoRevision });
   assert.equal(undone.status, 'undone', JSON.stringify(undone));
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'blue');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'blue');
 });

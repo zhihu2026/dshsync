@@ -16,11 +16,14 @@ export function createInitialState({ deviceId = null } = {}) {
     baseRevisionId: null,
     lastPreview: null,
     pending: null,
+    operation: null,
     localTransaction: null,
     undo: null,
     restoreUndo: null,
     resumeFollow: null,
     lastResult: null,
+    fieldOverrides: [],
+    rejoinCategories: [],
   };
 }
 
@@ -36,7 +39,13 @@ export function normalizeState(value) {
       ? [...new Set(value.pairedDeviceIds.filter((id) => typeof id === 'string' && id.length > 0))]
       : [],
   };
-  for (const key of ['lastPreview', 'pending', 'localTransaction', 'undo', 'restoreUndo', 'lastResult', 'resumeFollow']) {
+  state.fieldOverrides = Array.isArray(value.fieldOverrides)
+    ? value.fieldOverrides.filter((entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry)).map((entry) => ({ ...entry }))
+    : [];
+  state.rejoinCategories = Array.isArray(value.rejoinCategories)
+    ? value.rejoinCategories.filter((category) => typeof category === 'string' && category.length > 0)
+    : [];
+  for (const key of ['lastPreview', 'pending', 'localTransaction', 'undo', 'restoreUndo', 'lastResult', 'resumeFollow', 'operation']) {
     const entry = state[key];
     if (entry !== null && (typeof entry !== 'object' || Array.isArray(entry))) state[key] = null;
   }

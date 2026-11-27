@@ -3,10 +3,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SIBLINGS="$(cd "$ROOT/.." && pwd)"
-HARNESS="${HARNESS_DIR:-$(mktemp -d /tmp/dshsync-m6-harness.XXXXXX)}"
+ROOT_TARGET="${HARNESS_DIR:-$(mktemp -d /tmp/dshsync-m6-harness.XXXXXX)}"
+HARNESS="$ROOT_TARGET/run-$(date +%s)-$$"
 
-rm -rf "$HARNESS"
 mkdir -p "$HARNESS/src" "$HARNESS/test"
+trap 'rm -rf "$HARNESS"' EXIT
 cp -R "$ROOT/src/sync" "$HARNESS/src/sync"
 cp -R "$ROOT/test/sync" "$HARNESS/test/sync"
 
@@ -19,6 +20,11 @@ if [ -d "$ROOT/src/vault" ]; then
   cp -R "$ROOT/src/vault" "$HARNESS/src/vault"
 else
   cp -R "${M2_WORKTREE:-$SIBLINGS/wt-2}/src/vault" "$HARNESS/src/vault"
+fi
+if [ -d "$ROOT/src/desktop" ]; then
+  cp -R "$ROOT/src/desktop" "$HARNESS/src/desktop"
+elif [ -d "$SIBLINGS/wt-5/src/desktop" ]; then
+  cp -R "${M5_WORKTREE:-$SIBLINGS/wt-5}/src/desktop" "$HARNESS/src/desktop"
 fi
 if [ -d "$ROOT/src/snapshot" ]; then
   cp -R "$ROOT/src/snapshot" "$HARNESS/src/snapshot"

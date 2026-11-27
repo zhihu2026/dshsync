@@ -22,20 +22,20 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 27
-# pass 27
+# tests 43
+# pass 43
 # fail 0
 # skipped 0
-# duration_ms ~10.9s
+# duration_ms ~11s
 ```
 
 worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 27, pass 3, fail 0, skipped 24
+# tests 43, pass 4, fail 0, skipped 39
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
-# 3 个不依赖上游的是 buildDesktopPort/createDesktopPort 映射测试
+# 4 个不依赖上游的是 buildDesktopPort/createDesktopPort 映射与 before-image 测试
 ```
 
 这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 26/26 harness。
@@ -73,7 +73,7 @@ node --test test/sync/*.test.mjs
 | 23 | 缺失/伪造 peer 记录 | blocked | noop |
 | 27 | M7 门面/撤销持久化 | follow-server / applied | bidirectional / 其他 |
 
-## GREEN 覆盖（27 项）
+## R1 GREEN 覆盖（43 项）
 
 `test/sync/coordination.test.mjs`（13）：
 
@@ -104,11 +104,14 @@ node --test test/sync/*.test.mjs
 - 自动 tick：首次加入 blocked（不自动 seed）；follow-server 只拉取零远端写入；bidirectional 可合并/推送；同项冲突暂停且 lastResult 更新；关闭调度后 noop；重复并发 tick 串行且无重复应用；
 - M7 门面：schemaVersion 1、preview/apply/status 形状、`confirmFirstPull`/`seed` 分离、undoRevision、dispose 后重启复用持久化 M3 撤销记录。
 
-`test/sync/desktop-port.test.mjs`（3）：
+`test/sync/desktop-port.test.mjs`（7）：
 
 - `buildDesktopPort` 把 M4 capture/project 结果映射为 M5 request（packages/rows/order/files/approvals/planRevision/localDigest），文件字节从 snapshot blobs 解析；
 - projection blocked 时不调用 M5，返回 `projection-blocked` 与 refusals；
-- `createDesktopPort` 用 M5 `hostAdapter` 的 `transactionOptions`/`readInventory`/`pluginConfigs` 组装 M4 capture 与 target，事务暴露 `localDigest` 时透传，approvals 进入 request。
+- `createDesktopPort` 用 M5 `hostAdapter` 的 `transactionOptions`/`readInventory`/`pluginConfigs` 组装 M4 capture 与 target，事务暴露 `localDigest` 时透传，approvals 进入 request；
+- 真实 M4 `projectSnapshot` 的 file writes 携带 `contentDigest`/`mode`，blob Map 进入 M5 request，删除 descriptor 单独传递，`rows.applied`/installed slot 被保留；
+- 真实 M5 `planPortableWrites` 接受 bridged write+blobs，`planPortableDeletes` 接受 scoped delete；
+- approvedSnapshotDigest 已变化的 apply 被 adapter 拒绝（local-changed-after-approval），不调用 M5。
 
 ## 真实组件与替代边界
 
@@ -123,3 +126,62 @@ node --test test/sync/*.test.mjs
 - 首次服务器采纳需要 `confirmFirstPull:true`；自动 tick 永不确认/不发布首写。
 - `repairRemote` 只能使用已保存的有效 revision 建立新 head（parent=null），历史链可能不连续；M2 保留原对象与 quarantine。
 - 真实 M4 最终分类/顺序键（`order:bundles` / `order:rows`）由 adapter 映射；旧 `order:enabled-plugins` 不做推断。
+
+
+## R1（reviewer-a）修复证据
+
+### 对照基线（同一新测试，旧实现 d9454bf）
+
+```bash
+# /tmp/m6-r1-red: git archive d9454bf src/sync + 当前 test/sync + M4 ed6c520 + M5 c71d8fb
+node --test test/sync/review-r1.test.mjs test/sync/desktop-port.test.mjs
+# tests 19, pass 5, fail 14
+```
+
+失败为断言级，代表对照：
+
+| 测试 | 预期 | 旧实现 |
+| --- | --- | --- |
+| M4/M5 bridge request | applied/committed | 断言失败（无 blobs/delete/applied） |
+| approved snapshot moved | rejected | committed（覆盖新编辑） |
+| repair wrong pass/missing/mismatch peer | blocked | repaired |
+| file-too-large omission | blocked, remote preserved | noop/删除远端 |
+| field override persistence | override persists | 丢失/可被 push |
+| category reopen | category-rejoin pull | noop/无确认 |
+| both upgraded old head | migration confirmation + new source | noop 旧 head |
+| pending publish | operation-pending fence | 状态缺失/可再发布 |
+| restart after committed write | resume one local apply + undo | 卡住/无 operation |
+| missing revision apply | stale-preview | 接受 |
+| conflict/pending redaction | no raw values | 原始值出现 |
+| M10 opaque token | digest token used | 原始 ETag 被当作 token |
+| durable undo file bytes | restored after restart | 无持久 blob |
+
+### 当前修复后（同一命令）
+
+```bash
+HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
+# tests 43, pass 43, fail 0
+```
+
+### R1 覆盖映射
+
+- P1.1：真实 M4 `projectSnapshot` + 真实 M5 `planPortableWrites/planPortableDeletes` 形状测试；request 只含变更文件、`contentDigest/mode`、blobs Map、`files.deletes`、`rows.applied`、installed slot；`approvedSnapshotDigest` 在 adapter 写前复验。完整 M5 transaction apply/rollback 需 M5 联合环境，未在本任务声称已跑。
+- P1.2：pre-publish 本机/head/peers 复验 + adapter approvedSnapshotDigest；undo/restore/restoreUndo 同样传 approved digests 并在成功后比较完整快照；M5 写锁前拒绝 `local-changed-after-approval`。
+- P1.3：持久 write-ahead `state.operation`（phase/target/undo/localActions/blobs），效果前持久化；所有变更入口 fence `operation-pending`；automatic tick 不覆盖 pending；recover 处理 prepared/remote-pending/remote-committed/local-pending/local-unknown、head 未变/被取代、M5 committed/rolled-back/unknown/needs-attention，并仅用已提交修订补齐一次本地应用；重启测试恢复 undo。
+- P1.4：repair 复用完整 peer gate（含本机记录）、完整 DSH 版本、base 解密/来源版本核对；unsupported head 分类拒绝；repair unknown 写入 operation；missing peer/版本不符/错误口令均零覆盖。
+- P1.5：omission 与 base/remote 键覆盖绑定；任何威胁键使整次同步 blocked；undo 仅对未被 omission 覆盖的缺席键生成 absentKeys。
+- P1.6：`rejoinCategories` 持久化；重开分类单独 server-authoritative 首同步合并，`category-rejoin` 确认，撤销恢复本机历史；其他分类保持三方规则。
+- P1.7：独立 `fieldOverrides` 台账，仅可移植 plugin setting 叶；无关 apply 不清除；`resumeFollow` released 后 forced server pull，成功后移除。
+- P1.8：要求本机+对端全部认证记录与完整版本一致；head deviceId 已配对；升级后旧 head source 用 `migration` 显式确认重建；发布前后 peer/head 重验；follower 仍 pull-only。
+- P1.9：`token`/`revisionToken` 不透明值优先，raw weak ETag 拒绝；qualification 只在 connect/首次写入，facade 缓存已限定 store；token 变化在发布前拒绝 stale；测试 M10 token 传给 publish、weak ETag fail-closed。
+- P1.10：apply 必须带精确 revision；`seed`（初次发布）与 `confirmFirstPull`（首次采纳/分类重开/来源迁移）分离并通过 syncNow 传递；facade preview generation mismatch 清除引擎预览。
+- P2.11：conflict/pending/recovery DTO 统一 redacted；raw evidence 仅留在本机 operation/undo；测试检查设置值、validator/etag/口令不出现。
+- P2.12：本节即新旧实现对照与真实 M4/M5 形状证据；仍有未执行项见下。
+- P2.13：harness 不再 `rm -rf` 调用方路径，只在 `HARNESS_DIR` 下创建唯一子目录并在退出时清理。
+
+### R1 未完成/环境限制
+
+- 未运行真实 M5 transaction `apply()` 的完整 add/replace/delete/rollback 联合环境（仅真实 M4 projection + M5 只读 plan 函数）；M5 c71d8fb 的 delete plan 已通过，但端到端写入/回滚需 M7/M5 联合 smoke。
+- 未运行真实 Host mount、实际 rc.4→rc.5 Desktop 或 Apache mod_dav；M10 只按最终 token 契约接入，未执行 Apache 弱 ETag/锁模式。
+- M4/M5 尚未合入 main；harness 从 wt-4 ed6c520、wt-5 c71d8fb 复制真实模块。合入后需在同一固定 SHA 重跑。
+- 跨资源版本门禁仍是“效果前重验 + CAS + 事后可检测”，非原子；WAL 只覆盖单一协调器进程，多个协调器同时写同一 vault 仍由 head CAS/fence 检测，不能证明完全串行。

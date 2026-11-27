@@ -38,6 +38,9 @@ export function confirmationTagOf(observation) {
     categories: observation.categories,
     firstJoin: observation.firstJoin,
     overrides: observation.overrides ?? [],
+    migration: observation.migration ?? null,
+    rejoinCategories: observation.rejoinCategories ?? [],
+    releasedKeys: observation.releasedKeys ?? [],
     peers: observation.peers,
   }).slice('sha256:'.length)}`;
 }

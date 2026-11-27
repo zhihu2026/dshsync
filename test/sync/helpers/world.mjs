@@ -10,6 +10,7 @@ import {
   compareDshVersions,
   sameItem,
   itemCategory,
+  digestOf,
 } from '../../../src/plan/index.mjs';
 import { snapshotEntries, snapshotFromEntries, SNAPSHOT_SCHEMA } from '../../../src/snapshot/index.mjs';
 import { createSnapshotDocumentCodec } from '../../../src/sync/documents.mjs';
@@ -26,6 +27,7 @@ export const PLAN_PORT = {
   compareDshVersions,
   sameItem,
   itemCategory,
+  digestOf,
 };
 
 export const SNAPSHOT_PORT = { pack: packSnapshot, unpack: unpackSnapshot };

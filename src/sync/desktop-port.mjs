@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { SyncError } from './errors.mjs';
 
 function clone(value) {
@@ -27,6 +28,40 @@ function orderFromItems(items) {
   return {
     ...(bundles ? { bundles: clone(bundles.value) } : {}),
     ...(rows ? { rows: clone(rows.value) } : {}),
+  };
+}
+
+function snapshotDigest(items, blobs) {
+  const sortedItems = [...items].sort((left, right) => left.key.localeCompare(right.key));
+  const rows = [];
+  if (blobs instanceof Map) {
+    for (const [digest, bytes] of blobs) rows.push([digest, digestOfFile(bytes)]);
+  }
+  rows.sort(([left], [right]) => left.localeCompare(right));
+  return `sha256:${jsonHash(JSON.stringify({ items: sortedItems, blobs: rows }))}`;
+}
+
+function jsonHash(text) {
+  return requireHash(text);
+}
+
+function requireHash(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function digestOfFile(bytes) {
+  return createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+}
+
+function fileWriteDescriptor(item) {
+  return {
+    key: item.key,
+    category: item.category,
+    root: item.value.root,
+    path: item.value.path,
+    mode: item.value.mode,
+    contentDigest: item.value.contentDigest,
+    fingerprint: item.fingerprint,
   };
 }
 
@@ -92,7 +127,10 @@ export function buildDesktopPort(options = {}) {
     if (snapshot.blobs instanceof Map) {
       for (const [digest, bytes] of snapshot.blobs) knownBlobs.set(digest, Buffer.from(bytes));
     }
-    const extraOmissions = typeof omissions === 'function' ? await omissions() : omissions;
+    const extraOmissions = [
+      ...(Array.isArray(extraCapture.omissions) ? extraCapture.omissions : []),
+      ...(typeof omissions === 'function' ? await omissions() : (omissions ?? [])),
+    ];
     return {
       items: snapshot.items,
       dshVersion: snapshot.source?.dshVersion ?? dshVersion,
@@ -116,6 +154,10 @@ export function buildDesktopPort(options = {}) {
 
   async function apply(request = {}) {
     const current = await captureLocal();
+    if (typeof request.approvedSnapshotDigest === 'string'
+      && snapshotDigest(current.items, current.blobs) !== request.approvedSnapshotDigest) {
+      return { status: 'rejected', code: 'local-changed-after-approval', reason: 'the local snapshot changed after preview' };
+    }
     const blobs = new Map(current.blobs);
     if (request.blobs instanceof Map) {
       for (const [digest, bytes] of request.blobs) {
@@ -158,7 +200,40 @@ export function buildDesktopPort(options = {}) {
       };
     }
     const order = orderFromItems(resultItems);
-    const files = projected.files ?? { writes: [] };
+    const files = projected.files ?? { writes: [], omissions: [] };
+    const currentByKey = new Map(current.items.map((item) => [item.key, item]));
+    const resultByKey = new Map(resultItems.map((item) => [item.key, item]));
+    const changedFiles = new Set();
+    for (const item of resultItems) {
+      if (item.kind !== 'file') continue;
+      const previous = currentByKey.get(item.key);
+      if (!previous || previous.fingerprint !== item.fingerprint) changedFiles.add(item.key);
+    }
+    const deletedFiles = current.items
+      .filter((item) => item.kind === 'file' && !resultByKey.has(item.key))
+      .map((item) => ({
+        key: item.key,
+        category: item.category,
+        root: item.value.root,
+        path: item.value.path,
+        expectedContentDigest: item.value.contentDigest,
+        action: 'delete',
+      }));
+    const projectedOmissions = files.omissions ?? [];
+    const unsafeOmission = projectedOmissions.some((entry) => {
+      if (deletedFiles.some((file) => file.path === entry.path || file.root === entry.scope)) return true;
+      return [...changedFiles].some((key) => key.includes(entry.path ?? '') || (entry.scope && key.includes(entry.scope)));
+    });
+    if (unsafeOmission) {
+      return {
+        status: 'rejected',
+        code: 'projection-incomplete',
+        refusals: projectedOmissions.map((entry) => ({ area: 'file', reason: entry.reason, path: entry.path ?? null })),
+      };
+    }
+    const writes = (files.writes ?? [])
+      .filter((write) => write.key === undefined || changedFiles.has(write.key))
+      .map((write) => ({ ...write, contentDigest: write.contentDigest ?? write.value?.contentDigest }));
     const m5Request = {
       planRevision: request.planRevision,
       expectedLocalDigest: request.expectedLocalDigest,
@@ -167,11 +242,17 @@ export function buildDesktopPort(options = {}) {
       rows: {
         rows: projected.configs?.rows ?? [],
         changes: projected.configs?.changes ?? [],
+        applied: projected.configs?.applied ?? [],
         blocked: projected.configs?.blocked === true,
       },
       order,
-      files: { writes: files.writes ?? [] },
+      files: {
+        writes,
+        deletes: deletedFiles,
+        blobs,
+      },
       approvals: request.approvals ?? approvals ?? { builds: [] },
+      affected: request.affected ?? [],
       target: effectiveTarget,
     };
     const result = await transaction.apply(m5Request);
@@ -225,10 +306,15 @@ export function createDesktopPort(options = {}) {
   const resolvedProfileDir = options.profileDir ?? facts.profileDir ?? hostAdapter.transactionOptions({ stageRoot }).profileDir;
   const baseTarget = async () => {
     const inventory = await hostAdapter.readInventory();
+    const configs = typeof hostAdapter.pluginConfigs === 'function' ? await hostAdapter.pluginConfigs() : [];
+    const rows = Array.isArray(configs) && configs.length > 0
+      ? configs.map((entry) => ({ id: entry.id, name: entry.name, config: entry.config ?? {}, ...(entry.disabled === undefined ? {} : { disabled: entry.disabled }) }))
+      : (inventory.rows ?? []);
     return {
       roots,
       installed: inventory.plugins ?? [],
-      rows: inventory.rows ?? [],
+      localMappings: inventory.localMappings ?? [],
+      rows,
       ...(Array.isArray(inventory.bundleOrder) ? { bundleOrder: inventory.bundleOrder } : {}),
       ...(Array.isArray(inventory.rowOrder) ? { rowOrder: inventory.rowOrder } : {}),
       ...(typeof target === 'function' ? await target(inventory) : target ?? {}),
@@ -242,12 +328,9 @@ export function createDesktopPort(options = {}) {
       agentsHome: roots['agents-home'],
       inventory,
       pluginConfigs: await hostAdapter.pluginConfigs(),
+      omissions: inventory.rowOmissions ?? [],
       ...(typeof capture === 'function' ? await capture() : capture ?? {}),
     };
-  };
-  const baseOmissions = async () => {
-    const inventory = await hostAdapter.readInventory();
-    return inventory.rowOmissions ?? [];
   };
   return buildDesktopPort({
     captureSnapshot,
@@ -257,7 +340,6 @@ export function createDesktopPort(options = {}) {
     dshVersion: facts.dshVersion ?? hostAdapter.dshVersion,
     capture: baseCapture,
     target: baseTarget,
-    omissions: baseOmissions,
     policy,
     ...(approvals === null ? {} : { approvals }),
   });

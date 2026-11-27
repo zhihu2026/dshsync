@@ -51,7 +51,7 @@ export function createSnapshotDocumentCodec({ snapshotEntries, snapshotFromEntri
       blobs.set(digest, buffer);
     }
 
-    const effectiveSource = previous?.source ?? source ?? { kind: 'dshsync' };
+    const effectiveSource = source ?? previous?.source ?? { kind: 'dshsync' };
     const omissions = previous?.omissions ?? [];
     const fileItems = items.filter((item) => item.kind === 'file');
     let totalFileBytes = 0;

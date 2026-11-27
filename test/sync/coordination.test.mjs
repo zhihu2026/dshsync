@@ -17,8 +17,8 @@ const PASS = 'correct horse battery staple 9f3a';
 
 function alphaItems(options = {}) {
   const plugin = pluginItem('alpha', options.version ?? '1.0.0');
-  const order = orderItem('order:enabled-plugins', ['alpha']);
-  const setting = settingItem('setting:alpha#color', options.color ?? 'blue');
+  const order = orderItem('order:bundles', ['alpha']);
+  const setting = settingItem('plugin-config:row-1#alpha#color', options.color ?? 'blue');
   const file = fileItem('instruction', 'agents-home', 'AGENTS.md', options.agents ?? 'alpha instructions v1\n');
   const skillContent = fileItem('skill', 'agents-home', 'writer.md', 'skill body\n');
   return {
@@ -120,12 +120,12 @@ test('DSH version skew pauses with no writes, then upgrade aligns and publishes 
   const filesBefore = world.server.filePaths().slice();
   const blocked = await world.engines[DEVICE_B].preview({});
   assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
-  assert.equal(blocked.guidance.code, 'local-outdated');
+  assert.equal(blocked.code, 'peer-version-mismatch');
   assert.ok(world.desktops[DEVICE_B].stateBytes().equals(localBefore));
   assert.deepEqual(world.server.filePaths(), filesBefore);
   const blockedApply = await world.engines[DEVICE_B].syncNow({ seed: true });
   assert.equal(blockedApply.status, 'blocked');
-  assert.equal(blockedApply.code, 'local-outdated');
+  assert.equal(blockedApply.code, 'peer-version-mismatch');
   assert.ok(world.desktops[DEVICE_B].stateBytes().equals(localBefore));
 
   await world.registerVersion(DEVICE_B, '0.2.2-rc.5', 3);
@@ -138,7 +138,7 @@ test('DSH version skew pauses with no writes, then upgrade aligns and publishes 
   assert.equal(joined.status, 'applied', JSON.stringify(joined));
 
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const resumed = await world.engines[DEVICE_B].syncNow({});
   assert.equal(resumed.status, 'applied', JSON.stringify(resumed));
   const headAfter = await world.stores[DEVICE_B].readHead();
@@ -164,7 +164,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   betaOmissions.setOmissions([]);
 
   const alpha = world.desktops[DEVICE_A];
-  alpha.setItem(settingItem('setting:alpha#color', 'green'));
+  alpha.setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
   assert.equal(pushed.status, 'applied', JSON.stringify(pushed));
 
@@ -182,7 +182,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   const mutations = world.server.requests.filter((entry) => ['PUT', 'DELETE', 'MKCOL', 'POST'].includes(entry.method));
   assert.deepEqual(mutations, [], 'follower must not write remote objects');
   assert.equal((await world.stores[DEVICE_B].readHead()).head.generation, headBefore.head.generation);
-  assert.equal(beta.listItems().some((item) => item.key === 'setting:alpha#color' && item.value === 'green'), true);
+  assert.equal(beta.listItems().some((item) => item.key === 'plugin-config:row-1#alpha#color' && item.value === 'green'), true);
   assert.equal(beta.listItems().some((item) => item.key === 'setting:beta#local-only'), false);
   assert.equal(applied.replacement.localCount, 2);
   const copies = beta.retainedCopies();
@@ -190,7 +190,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   const restored = await world.engines[DEVICE_B].undo({ revision: applied.undoRevision });
   assert.equal(restored.status, 'undone', JSON.stringify(restored));
   assert.equal(beta.listItems().some((item) => item.key === 'setting:beta#local-only' && item.value === 'keep-me'), true);
-  assert.equal(beta.listItems().some((item) => item.key === 'setting:alpha#color' && item.value === 'blue'), true);
+  assert.equal(beta.listItems().some((item) => item.key === 'plugin-config:row-1#alpha#color' && item.value === 'blue'), true);
 });
 
 test('same-item conflict pauses all application until an explicit choice', { skip: SKIP }, async (t) => {
@@ -198,8 +198,8 @@ test('same-item conflict pauses all application until an explicit choice', { ski
   seedAlphaDesktop(world);
   await bootstrap(world);
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'red'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
   const betaBefore = world.desktops[DEVICE_B].stateBytes();
   const alphaPush = await world.engines[DEVICE_A].syncNow({});
   assert.equal(alphaPush.status, 'applied', JSON.stringify(alphaPush));
@@ -208,7 +208,7 @@ test('same-item conflict pauses all application until an explicit choice', { ski
   const preview = await world.engines[DEVICE_B].preview({});
   assert.equal(preview.status, 'conflict', JSON.stringify(preview));
   assert.equal(preview.plan.conflicts.length, 1);
-  assert.equal(preview.plan.conflicts[0].key, 'setting:alpha#color');
+  assert.equal(preview.plan.conflicts[0].key, 'plugin-config:row-1#alpha#color');
   const conflictApply = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
   assert.equal(conflictApply.status, 'conflict');
   assert.ok(world.desktops[DEVICE_B].stateBytes().equals(betaBefore));
@@ -223,10 +223,10 @@ test('same-item conflict pauses all application until an explicit choice', { ski
 
   const chosen = await world.engines[DEVICE_B].apply({
     revision: preview.observation.planRevision,
-    choices: [{ key: 'setting:alpha#color', choice: 'remote' }],
+    choices: [{ key: 'plugin-config:row-1#alpha#color', choice: 'remote' }],
   });
   assert.equal(chosen.status, 'applied', JSON.stringify(chosen));
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'green');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
   assert.equal(chosen.undoRevision !== null, true);
 });
 
@@ -235,8 +235,8 @@ test('first join adopts server snapshot, preserves local-only copies and can und
   seedAlphaDesktop(world);
   await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
   await world.engines[DEVICE_A].syncNow({ seed: true });
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'red'));
-  world.desktops[DEVICE_B].setItem(settingItem('setting:beta#note', 'local note'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-b#beta#note', 'local note'));
   const preview = await world.engines[DEVICE_B].preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
   assert.equal(preview.plan.firstJoin, true);
@@ -253,12 +253,12 @@ test('first join adopts server snapshot, preserves local-only copies and can und
   const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
   assert.equal(applied.status, 'applied');
   assert.equal(applied.replacement.localCount, 2);
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'blue');
-  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'setting:beta#note'), false);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'blue');
+  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'plugin-config:row-b#beta#note'), false);
   const undone = await world.engines[DEVICE_B].undo({ revision: applied.undoRevision });
   assert.equal(undone.status, 'undone', JSON.stringify(undone));
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'red');
-  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'setting:beta#note'), true);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'red');
+  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'plugin-config:row-b#beta#note'), true);
   const remoteHead = await world.stores[DEVICE_B].readHead();
   assert.equal(remoteHead.head.deviceId, DEVICE_A);
 });
@@ -303,10 +303,10 @@ test('restore from server is explicit, bound to preview tokens, and undoable', {
   const world = await makeWorld(t);
   seedAlphaDesktop(world);
   await bootstrap(world);
-  world.desktops[DEVICE_A].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
   assert.equal(pushed.status, 'applied');
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'red'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
   const preview = await world.engines[DEVICE_B].preview({});
   const staleTag = 'dshsync-tag:0000000000000000000000000000000000000000000000000000000000000000';
   const refused = await world.engines[DEVICE_B].restore({
@@ -320,11 +320,11 @@ test('restore from server is explicit, bound to preview tokens, and undoable', {
     confirmationTag: preview.observation.confirmationTag,
   });
   assert.equal(restored.status, 'restored', JSON.stringify(restored));
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'green');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
   assert.equal(typeof restored.undoRevision, 'string');
   const undone = await world.engines[DEVICE_B].restoreUndo({ restoreRevision: restored.undoRevision });
   assert.equal(undone.status, 'undone', JSON.stringify(undone));
-  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'setting:alpha#color').value, 'red');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'red');
   const head = await world.stores[DEVICE_B].readHead();
   assert.equal(head.head.deviceId, DEVICE_A);
 });
@@ -336,7 +336,7 @@ test('disabled categories and excluded keys keep both sides and remote content i
   const remoteBefore = await world.readRemoteItems(DEVICE_A);
   assert.equal(remoteBefore.items.some((item) => item.kind === 'file' && item.category === 'instruction'), true);
 
-  world.desktops[DEVICE_B].setItem(settingItem('setting:alpha#color', 'green'));
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   await world.engines[DEVICE_B].configure({ categories: ['plugin'] });
   const preview = await world.engines[DEVICE_B].preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
@@ -354,7 +354,7 @@ test('disabled categories and excluded keys keep both sides and remote content i
 
 test('ambiguous kind and category exclusions are never applied or deleted on either side', { skip: SKIP }, async (t) => {
   const world = await makeWorld(t);
-  const common = settingItem('setting:common', 'base');
+  const common = settingItem('plugin-config:row-c#alpha#common', 'base');
   world.desktops[DEVICE_A].setItem(common);
   await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
   const init = await world.engines[DEVICE_A].syncNow({ seed: true });
@@ -366,16 +366,15 @@ test('ambiguous kind and category exclusions are never applied or deleted on eit
   });
   assert.equal(joined.status, 'applied');
 
-  const remoteShared = { ...pluginItem('shared', '2.0.0') };
-  remoteShared.key = 'shared';
-  const remoteSharedCat = settingItem('shared-cat', 'remote-value', 'plugin');
+  const remoteShared = pluginItem('shared', '2.0.0');
+  const remoteSharedCat = settingItem('plugin-config:row-1#alpha#color', 'remote-value', 'plugin');
   await world.publishDirect({ items: [common, remoteShared, remoteSharedCat] });
 
-  const localShared = { ...settingItem('shared', 'local-value'), kind: 'setting' };
+  const localShared = settingItem('plugin:shared', 'local-value');
   world.desktops[DEVICE_A].setItem(localShared);
-  const localSharedCat = settingItem('shared-cat', 'local-value', 'instruction');
+  const localSharedCat = settingItem('plugin-config:row-1#alpha#color', 'local-value', 'instruction');
   world.desktops[DEVICE_A].setItem(localSharedCat);
-  world.desktops[DEVICE_A].setItem(settingItem('setting:common', 'changed'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-c#alpha#common', 'changed'));
 
   const preview = await world.engines[DEVICE_A].preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
@@ -383,14 +382,14 @@ test('ambiguous kind and category exclusions are never applied or deleted on eit
     preview.plan.excluded.map((entry) => entry.reason).sort(),
     ['ambiguous-category', 'ambiguous-kind'],
   );
-  assert.equal(preview.plan.items.some((entry) => entry.key === 'shared'), false);
-  assert.equal(preview.plan.items.some((entry) => entry.key === 'shared-cat'), false);
+  assert.equal(preview.plan.items.some((entry) => entry.key === 'plugin:shared'), false);
+  assert.equal(preview.plan.items.some((entry) => entry.key === 'plugin-config:row-1#alpha#color'), false);
   const applied = await world.engines[DEVICE_A].apply({ revision: preview.observation.planRevision });
   assert.equal(applied.status, 'applied', JSON.stringify(applied));
   const remoteAfter = await world.readRemoteItems(DEVICE_A);
-  assert.equal(remoteAfter.items.find((item) => item.key === 'shared').kind, 'plugin');
-  assert.equal(remoteAfter.items.find((item) => item.key === 'shared-cat').category, 'plugin');
-  assert.equal(remoteAfter.items.find((item) => item.key === 'setting:common').value, 'changed');
+  assert.equal(remoteAfter.items.find((item) => item.key === 'plugin:shared').kind, 'plugin');
+  assert.equal(remoteAfter.items.find((item) => item.key === 'plugin-config:row-1#alpha#color').category, 'plugin');
+  assert.equal(remoteAfter.items.find((item) => item.key === 'plugin-config:row-c#alpha#common').value, 'changed');
 });
 
 test('status is redacted, reports devices and transaction, and exposes no secrets or raw ETags', { skip: SKIP }, async (t) => {
@@ -442,7 +441,7 @@ test('field-level local override stays local until an explicit resume-follow', {
   const world = await setupWorld(t);
   const baseline = await bootstrap(world);
   const beta = world.desktops[DEVICE_B];
-  const key = 'setting:alpha#color';
+  const key = 'plugin-config:row-1#alpha#color';
   const beforeValue = beta.listItems().find((item) => item.key === key).value;
 
   world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
@@ -488,7 +487,7 @@ test('two sides editing the same field still conflict even when one side reverte
   const world = await setupWorld(t);
   await bootstrap(world);
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
-  const key = 'setting:alpha#color';
+  const key = 'plugin-config:row-1#alpha#color';
   const beta = world.desktops[DEVICE_B];
 
   world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));

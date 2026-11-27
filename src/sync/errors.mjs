@@ -70,7 +70,11 @@ export function describeError(error) {
     return {
     code: 'unexpected',
     message: '同步操作失败。',
-    details: { errorName: error.name ?? null, errorCode: error.code ?? null },
+    details: {
+      errorName: error.name ?? null,
+      errorCode: error.code ?? null,
+
+    },
     retryable: false,
   };
   }
@@ -97,7 +101,11 @@ export function describeError(error) {
   return {
     code: 'unexpected',
     message: '同步操作失败。',
-    details: { errorName: error.name ?? null, errorCode: error.code ?? null },
+    details: {
+      errorName: error.name ?? null,
+      errorCode: error.code ?? null,
+
+    },
     retryable: false,
   };
 }

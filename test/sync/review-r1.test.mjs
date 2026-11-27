@@ -1,0 +1,381 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createFakeDesktop } from './helpers/fake-desktop.mjs';
+import { createSyncEngine } from '../../src/sync/engine.mjs';
+import { createSyncCoordinator } from '../../src/sync/index.mjs';
+import { createInitialState, createMemoryStateStore, createFileStateStore } from '../../src/sync/state.mjs';
+import { loadUpstream, upstreamSkipReason } from './helpers/availability.mjs';
+
+const upstream = await loadUpstream();
+const SKIP = upstream ? false : upstreamSkipReason;
+const { pluginItem, orderItem, settingItem, fileItem } = upstream?.items ?? {};
+const {
+  DEVICE_A, DEVICE_B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT, setupWorld,
+} = upstream?.world ?? {};
+const { createPeerRegistry } = upstream?.vault ?? {};
+
+function seed(world, options = {}) {
+  const file = fileItem('instruction', 'agents-home', 'AGENTS.md', options.agents ?? 'v1\n');
+  for (const item of [pluginItem('alpha', options.version ?? '1.0.0'), orderItem('order:bundles', ['alpha']), settingItem('plugin-config:row-1#alpha#color', options.color ?? 'blue'), file.item]) {
+    world.desktops[DEVICE_A].setItem(item, item.kind === 'file' ? file.blob : undefined);
+  }
+  return { file };
+}
+
+async function bootstrap(world) {
+  seed(world);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const init = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(init.status, 'applied', JSON.stringify(init));
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const joined = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(joined.status, 'applied', JSON.stringify(joined));
+  return { init, preview, joined };
+}
+
+function engineFor(world, deviceId, options = {}) {
+  const initial = createInitialState({ deviceId });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = world.paired;
+  initial.settings = { mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'] };
+  return createSyncEngine({
+    plan: PLAN_PORT,
+    store: options.store ?? world.stores[deviceId],
+    peers: options.peers ?? world.peerRegistries[deviceId],
+    snapshots: SNAPSHOT_PORT,
+    documents: DOCUMENTS_PORT,
+    desktop: options.desktop ?? world.desktops[deviceId],
+    stateStore: options.stateStore ?? createMemoryStateStore(options.state ?? initial),
+    deviceId,
+    vaultId: world.vaultId,
+    dshVersion: options.dshVersion ?? world.versions[deviceId],
+    passphraseProvider: async () => options.passphrase ?? world.passphrase,
+    now: world.clock,
+  });
+}
+
+test('repair rejects wrong passphrase, missing peers and version mismatch before writing', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const invalid = Buffer.from('{broken-head', 'utf8');
+  world.server.seedFile(`/dshsync/v1/${world.vaultId}/snapshots/head.json`, invalid);
+  const status = await world.engines[DEVICE_A].status();
+  assert.equal(status.remote.valid, false);
+
+  const wrongPass = engineFor(world, DEVICE_A, {
+    passphrase: 'wrong passphrase',
+    peers: createPeerRegistry({ store: world.stores[DEVICE_A], passphrase: 'wrong passphrase', pairedDeviceIds: world.paired }),
+    state: world.states[DEVICE_A].snapshot(),
+  });
+  const wrong = await wrongPass.repairRemote({
+    expectedHeadGeneration: status.remote.headGeneration,
+    confirmationTag: status.remote.invalid.confirmationTag,
+  });
+  assert.equal(wrong.status, 'blocked');
+  assert.equal(wrong.code, 'passphrase');
+  assert.deepEqual(world.server.read(`/dshsync/v1/${world.vaultId}/snapshots/head.json`), invalid);
+
+  const snapshot = world.states[DEVICE_A].snapshot();
+  snapshot.pairedDeviceIds = world.paired;
+  const missingPeer = engineFor(world, DEVICE_A, { state: snapshot });
+  await world.removePeerRecord(DEVICE_B);
+  const missing = await missingPeer.repairRemote({
+    expectedHeadGeneration: status.remote.headGeneration,
+    confirmationTag: status.remote.invalid.confirmationTag,
+  });
+  assert.equal(missing.status, 'blocked');
+  assert.equal(missing.code, 'peer-version-missing');
+
+  await world.registerVersion(DEVICE_B, '0.2.4-rc.1', 5);
+  const mismatch = await world.engines[DEVICE_A].repairRemote({
+    expectedHeadGeneration: status.remote.headGeneration,
+    confirmationTag: status.remote.invalid.confirmationTag,
+  });
+  assert.equal(mismatch.status, 'blocked');
+  assert.equal(mismatch.code, 'peer-version-mismatch');
+  assert.deepEqual(world.server.read(`/dshsync/v1/${world.vaultId}/snapshots/head.json`), invalid);
+});
+
+test('capture omissions preserve remote items instead of deleting them', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_B].setOmissions([{ category: 'instruction', scope: 'agents-home', path: 'AGENTS.md', reason: 'file-too-large' }]);
+  const remoteBefore = await world.readRemoteItems(DEVICE_A);
+  const filesBefore = world.server.filePaths().slice();
+  const localBefore = world.desktops[DEVICE_B].stateBytes();
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.ok(preview.keys.includes('file:instruction/agents-home/AGENTS.md'));
+  assert.ok(world.desktops[DEVICE_B].stateBytes().equals(localBefore));
+  assert.deepEqual(world.server.filePaths(), filesBefore);
+  assert.equal((await world.readRemoteItems(DEVICE_A)).items.some((item) => item.key === 'file:instruction/agents-home/AGENTS.md'), true);
+});
+
+test('field overrides persist across unrelated apply and released fields force a server pull', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const beta = world.desktops[DEVICE_B];
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const pull = await world.engines[DEVICE_B].preview({});
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: pull.observation.planRevision })).status, 'applied');
+  beta.setItem(settingItem(key, 'blue'));
+  const override = await world.engines[DEVICE_B].preview({});
+  assert.equal(override.localOnly.some((row) => row.key === key && row.reason === 'local-override'), true);
+
+  world.desktops[DEVICE_A].setItem(pluginItem('alpha', '1.1.0'));
+  const pluginPush = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(pluginPush.status, 'applied');
+  const mixed = await world.engines[DEVICE_B].preview({});
+  assert.equal(mixed.plan.items.some((entry) => entry.key === key), false, 'override stays protected');
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: mixed.observation.planRevision })).status, 'applied');
+  const still = await world.engines[DEVICE_B].preview({});
+  assert.equal(still.localOnly.some((row) => row.key === key && row.reason === 'local-override'), true, 'ledger survives unrelated apply');
+  assert.equal(beta.listItems().find((item) => item.key === key).value, 'blue');
+
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  const released = await world.engines[DEVICE_B].resumeFollow({ key });
+  assert.equal(released.status, 'noop');
+  const follow = await world.engines[DEVICE_B].preview({});
+  assert.equal(follow.status, 'ready', JSON.stringify(follow));
+  const action = follow.plan.items.find((entry) => entry.key === key);
+  assert.equal(action.action, 'pull');
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: follow.observation.planRevision })).status, 'applied');
+  assert.equal(beta.listItems().find((item) => item.key === key).value, 'green');
+  assert.equal((await world.stateOf(DEVICE_B)).fieldOverrides.some((entry) => entry.key === key), false);
+});
+
+test('reopening a disabled category runs an approved server-authoritative first join for that category', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const beta = world.desktops[DEVICE_B];
+  await world.engines[DEVICE_B].configure({ categories: ['plugin', 'skill'] });
+  const localFile = fileItem('instruction', 'agents-home', 'AGENTS.md', 'local-only v2\n');
+  beta.setItem(localFile.item, localFile.blob);
+  assert.equal(beta.listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest, localFile.item.value.contentDigest);
+  const reopened = await world.engines[DEVICE_B].configure({ categories: ['plugin', 'instruction', 'skill'] });
+  assert.equal(reopened.settings.categories.includes('instruction'), true);
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.confirmation.kind, 'category-rejoin');
+  const action = preview.plan.items.find((entry) => entry.key.startsWith('file:instruction'));
+  assert.equal(action.action, 'pull');
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+  assert.equal(beta.listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest,
+    world.desktops[DEVICE_A].listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest);
+  const undone = await world.engines[DEVICE_B].undo({ revision: (await world.stateOf(DEVICE_B)).undo.revision });
+  assert.equal(undone.status, 'undone');
+  assert.equal(beta.listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest, localFile.item.value.contentDigest);
+});
+
+test('upgraded peers migrate the snapshot source only after explicit confirmation', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  for (const deviceId of [DEVICE_A, DEVICE_B]) {
+    await world.registerVersion(deviceId, '0.2.3-rc.6', 4);
+    world.rebuildEngine(deviceId, '0.2.3-rc.6');
+  }
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.plan.status, 'noop');
+  assert.equal(preview.migration.from, '0.2.2-rc.5');
+  assert.equal(preview.confirmation.kind, 'snapshot-source-migration');
+  const refused = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(refused.status, 'blocked');
+  assert.equal(refused.code, 'confirmation-required');
+  const headBefore = await world.stores[DEVICE_B].readHead();
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(applied.migration, true);
+  const headAfter = await world.stores[DEVICE_B].readHead();
+  assert.notEqual(headAfter.head.generation, headBefore.head.generation);
+  const remote = await world.readRemoteItems(DEVICE_B);
+  assert.equal(remote.snapshot.source.dshVersion, '0.2.3-rc.6');
+});
+
+test('a pending write fences automatic ticks and recovery does not duplicate the publish', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  seed(world);
+  let calls = 0;
+  const store = {
+    ...world.stores[DEVICE_A],
+    async publish(options) {
+      calls += 1;
+      if (calls === 1) return { status: 'unknown', revisionId: createHash('sha256').update(options.sealedBytes).digest('hex') };
+      return world.stores[DEVICE_A].publish(options);
+    },
+  };
+  const engine = engineFor(world, DEVICE_A, { store, desktop: world.desktops[DEVICE_A], stateStore: world.states[DEVICE_A] });
+  await engine.configure({ mode: 'bidirectional' });
+  const first = await engine.syncNow({ seed: true });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  assert.equal((await world.stateOf(DEVICE_A)).operation?.phase ?? null, 'remote-pending');
+  const tick = await engine.automaticTick();
+  assert.equal(tick.status, 'blocked', JSON.stringify(tick));
+  assert.equal(tick.code, 'operation-pending');
+  assert.equal(calls, 1, 'no second publish while pending');
+  const recovered = await engine.recover();
+  assert.equal(recovered.status, 'noop');
+  assert.equal(recovered.code, 'write-not-applied');
+  const preview = await engine.preview({});
+  const retried = await engine.apply({ revision: preview.observation.planRevision, seed: true });
+  assert.equal(retried.status, 'applied', JSON.stringify(retried));
+  assert.equal(calls, 2);
+});
+
+test('restart after a committed remote write resumes one local apply and keeps undo', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_B].setItem(pluginItem('alpha', '1.1.0'));
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready');
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'unknown', JSON.stringify(applied));
+  assert.equal((await world.stateOf(DEVICE_B)).operation.phase !== 'completed', true);
+  const restarted = engineFor(world, DEVICE_B, { stateStore: world.states[DEVICE_B] });
+  const recovered = await restarted.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recovered.recovered, true);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
+  assert.equal((await world.stateOf(DEVICE_B)).operation, null);
+  assert.equal((await world.engines[DEVICE_B].undo({ revision: recovered.undoRevision })).status, 'undone');
+});
+
+test('approval binding rejects missing revisions and carries first-adoption input through syncNow', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  seed(world);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  await world.engines[DEVICE_A].syncNow({ seed: true });
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-b#beta#note', 'local'));
+  const preview = await world.engines[DEVICE_B].preview({});
+  const withoutRevision = await world.engines[DEVICE_B].apply({});
+  assert.equal(withoutRevision.status, 'stale-preview');
+  assert.equal(withoutRevision.code, 'revision-missing');
+  const viaSync = await world.engines[DEVICE_B].syncNow({ confirmFirstPull: true });
+  assert.equal(viaSync.status, 'applied', JSON.stringify(viaSync));
+});
+
+test('uncertain writes and conflicts never expose raw values or validators', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
+  const conflict = await world.engines[DEVICE_B].preview({});
+  assert.equal(conflict.status, 'conflict');
+  const refused = await world.engines[DEVICE_B].apply({ revision: conflict.observation.planRevision });
+  const text = JSON.stringify(refused);
+  assert.equal(text.includes('"green"'), false);
+  assert.equal(text.includes('"red"'), false);
+
+  let calls = 0;
+  const store = { ...world.stores[DEVICE_A], async publish(options) { calls += 1; return { status: 'unknown', revisionId: createHash('sha256').update(options.sealedBytes).digest('hex') }; } };
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'violet'));
+  const engine = engineFor(world, DEVICE_A, { store, stateStore: world.states[DEVICE_A] });
+  const preview = await engine.preview({});
+  const unknown = await engine.apply({ revision: preview.observation.planRevision });
+  assert.equal(unknown.status, 'unknown');
+  const pendingText = JSON.stringify(unknown);
+  assert.equal(pendingText.includes('validator'), false);
+  assert.equal(pendingText.includes('etag'), false);
+  assert.equal(pendingText.includes(world.passphrase), false);
+});
+
+test('M7 facade rejects a mismatched expected generation and clears its preview', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  let stateStore = createMemoryStateStore(world.states[DEVICE_B].snapshot());
+  const ports = { plan: PLAN_PORT, store: world.stores[DEVICE_B], peers: world.peerRegistries[DEVICE_B], snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, desktop: world.desktops[DEVICE_B], state: stateStore };
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: 'http://127.0.0.1:1/', vaultId: world.vaultId }) },
+    ports,
+  });
+  const stale = await coordinator.preview({ expectedHeadGeneration: 'wrong-generation' });
+  assert.equal(stale.status, 'stale-preview');
+  const applied = await coordinator.apply({ revision: 'sha256:none' });
+  assert.equal(applied.status, 'stale-preview');
+});
+
+test('opaque M10 token is used for effect and unmatched weak ETags fail closed', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const real = world.stores[DEVICE_A];
+  const realHead = await real.readHead();
+  const token = 'digest:opaque-head-token';
+  let expected;
+  const store = {
+    ...real,
+    async readHead(options) {
+      const head = await real.readHead(options);
+      return { ...head, token };
+    },
+    async publish(options) {
+      expected = options.expectedEtag;
+      return real.publish({ ...options, expectedEtag: realHead.etag });
+    },
+  };
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  const engine = engineFor(world, DEVICE_A, { store, stateStore: world.states[DEVICE_A] });
+  await engine.configure({ mode: 'bidirectional' });
+  const preview = await engine.preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const applied = await engine.apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(expected, token);
+
+  const weakStore = {
+    ...real,
+    async readHead() {
+      const head = await real.readHead();
+      return { head: head.head, etag: 'W/"weak-etag"', token: null, invalid: null };
+    },
+  };
+  const weakEngine = engineFor(world, DEVICE_A, { store: weakStore, stateStore: createMemoryStateStore(createInitialState({ deviceId: DEVICE_A })) });
+  const weak = await weakEngine.preview({});
+  assert.equal(weak.status, 'blocked');
+  assert.equal(weak.code, 'weak-etag');
+});
+
+test('undo restores file bytes from the durable undo record after restart', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  const fileA = fileItem('instruction', 'agents-home', 'AGENTS.md', 'v1\n');
+  for (const item of [pluginItem('alpha', '1.0.0'), orderItem('order:bundles', ['alpha']), fileA.item]) {
+    world.desktops[DEVICE_A].setItem(item, item.kind === 'file' ? fileA.blob : undefined);
+  }
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  await world.engines[DEVICE_A].syncNow({ seed: true });
+  const joinPreview = await world.engines[DEVICE_B].preview({});
+  await world.engines[DEVICE_B].apply({ revision: joinPreview.observation.planRevision, confirmFirstPull: true });
+
+  const fileV2 = fileItem('instruction', 'agents-home', 'AGENTS.md', 'v2\n');
+  world.desktops[DEVICE_A].setItem(fileV2.item, fileV2.blob);
+  await world.engines[DEVICE_A].syncNow({});
+  const preview = await world.engines[DEVICE_B].preview({});
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'applied');
+  const state = world.states[DEVICE_B].snapshot();
+  assert.equal(Object.keys(state.undo.blobs ?? {}).length >= 1, true, 'undo record keeps replaced file bytes');
+
+  const desktopNoArchive = createFakeDesktop({ dshVersion: '0.2.2-rc.5', profile: 'beta' });
+  for (const item of world.desktops[DEVICE_B].listItems()) {
+    const digest = item.kind === 'file' ? item.value.contentDigest : null;
+    const bytes = digest ? new Map(world.desktops[DEVICE_B].capture().blobs).get(digest) : undefined;
+    desktopNoArchive.setItem(item, bytes);
+  }
+  const restarted = engineFor(world, DEVICE_B, { stateStore: world.states[DEVICE_B], desktop: desktopNoArchive });
+  const undone = await restarted.undo({ revision: state.undo.revision });
+  assert.equal(undone.status, 'undone', JSON.stringify(undone));
+  assert.equal(desktopNoArchive.listItems().find((item) => item.kind === 'file').value.contentDigest, fileA.item.value.contentDigest);
+});

@@ -36,6 +36,7 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
       configs: {
         rows: [{ id: 'row-1', name: 'alpha', config: { color: 'green' } }],
         changes: [{ id: 'row-1', changed: true, patch: 'update' }],
+        applied: [{ rowId: 'row-1', plugin: 'alpha', field: 'color', value: 'green', changed: true }],
         blocked: false,
       },
       blocked: false,
@@ -73,6 +74,7 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
   assert.deepEqual(request.order, { bundles: ['alpha'], rows: ['row-1'] });
   assert.equal(request.packages.actions[0].action, 'install');
   assert.equal(request.rows.changes[0].patch, 'update');
+  assert.equal(request.rows.applied[0].field, 'color');
   assert.equal(request.files.writes[0].path, 'AGENTS.md');
   assert.deepEqual(request.approvals, { builds: [] });
 });
@@ -105,8 +107,8 @@ function structruedCloneSafe(value) {
 test('createDesktopPort glues M5 hostAdapter facts with M4 capture/projection', async () => {
   const inventory = {
     dshVersion: '0.2.2-rc.5',
-    plugins: [{ name: 'alpha', version: '2.0.0', enabled: true, contentFingerprint: 'sha256:fp' }],
-    rows: [{ id: 'row-1', entryId: 'e-1', name: 'alpha', disabled: false }],
+    plugins: [{ slot: 'alpha', name: 'alpha', version: '2.0.0', enabled: true, source: { kind: 'registry', name: 'alpha', version: '2.0.0' }, contentFingerprint: 'sha256:fp' }],
+    rows: [{ id: 'row-1', entryId: 'e-1', slot: 'alpha', name: 'alpha', disabled: false }],
     bundleOrder: ['alpha'],
     rowOrder: ['row-1'],
     rowOmissions: [{ entryId: 'e-x', name: 'broken', reason: 'row-id-unresolved' }],
@@ -170,5 +172,129 @@ test('createDesktopPort glues M5 hostAdapter facts with M4 capture/projection', 
   const result = await port.apply({ planRevision: 'sha256:plan', actions: [], blobs: new Map() });
   assert.equal(result.status, 'committed');
   assert.equal(calls[1].request.target.roots['agents-home'], '/tmp/agents');
+  assert.equal(calls[1].request.target.installed[0].slot, 'alpha');
   assert.deepEqual(calls[1].request.approvals, { builds: ['alpha'] });
+});
+
+const snapshotModule = await import('../../src/snapshot/index.mjs').catch(() => null);
+const m5Files = await import('../../src/desktop/files.mjs').catch(() => null);
+
+test('real M4 projection bytes and M5 file writes travel through buildDesktopPort', { skip: snapshotModule ? false : 'requires M4 src/snapshot' }, async (t) => {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { realpath } = await import('node:fs/promises');
+  const dshHome = await realpath(await mkdtemp(join(tmpdir(), 'm6-dsh-')));
+  const agentsHome = await realpath(await mkdtemp(join(tmpdir(), 'm6-agents-')));
+  const roots = { 'dsh-home': dshHome, 'agents-home': agentsHome };
+  const body = Buffer.from('v2\n');
+  const fileValue = { root: 'agents-home', path: 'AGENTS.md', contentDigest: snapshotModule.sha256Digest(body), mode: 0o644 };
+  const fileKey = `file:instruction/agents-home/AGENTS.md`;
+  const fileItem = {
+    key: fileKey, kind: 'file', category: 'instruction', value: fileValue,
+    fingerprint: snapshotModule.itemFingerprint('file', fileValue), ref: `blob:${fileValue.contentDigest}`,
+  };
+  const oldBody = Buffer.from('v1\n');
+  const oldValue = { root: 'agents-home', path: 'old.md', contentDigest: snapshotModule.sha256Digest(oldBody), mode: 0o644 };
+  const oldKey = 'file:skill/agents-home/old.md';
+  const oldItem = {
+    key: oldKey, kind: 'file', category: 'skill', value: oldValue,
+    fingerprint: snapshotModule.itemFingerprint('file', oldValue), ref: `blob:${oldValue.contentDigest}`,
+  };
+  const source = { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'test', profile: 'desktop' };
+  const v1Body = Buffer.from('v1-AGENTS\n');
+  const v1Value = { root: 'agents-home', path: 'AGENTS.md', contentDigest: snapshotModule.sha256Digest(v1Body), mode: 0o644 };
+  const v1Item = { key: fileKey, kind: 'file', category: 'instruction', value: v1Value, fingerprint: snapshotModule.itemFingerprint('file', v1Value), ref: `blob:${v1Value.contentDigest}` };
+  const settingValue = true;
+  const settingKey = 'plugin-config:row-1#@deepseek-ai/dsh-skill-filesystem#watch';
+  const setting = {
+    key: settingKey, kind: 'setting', category: 'plugin', value: settingValue,
+    fingerprint: snapshotModule.itemFingerprint('setting', settingValue),
+  };
+  const currentSnapshot = { schema: snapshotModule.SNAPSHOT_SCHEMA, source, items: [v1Item, oldItem], omissions: [], blobs: new Map([[v1Value.contentDigest, v1Body], [oldValue.contentDigest, oldBody]]) };
+  const resultSnapshot = { ...currentSnapshot, items: [fileItem, setting], blobs: new Map([[fileValue.contentDigest, body]]) };
+  const calls = [];
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => currentSnapshot,
+    projectSnapshot: snapshotModule.projectSnapshot,
+    transaction: { apply: async (request) => { calls.push(request); return { status: 'committed' }; } },
+    target: { roots, installed: [], localMappings: [], rows: [{ id: 'row-1', name: '@deepseek-ai/dsh-skill-filesystem', config: { watch: false } }] },
+  });
+  const result = await port.apply({
+    planRevision: 'sha256:plan',
+    expectedLocalDigest: 'sha256:local',
+    approvedSnapshotDigest: null,
+    actions: [
+      { key: fileKey, action: 'restore', item: fileItem },
+      { key: settingKey, action: 'restore', item: setting },
+      { key: oldKey, action: 'delete', item: null },
+    ],
+    blobs: resultSnapshot.blobs,
+  });
+  assert.equal(result.status, 'committed');
+  const request = calls[0];
+  assert.equal(request.files.blobs instanceof Map, true, 'blobs Map must reach M5');
+  assert.equal(request.files.writes.some((write) => write.contentDigest === fileValue.contentDigest), true);
+  assert.equal(request.files.writes[0].mode, 0o644);
+  assert.equal(request.files.deletes.some((entry) => entry.path === 'old.md'), true);
+  assert.equal(request.rows.applied.some((entry) => entry.field === 'watch' && entry.value === true), true);
+  assert.deepEqual(request.target.roots, roots);
+});
+
+test('M5 planPortableWrites accepts the bridged write descriptor with blobs', { skip: m5Files ? false : 'requires M5 src/desktop/files.mjs' }, async () => {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createHash } = await import('node:crypto');
+  const dshHome = await mkdtemp(join(tmpdir(), 'm6-m5-dsh-'));
+  const agentsHome = await mkdtemp(join(tmpdir(), 'm6-m5-agents-'));
+  const bytes = Buffer.from('verified\n');
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const plan = await m5Files.planPortableWrites({
+    roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
+    transactionId: 'tx-r1',
+    blobs: new Map([[digest, bytes]]),
+    writes: [{ key: 'file:instruction/agents-home/AGENTS.md', root: 'agents-home', path: 'AGENTS.md', mode: 0o644, contentDigest: digest }],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.effects.length, 1);
+  assert.equal(plan.effects[0].bytes.equals(bytes), true);
+});
+
+test('M5 anchored delete plan accepts the bridged scoped delete descriptor', { skip: (m5Files && typeof m5Files.planPortableDeletes === 'function') ? false : 'requires M5 planPortableDeletes' }, async () => {
+  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createHash } = await import('node:crypto');
+  const agentsHome = await mkdtemp(join(tmpdir(), 'm6-del-agents-'));
+  const dshHome = await mkdtemp(join(tmpdir(), 'm6-del-dsh-'));
+  const bytes = Buffer.from('delete me\n');
+  await writeFile(join(agentsHome, 'AGENTS.md'), bytes);
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const plan = await m5Files.planPortableDeletes({
+    roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
+    deletes: [{ key: 'file:instruction/agents-home/AGENTS.md', category: 'instruction', root: 'agents-home', path: 'AGENTS.md', expectedContentDigest: digest }],
+    affected: [{ key: 'file:instruction/agents-home/AGENTS.md', beforeFingerprint: 'sha256:approved' }],
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.effects.length, 1);
+  assert.equal(plan.effects[0].operation, 'delete');
+  assert.equal(plan.effects[0].rel, 'AGENTS.md');
+});
+
+test('buildDesktopPort rejects a local snapshot that moved after approval', async () => {
+  let applied = false;
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => fakeSnapshot(),
+    projectSnapshot: () => ({ files: { writes: [] }, plugins: { actions: [], blocked: false }, configs: { rows: [], changes: [], applied: [], blocked: false }, blocked: false }),
+    transaction: { apply: async () => { applied = true; return { status: 'committed' }; } },
+  });
+  const result = await port.apply({ planRevision: 'sha256:plan', approvedSnapshotDigest: 'sha256:not-the-current-state', actions: [], blobs: new Map() });
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.code, 'local-changed-after-approval');
+  assert.equal(applied, false);
 });
