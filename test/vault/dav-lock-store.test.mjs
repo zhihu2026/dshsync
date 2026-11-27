@@ -300,6 +300,6 @@ test('keeps strong-ETag servers on the conditional-ETag path', async (t) => {
   assert.equal(store.writeStrategy, 'etag');
   const result = await store.publish({ sealedBytes: sealText('strong etag revision') });
   assert.equal(result.status, 'applied');
-  assert.match(result.revisionToken, /^etag:/);
+  assert.match(result.revisionToken, /^digest:/);
   assert.equal(server.requests.filter((request) => request.method === 'LOCK').length, 0);
 });

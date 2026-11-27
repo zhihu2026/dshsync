@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 229
-# pass 227
+# tests 239
+# pass 237
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (229 pass / 0 fail). The M2 suite is
+qualification container below, both pass (239 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **227 pass / 2 skipped** without the Apache env, **229 pass /
+regressions: **237 pass / 2 skipped** without the Apache env, **239 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -603,6 +603,44 @@ fail**. GREEN after the fixes: **7 pass / 0 fail**.
   write qualification: previews need no qualification; qualification may create
   namespace/probe objects and is only for writes. `revisionToken` is stable
   across qualification, while `etag` stays the raw server value.
+
+### R1 reviewer-d fixes (f22180f)
+
+Behavior-level RED: `test/vault/dav-lock-review-d.test.mjs` against the exact
+f22180f product modules (new tests, old `src/vault`) produced **1 pass / 9
+fail**. GREEN after the fixes: **10 pass / 0 fail**.
+
+- Lock XML is parsed strictly: exactly one root element, no text outside it,
+  well-formed quoted attributes with no duplicates or valueless attributes,
+  declared namespace prefixes, either a `DAV:lockdiscovery` root or a `DAV:prop`
+  root with exactly one `DAV:lockdiscovery` child, exactly one `DAV:activelock`
+  in the whole document, an empty `DAV:write` locktype, one explicit
+  exclusive/shared scope (exclusive required), one token, one finite timeout,
+  optional root. Comments, multiple roots, duplicate `xmlns`, undeclared
+  prefixes, owner-nested proofs and write elements with children are ambiguous;
+  no PUT follows. Apache's rootless header-token response still qualifies.
+- Existing-resource updates are guarded: the client first reads the target
+  completely, refuses a missing target, then sends `LOCK` with `If-Match: *`.
+  Stock Apache returns 200 for an existing target and 412 for a missing one
+  without creating anything. Qualification probes a unique missing probe object
+  with the same guard and records `guardedLock`/`guardMode`; a server that still
+  creates an empty lock-null resource is rejected (`lock-creates-missing-resource`)
+  after a guarded DELETE of the proven empty resource. A 201 lock-null during a
+  read→delete race is cleaned only with the operation token and after proving
+  empty bytes; no unguarded cleanup DELETE is used.
+- Entity-tag validation is quote-aware: a legal opaque value such as
+  `"with,comma"` is one validator, while comma lists and `If-Match: *` remain
+  supported; weak values are still refused.
+- Lock-mode `repairHead` accepts a no-ETag invalid-head preview (bytes + digest
+  token) and still compares the bytes/digest under the held lock; the strong
+  path continues to require the raw ETag.
+- Successful strong-path writes now return the same `digest:<sha256>`
+  `revisionToken` as a subsequent read, so tokens are interchangeable across
+  strategies; `etag` remains the raw server value.
+- A 202 LOCK response is an ambiguous `unknown` (`lock-not-completed`) with no
+  PUT, not a thrown unexpected-status failure.
+- A refresh whose proven token cannot be released (e.g. UNLOCK 520) keeps
+  `cleanup: unknown` on the write result; the PUT is still never sent.
 
 ### Limits / follow-ups
 

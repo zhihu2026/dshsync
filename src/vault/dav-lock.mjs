@@ -114,10 +114,25 @@ function stripXmlNoise(xml) {
 
 function parseAttributes(text) {
   const attributes = {};
-  const regex = /([A-Za-z_][\w.:-]*)\s*=\s*("([^"]*)"|'([^']*)')/g;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    attributes[match[1]] = decodeXml(match[3] ?? match[4] ?? '');
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (index >= text.length) break;
+    const nameMatch = /^[A-Za-z_][\w.:-]*/.exec(text.slice(index));
+    if (nameMatch === null) throw new Error('invalid attribute name');
+    const name = nameMatch[0];
+    index += name.length;
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (text[index] !== '=') throw new Error('attribute without value');
+    index += 1;
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    const quote = text[index];
+    if (quote !== '"' && quote !== "'") throw new Error('attribute value must be quoted');
+    const close = text.indexOf(quote, index + 1);
+    if (close === -1) throw new Error('unterminated attribute value');
+    if (attributes[name] !== undefined) throw new Error('duplicate attribute');
+    attributes[name] = decodeXml(text.slice(index + 1, close));
+    index = close + 1;
   }
   return attributes;
 }
@@ -196,6 +211,7 @@ function parseXmlTree(xml) {
       else if (key.startsWith('xmlns:')) ns[key.slice(6)] = value;
     }
     const { prefix, local } = splitElementName(name);
+    if (prefix !== '' && ns[prefix] === undefined) throw new Error('undeclared namespace prefix');
     const resolved = prefix === '' ? ns[''] ?? '' : ns[prefix];
     const node = {
       prefix,
@@ -210,6 +226,9 @@ function parseXmlTree(xml) {
     index = close + 1;
   }
   if (stack.length !== 1) throw new Error('unclosed elements');
+  if (root.text.trim() !== '' || root.children.length !== 1) {
+    throw new Error('document must have exactly one root element');
+  }
   return root;
 }
 
@@ -253,15 +272,34 @@ function parseLockDiscovery(xml) {
   } catch {
     return { ok: false, reason: 'malformed-xml' };
   }
+  const documentRoot = document.children[0];
   const discoveries = collectDav(document, 'lockdiscovery');
   if (discoveries.length === 0) return { ok: false, reason: 'missing-lockdiscovery' };
   if (discoveries.length > 1) return { ok: false, reason: 'multiple-lockdiscovery' };
-  const discovery = discoveries[0];
+  let discovery;
+  if (documentRoot.ns === 'DAV:' && documentRoot.local === 'lockdiscovery') {
+    discovery = documentRoot;
+  } else if (documentRoot.ns === 'DAV:' && documentRoot.local === 'prop') {
+    if (directText(documentRoot) !== '' || documentRoot.children.length !== 1) {
+      return { ok: false, reason: 'lockdiscovery-not-prop-child' };
+    }
+    discovery = documentRoot.children[0];
+    if (discovery.ns !== 'DAV:' || discovery.local !== 'lockdiscovery') {
+      return { ok: false, reason: 'lockdiscovery-not-prop-child' };
+    }
+  } else {
+    return { ok: false, reason: 'lockdiscovery-structure' };
+  }
+  if (discovery !== discoveries[0]) return { ok: false, reason: 'lockdiscovery-structure' };
   if (directText(discovery) !== '') return { ok: false, reason: 'lockdiscovery-text' };
   if (discovery.children.length !== 1) return { ok: false, reason: 'lockdiscovery-children' };
   const active = discovery.children[0];
   if (active.ns !== 'DAV:' || active.local !== 'activelock') {
     return { ok: false, reason: 'non-dav-activelock' };
+  }
+  const allActive = collectDav(document, 'activelock');
+  if (allActive.length !== 1 || allActive[0] !== active) {
+    return { ok: false, reason: 'extra-activelock' };
   }
   if (directText(active) !== '') return { ok: false, reason: 'activelock-text' };
 
@@ -284,6 +322,10 @@ function parseLockDiscovery(xml) {
   if (directText(locktype) !== '' || locktype.children.length !== 1
     || locktype.children[0].ns !== 'DAV:' || locktype.children[0].local !== 'write') {
     return { ok: false, reason: 'locktype-not-write' };
+  }
+  const writeType = locktype.children[0];
+  if (writeType.children.length !== 0 || directText(writeType) !== '') {
+    return { ok: false, reason: 'locktype-write-shape' };
   }
   const lockscope = fields.lockscope;
   if (directText(lockscope) !== '' || lockscope.children.length !== 1) {
@@ -489,12 +531,14 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
 
   let response;
   try {
+    const headers = {
+      Depth: '0',
+      Timeout: `Second-${timeoutSeconds}`,
+      'Content-Type': 'application/xml; charset=utf-8',
+    };
+    if (options.ifMatchExists === true) headers['If-Match'] = '*';
     response = await dav.request('LOCK', target, {
-      headers: {
-        Depth: '0',
-        Timeout: `Second-${timeoutSeconds}`,
-        'Content-Type': 'application/xml; charset=utf-8',
-      },
+      headers,
       body,
       timeoutMs: options.timeoutMs,
     });
@@ -522,8 +566,11 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
     return { status: 'held', lock };
   }
   if (status === 423) return { status: 'locked', httpStatus: status };
-  if (status === 412) return { status: 'precondition-failed', httpStatus: status };
+  if (status === 412 || status === 404) return { status: 'missing', httpStatus: status };
   if (status === 405 || status === 501) return { status: 'unsupported', httpStatus: status };
+  if (status === 202 || status === 207) {
+    return { status: 'unknown', reason: 'lock-not-completed', httpStatus: status };
+  }
   if (status === 401 || status === 403) return { status: 'denied', httpStatus: status };
   if (AMBIGUOUS_STATUSES.has(status)) {
     return { status: 'unknown', reason: 'lock-outcome-unknown', httpStatus: status };
@@ -698,7 +745,13 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
 
   const freshness = await ensureLockFresh(options.lock, options);
   if (freshness.status !== 'held' && freshness.status !== 'refreshed') {
-    if (freshness.status === 'lost') return { status: 'lock-lost', reason: freshness.reason ?? 'lock-lost' };
+    if (freshness.status === 'lost') {
+      return {
+        status: 'lock-lost',
+        reason: freshness.reason ?? 'lock-lost',
+        ...(freshness.cleanup !== undefined ? { cleanup: freshness.cleanup } : {}),
+      };
+    }
     return {
       status: 'lock-unknown',
       reason: freshness.reason ?? 'lock-not-proven',
@@ -856,6 +909,32 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
   return { status: 'failed', httpStatus: response.status };
 }
 
+export async function removeLockedEmptyResource(dav, path, lock, options) {
+  const current = await readUnderLock(dav, path);
+  if (current.status !== 'read' || current.bytes.length !== 0) {
+    return { status: 'not-empty', readStatus: current.status };
+  }
+  let header;
+  try {
+    header = davConditionalHeader(lock, resourceUrlFor(dav, path, options));
+  } catch {
+    return { status: 'header-unavailable' };
+  }
+  let response;
+  try {
+    response = await dav.request('DELETE', path, { headers: { If: header } });
+  } catch {
+    return { status: 'unknown' };
+  }
+  if (isSuccess(response.status) || response.status === 404) {
+    return { status: 'released', httpStatus: response.status };
+  }
+  if (AMBIGUOUS_STATUSES.has(response.status)) {
+    return { status: 'unknown', httpStatus: response.status };
+  }
+  return { status: 'failed', httpStatus: response.status };
+}
+
 export async function probeLockWrites(dav, options = {}) {
   const prefix = options.probePrefix ?? PROBE_PREFIX_DEFAULT;
   if (typeof prefix !== 'string' || !prefix.startsWith('/') || !prefix.endsWith('/')) {
@@ -866,6 +945,7 @@ export async function probeLockWrites(dav, options = {}) {
   const suffix = randomUUID().slice(0, 12);
   const lockPath = `${prefix}${suffix}-lock.dav`;
   const createPath = `${prefix}${suffix}-create.dav`;
+  const missingPath = `${prefix}${suffix}-missing.dav`;
   const detail = {
     strategy: 'lock',
     supported: false,
@@ -879,6 +959,8 @@ export async function probeLockWrites(dav, options = {}) {
     releaseWorks: false,
     immutableCreate: false,
     lockNullCreated: false,
+    guardedLock: false,
+    guardMode: null,
     timeoutSeconds,
     reasons: [],
   };
@@ -891,7 +973,12 @@ export async function probeLockWrites(dav, options = {}) {
       return detail;
     }
 
-    const acquired = await acquireExclusiveLock(dav, lockPath, { timeoutSeconds, now, origin: options.origin });
+    const acquired = await acquireExclusiveLock(dav, lockPath, {
+      timeoutSeconds,
+      now,
+      origin: options.origin,
+      ifMatchExists: true,
+    });
     if (acquired.status !== 'held') {
       detail.reasons.push(`lock-${acquired.status}${acquired.reason ? `-${acquired.reason}` : ''}`);
       return detail;
@@ -901,7 +988,12 @@ export async function probeLockWrites(dav, options = {}) {
     detail.lockNullCreated = acquired.lock.lockNullCreated === true;
     if (detail.lockNullCreated) detail.reasons.push('lock-null-response');
 
-    const competing = await acquireExclusiveLock(dav, lockPath, { timeoutSeconds, now, origin: options.origin });
+    const competing = await acquireExclusiveLock(dav, lockPath, {
+      timeoutSeconds,
+      now,
+      origin: options.origin,
+      ifMatchExists: true,
+    });
     if (competing.status === 'held') {
       detail.exclusiveLock = false;
       detail.reasons.push('lock-not-exclusive');
@@ -1052,10 +1144,46 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
+    const missingLock = await acquireExclusiveLock(dav, missingPath, {
+      timeoutSeconds,
+      now,
+      origin: options.origin,
+      ifMatchExists: true,
+    });
+    if (missingLock.status === 'held') {
+      if (missingLock.lock.lockNullCreated) {
+        detail.reasons.push('lock-creates-missing-resource');
+        const cleanup = await removeLockedEmptyResource(dav, missingPath, missingLock.lock, options);
+        if (cleanup.status !== 'released' && cleanup.status !== 'not-empty') {
+          detail.reasons.push(`missing-lock-cleanup-${cleanup.status}`);
+        }
+        await releaseLock(missingLock.lock);
+      } else {
+        const observed = await readUnderLock(dav, missingPath);
+        if (observed.status === 'missing') {
+          detail.guardedLock = true;
+          detail.guardMode = 'no-create';
+        } else {
+          detail.reasons.push('missing-lock-left-resource');
+        }
+        await releaseLock(missingLock.lock);
+      }
+    } else if (missingLock.status === 'missing' || missingLock.status === 'precondition-failed') {
+      const observed = await readUnderLock(dav, missingPath);
+      if (observed.status === 'missing') {
+        detail.guardedLock = true;
+        detail.guardMode = 'if-match';
+      } else {
+        detail.reasons.push('guarded-lock-created-resource');
+      }
+    } else {
+      detail.reasons.push(`missing-lock-${missingLock.status}${missingLock.reason ? `-${missingLock.reason}` : ''}`);
+    }
+
     return detail;
   } finally {
     if (lock !== null) await releaseLock(lock);
-    for (const path of [lockPath, createPath]) {
+    for (const path of [lockPath, createPath, missingPath]) {
       try {
         const cleanup = await dav.request('DELETE', path, {});
         if (cleanup !== null && cleanup.status !== undefined
@@ -1076,6 +1204,7 @@ export async function probeLockWrites(dav, options = {}) {
       && detail.inactiveTokenPreservesBytes
       && detail.releaseWorks
       && detail.immutableCreate
-      && detail.lockNullCreated === false;
+      && detail.lockNullCreated === false
+      && detail.guardedLock;
   }
 }

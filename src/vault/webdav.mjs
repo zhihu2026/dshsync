@@ -6,6 +6,7 @@ import {
   createIfAbsent,
   probeLockWrites,
   readUnderLock,
+  removeLockedEmptyResource,
   releaseLock,
   writeUnderLock,
 } from './dav-lock.mjs';
@@ -117,10 +118,24 @@ function isStrongEtag(value) {
 
 function isStrongIfMatchValue(value) {
   if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  if (trimmed === '*') return true;
-  if (trimmed === '') return false;
-  return trimmed.split(',').every((part) => isStrongEtag(part.trim()));
+  let index = 0;
+  while (index < value.length && /\s/.test(value[index])) index += 1;
+  if (index < value.length && value[index] === '*') {
+    index += 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    return index === value.length;
+  }
+  for (;;) {
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length || value[index] !== '"') return false;
+    const close = value.indexOf('"', index + 1);
+    if (close === -1) return false;
+    index = close + 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length) return true;
+    if (value[index] !== ',') return false;
+    index += 1;
+  }
 }
 
 async function readLimitedBody(response, limit) {
@@ -1097,11 +1112,22 @@ export function createVaultStore(options = {}) {
         'lock write protection requires a content-bound revisionToken (digest:...) or a same-representation read',
       );
     }
+    const pre = await readUnderLock(transport, path);
+    if (pre.status === 'missing') {
+      return { status: 'precondition-failed', etag: null, reason: 'missing' };
+    }
+    if (pre.status !== 'read') {
+      return { status: 'unknown', reason: pre.reason ?? `pre-read-${pre.status}` };
+    }
     const acquired = await acquireExclusiveLock(transport, path, {
       timeoutSeconds: lockTimeoutSeconds,
       origin: transport.origin,
+      ifMatchExists: true,
     });
     if (acquired.status !== 'held') {
+      if (acquired.status === 'missing') {
+        return { status: 'precondition-failed', etag: null, reason: 'missing' };
+      }
       if (acquired.status === 'locked') {
         return { status: 'precondition-failed', etag: null, reason: 'locked-by-other' };
       }
@@ -1128,8 +1154,14 @@ export function createVaultStore(options = {}) {
       return { status: 'precondition-failed', etag: null, reason: 'lock-precondition-failed' };
     }
     if (acquired.lock.lockNullCreated) {
+      const cleanup = await removeLockedEmptyResource(transport, path, acquired.lock, {});
       await releaseLock(acquired.lock);
-      return { status: 'precondition-failed', etag: null, reason: 'lock-null-created' };
+      return {
+        status: 'precondition-failed',
+        etag: null,
+        reason: 'lock-null-created',
+        ...(cleanup.status !== 'released' ? { lockCleanup: cleanup.status } : {}),
+      };
     }
 
     let result;
@@ -1177,7 +1209,12 @@ export function createVaultStore(options = {}) {
         } else if (written.status === 'locked') {
           result = { status: 'precondition-failed', etag: null, reason: 'locked-by-other' };
         } else if (written.status === 'lock-lost') {
-          result = { status: 'precondition-failed', etag: null, reason: 'lock-lost' };
+          result = {
+            status: 'precondition-failed',
+            etag: null,
+            reason: 'lock-lost',
+            ...(written.cleanup !== undefined ? { lockCleanup: written.cleanup } : {}),
+          };
         } else if (written.status === 'missing') {
           result = { status: 'precondition-failed', etag: null, reason: 'missing' };
         } else if (written.status === 'failed' || written.status === 'denied') {
@@ -1253,7 +1290,7 @@ export function createVaultStore(options = {}) {
       return {
         ...result,
         digest,
-        ...(result.etag ? { revisionToken: `etag:${result.etag}` } : {}),
+        revisionToken: `digest:${digest}`,
       };
     }
     return result;
@@ -1601,7 +1638,7 @@ export function createVaultStore(options = {}) {
       result = {
         ...result,
         digest,
-        revisionToken: result.etag ? `etag:${result.etag}` : `digest:${digest}`,
+        revisionToken: `digest:${digest}`,
       };
     }
     if (result.status === 'applied') {
@@ -1620,6 +1657,7 @@ export function createVaultStore(options = {}) {
         etag: result.etag,
         revisionToken: result.revisionToken,
         ...(result.reason ? { reason: result.reason } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       };
     }
     return result;
@@ -1909,6 +1947,7 @@ export function createVaultStore(options = {}) {
         revisionToken: latest.token,
         expectedEtag: current.token,
         reason: headResult.reason ?? 'head-precondition-failed',
+        ...(headResult.lockCleanup !== undefined ? { lockCleanup: headResult.lockCleanup } : {}),
         ...(latest.invalid ? { invalidHead: { ...latest.invalid } } : {}),
       };
     }
@@ -1922,6 +1961,7 @@ export function createVaultStore(options = {}) {
       revisionToken: current.token,
       ...(headResult.retryStatus !== undefined ? { retryStatus: headResult.retryStatus } : {}),
       ...(headResult.lockRelease !== undefined ? { lockRelease: headResult.lockRelease } : {}),
+      ...(headResult.lockCleanup !== undefined ? { lockCleanup: headResult.lockCleanup } : {}),
     };
   }
 
@@ -2020,14 +2060,17 @@ export function createVaultStore(options = {}) {
 
   async function repairHead(repairOptions = {}) {
     const invalidInput = repairOptions.invalid;
-    if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes) || typeof invalidInput.etag !== 'string') {
-      throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes and ETag');
+    if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes');
     }
     const invalidBytes = Buffer.from(invalidInput.bytes);
-    const invalidEtag = invalidInput.etag;
+    const invalidEtag = typeof invalidInput.etag === 'string' ? invalidInput.etag : null;
     const candidate = snapshotHeadCandidate(repairOptions.newHead);
     assertMetadataSize('repair-head', candidate.bytes);
     await ensureCapabilities();
+    if (writeState?.strategy !== 'lock' && invalidEtag === null) {
+      throw new VaultError('INVALID_OPTION', 'repairHead requires a raw ETag on the strong ETag path');
+    }
 
     const current = await readHead();
     if (current.head !== null) {
@@ -2114,6 +2157,7 @@ export function createVaultStore(options = {}) {
         etag: latest.etag,
         revisionToken: latest.token,
         reason: result.reason,
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       });
     }
     throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'repair head outcome could not be verified', {

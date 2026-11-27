@@ -115,6 +115,9 @@ export async function startLockDav(options = {}) {
     ? options.basePath.replace(/\/$/, '')
     : '';
   let lockTimeoutValue = options.lockTimeoutValue;
+  const ignoreLockIfMatch = options.ignoreLockIfMatch === true;
+  const omitGetEtag = options.omitGetEtag === true;
+  const lockBodyOverride = options.lockBodyOverride;
   const acceptInactiveTokens = options.acceptInactiveTokens === true;
   const omitLockRoot = options.omitLockRoot === true;
   let origin = '';
@@ -324,10 +327,10 @@ export async function startLockDav(options = {}) {
         return;
       }
       const responseHeaders = {
-        ETag: etagFor(entry),
         'Last-Modified': new Date(entry.mtimeSecond * 1000).toUTCString(),
         'Content-Type': 'application/octet-stream',
       };
+      if (!omitGetEtag) responseHeaders.ETag = etagFor(entry);
       respond(200, responseHeaders, method === 'HEAD' ? null : entry.bytes);
       return;
     }
@@ -455,11 +458,18 @@ export async function startLockDav(options = {}) {
         lock.timeoutSeconds = granted;
         lock.expiresAt = now() + granted * 1000;
         locks.set(token, lock);
-        respond(200, { 'Content-Type': 'application/xml; charset=utf-8' }, lockDiscoveryBody(target));
+        const refreshBody = typeof lockBodyOverride === 'function'
+          ? lockBodyOverride({ path: target })
+          : null;
+        respond(200, { 'Content-Type': 'application/xml; charset=utf-8' }, refreshBody ?? lockDiscoveryBody(target));
         return;
       }
 
       const exists = files.has(target);
+      if (!exists && headers['if-match'] === '*' && !ignoreLockIfMatch) {
+        respond(412);
+        return;
+      }
       if (!exists && lockOnMissing === 'reject') {
         respond(404);
         return;
@@ -484,10 +494,13 @@ export async function startLockDav(options = {}) {
       const responseHeaders = { 'Content-Type': 'application/xml; charset=utf-8' };
       if (lockTokenHeader === 'normal') responseHeaders['Lock-Token'] = `<${token}>`;
       if (lockTokenHeader === 'mismatch') responseHeaders['Lock-Token'] = `<opaquelocktoken:${randomUUID()}>`;
+      const overrideBody = typeof lockBodyOverride === 'function'
+        ? lockBodyOverride({ path: target })
+        : null;
       respond(
         status,
         responseHeaders,
-        lockTokenHeader === 'none' ? null : lockDiscoveryBody(target),
+        lockTokenHeader === 'none' ? null : (overrideBody ?? lockDiscoveryBody(target)),
       );
       return;
     }
