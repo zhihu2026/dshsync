@@ -15,7 +15,7 @@ function keyOrder(left, right) {
 }
 
 function validateStoredItem(item, label, code = 'invalid-record') {
-  if (item === null || item === undefined) return null;
+  if (item === null) return null;
   validateItem(item, label, code);
   return item;
 }
@@ -77,6 +77,64 @@ function finalizeUndo(body) {
   return { ...body, revision: digestOf(body) };
 }
 
+function assertPlanRevision(plan) {
+  const { revision, ...body } = plan;
+  let computed;
+  try {
+    computed = digestOf(body);
+  } catch (error) {
+    throw new PlanInputError('invalid-plan', `plan body is not canonical JSON: ${error.message}`);
+  }
+  if (computed !== revision) {
+    throw new PlanInputError('invalid-plan', 'plan revision does not match plan body');
+  }
+}
+
+function normalizeCurrentInput(current, absentKeysInput) {
+  let items;
+  let absentKeys;
+
+  if (Array.isArray(current)) {
+    items = current;
+    absentKeys = absentKeysInput;
+  } else if (current && typeof current === 'object') {
+    if (absentKeysInput !== undefined) {
+      throw new PlanInputError(
+        'invalid-current-coverage',
+        'pass absentKeys inside current { items, absentKeys } or as a separate top-level field, not both',
+      );
+    }
+    items = current.items;
+    absentKeys = current.absentKeys;
+  } else {
+    throw new PlanInputError(
+      'invalid-current-coverage',
+      'current must be an item array or an object { items, absentKeys }',
+    );
+  }
+
+  if (!Array.isArray(items)) {
+    throw new PlanInputError('invalid-current-coverage', 'current items must be an array');
+  }
+  if (absentKeys === undefined || absentKeys === null) absentKeys = [];
+  if (!Array.isArray(absentKeys)) {
+    throw new PlanInputError('invalid-current-coverage', 'absentKeys must be an array of logical keys');
+  }
+
+  const seen = new Set();
+  for (const key of absentKeys) {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new PlanInputError('invalid-current-coverage', 'absentKeys must contain non-empty logical keys');
+    }
+    if (seen.has(key)) {
+      throw new PlanInputError('invalid-current-coverage', `absentKeys repeats ${key}`);
+    }
+    seen.add(key);
+  }
+
+  return { items, absentKeys };
+}
+
 export function createUndoRecord({ plan } = {}) {
   if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
     throw new PlanInputError('invalid-plan', 'createUndoRecord expects a plan object');
@@ -90,6 +148,7 @@ export function createUndoRecord({ plan } = {}) {
   if (!Array.isArray(plan.items)) {
     throw new PlanInputError('invalid-plan', 'plan has no item list');
   }
+  assertPlanRevision(plan);
 
   const affected = plan.items
     .filter((entry) => LOCAL_MUTATING.has(entry.action))
@@ -125,7 +184,7 @@ export function createUndoRecord({ plan } = {}) {
   return { version: 1, planRevision: plan.revision, affected };
 }
 
-export function undoPlan({ record, current } = {}) {
+export function undoPlan({ record, current, absentKeys } = {}) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {
     throw new PlanInputError('invalid-record', 'undoPlan expects an undo record');
   }
@@ -139,7 +198,6 @@ export function undoPlan({ record, current } = {}) {
     throw new PlanInputError('invalid-record', 'undo record has no affected list');
   }
 
-  const currentMap = indexItems(current, 'current');
   const seen = new Set();
   const normalized = [];
 
@@ -150,6 +208,37 @@ export function undoPlan({ record, current } = {}) {
     }
     seen.add(affectedEntry.key);
     normalized.push(affectedEntry);
+  }
+
+  const currentInput = normalizeCurrentInput(current, absentKeys);
+  const currentMap = indexItems(currentInput.items, 'current');
+  const affectedKeys = new Set(normalized.map((entry) => entry.key));
+  const declaredAbsent = new Set(currentInput.absentKeys);
+
+  for (const key of declaredAbsent) {
+    if (!affectedKeys.has(key)) {
+      throw new PlanInputError(
+        'invalid-current-coverage',
+        `absent key ${key} is not an affected key in this undo record`,
+      );
+    }
+  }
+
+  for (const entry of normalized) {
+    const present = currentMap.has(entry.key);
+    const absent = declaredAbsent.has(entry.key);
+    if (present && absent) {
+      throw new PlanInputError(
+        'invalid-current-coverage',
+        `affected key ${entry.key} is both present in current and listed in absentKeys`,
+      );
+    }
+    if (!present && !absent) {
+      throw new PlanInputError(
+        'invalid-current-coverage',
+        `affected key ${entry.key} is missing from current; pass its full current item or list it in absentKeys after checking all categories`,
+      );
+    }
   }
 
   const changed = [];

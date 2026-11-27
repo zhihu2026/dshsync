@@ -25,7 +25,14 @@ export function canonicalJson(value) {
     }
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map((entry) => canonicalJson(entry)).join(',')}]`;
+  if (Array.isArray(value)) {
+    const entries = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const entry = value[index];
+      entries.push(entry === undefined ? 'null' : canonicalJson(entry));
+    }
+    return `[${entries.join(',')}]`;
+  }
   if (type === 'object') {
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) {

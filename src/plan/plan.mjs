@@ -76,13 +76,16 @@ function stabilizeKeyClassification(categories, ...maps) {
   const excludedKeys = new Set();
   for (const [key, classification] of observed) {
     const kinds = [...classification.kinds].sort(keyOrder);
+    const observedCategories = [...classification.categories].sort(keyOrder);
     if (kinds.length > 1) {
+      if (categories && !observedCategories.some((category) => categories.includes(category))) {
+        continue;
+      }
       excludedKeys.add(key);
       excluded.push({ key, reason: 'ambiguous-kind', kinds });
       continue;
     }
 
-    const observedCategories = [...classification.categories].sort(keyOrder);
     if (observedCategories.length < 2) continue;
     if (categories && !observedCategories.some((category) => categories.includes(category))) {
       continue;

@@ -176,3 +176,40 @@ node --test test/plan/*.test.mjs
 ```
 
 The original historical limitation remains as stated in section 2: the original logs only contain loader errors and no original assertion-level behavioral RED exists; the corrective RED above is genuine pre-fix at `1f58619`, while section 2's baseline replays remain retrospective reconstructions.
+
+## 4. Review c r1 — new RED then GREEN
+
+Pre-fix tip: `3fbde0c`. New tests in `test/plan/review-c.test.mjs`, run before fixes:
+
+```bash
+cd .tower/worktrees/wt-3
+node --test test/plan/review-c.test.mjs
+# tests 6, pass 0, fail 6
+```
+
+Assertion-level failures (not loader errors):
+
+```text
+stale JSON plan revision: Missing expected exception.
+own undefined before/after slots: Missing expected exception.
+sparse Array(1) vs []: expected 'conflict', actual 'ready'
+sparse undo drift: expected 'blocked', actual 'ready'
+category-filtered current coverage: Missing expected exception.
+out-of-scope mixed-kind revision: excluded/revision differed from baseline
+```
+
+Fixes:
+- `createUndoRecord` recomputes `digestOf(plan without revision)` over the complete finalized plan and rejects mismatches.
+- Undo record slots accept literal `null` only; own `undefined` is `invalid-record`.
+- `canonicalJson` normalizes sparse array holes and `undefined` elements to `null`, matching persisted JSON (`Array(1)` == `[null]`, not `[]`).
+- `undoPlan` requires current coverage: each affected key must be a full current item regardless of categories, or explicitly listed in `absentKeys`; missing/contradictory/extra entries are `invalid-current-coverage`.
+- Mixed-kind exclusion only applies when at least one observed category is enabled (or no category scope), so out-of-scope copies no longer perturb revision/excluded.
+
+Final GREEN after fixes:
+
+```bash
+node --test test/plan/*.test.mjs
+# tests 75, pass 75, fail 0
+```
+
+Historical limitation remains as section 2 states; no original assertion-level RED is claimed beyond the logs already disclosed.

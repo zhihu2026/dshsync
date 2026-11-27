@@ -28,7 +28,7 @@ import {
 
 - `key`：跨设备稳定的逻辑键，例如 `plugin:<name>`、`setting:<plugin>#<path>`、`file:<logical-path>`、`order:enabled-plugins`。
 - `kind`：`plugin | setting | file | order | ...`，由上层定义。**同一逻辑键的 `kind` 必须在所有侧保持不变**；同键不同 `kind` 会让该键从所有侧排除（`excluded` 中 `reason:'ambiguous-kind'`），绝不当作删除或迁移。
-- `value`：内联 JSON 值（配置、插件版本/来源、有序启用数组）。
+- `value`：内联 JSON 值（配置、插件版本/来源、有序启用数组）。数组按 JSON 持久化语义处理：稀疏槽和 `undefined` 元素都视为 `null`（`Array(1)` 等价 `[null]`，不等价 `[]`）。
 - `fingerprint`：内容指纹（如 `sha256:...`）。文件项用它做相等判断。
 - `ref`：上层水合用的内容引用（如 `blob:sha256:...`）。**不参与相等判断**，计划原样输出给上层。
 - `category`：可选同步分类；缺省等于 `kind`。分类开关由上层投影成 `categories` 参数。
@@ -162,15 +162,24 @@ buildPlan({
 ## 撤销（仅本机）
 
 ```js
-const record = createUndoRecord({ plan });      // plan.status 必须为 ready
-const undo = undoPlan({ record, current });     // current = 应用后本机适用域项
+const record = createUndoRecord({ plan });      // plan.status 必须为 ready；校验完整 plan revision
+const undo = undoPlan({
+  record,
+  current: {
+    items: [...],          // 每个 affected key 的完整当前项（不按 categories 过滤）
+    absentKeys: [...],     // 查过完整本地状态后确认不存在的 affected key
+  },
+});
+// 兼容旧数组形式：undoPlan({ record, current: [...], absentKeys: [...] })
 ```
 
+- `createUndoRecord` 先重算并校验完整计划 revision；被修改过 `items` / `sides` 等任何字段但未更新 revision 的 JSON plan 会按 `invalid-plan` 拒绝。
 - `record` 从计划项 `previousLocal` 推导应用前状态，不需要调用方另传“before”；`record` JSON 可序列化。
 - 受影响键 = 会改变本机的动作：`pull` / `delete-local` / `delete-both`。
-- 持久化记录必须显式包含 `before` / `after`（`null` 表示缺席）、`kind`，且嵌套项的 `key` 必须与受影响键一致；缺失字段、键/类型不一致、`before`/`after` 皆为 null 或内容未变化都按 `invalid-record` 拒绝，不会产生删除/覆盖动作。
+- 持久化记录必须显式包含 `before` / `after`（只接受字面 `null` 表示缺席，不接受 `undefined`）、`kind`，且嵌套项的 `key` 必须与受影响键一致；缺失字段、键/类型/分类不一致、`before`/`after` 皆为 null 或内容未变化都按 `invalid-record` 拒绝。
+- `current` 必须覆盖每个 affected key：要么在 `items` 中给出该键的**完整当前项（不按 categories 过滤）**，要么在 `absentKeys` 中显式声明已查过完整本地状态且不存在。遗漏、矛盾、重复或多余 absent key 均按 `invalid-current-coverage` 拒绝；单纯的分类过滤列表不能证明缺席。
 - `undoPlan` 输出 `{ status, actions, planRevision, revision }`；`actions` 为 `restore` 或 `delete`，只作用于本机。
-- 若任一受影响键在应用后又被本地编辑（内容身份不同，包括被删除），返回 `status:'blocked'`、`reason:'newer-local-edits'`、`keys`，且 **不部分撤销**。
+- 若任一受影响键在应用后又被本地编辑（内容身份、归一化分类或类型不同，包括被删除），返回 `status:'blocked'`、`reason:'newer-local-edits'`、`keys`，且 **不部分撤销**。
 - 无关键的本地编辑不阻止撤销，也不会被撤销覆盖。
 - 远端回滚不在本模块职责内；M6 若需要撤销远端，必须另行设计。
 

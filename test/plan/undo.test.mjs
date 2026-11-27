@@ -32,7 +32,7 @@ test('undo restores the local state captured by the preview', () => {
 
   const local = [setting('setting:a', 1), setting('setting:b', 1)];
   const current = applyPlanLocally(plan, local);
-  const undo = undoPlan({ record, current });
+  const undo = undoPlan({ record, current: { items: current, absentKeys: ['setting:b'] } });
 
   assert.equal(undo.status, 'ready');
   assert.deepEqual(
@@ -49,7 +49,10 @@ test('undo restores local-only items removed by first-join server authority', ()
 
   const record = createUndoRecord({ plan });
   const current = applyPlanLocally(plan, local);
-  const undo = undoPlan({ record, current });
+  const undo = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:localOnly'] },
+  });
 
   assert.equal(undo.status, 'ready');
   assert.deepEqual(applyUndoActions(undo, current), sorted(local));
@@ -63,7 +66,10 @@ test('undo refuses to partially revert when an applied key has a newer local edi
     item.key === 'setting:a' ? setting('setting:a', 3) : item,
   );
 
-  const undo = undoPlan({ record, current });
+  const undo = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:b'] },
+  });
 
   assert.equal(undo.status, 'blocked');
   assert.equal(undo.reason, 'newer-local-edits');
@@ -77,7 +83,10 @@ test('undo allows unrelated local edits and leaves them untouched', () => {
   const local = [setting('setting:a', 1), setting('setting:b', 1)];
   const current = [...applyPlanLocally(plan, local), setting('setting:c', 9)];
 
-  const undo = undoPlan({ record, current });
+  const undo = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:b'] },
+  });
 
   assert.equal(undo.status, 'ready');
   assert.deepEqual(applyUndoActions(undo, current), sorted([...local, setting('setting:c', 9)]));
@@ -88,7 +97,10 @@ test('undo refuses when an applied key was deleted after application', () => {
   const record = createUndoRecord({ plan });
   const current = [];
 
-  const undo = undoPlan({ record, current });
+  const undo = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:a', 'setting:b'] },
+  });
 
   assert.equal(undo.status, 'blocked');
   assert.deepEqual(undo.keys, ['setting:a']);
@@ -118,8 +130,14 @@ test('undo records are JSON serializable and undo plans are deterministic', () =
   const local = [setting('setting:a', 1), setting('setting:b', 1)];
   const current = applyPlanLocally(plan, local);
 
-  const first = undoPlan({ record, current });
-  const second = undoPlan({ record, current });
+  const first = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:b'] },
+  });
+  const second = undoPlan({
+    record,
+    current: { items: current, absentKeys: ['setting:b'] },
+  });
 
   assert.equal(first.revision, second.revision);
   assert.match(first.revision, /^sha256:[0-9a-f]{64}$/);
