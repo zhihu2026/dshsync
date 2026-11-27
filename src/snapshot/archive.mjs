@@ -111,6 +111,9 @@ export function snapshotEntries(snapshot) {
       mode: normalizeMode(file.value.mode),
     });
   }
+  entries.splice(1, entries.length - 1, ...entries.slice(1).sort((left, right) => (
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0
+  )));
   return entries;
 }
 
@@ -139,6 +142,9 @@ export async function snapshotFromEntries(entries) {
   }
   const manifestEntry = byPath.get('snapshot.json');
   if (manifestEntry === undefined) throw new SnapshotError('MISSING_MANIFEST', 'snapshot.json is missing');
+  if (manifestEntry.mode !== 0o644) {
+    throw new SnapshotError('MODE_MISMATCH', 'snapshot.json must be mode 0644');
+  }
   let manifest;
   try {
     manifest = JSON.parse(Buffer.from(manifestEntry.data).toString('utf8'));

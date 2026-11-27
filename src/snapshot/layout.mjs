@@ -97,9 +97,20 @@ export function validateSnapshotFiles(items) {
 
   const filePaths = new Map();
   const rawFilePaths = new Set();
+  const directorySpellings = new Map();
   for (const file of files) {
     filePaths.set(logicalPathKey(`${file.category}/${file.value.root}/${file.path}`), file);
     rawFilePaths.add(`${file.category}/${file.value.root}/${file.path}`);
+    const segments = file.path.split('/');
+    for (let index = 1; index < segments.length; index += 1) {
+      const rawDirectory = segments.slice(0, index).join('/');
+      const directoryKey = logicalPathKey(`${file.category}/${file.value.root}/${rawDirectory}`);
+      const existing = directorySpellings.get(directoryKey);
+      if (existing !== undefined && existing !== rawDirectory) {
+        throw new SnapshotError('PATH_COLLISION', `directory spelling collides: ${existing} vs ${rawDirectory}`);
+      }
+      directorySpellings.set(directoryKey, rawDirectory);
+    }
   }
 
   for (const file of files) {

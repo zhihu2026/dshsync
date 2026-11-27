@@ -216,7 +216,12 @@ test('plugin package projection keeps matching local mappings and blocks mismatc
 
   const target = {
     installed: [
-      { name: '@acme/registry', version: '1.2.3', contentFingerprint: fullDigest('registry-content') },
+      {
+        name: '@acme/registry',
+        version: '1.2.3',
+        contentFingerprint: fullDigest('registry-content'),
+        source: { kind: 'registry', name: '@acme/registry', version: '1.2.3' },
+      },
       { name: '@acme/mutable', version: '1.0.0', contentFingerprint: fullDigest('other') },
     ],
     localMappings: [

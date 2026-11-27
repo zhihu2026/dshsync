@@ -1,4 +1,5 @@
-import { SnapshotError } from './canonical.mjs';
+import { canonicalJson, SnapshotError } from './canonical.mjs';
+import { isDshSyncPackage } from './capture.mjs';
 import {
   createPortablePolicy,
   isDynamicValue,
@@ -16,6 +17,48 @@ const INDEX_PATTERN = /^(0|[1-9][0-9]*)$/;
 
 function cloneJson(value) {
   return structuredClone(value);
+}
+
+function isConditionValue(value) {
+  return isDynamicValue(value) || (typeof value === 'string' && value.trim().startsWith('!!js'));
+}
+
+function targetFacts(target) {
+  return {
+    excludePackages: Array.isArray(target?.excludePackages) ? target.excludePackages : [],
+    protectedPackages: Array.isArray(target?.protectedPackages) ? target.protectedPackages : [],
+    protectedRowIds: new Set([
+      ...(Array.isArray(target?.protectedRowIds) ? target.protectedRowIds : []),
+      ...(Array.isArray(target?.protectedRows) ? target.protectedRows : []),
+    ]),
+    providerRoutes: Array.isArray(target?.providerRoutes) ? target.providerRoutes : [],
+  };
+}
+
+function excludedRowName(facts, ...names) {
+  return names.some((name) => (
+    typeof name === 'string'
+    && (isDshSyncPackage(name) || facts.excludePackages.includes(name) || facts.protectedPackages.includes(name))
+  ));
+}
+
+function knownProviderRoute(facts, plugin, route) {
+  return facts.providerRoutes.includes(route) || facts.providerRoutes.includes(`${plugin}:${route}`);
+}
+
+function packageExclusionReason(facts, ...names) {
+  const clean = names.filter((name) => typeof name === 'string' && name.length > 0);
+  if (clean.some((name) => isDshSyncPackage(name) || facts.excludePackages.includes(name))) return 'self-package';
+  if (clean.some((name) => facts.protectedPackages.includes(name))) return 'protected-package';
+  return undefined;
+}
+
+function sourcesAgree(existing, incoming) {
+  if (existing === undefined || incoming === undefined) return false;
+  const left = sanitizePackageSource(existing);
+  const right = sanitizePackageSource(incoming);
+  if (left === null || right === null) return false;
+  return canonicalJson(left) === canonicalJson(right);
 }
 
 function parsePluginKey(key) {
@@ -56,30 +99,19 @@ function parseFieldPath(field) {
   return decodeConfigFieldPath(field);
 }
 
-function expectContainer(existing, nextSegment) {
-  const expectArray = INDEX_PATTERN.test(nextSegment ?? '');
-  if (existing === undefined) return { create: expectArray ? [] : {} };
-  if (isDynamicValue(existing)) return { error: 'target-expression' };
-  if (expectArray) {
-    if (!Array.isArray(existing)) return { error: 'path-conflict' };
-  } else if (Array.isArray(existing) || existing === null || typeof existing !== 'object') {
+function expectContainer(existing) {
+  if (existing === undefined) return { create: {} };
+  if (isConditionValue(existing)) return { error: 'target-expression' };
+  if (Array.isArray(existing) || existing === null || typeof existing !== 'object') {
     return { error: 'path-conflict' };
   }
   return { container: existing };
 }
 
-function ensureContainer(node, segment, nextSegment) {
-  if (isDynamicValue(node)) return { error: 'target-expression' };
-  if (Array.isArray(node)) {
-    if (!INDEX_PATTERN.test(segment)) return { error: 'path-conflict' };
-    const index = Number(segment);
-    const expected = expectContainer(node[index], nextSegment);
-    if (expected.error !== undefined) return expected;
-    if (expected.create !== undefined) node[index] = expected.create;
-    return { container: node[index] };
-  }
+function ensureContainer(node, segment) {
+  if (isConditionValue(node) || Array.isArray(node)) return { error: 'target-expression' };
   if (node === null || typeof node !== 'object') return { error: 'path-conflict' };
-  const expected = expectContainer(node[segment], nextSegment);
+  const expected = expectContainer(node[segment]);
   if (expected.error !== undefined) return expected;
   if (expected.create !== undefined) node[segment] = expected.create;
   return { container: node[segment] };
@@ -98,25 +130,16 @@ function targetLeafError(descriptor, existing) {
 function setField(config, segments, value, descriptor) {
   let node = config;
   for (let index = 0; index < segments.length - 1; index += 1) {
-    const result = ensureContainer(node, segments[index], segments[index + 1]);
+    const result = ensureContainer(node, segments[index]);
     if (result.error !== undefined) return { error: result.error };
     node = result.container;
   }
+  if (Array.isArray(node)) return { error: 'path-conflict' };
   const last = segments.at(-1);
-  let previous;
-  if (Array.isArray(node)) {
-    if (!INDEX_PATTERN.test(last)) return { error: 'path-conflict' };
-    const index = Number(last);
-    previous = node[index];
-    const error = targetLeafError(descriptor, previous);
-    if (error !== undefined) return { error };
-    node[index] = cloneJson(value);
-  } else {
-    previous = node[last];
-    const error = targetLeafError(descriptor, previous);
-    if (error !== undefined) return { error };
-    node[last] = cloneJson(value);
-  }
+  const previous = node[last];
+  const error = targetLeafError(descriptor, previous);
+  if (error !== undefined) return { error };
+  node[last] = cloneJson(value);
   return { previous };
 }
 
@@ -135,6 +158,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
   const effectivePolicy = policy ?? createPortablePolicy();
   const inputRows = targetRows(target);
+  const facts = targetFacts(target);
 
   const rows = [];
   const byId = new Map();
@@ -178,6 +202,19 @@ export function projectPluginRows({ items, policy, target } = {}) {
       refused.push({ key: item.key, reason: 'invalid-key' });
       continue;
     }
+    const targetRow = byId.get(parsed.id);
+    if (excludedRowName(facts, parsed.plugin)
+      || facts.protectedRowIds.has(parsed.id)
+      || targetRow?.protected === true
+      || targetRow?.managed === false) {
+      refused.push({
+        key: item.key,
+        rowId: parsed.id,
+        plugin: parsed.plugin,
+        reason: excludedRowName(facts, parsed.plugin) ? 'self-package' : 'protected-row',
+      });
+      continue;
+    }
 
     if (parsed.kind === 'row') {
       const disabled = typeof item.value === 'boolean'
@@ -194,7 +231,12 @@ export function projectPluginRows({ items, policy, target } = {}) {
         refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
         continue;
       }
-      let row = byId.get(parsed.id);
+      const existingRow = byId.get(parsed.id);
+      if (existingRow !== undefined && isConditionValue(existingRow.disabled)) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'target-expression' });
+        continue;
+      }
+      let row = existingRow;
       const created = row === undefined;
       if (created) row = createRow(parsed.id, parsed.plugin);
       if (row.name !== parsed.plugin) {
@@ -232,7 +274,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'dynamic-value' });
       continue;
     }
-    const descriptor = classifyField(effectivePolicy, parsed.plugin, parsed.field);
+    const descriptor = classifyField(effectivePolicy, parsed.plugin, segments);
     if (descriptor.portability !== FIELD_PORTABILITY.PORTABLE) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'nonportable-field' });
       continue;
@@ -247,6 +289,28 @@ export function projectPluginRows({ items, policy, target } = {}) {
         reason: validated.reason,
       });
       continue;
+    }
+    const existingRow = byId.get(parsed.id);
+    if (existingRow !== undefined && isConditionValue(existingRow.config)) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'config-root-expression' });
+      continue;
+    }
+    const providerRouteField = effectivePolicy.pluginSchemas?.[parsed.plugin]?.providerRouteField;
+    if (typeof providerRouteField === 'string' && segments[0] === providerRouteField && segments.length >= 3) {
+      const route = segments[1];
+      const providers = existingRow?.config?.[providerRouteField];
+      const routeObject = providers !== null && typeof providers === 'object' && !Array.isArray(providers)
+        ? providers[route]
+        : undefined;
+      if (routeObject !== undefined && isConditionValue(routeObject)) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'target-expression' });
+        continue;
+      }
+      if ((routeObject === undefined || routeObject === null || typeof routeObject !== 'object')
+        && !knownProviderRoute(facts, parsed.plugin, route)) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'unknown-provider-route' });
+        continue;
+      }
     }
 
     let row = byId.get(parsed.id);
@@ -316,6 +380,7 @@ export function projectPluginPackages({ items, target } = {}) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
   const installed = indexBySlot(target?.installed);
   const localMappings = indexBySlot(target?.localMappings);
+  const facts = targetFacts(target);
   const actions = [];
 
   for (const item of items) {
@@ -332,6 +397,24 @@ export function projectPluginPackages({ items, target } = {}) {
       continue;
     }
     const canonicalName = value.name;
+    const exclusion = packageExclusionReason(
+      facts,
+      slot,
+      canonicalName,
+      value.source?.name,
+      value.source?.alias,
+    );
+    if (exclusion !== undefined) {
+      actions.push({
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
+        action: 'blocked',
+        reason: exclusion,
+        version: value.version,
+      });
+      continue;
+    }
     const validation = validatePackageSource({
       name: canonicalName,
       version: value.version,
@@ -376,21 +459,6 @@ export function projectPluginPackages({ items, target } = {}) {
       }
       continue;
     }
-    const current = installed.get(slot);
-    if (current !== undefined && sameIdentity(current)
-      && current.version === value.version
-      && current.contentFingerprint === value.contentFingerprint) {
-      actions.push({
-        slot,
-        name: canonicalName,
-        packageName: canonicalName,
-        action: 'keep',
-        version: value.version,
-        reason: 'installed-content-match',
-        contentFingerprint: value.contentFingerprint,
-      });
-      continue;
-    }
     if (value.source.kind === 'local') {
       actions.push({
         slot,
@@ -399,6 +467,23 @@ export function projectPluginPackages({ items, target } = {}) {
         action: 'blocked',
         reason: 'local-mapping-missing',
         version: value.version,
+      });
+      continue;
+    }
+    const current = installed.get(slot);
+    if (current !== undefined && sameIdentity(current)
+      && current.version === value.version
+      && current.contentFingerprint === value.contentFingerprint
+      && sourcesAgree(current.source, value.source)) {
+      actions.push({
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
+        action: 'keep',
+        version: value.version,
+        reason: 'installed-content-match',
+        contentFingerprint: value.contentFingerprint,
+        source: sanitizePackageSource(value.source),
       });
       continue;
     }

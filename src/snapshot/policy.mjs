@@ -25,7 +25,7 @@ function secret() {
   return Object.freeze({ portability: SECRET });
 }
 
-const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_SHAPE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/;
@@ -74,10 +74,11 @@ export const DEFAULT_PLUGIN_SCHEMAS = deepFreeze({
     },
   },
   '@deepseek-ai/dsh-llm-pi-ai': {
+    providerRouteField: 'providers',
     fields: {
       providers: {
         '*': {
-          displayName: portable('string', { maxLength: 128 }),
+          displayName: portable('string', { minLength: 1, maxLength: 128 }),
           api: deviceLocal(),
           baseURL: deviceLocal(),
           apiKey: secret(),
@@ -181,6 +182,7 @@ export function isDynamicValue(value) {
 
 function validString(value, descriptor) {
   if (typeof value !== 'string') return false;
+  if (descriptor.minLength !== undefined && value.length < descriptor.minLength) return false;
   if (descriptor.maxLength !== undefined && value.length > descriptor.maxLength) return false;
   if (descriptor.values !== undefined && !descriptor.values.includes(value)) return false;
   if (descriptor.pattern !== undefined && !descriptor.pattern.test(value)) return false;
@@ -198,6 +200,22 @@ function validUrl(value, descriptor) {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
   if (parsed.username !== '' || parsed.password !== '') return false;
   if (parsed.search !== '' || parsed.hash !== '') return false;
+  return true;
+}
+
+function isExactVersion(value) {
+  if (typeof value !== 'string') return false;
+  const match = VERSION_SHAPE.exec(value);
+  if (match === null) return false;
+  for (const component of [match[1], match[2], match[3]]) {
+    if (component.length > 1 && component.startsWith('0')) return false;
+  }
+  if (match[4] !== undefined) {
+    for (const identifier of match[4].split('.')) {
+      if (identifier.length === 0) return false;
+      if (/^\d+$/.test(identifier) && identifier.length > 1 && identifier.startsWith('0')) return false;
+    }
+  }
   return true;
 }
 
@@ -336,6 +354,10 @@ export function collectPortableConfig({ pluginName, config, policy }) {
 
   const walk = (value, segments, node) => {
     const path = segments.join('.');
+    if (PROTECTED_FIELD_KEYS.has(segments.at(-1))) {
+      omissions.push({ path, segments: [...segments], reason: 'protected-field' });
+      return;
+    }
     if (isDynamicValue(value)) {
       omissions.push({ path, reason: 'dynamic-value' });
       return;
@@ -393,7 +415,7 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
   const trimmed = spec.trim();
   const resolvedName = actualName ?? name;
   const registry = () => {
-    if (typeof actualVersion !== 'string' || !EXACT_VERSION.test(actualVersion)) {
+    if (!isExactVersion(actualVersion)) {
       return { source: null, reason: 'mutable-version' };
     }
     return {
@@ -467,9 +489,9 @@ function parseGitSource(rawSpec) {
   }
   if (/^https:\/\/[^/]*@/.test(base)) return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
   const parameters = fragment.length === 0 ? [] : fragment.split('&');
-  const commits = parameters.filter((part) => /^[0-9a-f]{40,64}$/i.test(part));
+  const commits = parameters.filter((part) => /^[0-9a-f]{40}$/i.test(part));
   const paths = parameters.filter((part) => part.startsWith('path:'));
-  const others = parameters.filter((part) => !/^[0-9a-f]{40,64}$/i.test(part) && !part.startsWith('path:'));
+  const others = parameters.filter((part) => !/^[0-9a-f]{40}$/i.test(part) && !part.startsWith('path:'));
   if (commits.length !== 1 || paths.length > 1 || others.length > 0) {
     return { source: { kind: 'local' }, reason: 'mutable-source' };
   }
@@ -523,7 +545,7 @@ function urlValidationReason(url) {
 export function validatePackageSource({ name, version, source, contentFingerprint, alias }) {
   if (typeof name !== 'string' || name.length === 0) return { ok: false, reason: 'missing-name' };
   if (typeof version !== 'string' || version.length === 0) return { ok: false, reason: 'missing-version' };
-  if (!EXACT_VERSION.test(version)) return { ok: false, reason: 'mutable-version' };
+  if (!isExactVersion(version)) return { ok: false, reason: 'mutable-version' };
   if (typeof contentFingerprint !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(contentFingerprint)) {
     return { ok: false, reason: 'missing-content-fingerprint' };
   }
@@ -549,10 +571,15 @@ export function validatePackageSource({ name, version, source, contentFingerprin
       if (typeof source.name !== 'string' || !PACKAGE_NAME.test(source.name)) {
         return { ok: false, reason: 'missing-source-name' };
       }
-      if (source.name !== name && (typeof alias !== 'string' || alias !== name)) {
-        return { ok: false, reason: 'source-name-mismatch' };
+      if (source.name !== name) return { ok: false, reason: 'source-name-mismatch' };
+      if (source.alias !== undefined) {
+        if (typeof source.alias !== 'string' || source.alias !== alias) {
+          return { ok: false, reason: 'source-alias-mismatch' };
+        }
+      } else if (typeof alias === 'string' && alias !== name) {
+        return { ok: false, reason: 'source-alias-mismatch' };
       }
-      if (typeof source.version !== 'string' || !EXACT_VERSION.test(source.version)) {
+      if (!isExactVersion(source.version)) {
         return { ok: false, reason: 'mutable-version' };
       }
       if (source.version !== version) return { ok: false, reason: 'source-version-mismatch' };
@@ -560,7 +587,7 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     case 'git': {
       const urlReason = typeof source.url === 'string' ? urlValidationReason(source.url) : 'invalid-source';
       if (urlReason !== undefined) return { ok: false, reason: urlReason };
-      if (typeof source.commit !== 'string' || !/^[0-9a-f]{40,64}$/i.test(source.commit)) {
+      if (typeof source.commit !== 'string' || !/^[0-9a-f]{40}$/i.test(source.commit)) {
         return { ok: false, reason: 'mutable-source' };
       }
       if (source.subdirectory !== undefined) {

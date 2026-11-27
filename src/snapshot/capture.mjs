@@ -6,6 +6,7 @@ import {
   collectPortableConfig,
   createPortablePolicy,
   encodeConfigFieldPath,
+  isDynamicValue,
   sanitizePackageSource,
   validatePackageSource,
 } from './policy.mjs';
@@ -23,6 +24,13 @@ export function isDshSyncPackage(name) {
 
 function excludedPackage(name, extra = []) {
   return isDshSyncPackage(name) || extra.includes(name);
+}
+
+function hasRawCondition(...values) {
+  return values.some((value) => (
+    isDynamicValue(value)
+    || (typeof value === 'string' && value.trim().startsWith('!!js'))
+  ));
 }
 
 function compareOmissions(left, right) {
@@ -187,6 +195,13 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
         id: record.patchId,
         name: canonicalName,
         disabled: record.enabled === false,
+        conditional: hasRawCondition(
+          record.disabled,
+          record.disabledRaw,
+          record.rawDisabled,
+          record.disabledExpression,
+          record.condition,
+        ),
       });
     } else {
       omissions.push({
@@ -323,10 +338,35 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded, elig
       });
       continue;
     }
-    if (typeof record.disabled === 'boolean') {
-      rows.set(record.id, { id: record.id, name: record.name, disabled: record.disabled });
+    const conditional = hasRawCondition(
+      record.disabled,
+      record.disabledRaw,
+      record.rawDisabled,
+      record.disabledExpression,
+      record.condition,
+    );
+    if (conditional) {
+      rows.set(record.id, {
+        id: record.id,
+        name: record.name,
+        disabled: existing?.disabled,
+        conditional: true,
+      });
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        path: record.id,
+        reason: 'conditional-enablement',
+      });
+    } else if (typeof record.disabled === 'boolean') {
+      rows.set(record.id, {
+        id: record.id,
+        name: record.name,
+        disabled: record.disabled,
+        conditional: existing?.conditional === true,
+      });
     } else if (existing === undefined) {
-      rows.set(record.id, { id: record.id, name: record.name, disabled: undefined });
+      rows.set(record.id, { id: record.id, name: record.name, disabled: undefined, conditional: false });
     }
     const collected = collectPortableConfig({ pluginName: record.name, config: record.config, policy });
     const keys = keysForRow(record.id, record.name);
@@ -381,7 +421,7 @@ function enabledRowOrder(inventory, rows) {
   for (const id of source) {
     if (typeof id !== 'string' || order.includes(id)) continue;
     const row = rows.get(id);
-    if (row === undefined || row.disabled === true) continue;
+    if (row === undefined || row.disabled === true || row.conditional === true) continue;
     order.push(id);
   }
   return order;
@@ -440,6 +480,7 @@ export async function captureSnapshot(options = {}) {
     const orderedManagedIds = new Set(
       Array.isArray(inventory.rowOrder) ? inventory.rowOrder.filter((id) => typeof id === 'string') : [],
     );
+    const managedNames = new Set([...trusted.managed.values()].map((row) => row.name));
     eligibleRowIds = new Set(
       [...trusted.managed.keys(), ...orderedManagedIds].filter((id) => !builtInRows.has(id)),
     );
@@ -463,8 +504,9 @@ export async function captureSnapshot(options = {}) {
         }
         continue;
       }
-      if (excluded(row.name) || builtInRows.has(row.id)) continue;
-      if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)) continue;
+      if (excluded(row.name) || builtInRows.has(row.id) || row.managed === false) continue;
+      if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)
+        && row.managed !== true && !managedNames.has(row.name)) continue;
       const current = rows.get(row.id);
       if (current !== undefined && current.name !== row.name) {
         omissions.push({
@@ -479,7 +521,14 @@ export async function captureSnapshot(options = {}) {
         id: row.id,
         name: row.name,
         disabled: typeof row.disabled === 'boolean' ? row.disabled : current?.disabled,
+        conditional: hasRawCondition(
+          row.disabledRaw,
+          row.rawDisabled,
+          row.disabledExpression,
+          row.condition,
+        ) || (isDynamicValue(row.disabled) ? true : current?.conditional === true),
       });
+      eligibleRowIds.add(row.id);
     }
   } else {
     pluginItems = await fallbackPluginItems({
@@ -517,7 +566,7 @@ export async function captureSnapshot(options = {}) {
     fingerprint: itemFingerprint('order', rowOrder),
   };
   const rowItems = [...rows.values()]
-    .filter((row) => typeof row.disabled === 'boolean' && !excluded(row.name))
+    .filter((row) => typeof row.disabled === 'boolean' && row.conditional !== true && !excluded(row.name))
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
     .map((row) => {
       const value = { name: row.name, disabled: row.disabled };

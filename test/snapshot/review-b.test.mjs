@@ -253,7 +253,13 @@ test('dependency slot and canonical package name stay independent through captur
   assert.equal(install.packageName, '@acme/core');
 
   const aliasedTarget = {
-    installed: [{ slot: '@acme/plugin-alias', name: '@acme/core', version: '1.0.0', contentFingerprint: FULL }],
+    installed: [{
+      slot: '@acme/plugin-alias',
+      name: '@acme/core',
+      version: '1.0.0',
+      contentFingerprint: FULL,
+      source: { kind: 'registry', name: '@acme/core', version: '1.0.0', alias: '@acme/plugin-alias' },
+    }],
     localMappings: [],
   };
   const aliased = api.projectPluginPackages({ items: [item], target: aliasedTarget });

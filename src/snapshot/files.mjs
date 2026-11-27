@@ -156,17 +156,18 @@ async function resolveEntry(absolutePath, allowedRoots) {
   return { kind: 'other', info };
 }
 
-function targetCredentialReason(realPath, allowedRoots, kind) {
-  const root = containingRoot(allowedRoots, realPath);
-  if (root === undefined) return 'symlink-outside-approved';
-  const segments = relative(root, realPath).split(sep).filter((segment) => segment.length > 0);
-  for (const [index, segment] of segments.entries()) {
-    const final = index === segments.length - 1;
-    if (isCredentialFile(segment)) {
-      return final && kind === 'file' ? 'credential-file' : 'credential-ancestry';
-    }
-    if (isExcludedDirectory(segment) || isCredentialDirectory(segment)) return 'credential-ancestry';
+function canonicalAdmissionReason(realPath, boundaries, kind) {
+  const containing = boundaries.filter((root) => isWithin(root, realPath));
+  if (containing.length === 0) return 'symlink-outside-approved';
+  const fullReason = credentialPathReason(realPath);
+  if (fullReason !== undefined) return fullReason;
+  let broadest = containing[0];
+  for (const root of containing) {
+    if (root.length < broadest.length) broadest = root;
   }
+  const relativePath = relative(broadest, realPath);
+  const relativeReason = credentialPathReason(relativePath);
+  if (relativeReason !== undefined) return relativeReason;
   return undefined;
 }
 
@@ -309,7 +310,7 @@ async function captureSkillTree(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsupported-entry');
       continue;
     }
-    const targetReason = targetCredentialReason(resolved.realPath, state.allowedRoots, resolved.kind);
+    const targetReason = canonicalAdmissionReason(resolved.realPath, state.allowedRoots, resolved.kind);
     if (targetReason !== undefined) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, targetReason);
       continue;
@@ -336,18 +337,8 @@ async function captureSkillTree(state, options) {
   state.activeDirectories.delete(directoryReal);
 }
 
-function rootBoundaryCredentialReason(approvedRoots, rootReal, rootIsSymlink) {
-  const check = (value) => credentialPathReason(value) !== undefined;
-  if (check(rootReal)) return 'root-credential';
-  for (const root of approvedRoots) {
-    if (root !== rootReal && !isWithin(root, rootReal) && !isWithin(rootReal, root)) continue;
-    if (check(root)) return 'root-credential';
-    if (root !== rootReal && isWithin(root, rootReal) && check(relative(root, rootReal))) {
-      return 'root-credential';
-    }
-  }
-  if (rootIsSymlink && approvedRoots.length === 0) return 'root-outside-approved';
-  return undefined;
+function rootBoundaryCredentialReason(rootReal) {
+  return credentialPathReason(rootReal) !== undefined ? 'root-credential' : undefined;
 }
 
 async function captureSkillRoot(state, options) {
@@ -370,7 +361,7 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
-  const boundaryReason = rootBoundaryCredentialReason(state.approvedRoots, rootReal, rootInfo.isSymbolicLink());
+  const boundaryReason = rootBoundaryCredentialReason(rootReal);
   if (boundaryReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', boundaryReason);
     return;
@@ -412,7 +403,7 @@ async function captureSkillRoot(state, options) {
       continue;
     }
     if (resolved.kind !== 'directory' && resolved.kind !== 'file') continue;
-    const targetReason = targetCredentialReason(resolved.realPath, scopedRoots, resolved.kind);
+    const targetReason = canonicalAdmissionReason(resolved.realPath, scopedRoots, resolved.kind);
     if (targetReason !== undefined) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, targetReason);
       continue;
@@ -428,6 +419,11 @@ async function captureSkillRoot(state, options) {
       if (skillResolved.kind !== 'file' || basename(skillResolved.realPath) !== 'SKILL.md') continue;
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
       const markerLogicalPath = `${entry.name}/SKILL.md`;
+      const markerAdmission = canonicalAdmissionReason(skillResolved.realPath, scopedRoots, 'file');
+      if (markerAdmission !== undefined) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, markerAdmission);
+        continue;
+      }
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath)) continue;
       const markerCaptured = await captureFile(state, {
         realPath: skillResolved.realPath,
@@ -471,6 +467,11 @@ async function captureInstruction(state, options) {
   }
   const info = await lstatOrNull(path);
   if (info === null) return;
+  const homeBoundary = rootBoundaryCredentialReason(homeReal);
+  if (homeBoundary !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'home-credential');
+    return;
+  }
   const allowed = [homeReal, ...state.approvedRoots];
   const resolved = await resolveEntry(path, allowed);
   if (resolved.kind === 'outside') {
@@ -485,7 +486,7 @@ async function captureInstruction(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'not-a-file');
     return;
   }
-  const targetReason = targetCredentialReason(resolved.realPath, allowed, 'file');
+  const targetReason = canonicalAdmissionReason(resolved.realPath, allowed, 'file');
   if (targetReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', targetReason);
     return;
