@@ -199,6 +199,17 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - **connection identity**：connect 在用户效果路径先 `ensureNamespace()` 再 verify/register（preview/status 不写）；`vaultId` 使用显式值（如 `default`），缺省由规范化 baseUrl+username 派生；state 绑定 opaque `connectionId`（base+user+vault），变化时无 pending 清空 base/undo/preview，pending 则拒绝。
 - **状态边界**：state 读前 stat 限额、写前序列化限额；WAL phase-specific 字段校验；JSON null 拒绝；retained blobs 完整性；repair DTO 不含 raw validator/revisionToken。
 
+## R4 补充（reviewer-d）
+
+- landed publish：恢复先用 candidate revision 识别实际落地，再验 generation/validator/raw/peer/running version；未知初始发布不再被旧 remoteBefore fence 卡死。
+- repair：prepared M10 candidate（bytes/generation/digest/original/observedHead）在效果前持久化，恢复按实际 head bytes/generation 判定 exact-landed/unchanged-original/superseded；legacy M2 fallback 的原始 head bytes 进入本地 bounded quarantine；invalid-head 与 damaged-revision 均走 WAL。
+- CAS：raw head digest 与 opaque validator 独立绑定，raw 变化即 stale；仅已限定策略下 raw 相同的 token 转换可放行；实际 guard 持久化后再 dispatch；post-commit 用完整 head identity 核对。
+- Desktop scope：order 只发实际变更维度；row/order 删除在 preview 和执行器统一拒绝；不再出现 preview ready、executor blocked 的不一致。
+- no-op：automatic no-op 走 apply 的完整 observation/confirmation/base reducer；不直接读取/写入 pre-preview state。
+- completion：normal/recovered 共用一个 transition，精确消费 releasedKeys/rejoinCategories 并更新 ledger；本地 undo 用 retained blobs 可在远端不可用时恢复。
+- connection：所有 facade 端口产生 connectionId；connect 在 namespace/register 前绑定/校验 pending；vaultId 显式或稳定派生并持久化。
+- 验证：harness 精确归档 M4 4377cbf、M5 3cb4dfa、M10 f727960；81/81；直接运行 61 total / 8 pass / 53 skip。
+
 ## 正确性边界（必须明确）
 
 - 协调层不直接使用 HTTP `If-Match`，也不构造/比较原始弱 ETag。head 的 `revisionToken`（M10：`etag:<strong-etag>` 或 `digest:<sha256>`）优先作为不透明 validator；只有弱 ETag 且无 token → `blocked` `weak-etag`。

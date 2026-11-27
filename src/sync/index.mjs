@@ -226,6 +226,29 @@ export async function createSyncCoordinator(input = {}) {
   let disposed = false;
   let facadeTail = Promise.resolve();
 
+  async function bindConnection(current, ports) {
+    if (!ports.connectionId) return current;
+    if (current.connectionId && current.connectionId !== ports.connectionId) {
+      if (activeOperationState(current)) {
+        throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
+      }
+      current.connectionId = ports.connectionId;
+      current.baseRevisionId = null;
+      current.lastPreview = null;
+      current.undo = null;
+      current.restoreUndo = null;
+      current.rejoinCategories = [];
+      current.fieldOverrides = [];
+      current.lastResult = null;
+      current.operation = null;
+      await stateStore.write(current);
+    } else if (!current.connectionId) {
+      current.connectionId = ports.connectionId;
+      await stateStore.write(current);
+    }
+    return current;
+  }
+
   function activeOperationState(state) {
     return state.operation && state.operation.phase !== 'completed' ? state.operation : null;
   }
@@ -265,6 +288,7 @@ export async function createSyncCoordinator(input = {}) {
         stateStore,
         deviceId: current.deviceId,
         vaultId: current.vaultId ?? providedPorts.store.vaultId,
+        connectionId: providedPorts.connectionId ?? sha256Hex(`${providedPorts.store.vaultId ?? current.vaultId ?? ''}\u0000${providedPorts.deviceId ?? current.deviceId ?? ''}`),
         dshVersion: desktopVersion,
         passphraseProvider: typeof providedPorts.passphrase === 'function' ? providedPorts.passphrase : async () => passphrase,
         peerRecordVersion: providedPorts.peerRecordVersion ?? 1,
@@ -326,6 +350,7 @@ export async function createSyncCoordinator(input = {}) {
       stateStore,
       deviceId,
       vaultId,
+      connectionId: sha256Hex(`${webdav.baseUrl}\u0000${webdav.username ?? ''}\u0000${vaultId}`),
       dshVersion: desktopVersion,
       passphraseProvider: async () => passphrase,
       peerRecordVersion: providedPorts?.peerRecordVersion ?? 1,
@@ -339,26 +364,7 @@ export async function createSyncCoordinator(input = {}) {
     if (disposed) throw new SyncError('disposed', '同步协调器已关闭。');
     const current = await currentState();
     const ports = await resolvePorts(current);
-    if (ports.connectionId) {
-      if (current.connectionId && current.connectionId !== ports.connectionId) {
-        if (activeOperationState(current)) {
-          throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
-        }
-        current.connectionId = ports.connectionId;
-        current.baseRevisionId = null;
-        current.lastPreview = null;
-        current.undo = null;
-        current.restoreUndo = null;
-        current.rejoinCategories = [];
-        current.fieldOverrides = [];
-        current.lastResult = null;
-        current.operation = null;
-        await stateStore.write(current);
-      } else if (!current.connectionId) {
-        current.connectionId = ports.connectionId;
-        await stateStore.write(current);
-      }
-    }
+    await bindConnection(current, ports);
     if (!engine || force || engineSignature !== ports.signature) {
       engine = createSyncEngine({
         plan: ports.plan,

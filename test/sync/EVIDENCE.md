@@ -8,8 +8,9 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `04af7b7`（review tip） |
+| M4 snapshot | wt-4 工作树 | `4377cbf`（review tip） |
 | M5 desktop transaction | wt-5 工作树 | `3cb4dfa` |
+| M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
 ## 测试命令
@@ -23,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 80
-# pass 80
+# tests 81
+# pass 81
 # fail 0
 # skipped 0
 # duration_ms ~17s
@@ -34,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 80, pass 8, fail 0, skipped 52
+# tests 61 total, pass 8, fail 0, skipped 53
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 80/80 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 81/81 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -74,7 +75,7 @@ node --test test/sync/*.test.mjs
 | 23 | 缺失/伪造 peer 记录 | blocked | noop |
 | 27 | M7 门面/撤销持久化 | follow-server / applied | bidirectional / 其他 |
 
-## GREEN 覆盖（80 项）
+## GREEN 覆盖（81 项）
 
 `test/sync/coordination.test.mjs`（13）：
 
@@ -209,7 +210,8 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 
 真实依赖 pin（脚本会校验并在缺失/不匹配时 `exit 2`）：
 
-- M4 `04af7b7`
+- M4 `4377cbf`
+- M10 `f727960`
 - M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`
 
 ### R2 覆盖映射
@@ -272,3 +274,30 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - M10 的真实 lock lifecycle/Apache 未由 M6 执行。
 - M7/M8 live Host/Desktop mixed-case facade F0/F1/F2 需用下一 pinned assembly 重跑；M6 已给出 connect namespace/vaultId 与 connection binding。
 - 跨协调器分布式原子性仍为效果前重验+CAS/fence+事后检测。
+
+
+## R4（reviewer-d）修复证据
+
+### 对照与验证
+
+- reviewer-d 在 M10 `ac351da` 下指出 78/80（2 个是合法 `writeStrategy:'etag'` 字符串断言）；修复后同一 M6 代码在 M10 main `f727960`、M4 `4377cbf`、M5 `3cb4dfa` 的 harness 为 **81 tests / 81 pass**。
+- 新增 landed-uncertain publish recovery、M10 prepared repair、row/order scope、automatic no-op、connection rebind、validator 泄漏字段检查等回归；reviewer-c 的 15 probes 仍全绿。
+- worktree 直接运行：**61 total，8 pass / 53 explicit skip**（M4/M5 未合 main）。
+
+### R4 覆盖
+
+- P1.1 landed publish：recovery 先按 `target.revisionId` 识别实际落地的 candidate，再校验 generation/validator/raw/peer/running version；新增 loopback lost-reply 测试（fresh engine 返回 applied，base 指向实际 head）。
+- P1.2 repair identity：prepared M10 candidate 的 `candidateDigest/generation/bytes/original/observedHead` 持久化并在恢复时按实际 bytes/generation 匹配；exact-landed 成功、unchanged-original 明确 not-applied、superseded 清 fence；legacy M2 路径保留本地 quarantine bytes；damaged revision 与 invalid head 两形式均走 WAL。
+- P1.3 CAS：pre-CAS 独立比较 raw head digest 与 opaque validator；raw 变化即 stale；仅 raw 相同（已限定策略的 token 转换）允许 validator 变化；实际 guard 持久化后再 dispatch；post-commit 比较 revision/generation/validator/raw（token 转换按同 raw 允许）。
+- P1.4 Desktop scope：order 只传实际变化的维度；row/order 删除在 preview/所有执行器一致拒绝（`unsupported-effect`），remote-only 与 local-only 不再一个 ready 一个拒绝；真实 M4 order 双键测试只传 bundles，protected row 预拒绝。
+- P1.5 automatic no-op：统一走 `apply` 的确认/重算/状态 reducer；local edit 或后续 head 变化返回 stale，不再直接 read/write pre-preview state；duplicate audit 由 engine exclusive + facade serial 化。
+- P1.6 release/rejoin completion：operation 持久化 `releasedKeys/rejoinCategories`；正常/恢复/undo 使用同一 transition，release 只消费实际 restore 的 key，rejoin 只清除实际完成分类，recovery 更新 ledger。
+- P1.7 local undo：undo/restoreUndo 的 local proof 可在无远端可用时完成；recovery 在 committed/observed revision 不可读时优先使用 operation retained blobs，不要求远端快照。
+- P1.8 connection rebind：facade 端口现在都产生 `connectionId`（base+user+vault）；connect 在 namespace/registration 前绑定/校验 pending，变化且无 pending 清 base/preview/undo/ledger，pending 拒绝；vaultId 使用显式 default/派生值并持久化。
+- P2：status/repair 泄漏测试改为检查内部 validator 字段和 raw 值（不再匹配合法 strategy label）；state 要求 owner identity、remote-pending target、phase-specific proof；JSON null/超限/坏 WAL 继续 fail closed；harness 按 M4/M5/M10 exact commits 归档并缺失即 exit 2。
+
+### R4 未完成
+
+- M8/M7 live F0/F1/F2 仍需真实打包 assembly；M6 已保留 F0 namespace/connection binding。
+- 真实 Apache lock-mode lifecycle 由 M10 自测；M6 侧 harness 使用 M10 main store，未启动 Apache。
+- 跨协调器分布式原子性仍非单一事务；结构有效但 revision forbidden/unavailable 的 head 仍只报告、不自动修复。

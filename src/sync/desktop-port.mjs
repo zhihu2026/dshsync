@@ -163,6 +163,7 @@ export function buildDesktopPort(options = {}) {
       coverage: {
         sourceRoots: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? null,
         hostCwd: extraCapture.hostCwd ?? null,
+        hostHome: extraCapture.hostHome ?? null,
         roots: extraCapture.roots ?? null,
       },
     };
@@ -223,7 +224,13 @@ export function buildDesktopPort(options = {}) {
     }
     const currentOrder = orderFromItems(current.items);
     const resultOrder = orderFromItems(resultItems);
-    const orderChanged = JSON.stringify(currentOrder) !== JSON.stringify(resultOrder);
+    const currentBundles = current.items.find((item) => item.key === 'order:bundles');
+    const resultBundles = resultItems.find((item) => item.key === 'order:bundles');
+    const currentRows = current.items.find((item) => item.key === 'order:rows');
+    const resultRows = resultItems.find((item) => item.key === 'order:rows');
+    const bundlesChanged = currentBundles?.fingerprint !== resultBundles?.fingerprint;
+    const rowsChanged = currentRows?.fingerprint !== resultRows?.fingerprint;
+    const orderChanged = bundlesChanged || rowsChanged;
     const files = projected.files ?? { writes: [], omissions: [] };
     const currentByKey = new Map(current.items.map((item) => [item.key, item]));
     const resultByKey = new Map(resultItems.map((item) => [item.key, item]));
@@ -284,8 +291,8 @@ export function buildDesktopPort(options = {}) {
     };
     const projectedOrders = projected.orders;
     const protectedPackages = effectiveTarget?.protectedPackages ?? [];
-    const bundlesPresent = projectedOrders?.bundles?.present === true;
-    const rowsPresent = projectedOrders?.rows?.present === true;
+    const bundlesPresent = projectedOrders?.bundles?.present === true && bundlesChanged;
+    const rowsPresent = projectedOrders?.rows?.present === true && rowsChanged;
     const managedSlots = Array.isArray(projectedOrders?.bundles?.managedSlots)
       ? projectedOrders.bundles.managedSlots
       : Array.isArray(projectedOrders?.bundles?.requested)
@@ -364,6 +371,8 @@ export function createDesktopPort(options = {}) {
     target,
     policy,
     release,
+    hostCwd,
+    hostHome,
     transactionOptions = {},
     approvals,
   } = options;
@@ -420,6 +429,8 @@ export function createDesktopPort(options = {}) {
       inventory,
       pluginConfigs: await hostAdapter.pluginConfigs(),
       omissions: inventory.rowOmissions ?? [],
+      ...(hostCwd === undefined ? {} : { hostCwd }),
+      ...(hostHome === undefined ? {} : { hostHome }),
       ...(typeof capture === 'function' ? await capture() : capture ?? {}),
     };
   };

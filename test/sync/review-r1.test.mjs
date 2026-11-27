@@ -598,3 +598,33 @@ test('connect initializes the WebDAV namespace on an empty server before verifyi
   assert.equal(result.paired, false);
   assert.equal(typeof result.devices.length, 'number');
 });
+
+test('a landed uncertain initial publish is reconciled by a fresh engine instead of fenced', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  seed(world);
+  const real = world.stores[DEVICE_A];
+  const store = {
+    ...real,
+    async publish(options) {
+      const result = await real.publish(options);
+      const error = new Error('lost reply');
+      error.code = 'WRITE_OUTCOME_UNKNOWN';
+      throw error;
+    },
+  };
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const stateStore = await createFileStateStore({ directory: await mkdtemp(join(tmpdir(), 'm6-landed-')) });
+  await stateStore.write(await world.states[DEVICE_A].read());
+  const engine = engineFor(world, DEVICE_A, { store, stateStore });
+  await engine.configure({ mode: 'bidirectional' });
+  const first = await engine.syncNow({ seed: true });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  const head = await real.readHead();
+  assert.ok(head.head);
+  const fresh = engineFor(world, DEVICE_A, { store: real, stateStore });
+  const recovered = await fresh.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
+});

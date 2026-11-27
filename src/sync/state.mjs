@@ -35,6 +35,7 @@ export function createInitialState({ deviceId = null } = {}) {
     lastResult: null,
     fieldOverrides: [],
     rejoinCategories: [],
+    localQuarantine: [],
   };
 }
 
@@ -47,6 +48,8 @@ export function normalizeState(value) {
   if (value.operation !== null && value.operation !== undefined) {
     const operation = value.operation;
     if (typeof operation !== 'object' || Array.isArray(operation)
+      || typeof operation.vaultId !== 'string' || operation.vaultId.length === 0
+      || typeof operation.deviceId !== 'string' || operation.deviceId.length === 0
       || typeof operation.phase !== 'string' || !OPERATION_PHASES.has(operation.phase)
       || typeof operation.id !== 'string' || operation.id.length === 0
       || typeof operation.kind !== 'string' || operation.kind.length === 0) {
@@ -62,7 +65,8 @@ export function normalizeState(value) {
         throw new StateError('OPERATION_WAL_INVALID', 'durable local operation lacks required proofs');
       }
     }
-    if (operation.phase === 'remote-pending' && operation.kind !== 'repairRemote' && !operation.target) {
+    if ((operation.phase === 'remote-pending' || operation.phase === 'remote-committed')
+      && (!operation.target || typeof operation.target !== 'object')) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its candidate');
     }
     if (operation.phase === 'remote-committed' && operation.kind !== 'repairRemote'
@@ -83,6 +87,10 @@ export function normalizeState(value) {
     : [];
   state.rejoinCategories = Array.isArray(value.rejoinCategories)
     ? value.rejoinCategories.filter((category) => typeof category === 'string' && category.length > 0)
+    : [];
+  state.localQuarantine = Array.isArray(value.localQuarantine)
+    ? value.localQuarantine.filter((entry) => entry && typeof entry === 'object'
+      && typeof entry.digest === 'string' && typeof entry.bytes === 'string').slice(0, 8)
     : [];
   for (const key of ['lastPreview', 'pending', 'localTransaction', 'undo', 'restoreUndo', 'lastResult', 'resumeFollow', 'operation']) {
     const entry = state[key];

@@ -24,7 +24,7 @@ test('valid durable state and operation roundtrip', async () => {
   const memory = createMemoryStateStore(createInitialState({ deviceId: 'device-a' }));
   const state = await memory.read();
   state.operation = {
-    id: 'op-1', kind: 'apply', phase: 'remote-pending', planRevision: 'sha256:p',
+    id: 'op-1', kind: 'apply', phase: 'remote-pending', planRevision: 'sha256:p', vaultId: 'vault-a', deviceId: 'device-a',
     localActions: [], undo: null, reason: null, transaction: null,
     target: { revisionId: 'a'.repeat(64) }, committed: null,
     remoteBefore: { generation: null, revision: null, validator: null, peerFingerprint: null },

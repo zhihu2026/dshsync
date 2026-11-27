@@ -1,5 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+function rawValidatorLeak(value, seen = new Set()) {
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'string' && (value.startsWith('W/') || value.startsWith('"sha256-') || value.startsWith('digest:') || value.startsWith('etag:'));
+  }
+  if (seen.has(value)) return false;
+  seen.add(value);
+  for (const [key, child] of Object.entries(value)) {
+    if (['etag', 'revisionToken', 'token', 'validator'].includes(key)) return true;
+    if (rawValidatorLeak(child, seen)) return true;
+  }
+  return false;
+}
+
 import { createFakeDesktop } from './helpers/fake-desktop.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
 import { createMemoryStateStore, createInitialState } from '../../src/sync/state.mjs';
@@ -237,6 +250,7 @@ test('first join adopts server snapshot, preserves local-only copies and can und
   await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
   await world.engines[DEVICE_A].syncNow({ seed: true });
   world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
+  world.desktops[DEVICE_B].setItem(orderItem('order:bundles', ['alpha']));
   const localOnlyFile = fileItem('skill', 'agents-home', 'beta.md', 'local note\n');
   world.desktops[DEVICE_B].setItem(localOnlyFile.item, localOnlyFile.blob);
   const preview = await world.engines[DEVICE_B].preview({});
@@ -409,7 +423,7 @@ test('status is redacted, reports devices and transaction, and exposes no secret
   assert.equal(typeof status.remote.headGeneration, 'string');
   const text = JSON.stringify(status);
   assert.equal(text.includes(world.passphrase), false);
-  assert.equal(text.includes('etag'), false);
+  assert.equal(rawValidatorLeak(JSON.parse(text)), false);
   assert.equal(text.includes('http://'), false);
   const preview = await world.engines[DEVICE_B].preview({});
   const previewText = JSON.stringify(preview);

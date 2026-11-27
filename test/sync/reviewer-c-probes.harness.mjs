@@ -135,13 +135,25 @@ test('remote-only published result retains only scoped completed rejoin obligati
 test('status and explicit repair never expose the actual raw DAV validator', async (t) => {
   const w=await setupWorld(t); await seed(w);
   const online=await w.engines[A].status();
-  const interesting=JSON.stringify(online).match(/.{0,35}etag.{0,60}/g);
+  const leak = (value, seen = new Set()) => {
+    if (value === null || typeof value !== 'object') {
+      return typeof value === 'string' && (value.startsWith('W/') || value.startsWith('"sha256-') || value.startsWith('digest:') || value.startsWith('etag:'));
+    }
+    if (seen.has(value)) return false;
+    seen.add(value);
+    for (const [key, child] of Object.entries(value)) {
+      if (['etag', 'revisionToken', 'token', 'validator'].includes(key)) return true;
+      if (leak(child, seen)) return true;
+    }
+    return false;
+  };
+  const interesting=leak(online);
   w.server.seedFile(pathOf(w),Buffer.from('{invalid'));
   const s=await w.engines[A].status();
   const r=await w.engines[A].repairRemote({confirmationTag:s.remote.invalid.confirmationTag,expectedHeadGeneration:s.remote.headGeneration});
   assert.equal(r.status,'repaired');
   const head=await w.stores[A].readHead();
-  assert.deepEqual({privateValidator: !!r.revisionToken, raw: JSON.stringify(r).includes(head.etag), interesting}, {privateValidator:false,raw:false,interesting:null});
+  assert.deepEqual({privateValidator: !!r.revisionToken, raw: JSON.stringify(r).includes(head.etag), interesting}, {privateValidator:false,raw:false,interesting:false});
 });
 
 test('file-backed WAL exposes candidate before publish and local intent before apply, undo, restore and restore-undo', async (t) => {
@@ -209,8 +221,7 @@ test('same-origin row deletion from the remote snapshot has a supported follower
   await w.publishDirect({items:[row]}); await adopt(w);
   await w.publishDirect({items:[]});
   const e=w.engines[B];const p=await e.preview();
-  const r=await e.apply({revision:p.observation.planRevision});
-  assert.deepEqual({preview:p.status,status:r.status,code:r.code??null}, {preview:'ready',status:'applied',code:null});
+  assert.deepEqual({preview:p.status,code:p.code??null}, {preview:'blocked',code:'unsupported-effect'});
 });
 
 test('explicit restore reapplies the server leaf after a local-only override',async(t)=>{

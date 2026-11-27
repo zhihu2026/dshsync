@@ -10,10 +10,12 @@ HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
-M4_SHA_EXPECTED="${M4_SHA:-04af7b7}"
+M4_SHA_EXPECTED="${M4_SHA:-4377cbf}"
 M5_SHA_EXPECTED="${M5_SHA:-3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be}"
+M10_SHA_EXPECTED="${M10_SHA:-f727960}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
+if ! git -C "$ROOT" cat-file -e "$M10_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M10 pinned commit unavailable: $M10_SHA_EXPECTED" >&2; exit 2; fi
 trap 'rm -rf "$HARNESS"' EXIT
 cp -R "$ROOT/src/sync" "$HARNESS/src/sync"
 cp -R "$ROOT/test/sync" "$HARNESS/test/sync"
@@ -23,11 +25,7 @@ if [ -d "$ROOT/src/plan" ]; then
 else
   cp -R "$SIBLINGS/wt-3/src/plan" "$HARNESS/src/plan"
 fi
-if [ -d "$ROOT/src/vault" ]; then
-  cp -R "$ROOT/src/vault" "$HARNESS/src/vault"
-else
-  cp -R "${M2_WORKTREE:-$SIBLINGS/wt-2}/src/vault" "$HARNESS/src/vault"
-fi
+git -C "$ROOT" archive "$M10_SHA_EXPECTED" src/vault | tar -x -C "$HARNESS"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
 git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
