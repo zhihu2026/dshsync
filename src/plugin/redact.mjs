@@ -202,6 +202,7 @@ export function projectSettingsResponse(value, secrets = []) {
   return {
     settings: projectSettings(value.settings, secrets),
     status: isPlainObject(value.status) ? projectStatus(value.status, secrets) : undefined,
+    ...(typeof value.followError === 'string' ? { followError: redactText(value.followError, secrets) } : {}),
   }
 }
 

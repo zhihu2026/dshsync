@@ -87,3 +87,12 @@ test('resumeFollow is a field-level Remote action and forwards key(s)', async ()
     (error) => error.code === 'DSHSYNC_INVALID_INPUT',
   )
 })
+
+test('a coordinator status failure degrades the status DTO instead of failing the RPC', async () => {
+  const coordinator = automaticCoordinator({ async status() { const error = new Error('not configured'); error.code = 'not-configured'; throw error } })
+  const { service } = await harness(coordinator)
+  const status = await service.status()
+  assert.equal(status.sync.code, 'not-configured')
+  assert.equal(status.sync.connected, false)
+  assert.equal(status.sync.devices.length, 0)
+})

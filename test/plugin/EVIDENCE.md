@@ -95,8 +95,8 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 77
-# pass 77
+# tests 78
+# pass 78
 # fail 0
 # duration_ms ~480
 ```
@@ -213,8 +213,8 @@ The 25 failures were the review findings themselves:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 77
-# pass 77
+# tests 78
+# pass 78
 # fail 0
 ```
 
@@ -380,3 +380,52 @@ This validates live facts, selected ctx services, roots, runtime version/protoco
 owner DTOs and input forms, but **not** actual operation effects: preview is blocked
 at the missing passphrase, device pairing/WebDAV are unconfigured, and no sync ran.
 The exact final packaged tip must repeat §9 plus real operation effects after merges.
+
+## 11. Isolated local-only owner seam (settings + credentials, no sync)
+
+Same pinned assembly as §10, rebuilt from:
+- M4 `feat/dshsync-portable-snapshot-and-privacy-bo` `d424762`
+- M5 `feat/dshsync-exact-install-and-desktop-transa` `9180171`
+- M6 `feat/dshsync-sync-operation-coordination` `d9454bf`
+  - `src/vault` tree `1a069d8d580728fc4f9670fa31544d6c349ca0c0`
+  - `src/plan` tree `02fefe62aa0fbc42fd1cb0ced56ebd74cd3a0018`
+- M10 lock source absent from this assembly (not needed for local-only settings/credential checks).
+
+Fresh isolated rc.5 Desktop; only `status`, passphrase/WebDAV credential actions,
+`updateSettings` and `pluginInventory/list` were called. No connect, preview,
+publish, apply, restore, WebDAV connection or server write.
+
+```text
+initial status     deviceId dev-…, secrets passphrase/webdav configured=false,
+                   coordinator available=true
+save passphrase    200 {passphrase:{configured:true}}
+forget passphrase  200 {passphrase:{configured:false}}; status confirms false
+re-save passphrase 200 configured=true
+save WebDAV        200 {baseUrl,username}, no password field returned
+same binding no password      200 (reuses stored password, response value omitted)
+changed binding no password   200 ok=false DSHSYNC_CONNECTION_REENTRY_REQUIRED
+changed binding with password 200; status shows the new baseUrl/username, never the password
+forget WebDAV      200 configured=false; status confirms false
+re-save WebDAV     200; status configured=true
+concurrent updateSettings: skills=false + plugins=false -> both HTTP 200 ok
+status categories  {plugins:false,instructions:true,skills:false}
+no-cookie status   401 unauthorized
+credential file    mode 0600, under <instance>/home, records dshsync/passphrase + dshsync/webdav
+secret surface scan
+  known passphrases/passwords in portable profile files (package.json, cordis.patch.yml,
+  pnpm-lock.yaml, state settings.json, workspace.json): none
+  known secrets in all RPC response texts: none
+restart            same deviceId, same secrets configured flags and categories
+no-cookie after restart 401
+```
+
+A seam defect found and fixed: with WebDAV configured but no vaultId, coordinator
+`status()` could throw `not-configured`, which made `updateSettings` fail even
+though the settings were already committed. `syncStatus()` now degrades that
+status DTO (code included, no throw), and `updateSettings` tolerates a follow-command
+failure while still persisting/returning the local settings. Concurrent category
+updates now both return success and persist both changes.
+
+This proves the local-only credential/settings seam and device identity; it is not
+a product pass. Actual WebDAV/vault/device pairing and sync effects remain for the
+merged package.

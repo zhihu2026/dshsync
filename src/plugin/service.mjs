@@ -210,8 +210,23 @@ export class DshSyncService extends ServiceBase {
 
   async syncStatus() {
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) return null
-    const status = await this.coordinator.coordinator.status()
-    return { mode: this.settings.get().mode, ...status }
+    try {
+      const status = await this.coordinator.coordinator.status()
+      return { mode: this.settings.get().mode, ...status }
+    } catch (error) {
+      return {
+        schemaVersion: 1,
+        mode: this.settings.get().mode,
+        connected: false,
+        paired: false,
+        devices: [],
+        version: { local: this.desktop?.version ?? null, remote: null, comparison: null, equal: false, lowerDevice: null },
+        remote: { valid: false, headGeneration: null },
+        transaction: { state: 'confirmed', reason: null, restartRequired: false },
+        follow: { enabled: this.settings.get().follow, intervalMinutes: this.settings.get().autoIntervalMinutes },
+        code: typeof error?.code === 'string' ? error.code : 'status-unavailable',
+      }
+    }
   }
 
   async status() {
@@ -451,14 +466,19 @@ export class DshSyncService extends ServiceBase {
       if (input.mode !== undefined) validateMode(input.mode)
       const settings = await this.settings.update(input)
       this.configureScheduler(settings)
+      let followError = null
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null) {
-        await this.coordinator.coordinator.follow({
-          enabled: settings.follow,
-          intervalMinutes: settings.autoIntervalMinutes,
-          mode: settings.mode,
-        })
+        try {
+          await this.coordinator.coordinator.follow({
+            enabled: settings.follow,
+            intervalMinutes: settings.autoIntervalMinutes,
+            mode: settings.mode,
+          })
+        } catch (error) {
+          followError = typeof error?.code === 'string' ? error.code : 'follow-not-configured'
+        }
       }
-      return { settings, status: await this.status() }
+      return { settings, status: await this.status(), ...(followError === null ? {} : { followError }) }
     })
   }
 
