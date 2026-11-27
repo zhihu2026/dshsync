@@ -1,0 +1,98 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { loadDesktopPort } from '../../src/plugin/ports.mjs'
+
+function facts(overrides = {}) {
+  const services = {
+    pluginManager: { listPlugins: async () => [] },
+    configEditor: { entries: async () => [] },
+    pluginInventory: { list: async () => ({ entries: [] }) },
+  }
+  const ctx = {
+    get(key) {
+      if (key === 'pluginManager') return services.pluginManager
+      if (key === 'configEditor') return services.configEditor
+      if (key === 'pluginInventory') return services.pluginInventory
+      return undefined
+    },
+  }
+  return {
+    ctx,
+    profile: { dir: '/tmp/profile', home: '/tmp/home', patchPath: '/tmp/profile/cordis.patch.yml', installAnchor: '/tmp/app/package.json', startedBundles: [] },
+    desktop: { version: '0.2.2-rc.5', hostProtocolVersion: 4 },
+    stateDir: '/tmp/home/state/dshsync',
+    ...overrides,
+  }
+}
+
+function moduleTable(calls) {
+  return {
+    desktop: {
+      async hostAdapterFromContext(input) {
+        calls.push(['hostAdapterFromContext', input])
+        return { readInventory: async () => ({ rows: [] }) }
+      },
+    },
+    snapshot: {
+      captureSnapshot() {},
+      projectSnapshot() {},
+    },
+    sync: {
+      async createDesktopPort(input) {
+        calls.push(['createDesktopPort', input])
+        return { kind: 'desktop-port' }
+      },
+    },
+  }
+}
+
+test('the real Host facts are passed through M5 adapter and M6 createDesktopPort', async () => {
+  const base = facts()
+  const calls = []
+  const table = moduleTable(calls)
+  const result = await loadDesktopPort({
+    ...base,
+    importModule: async (url) => {
+      if (url.includes('/desktop/index.mjs')) return table.desktop
+      if (url.includes('/snapshot/index.mjs')) return table.snapshot
+      if (url.includes('/sync/index.mjs')) return table.sync
+      throw new Error(`unexpected module ${url}`)
+    },
+  })
+  assert.equal(result.available, true)
+  assert.equal(result.reason, null)
+  assert.deepEqual(result.port, { kind: 'desktop-port' })
+
+  const adapterInput = calls.find(([name]) => name === 'hostAdapterFromContext')[1]
+  assert.equal(adapterInput.profileContext, base.profile)
+  assert.equal(adapterInput.dshVersion, '0.2.2-rc.5')
+  assert.equal(adapterInput.hostProtocolVersion, 4)
+  assert.equal(adapterInput.hmr, false)
+  assert.deepEqual(adapterInput.roots, { 'dsh-home': '/tmp/home', 'agents-home': adapterInput.roots['agents-home'] })
+  assert.ok(Array.isArray(adapterInput.excludePackages))
+  assert.equal(adapterInput.services.pluginManager, base.ctx.get('pluginManager'))
+
+  const portInput = calls.find(([name]) => name === 'createDesktopPort')[1]
+  assert.equal(typeof portInput.hostAdapter.readInventory, 'function')
+  assert.equal(portInput.stageRoot, '/tmp/home/state/dshsync/stage')
+  assert.equal(portInput.profileDir, '/tmp/profile')
+  assert.deepEqual(portInput.roots, adapterInput.roots)
+})
+
+test('missing host services or dependency modules are explicit unavailable facts, not fake ports', async () => {
+  const noServices = facts({ ctx: { get: () => undefined } })
+  const missing = await loadDesktopPort({ ...noServices, importModule: async () => { throw new Error('should not import') } })
+  assert.deepEqual(missing, { available: false, reason: 'host-services-unavailable' })
+
+  const base = facts()
+  const result = await loadDesktopPort({
+    ...base,
+    importModule: async (url) => {
+      if (url.includes('/desktop/index.mjs')) throw Object.assign(new Error('missing'), { code: 'ERR_MODULE_NOT_FOUND' })
+      return {}
+    },
+  })
+  assert.equal(result.available, false)
+  assert.equal(result.reason, 'desktop-adapter-not-installed')
+  assert.equal(result.port, undefined)
+})

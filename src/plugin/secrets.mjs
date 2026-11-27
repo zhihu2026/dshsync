@@ -54,6 +54,9 @@ function normalizeBaseUrl(value) {
   if (url.username !== '' || url.password !== '') {
     throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not embed credentials')
   }
+  if (url.search !== '' || url.hash !== '') {
+    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not carry a query or fragment')
+  }
   const normalized = url.toString().replace(/\/+$/, '')
   return normalized
 }
@@ -104,28 +107,30 @@ export function createSecretStore({ credentials }) {
       if (password !== undefined && typeof password !== 'string') {
         throw new SecretError('DSHSYNC_INVALID_SECRET', 'password must be a string')
       }
-      const existing = await readPayload(WEBDAV_KEY)
-      const existingUrl = typeof existing?.baseUrl === 'string' ? existing.baseUrl : undefined
-      const existingUser = typeof existing?.username === 'string' ? existing.username : undefined
-      const bindingChanged = existingUrl !== undefined && (existingUrl !== baseUrl || existingUser !== username)
+      let resolved
+      await credentials.modifyRecord(WEBDAV_KEY, async (currentRecord) => {
+        const existing = payloadOf(currentRecord)
+        const existingUrl = typeof existing?.baseUrl === 'string' ? existing.baseUrl : undefined
+        const existingUser = typeof existing?.username === 'string' ? existing.username : undefined
+        const bindingChanged = existingUrl !== undefined && (existingUrl !== baseUrl || existingUser !== username)
 
-      if (bindingChanged && (password === undefined || password.length === 0)) {
-        throw new SecretError(
-          'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
-          'The WebDAV password is bound to its base URL and username; enter it again after changing either',
-        )
-      }
-      if (existing === undefined && (password === undefined || password.length === 0)) {
-        throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
-      }
-      const resolved = password !== undefined && password.length > 0
-        ? password
-        : existing.password
-      if (typeof resolved !== 'string' || resolved.length === 0) {
-        throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
-      }
-      await write(WEBDAV_KEY, { baseUrl, username, password: resolved })
-      return { baseUrl, username, password: resolved }
+        if (bindingChanged && (password === undefined || password.length === 0)) {
+          throw new SecretError(
+            'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
+            'The WebDAV password is bound to its base URL and username; enter it again after changing either',
+          )
+        }
+        if (existing === undefined && (password === undefined || password.length === 0)) {
+          throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
+        }
+        const nextPassword = password !== undefined && password.length > 0 ? password : existing?.password
+        if (typeof nextPassword !== 'string' || nextPassword.length === 0) {
+          throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
+        }
+        resolved = { baseUrl, username, password: nextPassword }
+        return { kind: 'grant', payload: resolved }
+      })
+      return resolved
     },
 
     async readWebDav() {

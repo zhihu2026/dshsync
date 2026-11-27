@@ -25,6 +25,7 @@ export function createFollowScheduler({
   let handle = null
   let running = false
   let disposed = false
+  let current = null
 
   function clear() {
     if (handle !== null) {
@@ -47,15 +48,19 @@ export function createFollowScheduler({
       return
     }
     running = true
-    try {
-      const result = await poll()
-      onResult?.(result)
-    } catch (error) {
-      onError?.(error)
-    } finally {
-      running = false
-      schedule()
-    }
+    current = (async () => {
+      try {
+        const result = await poll()
+        onResult?.(result)
+      } catch (error) {
+        onError?.(error)
+      } finally {
+        running = false
+        current = null
+        schedule()
+      }
+    })()
+    await current
   }
 
   function stopPolling() {
@@ -73,9 +78,10 @@ export function createFollowScheduler({
     stop() {
       stopPolling()
     },
-    dispose() {
+    async dispose() {
       disposed = true
       stopPolling()
+      if (current !== null) await current
     },
     get intervalMinutes() {
       return minutes

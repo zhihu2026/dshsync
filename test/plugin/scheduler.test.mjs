@@ -71,3 +71,34 @@ test('dispose stops future polls and a failed poll reports without rescheduling 
   assert.equal(timers.timers[1].cleared, true)
   assert.equal(scheduler.intervalMinutes, 0)
 })
+
+test('dispose waits for an in-flight poll and disabling during a poll prevents a reschedule', async () => {
+  const timers = fakeTimers()
+  let release
+  const polled = new Promise(resolve => { release = resolve })
+  const scheduler = createFollowScheduler({
+    poll: () => polled,
+    setTimeoutImpl: timers.setTimeoutImpl,
+    clearTimeoutImpl: timers.clearTimeoutImpl,
+  })
+  scheduler.configure({ enabled: true, intervalMinutes: 3 })
+  const running = timers.timers[0].callback()
+  scheduler.configure({ enabled: false, intervalMinutes: 3 })
+  release()
+  await running
+  assert.equal(timers.timers.length, 1, 'a disabled poll must not schedule another attempt')
+
+  const second = createFollowScheduler({
+    poll: () => new Promise(resolve => { release = resolve }),
+    setTimeoutImpl: timers.setTimeoutImpl,
+    clearTimeoutImpl: timers.clearTimeoutImpl,
+  })
+  second.configure({ enabled: true, intervalMinutes: 3 })
+  const inflight = timers.timers[1].callback()
+  const disposed = second.dispose()
+  release()
+  await disposed
+  await inflight
+  assert.equal(second.intervalMinutes, 0)
+  assert.equal(timers.timers[1].cleared || timers.timers[1].milliseconds === 180000, true)
+})

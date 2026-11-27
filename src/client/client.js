@@ -68,6 +68,13 @@ window.__ModuleLoader__.load({
       categoriesHint: '关闭的分类不会同步，各设备保留自己的数据；预览中仍会标出。',
       localOnlyHeading: '仅本机保留',
       refollow: '重新跟随',
+      resumeFollow: '重新跟随此字段',
+      deviceId: '设备 ID',
+      sideLocal: '本机侧',
+      sideRemote: '服务器侧',
+      excluded: '未参与',
+      summary: '摘要计数',
+      writeStrategyUnsupported: '此 WebDAV 服务器既不支持强 ETag CAS 也不支持写锁，写入已禁用：{reasons}',
       previewHeading: '预览与冲突',
       preview: '预览',
       previewHint: '预览只读，不会写入本机或服务器。',
@@ -77,6 +84,7 @@ window.__ModuleLoader__.load({
       planNoop: '无变化',
       planStale: '预览已过期',
       firstJoin: '首次加入：服务器快照将替换本机；本机独有内容会先备份。',
+      firstPullConfirm: '首次采用服务器快照需要显式确认；确认后本机独有内容会先备份。',
       seed: '首次发布本机状态',
       deviceLocal: '仅本机',
       conflictsHeading: '需要选择',
@@ -161,6 +169,13 @@ window.__ModuleLoader__.load({
       categoriesHint: 'A disabled category is not synced; each device keeps its own data and the preview still marks it.',
       localOnlyHeading: 'Kept only on this device',
       refollow: 'Re-follow',
+      resumeFollow: 'Re-follow this field',
+      deviceId: 'Device ID',
+      sideLocal: 'Local side',
+      sideRemote: 'Server side',
+      excluded: 'Excluded',
+      summary: 'Summary',
+      writeStrategyUnsupported: 'This WebDAV server proves neither strong-ETag CAS nor write locks; writes are disabled: {reasons}',
       previewHeading: 'Preview and conflicts',
       preview: 'Preview',
       previewHint: 'Preview is read-only and writes neither locally nor remotely.',
@@ -170,6 +185,7 @@ window.__ModuleLoader__.load({
       planNoop: 'No changes',
       planStale: 'Preview is stale',
       firstJoin: 'First join: the server snapshot replaces this device; local-only content is backed up first.',
+      firstPullConfirm: 'Adopting the existing server snapshot needs explicit confirmation; local-only content is backed up first.',
       seed: 'Publish this device state for the first time',
       deviceLocal: 'device-local',
       conflictsHeading: 'Choose',
@@ -282,6 +298,8 @@ window.__ModuleLoader__.load({
         conflicts: {},
         seed: false,
         repairConfirmed: false,
+        consentKey: null,
+        repairConsentKey: null,
       }
       const listeners = new Set()
       const publish = (patch) => {
@@ -296,6 +314,61 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function observationKey(preview = state.preview, data = state.data) {
+        const plan = preview?.plan
+        const observation = preview?.observation
+        const confirmation = preview?.confirmation
+        const headGeneration = observation?.headGeneration ?? confirmation?.headGeneration ?? null
+        const confirmationTag = observation?.confirmationTag ?? confirmation?.tag ?? null
+        const webdav = data?.secrets?.webdav
+        return JSON.stringify({
+          planRevision: plan?.revision ?? observation?.planRevision ?? null,
+          mode: plan?.mode ?? data?.settings?.mode ?? null,
+          headGeneration,
+          confirmationTag,
+          deviceId: data?.sync?.deviceId ?? null,
+          connection: webdav?.configured === true ? [webdav.baseUrl ?? null, webdav.username ?? null] : null,
+          categories: plan?.categories ?? data?.settings?.categories ?? null,
+          firstJoin: plan?.firstJoin === true,
+          firstJoinAuthority: plan?.firstJoinAuthority ?? null,
+          digests: plan?.digests ?? null,
+        })
+      }
+
+      function repairConsentKeyOf(data = state.data) {
+        const remote = data?.sync?.remote
+        if (remote === undefined || remote.invalid === undefined) return null
+        const tag = remote.invalid.confirmationTag ?? remote.confirmationTag
+        if (typeof remote.headGeneration !== 'string' || typeof tag !== 'string') return null
+        return JSON.stringify({
+          deviceId: data?.sync?.deviceId ?? null,
+          headGeneration: remote.headGeneration,
+          confirmationTag: tag,
+          reason: remote.invalid.reason ?? null,
+        })
+      }
+
+      function reconcileConsent() {
+        const key = observationKey()
+        const repairKey = repairConsentKeyOf()
+        const patch = {}
+        if (key !== state.consentKey) {
+          patch.consentKey = key
+          patch.conflicts = {}
+          patch.seed = false
+          patch.repairConsentKey = repairKey
+          patch.repairConfirmed = false
+        } else if (repairKey !== state.repairConsentKey) {
+          patch.repairConsentKey = repairKey
+          patch.repairConfirmed = false
+        }
+        if (Object.keys(patch).length > 0) publish(patch)
+      }
+
+      function resetConsent() {
+        publish({ conflicts: {}, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+      }
+
       function bindingOf() {
         const observation = state.preview?.observation
         if (observation !== undefined && typeof observation.headGeneration === 'string' && typeof observation.confirmationTag === 'string') {
@@ -304,10 +377,6 @@ window.__ModuleLoader__.load({
         const confirmation = state.preview?.confirmation
         if (confirmation !== undefined && typeof confirmation.headGeneration === 'string' && typeof confirmation.tag === 'string') {
           return { expectedHeadGeneration: confirmation.headGeneration, confirmationTag: confirmation.tag }
-        }
-        const remote = state.data?.sync?.remote
-        if (remote !== undefined && typeof remote.headGeneration === 'string' && typeof remote.confirmationTag === 'string') {
-          return { expectedHeadGeneration: remote.headGeneration, confirmationTag: remote.confirmationTag }
         }
         return null
       }
@@ -331,17 +400,24 @@ window.__ModuleLoader__.load({
         setDraft(field, value) {
           publish({ drafts: { ...state.drafts, [field]: value } })
         },
-        setSeed(value) { publish({ seed: value === true }) },
-        setRepairConfirmed(value) { publish({ repairConfirmed: value === true }) },
+        setSeed(value) {
+          if (state.consentKey === null) return
+          publish({ seed: value === true })
+        },
+        setRepairConfirmed(value) {
+          if (value === true && repairConsentKeyOf() === null) return
+          publish({ repairConfirmed: value === true, repairConsentKey: repairConsentKeyOf() })
+        },
         selectConflict(key, choice) {
+          if (state.consentKey === null) return
           const conflicts = { ...state.conflicts }
           if (choice === undefined) delete conflicts[key]
           else conflicts[key] = choice
           publish({ conflicts })
         },
 
-        async run(key, operation) {
-          publish({ busy: key, notice: null })
+        async run(key, operation, options = {}) {
+          publish({ busy: key, notice: options.preserveNotice === true ? state.notice : null })
           try {
             await operation()
           } catch (error) {
@@ -356,6 +432,7 @@ window.__ModuleLoader__.load({
           try {
             const data = await call('status')
             publish({ phase: 'ready', data })
+            reconcileConsent()
             seedDrafts(data)
           } catch (error) {
             publish({ phase: 'error', error: error?.message ?? String(error) })
@@ -374,8 +451,9 @@ window.__ModuleLoader__.load({
           return await controller.run('refresh', async () => {
             const data = await call('status')
             publish({ phase: 'ready', data, error: null })
+            reconcileConsent()
             seedDrafts(data)
-          })
+          }, { preserveNotice: true })
         },
 
         async preview({ silent = false } = {}) {
@@ -390,6 +468,7 @@ window.__ModuleLoader__.load({
             expectedHeadGeneration,
           })
           publish({ preview: result })
+          reconcileConsent()
           return result
         },
 
@@ -410,6 +489,7 @@ window.__ModuleLoader__.load({
                 drafts: { ...state.drafts, password: '' },
                 notice: { kind: 'ok', message: 'WebDAV connection saved' },
               })
+              reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
             }
@@ -421,7 +501,10 @@ window.__ModuleLoader__.load({
             const result = await call('forgetWebDav')
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...data, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } } })
+              publish({ data: { ...data, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              reconcileConsent()
+            } else {
+              publish({ drafts: { ...state.drafts, password: '' } })
             }
             publish({ notice: { kind: 'ok', message: 'WebDAV connection removed' } })
           })
@@ -445,7 +528,7 @@ window.__ModuleLoader__.load({
             if (data !== null) {
               publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: false } } } })
             }
-            publish({ notice: { kind: 'ok', message: 'Passphrase removed' } })
+            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase removed' } })
           })
         },
 
@@ -460,24 +543,52 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: `The plan is ${plan.status}; nothing was applied` } })
               return
             }
-            if (plan.firstJoin === true && state.seed !== true) {
-              publish({ notice: { kind: 'error', message: 'First join needs the explicit seed confirmation' } })
+            if (observationKey() !== state.consentKey) {
+              publish({ notice: { kind: 'error', message: 'The preview or connection changed; run Preview again before syncing' } })
+              resetConsent()
               return
             }
-            const choices = Object.entries(state.conflicts)
-              .filter(([key]) => (plan.conflicts ?? []).some(conflict => conflict.key === key))
-              .map(([key, choice]) => ({ key, choice }))
-            const result = await call('apply', { revision: plan.revision, choices, seed: state.seed === true })
+            const planConflicts = plan.conflicts ?? []
+            const missingChoice = planConflicts.some(conflict => state.conflicts[conflict.key] === undefined)
+            if (missingChoice) {
+              publish({ notice: { kind: 'error', message: 'Choose an option for every conflict before syncing' } })
+              return
+            }
+            const confirmation = state.preview?.confirmation ?? {}
+            const seedRequired = confirmation.seedRequired === true
+              || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
+            const firstPull = confirmation.firstPullConfirmationRequired === true
+            if ((seedRequired || firstPull) && state.seed !== true) {
+              publish({ notice: { kind: 'error', message: 'First use needs the explicit confirmation shown in the preview' } })
+              return
+            }
+            const choices = planConflicts.map(conflict => ({ key: conflict.key, choice: state.conflicts[conflict.key] }))
+            const seed = seedRequired && state.seed === true
+            const confirmFirstPull = firstPull && state.seed === true
+            const result = await call('apply', { revision: plan.revision, choices, seed, confirmFirstPull })
             publish({ notice: noticeForStatus(result?.status, result) })
             if (result?.status === 'applied' || result?.status === 'noop') {
               const data = state.data
               if (data !== null) {
+                const undoRevision = typeof result.undoRevision === 'string' ? result.undoRevision : (result.status === 'applied' ? data.undoRevision : data.undoRevision)
                 publish({
-                  data: { ...data, lastResult: { at: new Date().toISOString(), status: result.status, undoRevision: result.undoRevision, replacement: result.replacement } },
+                  data: {
+                    ...data,
+                    lastResult: { at: new Date().toISOString(), status: result.status, undoRevision: result.undoRevision, replacement: result.replacement },
+                    undoRevision: result.status === 'applied' ? (result.undoRevision ?? data.undoRevision) : data.undoRevision,
+                    transaction: result.transaction ?? data.transaction,
+                    lastRestore: data.lastRestore,
+                  },
                   preview: null,
-                  conflicts: {},
-                  seed: false,
                 })
+              }
+              resetConsent()
+            } else {
+              resetConsent()
+              await controller.refreshStatus()
+              const data = state.data
+              if (data !== null && result?.transaction !== undefined) {
+                publish({ data: { ...data, transaction: result.transaction } })
               }
             }
           })
@@ -485,21 +596,35 @@ window.__ModuleLoader__.load({
 
         async undo() {
           await controller.run('undo', async () => {
-            const revision = state.data?.lastResult?.undoRevision
+            const revision = state.data?.undoRevision ?? state.data?.lastResult?.undoRevision
             if (typeof revision !== 'string' || revision.length === 0) {
               publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
               return
             }
             const result = await call('undo', { revision })
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
+            if (result?.status === 'undone') {
+              const data = state.data
+              if (data !== null) publish({ data: { ...data, undoRevision: null, lastResult: { at: new Date().toISOString(), status: 'undone' } } })
+            }
+            await controller.refreshStatus()
           })
         },
 
         async restore() {
           await controller.run('restore', async () => {
+            if (state.preview?.plan === undefined || state.preview?.plan === null) {
+              publish({ notice: { kind: 'error', message: 'Run Preview first so the restore binds to a validated observation' } })
+              return
+            }
+            if (observationKey() !== state.consentKey) {
+              publish({ notice: { kind: 'error', message: 'The preview or connection changed; run Preview again' } })
+              resetConsent()
+              return
+            }
             const binding = bindingOf()
             if (binding === null) {
-              publish({ notice: { kind: 'error', message: 'Run Preview first so the restore binds to a validated head' } })
+              publish({ notice: { kind: 'error', message: 'The preview has no validated head generation to restore' } })
               return
             }
             const result = await call('restore', binding)
@@ -508,6 +633,13 @@ window.__ModuleLoader__.load({
               const data = state.data
               if (data !== null) {
                 publish({ data: { ...data, lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision } } })
+              }
+            } else {
+              resetConsent()
+              await controller.refreshStatus()
+              const data = state.data
+              if (data !== null && result?.transaction !== undefined) {
+                publish({ data: { ...data, transaction: result.transaction } })
               }
             }
           })
@@ -518,8 +650,11 @@ window.__ModuleLoader__.load({
             const restoreRevision = state.data?.lastRestore?.revision
             const result = await call('restoreUndo', { restoreRevision })
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
-            const data = state.data
-            if (data !== null) publish({ data: { ...data, lastRestore: null } })
+            if (result?.status === 'undone') {
+              const data = state.data
+              if (data !== null) publish({ data: { ...data, lastRestore: null } })
+            }
+            await controller.refreshStatus()
           })
         },
 
@@ -530,12 +665,16 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: 'There is no invalid remote head to repair' } })
               return
             }
-            if (state.repairConfirmed !== true) {
-              publish({ notice: { kind: 'error', message: 'Confirm that the old remote object is preserved before uploading a repair' } })
+            if (state.repairConsentKey === null || state.repairConsentKey !== repairConsentKeyOf() || state.repairConfirmed !== true) {
+              publish({ notice: { kind: 'error', message: 'Confirm the current invalid head before uploading a repair' } })
               return
             }
             const result = await call('repairRemote', binding)
             publish({ notice: noticeForStatus(result?.status === 'repaired' ? 'applied' : result?.status, result) })
+            if (result?.status === 'repaired') {
+              resetConsent()
+              await controller.refreshStatus()
+            }
           })
         },
 
@@ -588,6 +727,18 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async resumeFollow(key) {
+          await controller.run('resumeFollow', async () => {
+            if (typeof key !== 'string' || key.length === 0) {
+              publish({ notice: { kind: 'error', message: 'Choose a local override to re-follow' } })
+              return
+            }
+            const result = await call('resumeFollow', { key })
+            publish({ notice: noticeForStatus(result?.status === 'noop' ? 'applied' : result?.status, result), preview: null })
+            await controller.refreshStatus()
+          })
+        },
+
         async clearLastResult() {
           await controller.run('clearLastResult', async () => {
             await call('clearLastResult')
@@ -600,15 +751,19 @@ window.__ModuleLoader__.load({
           await controller.run('pairDevice', async () => {
             const own = state.data?.sync?.deviceId
             const others = state.drafts.pairWith.split(/[,\s]+/).map(value => value.trim()).filter(Boolean)
-            const pairWith = [...new Set([own, ...others].filter(value => typeof value === 'string' && value.length > 0))]
-            if (pairWith.length === 0) {
-              publish({ notice: { kind: 'error', message: 'Enter the device IDs to pair' } })
+            if (others.length === 0 || typeof own !== 'string' || own.length === 0) {
+              publish({ notice: { kind: 'error', message: 'Enter the other device ID; this device ID alone cannot establish a pair' } })
               return
             }
+            const pairWith = [...new Set([own, ...others])]
             const result = await call('connect', { pairWith })
+            if (result?.paired !== true) {
+              publish({ notice: { kind: 'error', message: result?.code ?? result?.status ?? 'Device pairing was not confirmed' } })
+              return
+            }
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing saved' } })
+              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
             }
           })
         },
@@ -657,7 +812,7 @@ window.__ModuleLoader__.load({
             : null,
           last !== null
             ? h('div', { className: 'dshsync-item' },
-              h('span', null, `${t('lastResult')}: ${last.status}${last.replacement !== undefined ? ` · ${t('replacement')} ${JSON.stringify(last.replacement)}` : ''}`),
+              h('span', null, `${t('lastResult')}: ${last.status}${last.code !== undefined ? ` · ${last.code}` : ''}${last.message !== undefined ? ` · ${last.message}` : ''}${last.replacement !== undefined ? ` · ${t('replacement')} ${JSON.stringify(last.replacement)}` : ''}`),
               h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.clearLastResult() } }, t('clear')))
             : h('p', { className: 'dshsync-hint' }, t('noResult')),
           lastRestore !== null ? h('p', { className: 'dshsync-hint' }, `${t('lastRestore')}: ${lastRestore.status} (${lastRestore.revision ?? t('unknown')})`) : null,
@@ -743,8 +898,59 @@ window.__ModuleLoader__.load({
             ? h('ul', { className: 'dshsync-list' }, ...snapshot.preview.localOnly.map(entry => h('li', { key: entry.key },
               h('div', { className: 'dshsync-item' },
                 h('span', null, `${entry.label ?? entry.key} — ${entry.reason ?? t('deviceLocal')}`),
-                h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.preview({ silent: true }) } }, t('refollow'))))))
+                (entry.action === 'resumeFollow' || entry.reason === 'local-override')
+                  ? h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.resumeFollow(entry.key) } }, t('resumeFollow'))
+                  : h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.preview({ silent: true }) } }, t('refollow'))))))
             : h('p', { className: 'dshsync-hint' }, t('localNote')))
+      }
+
+      function sideList(entries, label, t) {
+        if (entries === undefined || entries.length === 0) return null
+        return h('div', null,
+          h('h4', null, label),
+          h('ul', { className: 'dshsync-list' }, ...entries.map(entry => h('li', { key: entry.key, className: 'dshsync-mono' },
+            `${entry.key} · ${entry.action}${entry.fingerprint !== undefined ? ` · ${entry.fingerprint}` : ''}`))))
+      }
+
+      function renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller) {
+        const confirmation = snapshot.preview?.confirmation ?? {}
+        const seedRequired = confirmation.seedRequired === true
+          || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
+        const firstPull = confirmation.firstPullConfirmationRequired === true
+        const firstUse = confirmation.kind !== undefined
+          ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
+          : null
+        const excluded = plan.excluded !== undefined && plan.excluded.length > 0
+          ? h('div', null,
+            h('h4', null, t('excluded')),
+            h('ul', { className: 'dshsync-list' }, ...plan.excluded.map(entry => h('li', { key: entry.key, className: 'dshsync-mono' }, `${entry.key} · ${entry.reason}`))))
+          : null
+        const digests = plan.digests !== undefined
+          ? h('p', { className: 'dshsync-hint dshsync-mono' },
+            `${t('digest')} base=${plan.digests.base ?? t('unknown')} · local=${plan.digests.local ?? t('unknown')} · remote=${plan.digests.remote ?? t('unknown')}`)
+          : null
+        const summary = plan.summary !== undefined
+          ? h('p', { className: 'dshsync-hint' }, `${t('summary')} ${JSON.stringify(plan.summary)}`)
+          : null
+        return h('div', { className: 'dshsync-section' },
+          h('div', { className: 'dshsync-row' },
+            h(Tag, { tone: statusTone }, statusLabel),
+            h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`),
+            (seedRequired || firstPull)
+              ? h('div', { className: 'dshsync-row' },
+                h(Switch, { checked: snapshot.seed, label: t('seed'), onChange: value => controller.setSeed(value) }),
+                h('span', null, seedRequired ? t('seed') : t('firstJoin')))
+              : null),
+          firstUse,
+          (seedRequired || firstPull) ? h('p', { className: 'dshsync-hint' }, seedRequired ? t('firstJoin') : t('firstPullConfirm')) : null,
+          summary,
+          digests,
+          h('div', { className: 'dshsync-section' },
+            sideList(plan.sides?.local, t('sideLocal'), t),
+            sideList(plan.sides?.remote, t('sideRemote'), t)),
+          itemList,
+          excluded,
+          conflictList)
       }
 
       function renderPreview(snapshot, t, controller) {
@@ -766,7 +972,7 @@ window.__ModuleLoader__.load({
         const items = plan?.items ?? []
         const itemList = items.length === 0 ? null : h('ul', { className: 'dshsync-list' },
           ...items.map(item => h('li', { key: item.key, className: 'dshsync-mono' },
-            `${item.key} · ${item.action}${deviceLocalKeys.has(item.key) ? ` · ${t('deviceLocal')}` : ''}`)))
+            `${item.key} · ${item.category ?? item.kind} · ${item.action}${item.fingerprint !== undefined ? ` · ${item.fingerprint}` : ''}${deviceLocalKeys.has(item.key) ? ` · ${t('deviceLocal')}` : ''}`)))
         const conflicts = plan?.conflicts ?? []
         const conflictList = conflicts.length === 0 ? null : h('div', null,
           h('h4', null, t('conflictsHeading')),
@@ -797,17 +1003,7 @@ window.__ModuleLoader__.load({
             : plan === undefined
               ? h('div', { className: 'dshsync-section' },
                 h(Tag, { tone: statusTone }, statusLabel))
-              : h('div', { className: 'dshsync-section' },
-              h('div', { className: 'dshsync-row' },
-                h(Tag, { tone: statusTone }, statusLabel),
-                h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`),
-                plan.firstJoin === true
-                  ? h('div', { className: 'dshsync-row' },
-                    h(Switch, { checked: snapshot.seed, label: t('seed'), onChange: value => controller.setSeed(value) }),
-                    h('span', null, t('firstJoin')))
-                  : null),
-              itemList,
-              conflictList))
+              : renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller))
       }
 
       function renderActions(snapshot, t, controller) {
@@ -815,7 +1011,7 @@ window.__ModuleLoader__.load({
         const plan = preview?.plan
         const conflictsUnresolved = (plan?.conflicts ?? []).some(conflict => snapshot.conflicts[conflict.key] === undefined)
         const applyDisabled = plan === undefined || plan === null || conflictsUnresolved || (plan.status !== 'ready' && plan.status !== 'conflict')
-        const undoRevision = snapshot.data?.lastResult?.undoRevision
+        const undoRevision = snapshot.data?.undoRevision ?? snapshot.data?.lastResult?.undoRevision
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
         const restoreUndoAvailable = typeof snapshot.data?.lastRestore?.revision === 'string'
@@ -834,9 +1030,14 @@ window.__ModuleLoader__.load({
             h('span', null, t('repairConfirm')),
             h(Button, { variant: 'outline', disabled: !snapshot.repairConfirmed, onClick: () => { void controller.repair() } }, t('repair'))))
 
+        const writeStrategy = snapshot.data?.sync?.writeStrategy ?? snapshot.data?.writeStrategy
+        const unsupported = writeStrategy === 'unsupported'
+          ? h('p', { className: 'dshsync-hint' }, `${t('writeStrategyUnsupported')} ${JSON.stringify(snapshot.data?.sync?.capabilities?.reasons ?? [])}`)
+          : null
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('actionsHeading')),
           h('p', { className: 'dshsync-hint' }, t('applyHint')),
+          unsupported,
           actions,
           repairPanel)
       }
@@ -868,6 +1069,7 @@ window.__ModuleLoader__.load({
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('devicesHeading')),
           h('p', { className: 'dshsync-hint' }, t('devicesIntro')),
+          h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('deviceId')}: ${sync.deviceId ?? t('unknown')}`),
           upgrade,
           h('ul', { className: 'dshsync-list' }, ...deviceRows),
           pairing)

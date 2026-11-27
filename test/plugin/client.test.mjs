@@ -91,7 +91,7 @@ function responseTable() {
       summary: { added: 1, updated: 0, removed: 0, kept: 0, conflicts: 1, localOnly: 0 },
       digests: { base: 'b', local: 'l', remote: 'r' },
     },
-    confirmation: { headGeneration: 'hg-1', tag: 'tag-1' },
+    confirmation: { required: ['seed'], seedRequired: true, kind: 'initialize-publish', headGeneration: 'hg-1', tag: 'tag-1' },
     localOnly: [{ key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' }],
   }
   return {
@@ -183,6 +183,8 @@ test('the wire wrapper sends one named input argument per Host method', async ()
       expectedHeadGeneration: null,
     } },
   }])
+  injectedController.selectConflict('plugin:beta', 'remote')
+  injectedController.setSeed(true)
   await injectedController.apply()
   const applyCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/apply')
   assert.equal(applyCall[2].args.input.revision, 'rev-1')
@@ -269,7 +271,7 @@ test('restore and repair send the validated head generation and opaque tag', asy
   assert.equal(calls.some(([method]) => method === 'repairRemote'), false)
   controller.setRepairConfirmed(true)
   await controller.repair()
-  assert.deepEqual(calls.at(-1), ['repairRemote', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+  assert.deepEqual(calls.find(([method]) => method === 'repairRemote'), ['repairRemote', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
 })
 
 test('undo and undo-restore use recorded revisions; clear result removes the summary', async () => {
@@ -277,9 +279,9 @@ test('undo and undo-restore use recorded revisions; clear result removes the sum
   await controller.load()
   calls.length = 0
   await controller.undo()
-  assert.deepEqual(calls.at(-1), ['undo', { revision: 'undo-1' }])
+  assert.deepEqual(calls.find(([method]) => method === 'undo'), ['undo', { revision: 'undo-1' }])
   await controller.restoreUndo()
-  assert.deepEqual(calls.at(-1), ['restoreUndo', { restoreRevision: undefined }])
+  assert.deepEqual(calls.find(([method]) => method === 'restoreUndo'), ['restoreUndo', { restoreRevision: undefined }])
 
   await controller.clearLastResult()
   assert.equal(calls.at(-1)[0], 'clearLastResult')

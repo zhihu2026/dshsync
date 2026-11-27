@@ -55,6 +55,7 @@ test('apply forwards the preview revision, conflict choices and explicit seed, t
     revision: 'rev-1',
     choices: [{ key: 'plugin:alpha', choice: 'remote' }],
     seed: true,
+    confirmFirstPull: false,
   }])
   const last = settings.get().lastResult
   assert.equal(last.status, 'applied')

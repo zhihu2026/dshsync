@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const root = new URL('../../', import.meta.url)
 
@@ -41,7 +44,8 @@ test('bundle manifest admits only macOS Desktop and is an installable Cordis bun
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-settings'))
   assert.equal(pkg.dependencies, undefined, 'root package carries no runtime dependencies')
   assert.equal(pkg.private, undefined, 'the package must be installable')
-  assert.match(pkg.engines.dsh, /0\.2\.2-rc\.5/)
+  assert.match(pkg.engines.dsh, /0\.2\.2-rc\.4/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-typert-protocol'], /0\.2\.2-rc\.4/)
 })
 
 test('bundle patch mounts one row and disables it outside macOS Desktop', async () => {
@@ -72,4 +76,16 @@ test('mountDecision is the same admission the patch expresses', async () => {
   assert.equal(mountDecision({ profileName: 'desktop', platform: 'darwin' }).reason, null)
   assert.equal(mountDecision({ profileName: 'web', platform: 'darwin' }).reason, 'not-desktop-profile')
   assert.equal(mountDecision({ profileName: 'desktop', platform: 'linux' }).reason, 'not-macos')
+})
+
+test('the installed desktop-runtime descriptor supplies the trusted version and protocol', async () => {
+  const { readDesktopRuntime } = await import('../../src/plugin/desktop.mjs')
+  const dir = await mkdtemp(join(tmpdir(), 'dshsync-runtime-'))
+  const path = join(dir, 'desktop-runtime.json')
+  await writeFile(path, JSON.stringify({ schemaVersion: 1, release: { version: '0.2.2-rc.5', hostProtocolVersion: 4 } }))
+  const facts = await readDesktopRuntime({ explicitPath: path })
+  assert.deepEqual(facts, { version: '0.2.2-rc.5', hostProtocolVersion: 4 })
+
+  const missing = await readDesktopRuntime({ explicitPath: join(dir, 'absent.json') })
+  assert.equal(missing, null)
 })

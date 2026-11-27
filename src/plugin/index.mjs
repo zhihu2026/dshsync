@@ -11,10 +11,11 @@
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { mountDecision, readRuntimeVersion } from './desktop.mjs'
+import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
 import { createLocalSettings } from './settings.mjs'
 import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
+import { loadDesktopPort } from './ports.mjs'
 import { createFollowScheduler } from './scheduler.mjs'
 import { DshSyncService, SERVICE_KEY, typertProtocolAvailable } from './service.mjs'
 
@@ -61,12 +62,16 @@ export async function apply(ctx, config = {}) {
   const settings = createLocalSettings({ file: join(stateDir, 'settings.json') })
   await settings.load()
   const secrets = createSecretStore({ credentials: ctx.credentials })
+  const runtime = await readDesktopRuntime({ installAnchor: profile.installAnchor, explicitPath: config.desktopRuntime })
   const desktop = {
     profile: profile.name,
     platform: process.platform,
-    version: config.runtimeVersion ?? await readRuntimeVersion(),
-    hostProtocolVersion: config.hostProtocolVersion ?? null,
+    version: config.runtimeVersion ?? runtime?.version ?? await readRuntimeVersion(),
+    hostProtocolVersion: config.hostProtocolVersion ?? runtime?.hostProtocolVersion ?? null,
   }
+  const ports = await loadDesktopPort({ ctx, profile, desktop, stateDir })
+  desktop.hostAdapterAvailable = ports.available
+  desktop.hostAdapterReason = ports.reason
 
   const coordinator = await loadCoordinator({
     profileDir: profile.dir,
@@ -82,6 +87,7 @@ export async function apply(ctx, config = {}) {
       describe: () => secrets.describe(),
     },
     logger: ctx.logger,
+    ports: ports.available ? { desktop: ports.port } : undefined,
   })
   if (!coordinator.available) {
     ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}); the page will report it`)
@@ -89,7 +95,7 @@ export async function apply(ctx, config = {}) {
 
   const service = new DshSyncService(ctx, { settings, secrets, desktop, coordinator, stateDir, scheduler: null })
   const scheduler = createFollowScheduler({
-    poll: () => service.pollFollowOnce(),
+    poll: () => service.pollScheduled(),
     onResult: (result) => {
       if (isPlainObject(result) && result.status === 'unknown') {
         ctx.logger?.warn?.('dshsync: follow poll outcome is unknown; showing it as pending')
@@ -102,9 +108,9 @@ export async function apply(ctx, config = {}) {
   service.scheduler = scheduler
   service.configureScheduler(settings.get())
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
-      scheduler.dispose()
-      void coordinator.coordinator?.dispose?.()
+    ctx.effect(() => async () => {
+      await scheduler.dispose()
+      await coordinator.coordinator?.dispose?.()
     }, 'dshsync: coordinator and follow scheduler disposal')
   }
   return service

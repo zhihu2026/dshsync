@@ -29,6 +29,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   categories: Object.freeze({ plugins: true, instructions: true, skills: true }),
   lastResult: null,
   lastRestore: null,
+  undoRevision: null,
 })
 
 /** A refused device-local settings operation. */
@@ -46,7 +47,7 @@ export class SettingsError extends Error {
 
 const SECRET_FIELD = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
 const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories'])
-const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction'])
+const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction', 'code', 'message'])
 const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision'])
 
 function clone(value) {
@@ -137,6 +138,14 @@ function normalizeResult(entry, keys) {
   if (summary !== undefined) result.summary = summary
   const replacement = normalizeReplacement(entry.replacement)
   if (replacement !== undefined) result.replacement = replacement
+  if (entry.code !== undefined) {
+    if (typeof entry.code !== 'string' || entry.code.length === 0 || entry.code.length > 100) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'result code must be a short string')
+    result.code = entry.code
+  }
+  if (entry.message !== undefined) {
+    if (typeof entry.message !== 'string' || entry.message.length > 1000) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'result message must be a bounded string')
+    result.message = entry.message
+  }
   if (entry.restartRequired !== undefined) {
     if (typeof entry.restartRequired !== 'boolean') throw new SettingsError('DSHSYNC_INVALID_RESULT', 'restartRequired must be a boolean')
     result.restartRequired = entry.restartRequired
@@ -179,7 +188,38 @@ function normalizeLoaded(input) {
     lastRestore: input.lastRestore === undefined || input.lastRestore === null
       ? null
       : normalizeResult(input.lastRestore, RESTORE_KEYS),
+    undoRevision: typeof input.undoRevision === 'string' && input.undoRevision.length > 0 ? input.undoRevision : null,
   }
+}
+
+function applyPatch(base, patch) {
+  if (!isPlainObject(patch) || Object.keys(patch).length === 0) {
+    throw new SettingsError('DSHSYNC_INVALID_SETTINGS', 'update needs at least one setting')
+  }
+  for (const key of Object.keys(patch)) {
+    if (!UPDATE_KEYS.has(key)) throw new SettingsError('DSHSYNC_UNKNOWN_SETTING', `unknown device-local setting: ${key}`)
+  }
+  const candidate = clone(base)
+  if (patch.mode !== undefined) {
+    if (!MODES.includes(patch.mode)) throw new SettingsError('DSHSYNC_INVALID_MODE', `unknown mode: ${patch.mode}`)
+    candidate.mode = patch.mode
+  }
+  if (patch.follow !== undefined) {
+    if (typeof patch.follow !== 'boolean') throw new SettingsError('DSHSYNC_INVALID_SETTINGS', 'follow must be a boolean')
+    candidate.follow = patch.follow
+  }
+  if (patch.autoIntervalMinutes !== undefined) {
+    if (!AUTO_INTERVALS.includes(patch.autoIntervalMinutes)) {
+      throw new SettingsError('DSHSYNC_INVALID_INTERVAL', `interval must be one of ${AUTO_INTERVALS.join(', ')}`)
+    }
+    candidate.autoIntervalMinutes = patch.autoIntervalMinutes
+    if (patch.autoIntervalMinutes === 0 && patch.follow === undefined) candidate.follow = false
+  }
+  if (patch.categories !== undefined) candidate.categories = normalizeCategories(patch.categories, candidate.categories)
+  if (candidate.follow && candidate.autoIntervalMinutes === 0) {
+    throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')
+  }
+  return candidate
 }
 
 /**
@@ -240,33 +280,8 @@ export function createLocalSettings({ file }) {
     },
 
     async update(patch) {
-      if (!isPlainObject(patch) || Object.keys(patch).length === 0) {
-        throw new SettingsError('DSHSYNC_INVALID_SETTINGS', 'update needs at least one setting')
-      }
-      for (const key of Object.keys(patch)) {
-        if (!UPDATE_KEYS.has(key)) throw new SettingsError('DSHSYNC_UNKNOWN_SETTING', `unknown device-local setting: ${key}`)
-      }
-      const candidate = clone(current)
-      if (patch.mode !== undefined) {
-        if (!MODES.includes(patch.mode)) throw new SettingsError('DSHSYNC_INVALID_MODE', `unknown mode: ${patch.mode}`)
-        candidate.mode = patch.mode
-      }
-      if (patch.follow !== undefined) {
-        if (typeof patch.follow !== 'boolean') throw new SettingsError('DSHSYNC_INVALID_SETTINGS', 'follow must be a boolean')
-        candidate.follow = patch.follow
-      }
-      if (patch.autoIntervalMinutes !== undefined) {
-        if (!AUTO_INTERVALS.includes(patch.autoIntervalMinutes)) {
-          throw new SettingsError('DSHSYNC_INVALID_INTERVAL', `interval must be one of ${AUTO_INTERVALS.join(', ')}`)
-        }
-        candidate.autoIntervalMinutes = patch.autoIntervalMinutes
-        if (patch.autoIntervalMinutes === 0 && patch.follow === undefined) candidate.follow = false
-      }
-      if (patch.categories !== undefined) candidate.categories = normalizeCategories(patch.categories, candidate.categories)
-      if (candidate.follow && candidate.autoIntervalMinutes === 0) {
-        throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')
-      }
       await enqueue(async () => {
+        const candidate = applyPatch(current, patch)
         await persist(candidate)
         current = candidate
       })
@@ -277,6 +292,25 @@ export function createLocalSettings({ file }) {
       const result = normalizeResult(entry, RESULT_KEYS)
       await enqueue(async () => {
         const next = { ...clone(current), lastResult: result }
+        await persist(next)
+        current = next
+      })
+      return clone(current)
+    },
+
+    async setUndoRevision(revision) {
+      if (typeof revision !== 'string' || revision.length === 0) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'undo revision must be a non-empty string')
+      await enqueue(async () => {
+        const next = { ...clone(current), undoRevision: revision }
+        await persist(next)
+        current = next
+      })
+      return clone(current)
+    },
+
+    async clearUndoRevision() {
+      await enqueue(async () => {
+        const next = { ...clone(current), undoRevision: null }
         await persist(next)
         current = next
       })

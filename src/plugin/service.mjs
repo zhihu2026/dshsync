@@ -8,6 +8,7 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
+import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 
 let protocol = null
 try {
@@ -55,6 +56,7 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'restore',
   'restoreUndo',
   'repairRemote',
+  'resumeFollow',
   'devices',
   'savePassphrase',
   'forgetPassphrase',
@@ -135,6 +137,7 @@ export class DshSyncService extends ServiceBase {
     this.stateDir = options.stateDir
     this.scheduler = options.scheduler ?? null
     this.lastPreview = null
+    this.operationSecrets = []
   }
 
   /** Refuse every non-owner remote principal; in-process local calls have no invocation. */
@@ -150,31 +153,42 @@ export class DshSyncService extends ServiceBase {
     }
   }
 
-  async redact(error) {
+  async secretValues() {
     let values = []
     try {
       values = await this.secrets.secretValues()
     } catch {
       values = []
     }
-    const raw = error instanceof Error ? error.message : String(error)
-    let message = raw
-    for (const value of values) {
-      if (typeof value === 'string' && value.length > 0) message = message.split(value).join('[redacted]')
-    }
-    return message
+    return [...values, ...this.operationSecrets].filter(value => typeof value === 'string' && value.length > 0)
   }
 
-  async run(action, operation) {
+  async redact(error) {
+    return redactText(error instanceof Error ? error.message : String(error), await this.secretValues())
+  }
+
+  async run(action, operation, extraSecrets = []) {
     if (!ACTIONS.has(action)) throw new RemoteError('dshsync/unknown-action', `unknown action: ${action}`, {})
+    this.operationSecrets = extraSecrets.filter(value => typeof value === 'string' && value.length > 0)
     try {
-      return await operation()
+      const values = await this.secretValues()
+      const value = await operation()
+      return projectForAction(action, value, values)
     } catch (error) {
-      if (error?.isDSHRemoteError === true) throw error
-      if (typeof error?.code === 'string' && error.code.startsWith('DSHSYNC_')) {
-        throw new RemoteError(error.code, await this.redact(error), {})
+      const values = await this.secretValues()
+      if (error?.isDSHRemoteError === true) {
+        throw new RemoteError(
+          error.code,
+          redactText(error.message, values),
+          sanitizeValue(isPlainObject(error.details) ? error.details : {}, values),
+        )
       }
-      throw new RemoteError('dshsync/action-failed', await this.redact(error), { action })
+      if (typeof error?.code === 'string' && error.code.startsWith('DSHSYNC_')) {
+        throw new RemoteError(error.code, redactText(error.message, values), {})
+      }
+      throw new RemoteError('dshsync/action-failed', redactText(error instanceof Error ? error.message : String(error), values), { action })
+    } finally {
+      this.operationSecrets = []
     }
   }
 
@@ -221,41 +235,46 @@ export class DshSyncService extends ServiceBase {
         sync,
         lastResult: settings.lastResult,
         lastRestore: settings.lastRestore,
+        undoRevision: settings.undoRevision,
+        undoAvailable: typeof settings.undoRevision === 'string' && settings.undoRevision.length > 0,
+        restoreAvailable: typeof settings.lastRestore?.revision === 'string',
         transaction: sync?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false },
       }
     })
   }
 
-  async connect(input = {}) {
+  async connect(input) {
     this.owner()
     return await this.run('connect', async () => {
       const coordinator = this.coordinatorOrThrow('connect')
-      if (input !== undefined && !isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'connect input must be an object', {})
+      const request = input === undefined ? {} : input
+      if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'connect input must be an object', {})
       const payload = {}
-      if (input?.pairWith !== undefined) {
-        if (!Array.isArray(input.pairWith) || input.pairWith.length === 0
-          || input.pairWith.some(id => typeof id !== 'string' || id.trim().length === 0)) {
+      if (request.pairWith !== undefined) {
+        if (!Array.isArray(request.pairWith) || request.pairWith.length === 0
+          || request.pairWith.some(id => typeof id !== 'string' || id.trim().length === 0)) {
           throw new RemoteError('DSHSYNC_INVALID_INPUT', 'pairWith must be a non-empty array of locally retained device IDs', {})
         }
-        payload.pairWith = input.pairWith.map(id => id.trim())
+        payload.pairWith = request.pairWith.map(id => id.trim())
       }
       return await coordinator.connect(payload)
     })
   }
 
-  async preview(input = {}) {
+  async preview(input) {
     this.owner()
     return await this.run('preview', async () => {
       const coordinator = this.coordinatorOrThrow('preview')
       const settings = this.settings.get()
-      if (input !== undefined && !isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'preview input must be an object', {})
-      const categories = validateCategories(input?.categories, settings.categories)
+      const request = input === undefined ? {} : input
+      if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'preview input must be an object', {})
+      const categories = validateCategories(request.categories, settings.categories)
       const result = await coordinator.preview({
-        silent: input?.silent === true,
+        silent: request.silent === true,
         mode: settings.mode,
         categories,
-        planRevision: typeof input?.planRevision === 'string' ? input.planRevision : null,
-        expectedHeadGeneration: typeof input?.expectedHeadGeneration === 'string' ? input.expectedHeadGeneration : null,
+        planRevision: typeof request.planRevision === 'string' ? request.planRevision : null,
+        expectedHeadGeneration: typeof request.expectedHeadGeneration === 'string' ? request.expectedHeadGeneration : null,
       })
       this.lastPreview = result
       return result
@@ -272,22 +291,9 @@ export class DshSyncService extends ServiceBase {
         revision,
         choices: validateChoices(input.choices),
         seed: input.seed === true,
+        confirmFirstPull: input.confirmFirstPull === true,
       })
-      if (isPlainObject(result)) {
-        try {
-          await this.settings.recordLastResult({
-            status: typeof result.status === 'string' ? result.status : 'unknown',
-            summary: result.changed,
-            replacement: result.replacement,
-            undoRevision: typeof result.undoRevision === 'string' ? result.undoRevision : undefined,
-            revision,
-            restartRequired: result.restartRequired,
-            transaction: result.transaction,
-          })
-        } catch {
-          // A summary that cannot be stored must not turn a confirmed apply into a failed one.
-        }
-      }
+      await this.recordOutcome(result, { revision })
       return result
     })
   }
@@ -306,20 +312,32 @@ export class DshSyncService extends ServiceBase {
     })
   }
 
-  async undo(input = {}) {
+  async undo(input) {
     this.owner()
     return await this.run('undo', async () => {
       const coordinator = this.coordinatorOrThrow('undo')
-      const revision = typeof input?.revision === 'string' && input.revision.length > 0
-        ? input.revision
-        : this.settings.get().lastResult?.undoRevision
+      const request = input === undefined ? {} : input
+      const stored = this.settings.get()
+      const revision = typeof request.revision === 'string' && request.revision.length > 0
+        ? request.revision
+        : stored.undoRevision ?? stored.lastResult?.undoRevision
       if (typeof revision !== 'string' || revision.length === 0) {
         throw new RemoteError('DSHSYNC_UNDO_UNAVAILABLE', 'There is no recorded change to undo', {})
       }
       const result = await coordinator.undo({ revision })
       if (isPlainObject(result)) {
         try {
-          await this.settings.recordLastResult({ status: typeof result.status === 'string' ? result.status : 'undone', revision })
+          if (result.status === 'undone') {
+            await this.settings.clearUndoRevision()
+            await this.settings.recordLastResult({ status: 'undone', revision })
+          } else {
+            await this.settings.recordLastResult({
+              status: typeof result.status === 'string' ? result.status : 'blocked',
+              code: typeof result.code === 'string' ? result.code : undefined,
+              message: typeof result.message === 'string' ? result.message : undefined,
+              revision,
+            })
+          }
         } catch {
           // The undo outcome is already decided; the summary is advisory.
         }
@@ -343,11 +361,11 @@ export class DshSyncService extends ServiceBase {
     return { expectedHeadGeneration, confirmationTag }
   }
 
-  async restore(input = {}) {
+  async restore(input) {
     this.owner()
     return await this.run('restore', async () => {
       const coordinator = this.coordinatorOrThrow('restore')
-      const binding = this.confirmation(input, 'restore')
+      const binding = this.confirmation(input === undefined ? {} : input, 'restore')
       const result = await coordinator.restore(binding)
       if (isPlainObject(result)) {
         try {
@@ -364,11 +382,12 @@ export class DshSyncService extends ServiceBase {
     })
   }
 
-  async restoreUndo(input = {}) {
+  async restoreUndo(input) {
     this.owner()
     return await this.run('restoreUndo', async () => {
       const coordinator = this.coordinatorOrThrow('restoreUndo')
-      const restoreRevision = typeof input?.restoreRevision === 'string' && input.restoreRevision.length > 0
+      const request = input === undefined ? {} : input
+      const restoreRevision = typeof request.restoreRevision === 'string' && request.restoreRevision.length > 0
         ? input.restoreRevision
         : this.settings.get().lastRestore?.revision
       const result = await coordinator.restoreUndo({ restoreRevision })
@@ -383,12 +402,29 @@ export class DshSyncService extends ServiceBase {
     })
   }
 
-  async repairRemote(input = {}) {
+  async repairRemote(input) {
     this.owner()
     return await this.run('repairRemote', async () => {
       const coordinator = this.coordinatorOrThrow('repairRemote')
-      const binding = this.confirmation(input, 'repairRemote')
+      const binding = this.confirmation(input === undefined ? {} : input, 'repairRemote')
       return await coordinator.repairRemote(binding)
+    })
+  }
+
+  async resumeFollow(input) {
+    this.owner()
+    return await this.run('resumeFollow', async () => {
+      const coordinator = this.coordinatorOrThrow('resumeFollow')
+      if (typeof coordinator.resumeFollow !== 'function') {
+        throw new RemoteError('DSHSYNC_ACTION_UNSUPPORTED', 'The coordinator does not support resumeFollow', {})
+      }
+      const request = input === undefined ? {} : input
+      if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'resumeFollow input must be an object', {})
+      const keys = Array.isArray(request.keys) ? request.keys : (typeof request.key === 'string' ? [request.key] : null)
+      if (keys === null || keys.length === 0 || keys.some(key => typeof key !== 'string' || key.trim().length === 0)) {
+        throw new RemoteError('DSHSYNC_INVALID_INPUT', 'resumeFollow needs a non-empty key or keys', {})
+      }
+      return await coordinator.resumeFollow(request.key === undefined ? { keys: keys.map(key => key.trim()) } : { key: request.key.trim() })
     })
   }
 
@@ -423,33 +459,60 @@ export class DshSyncService extends ServiceBase {
     this.scheduler?.configure({ enabled: settings.follow, intervalMinutes: settings.autoIntervalMinutes })
   }
 
-  /**
-   * One scheduler-driven, pull-only follow poll. It never publishes; it records
-   * the confirmed/pending outcome like any other apply result.
-   * @returns {Promise<unknown>} the coordinator result, or undefined without a coordinator.
-   */
-  async pollFollowOnce() {
-    if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) return undefined
+  /** Record one apply-like outcome without ever clearing undo history. */
+  async recordOutcome(result, extra = {}) {
+    if (!isPlainObject(result)) return
     try {
-      const result = await this.coordinator.coordinator.followOnce()
-      if (isPlainObject(result)) {
-        try {
-          await this.settings.recordLastResult({
-            status: typeof result.status === 'string' ? result.status : 'unknown',
-            summary: result.changed,
-            replacement: result.replacement,
-            undoRevision: typeof result.undoRevision === 'string' ? result.undoRevision : undefined,
-            revision: typeof result.planRevision === 'string' ? result.planRevision : undefined,
-            restartRequired: result.restartRequired,
-            transaction: result.transaction,
-          })
-        } catch {
-          // Advisory summary only.
-        }
+      const values = await this.secretValues()
+      const safe = sanitizeValue(result, values)
+      if (safe.status === 'applied' && typeof safe.undoRevision === 'string' && safe.undoRevision.length > 0) {
+        await this.settings.setUndoRevision(safe.undoRevision)
       }
+      await this.settings.recordLastResult({
+        status: typeof safe.status === 'string' ? safe.status : 'unknown',
+        summary: safe.changed,
+        replacement: safe.replacement,
+        undoRevision: typeof safe.undoRevision === 'string' ? safe.undoRevision : undefined,
+        revision: typeof safe.planRevision === 'string' ? safe.planRevision : extra.revision,
+        code: typeof safe.code === 'string' ? safe.code : (typeof safe.pending?.kind === 'string' ? safe.pending.kind : undefined),
+        message: typeof safe.message === 'string' ? safe.message : (typeof safe.pending?.reason === 'string' ? safe.pending.reason : undefined),
+        restartRequired: safe.restartRequired,
+        transaction: safe.transaction,
+      })
+    } catch {
+      // A summary that cannot be stored must not turn a confirmed outcome into a failed one.
+    }
+  }
+
+  /**
+   * One scheduler-driven automatic tick. M6 owns the mode-aware decision and
+   * serializes duplicate ticks; this method only records the outcome and turns
+   * a thrown failure into a visible, redacted result.
+   * @returns {Promise<unknown>} the coordinator result or a failed outcome.
+   */
+  async pollScheduled() {
+    if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) {
+      const result = { status: 'blocked', code: 'coordinator-unavailable', message: 'The sync coordinator is unavailable' }
+      await this.recordOutcome(result)
+      return result
+    }
+    const coordinator = this.coordinator.coordinator
+    if (typeof coordinator.automaticTick !== 'function' && typeof coordinator.autoSyncTick !== 'function') {
+      const result = { status: 'blocked', code: 'automatic-sync-unavailable', message: 'The coordinator does not provide an automatic tick' }
+      await this.recordOutcome(result)
+      return result
+    }
+    try {
+      const tick = typeof coordinator.automaticTick === 'function' ? coordinator.automaticTick : coordinator.autoSyncTick
+      const result = await tick.call(coordinator, {})
+      await this.recordOutcome(result)
       return result
     } catch (error) {
-      throw new Error(await this.redact(error))
+      const message = await this.redact(error)
+      const code = typeof error?.code === 'string' ? error.code : 'automatic-tick-failed'
+      const result = { status: 'failed', code, message }
+      await this.recordOutcome(result)
+      return result
     }
   }
 
@@ -466,7 +529,7 @@ export class DshSyncService extends ServiceBase {
     return await this.run('savePassphrase', async () => {
       await this.secrets.savePassphrase(input)
       return await this.secrets.describe()
-    })
+    }, [input?.passphrase])
   }
 
   async forgetPassphrase() {
@@ -482,7 +545,7 @@ export class DshSyncService extends ServiceBase {
     return await this.run('saveWebDav', async () => {
       const connection = await this.secrets.saveWebDav(input)
       return { baseUrl: connection.baseUrl, username: connection.username }
-    })
+    }, [input?.password])
   }
 
   async forgetWebDav() {

@@ -9,7 +9,9 @@ cd .tower/worktrees/wt-7
 node --test 'test/plugin/*.test.mjs'
 ```
 
-## 1. RED before the plugin existed
+## 1. Historical loader-only RED (not behavioural proof)
+
+> This first run only proved that the plugin entry/manifest did not exist yet. It is kept for chronology; the behavioural RED is in sections 2 and 6.
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
@@ -93,10 +95,10 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 43
-# pass 43
+# tests 76
+# pass 76
 # fail 0
-# duration_ms ~450
+# duration_ms ~480
 ```
 
 ## 4. What each task's assertions prove
@@ -149,10 +151,10 @@ $ node --test 'test/plugin/*.test.mjs'
     completed or failed poll schedules the next attempt, and dispose clears it. The
     timer never publishes and never performs sync work itself.
 - **Installable package**
-  - `npm pack --dry-run --json --ignore-scripts` ships exactly 11 files:
+  - `npm pack --dry-run --json --ignore-scripts` ships exactly 13 files:
     `README.md`, `cordis.patch.yml`, `package.json`,
     `src/client/client.js`,
-    `src/plugin/{coordinator,desktop,index,secrets,service,settings,scheduler}.mjs`.
+    `src/plugin/{coordinator,desktop,index,ports,redact,scheduler,secrets,service,settings}.mjs`.
   - No `test/`, `.tower/`, `node_modules/`, `.tgz`, `.env` or `.credentials` path.
   - `.gitignore` keeps `node_modules/`, `*.tgz`, `.env`, `.credentials.yaml` out of Git;
     `git ls-files` contains no archive or credential file.
@@ -166,3 +168,109 @@ undo) is M8's mission. M7 proves the Desktop entry, package, owner boundary, loc
 secret/settings handling and UI surface; it does not claim a real sync run. The runtime
 coordinator at `src/sync/index.mjs` is M6's module and is loaded optionally; when absent
 the page reports `coordinator-unavailable` instead of faking success.
+
+
+## 6. Review round 1 — genuine behavioural RED then GREEN
+
+A pre-fix snapshot of `HEAD` (tip `1a4b634`) was extracted to `/tmp/m7-pre`;
+the new review tests were copied in and run there. This is the behaviour of the
+reviewed commit, not a loader-only run.
+
+```text
+$ cd /tmp/m7-pre
+$ node --test test/plugin/{consent,signature,settings-r1,secrets-r1,redaction-r1,scheduler-service,ui-r1}.test.mjs
+# tests 27
+# pass 2
+# fail 25
+```
+
+The 25 failures were the review findings themselves:
+
+- `signature`: six SRC methods declared `input = {}`, which rc.5's reflected signature
+  parser rejects; every Remote method's owner call was asserted separately.
+- `consent`: a new preview revision/head/connection kept the old conflict choice, seed
+  and repair confirmation; restore accepted a status-only tag; repair used a tag from
+  the current status after consenting to an older invalid head.
+- `redaction`: a marked coordinator error kept the configured secret in message **and**
+  details; unknown DTO fields (`passphrase`, `rawConfig`, `sync.raw`) survived; a newly
+  submitted draft password was not part of the redaction set.
+- `settings-r1`: concurrent disjoint category saves lost one change; a noop/blocked/
+  failed poll or `clearLastResult` had no independent undo history; failure code/message
+  were not storable.
+- `secrets-r1`: a WebDAV URL query/fragment was admitted and projected; binding/password
+  reuse was read outside the credential lock, so a stale no-password save could roll back
+  a concurrent rotation/forget.
+- `scheduler-service`: bidirectional still called zero-arg `followOnce`; a thrown poll
+  was logged only and left no visible failure; noop/blocked polls cleared undo; there
+  was no `resumeFollow` endpoint for a field-level override.
+- `ui-r1`: no two-sided diff/fingerprints/exclusions/localOverride action; no visible own
+  device ID; a `pending paired:false` connect result still said “pairing saved”; first
+  publication/first pull shared one seed flag; pending apply did not refresh status;
+  pending restore-undo cleared `lastRestore`; undo was read from `lastResult` instead of
+  independent status.
+
+## 7. GREEN after the review fixes
+
+```text
+$ node --test 'test/plugin/*.test.mjs'
+# tests 76
+# pass 76
+# fail 0
+```
+
+Per area:
+
+```text
+desktop-mount         4/4
+secrets               5/5   + secrets-r1 2/2
+settings              5/5   + settings-r1 5/5
+owner-auth            4/4
+service              11/11
+signature             2/2
+consent               4/4
+client                9/9   + ui-r1 10/10
+scheduler             4/4   + scheduler-service 4/4
+redaction-r1          3/3
+ports                 2/2
+pack                  3/3
+```
+
+`npm pack --dry-run --json --ignore-scripts`: **13 files, 35,250 bytes**, no
+`test/`, `.tower/`, `node_modules/`, `.tgz`, `.env` or `.credentials` entry.
+
+The fixes:
+
+- All 16 existing Remote methods (plus `resumeFollow`) are default-free and owner-checked;
+  the client sends `{args:{}}` or `{args:{input}}` exactly.
+- Consent is keyed by plan revision + head generation/tag + device ID + WebDAV binding +
+  mode/categories/digests. Any change resets conflicts, seed, repair consent; apply
+  requires every conflict chosen; repair requires the current invalid-head key; restore
+  requires a preview observation only.
+- Settings derive/validate/persist inside one queued operation; `undoRevision` is
+  independent of `lastResult`, survives noop/blocked/failed polls and Clear; confirmed
+  undo clears it.
+- Redaction has explicit DTO allowlists for status/preview/action/devices/secrets; marked
+  errors and details are redacted; newly submitted drafts join the secret set; WebDAV URLs
+  with query/fragment are refused.
+- Credential binding/password reuse happen inside one `modifyRecord` callback, covering
+  concurrent rotation and forget.
+- Scheduler is the single owner: it calls M6 `automaticTick()` (both modes), records
+  failed/blocked outcomes, waits for an in-flight poll on dispose and does not reschedule
+  after disable.
+- UI renders the two-sided diff, fingerprints, exclusions, digests, summary, localOverride
+  action; shows own `deviceId`; accepts only `paired:true`; uses `seed` for
+  `initialize-publish` and `confirmFirstPull` for `first-join-server-authority`; pending
+  apply/undo/restore refresh authoritative status without clearing actionable undo or
+  pending `lastRestore`.
+- Host wiring: `ports.mjs` builds M5 `hostAdapterFromContext` from live ctx services and
+  M6 `createDesktopPort` with M4 `captureSnapshot`/`projectSnapshot`, roots and a stage
+  root; runtime version/protocol come from `desktop-runtime.json`; absence is an explicit
+  unavailable fact, not a fake port.
+
+## 8. Still open before final completion
+
+`src/sync` (M6), `src/desktop` (M5) and `src/snapshot` (M4) are not all on this branch/main,
+so the packed artifact is a **pre-integration** package: the adapter correctly reports
+`desktop-unavailable` until those modules are merged. A throwaway actual rc.5/rc.4 install
++ owner-transport smoke (M8-coordinated, no production data) is still required; M7 remains
+open until it passes.
