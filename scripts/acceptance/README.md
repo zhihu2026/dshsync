@@ -1,0 +1,86 @@
+# DSHSYNC isolated acceptance harness
+
+Reproducible end-to-end environment for the DSHSYNC plugin: two real packaged
+DeepSeek Harness Desktop instances plus a real WebDAV server, all inside one
+disposable run root. Nothing here reads or writes the user's `~/.dsh`, default
+Electron user data, saved credentials, real workspaces, NAS, or running Desktop.
+
+## Commands
+
+```bash
+# harness unit layer (no app launch, no server)
+node --test 'test/e2e/*.test.mjs'
+
+# everything below is real: loopback DAV, packaged app, container
+DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/webdav.live.test.mjs
+DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/desktop.live.test.mjs
+DSH_SYNC_ACCEPTANCE_LIVE=1 DSH_SYNC_ACCEPTANCE_DOCKER=1 node --test test/e2e/webdav.live.test.mjs
+
+# one report for the whole environment
+node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product
+```
+
+`run-acceptance.mjs` writes `report.json` and `report.md` into the run root and
+prints the same summary; add `--keep` to inspect the root afterwards.
+
+## What each layer proves
+
+| Layer | Real thing | Verified property |
+| --- | --- | --- |
+| `dav` | stock WsgiDAV 4.3.3 + cheroot on loopback, own Basic-auth user/password, unique namespace | strong validators, same-size same-second ETag refresh, stale/wrong If-Match 412, duplicate `If-None-Match: *` 412, traversal writes stay inside the namespace |
+| `apache` | `local/webdav:2.4.69` container on loopback with `mod_dav`, `mod_dav_fs`, `mod_dav_lock` | only weak ETags are available (ETag CAS impossible, `If-Match: *` and `If-Unmodified-Since` still work), while standard exclusive `LOCK`/`UNLOCK` with `If: (<token>)` is a usable mutually exclusive write path |
+| `desktop` | `/Applications/DeepSeek Harness.app` 0.2.2-rc.5 launched twice from `Contents/MacOS/DeepSeek Harness` | disjoint `DSH_HOME`, `DSH_AGENTS_HOME`, `--user-data-dir`, workspace, singleton lock, host port and 32-byte browser-session secret; both hosts ready at once |
+| `product` | the instance's own owner transport (`POST /api/dshSync/*` with the instance-signed browser cookie) | contracted M7/M6 endpoints exist and the product scenarios run against them |
+
+## Isolation contract
+
+- Each instance gets its own `DSH_HOME`, `DSH_AGENTS_HOME`, `--user-data-dir`,
+  pre-seeded workspace and log file, all created under the run root.
+- The app is launched as a direct binary (never `open -a`), with
+  `--use-mock-keychain`, so `DSH_*` reaches the Host and cookies stay out of the
+  login keychain.
+- Before every launch `assertPathsWithinRun` refuses any path that escapes the
+  run root; after launch `assertDesktopIsolation` refuses shared homes, agent
+  roots, Electron data, workspaces, ports, processes, credentials or locks.
+- The user's running Desktop is observed by pid only and never signalled.
+
+## Test-only DAV validator override
+
+Stock WsgiDAV derives its ETag from inode + integer mtime + size, so a same-size
+rewrite inside one second keeps the same validator and a stale `If-Match` still
+succeeds. The harness starts the stock `WsgiDAVApp` but replaces
+`wsgidav.util.get_file_etag` with the SHA-256 of the file bytes. That single
+override is deliberate and test-only: it lets acceptance distinguish "the
+protocol works" from "the server's validator clock is coarse". The DAV
+implementation, auth, PROPFIND, COPY, MOVE and conditional evaluation are stock.
+
+Stock Apache is still exercised separately and reported as it really behaves:
+weak validators, no ETag CAS, working standard write locks.
+
+## Shared macOS bookkeeping (limitation)
+
+An isolated Desktop launch still touches a small amount of user-level macOS
+state: it may create or update `~/Library/Preferences/com.deepseek.dsh.plist`,
+may leave a 0-byte crash log under `~/Library/Logs/DeepSeek Harness`, and runs
+one update check. The harness only stats these paths (never reads values),
+never replaces or deletes them, and reports the outcome in scenario `S5`. No
+supported env/flag was found to redirect them.
+
+## Version-skew device (P7)
+
+The lower-version device must be an authentic second app release, never a
+spoofed `Info.plist` or a PATH CLI. Public tags publish no app archive, so the
+documented local unsigned build is the supported route:
+
+```bash
+git clone --depth=1 --branch dsh-v0.2.2-rc.4 https://github.com/deepseek-ai/deepseek-harness.git /tmp/dsh-rc4
+NODE="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node"   # 24.21.0
+PNPM="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs" # 11.28.5
+cd /tmp/dsh-rc4 && "$NODE" "$PNPM" install --frozen-lockfile
+"$NODE" "$PNPM" --filter @deepseek-ai/dsh-desktop run package:mac:arm64:unsigned
+```
+
+`DesktopInstance` accepts any app path, reads its version from the bundle and
+gives it its own roots, so a locally built rc.4 app plugs into the same two-
+instance scenario. The build keeps the tag's own version and host runtime; no
+semver injection.
