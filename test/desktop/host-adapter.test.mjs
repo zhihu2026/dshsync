@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, RELEASE, hashPackageTree,
@@ -38,6 +39,26 @@ function makeAdapterServices(fixture, live) {
     },
     configEditor: live.configEditor,
     loader: { entries() { return [] } },
+    pluginPackages: {
+      packageOf(moduleName) {
+        const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
+        const dependencies = manifest.dependencies ?? {}
+        const pkg = packageName(moduleName)
+        if (pkg === undefined) return undefined
+        let slot = Object.hasOwn(dependencies, pkg) ? pkg : undefined
+        if (slot === undefined) {
+          for (const [dependency, spec] of Object.entries(dependencies)) {
+            if (typeof spec === 'string' && spec.startsWith(`npm:${pkg}@`)) { slot = dependency; break }
+          }
+        }
+        if (slot === undefined) return undefined
+        try {
+          const dir = join(fixture.profileDir, 'node_modules', slot)
+          const installed = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+          return { name: installed.name ?? slot, version: installed.version, dir }
+        } catch { return undefined }
+      },
+    },
     pluginManager: {
       ...live.pluginManager,
       async listBundles() {
@@ -189,7 +210,7 @@ test('a managed row that is turned off stays captured and comes back in order wh
 
   const off = await adapter.readInventory()
   assert.deepEqual(off.rowOrder, [])
-  assert.deepEqual(off.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: true }])
+  assert.deepEqual(off.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: true, config: { enabled: true, deviceWidget: 'keep-me' } }])
   const configsOff = await adapter.pluginConfigs()
   const oldConfig = configsOff.find((config) => config.id === 'old-plugin')
   assert.equal(oldConfig.config.deviceWidget, 'keep-me')
@@ -199,7 +220,7 @@ test('a managed row that is turned off stays captured and comes back in order wh
   oldEntry.options.disabled = false
   const on = await adapter.readInventory()
   assert.deepEqual(on.rowOrder, ['old-plugin'])
-  assert.deepEqual(on.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: false }])
+  assert.deepEqual(on.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: false, config: { enabled: true, deviceWidget: 'keep-me' } }])
   const configsOn = await adapter.pluginConfigs()
   assert.equal(configsOn.find((config) => config.id === 'old-plugin').disabled, false)
 })
@@ -353,9 +374,36 @@ test('the context wrapper forwards loader so direct and wrapper adapters agree o
 
 test('tagged alias Git specs parse to a pinned Git source with subdirectory', () => {
   const commit = 'a'.repeat(40)
-  const parsed = sourceFromDependencySpec(`alias-slot@git+https://forge.example.com/a/b.git#${commit}&path:packages/mod`, 'canonical-name')
+  const parsed = sourceFromDependencySpec(`alias-slot@git+https://forge.example.com/a/b.git#${commit}&path:packages/mod`, 'alias-slot')
   assert.deepEqual(parsed, {
     kind: 'git', url: 'https://forge.example.com/a/b.git', commit, alias: 'alias-slot', subdirectory: 'packages/mod',
   })
-  assert.equal(sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}`, 'repo'), null)
+  assert.deepEqual(
+    sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}`, 'repo'),
+    { kind: 'git', url: 'https://git.example.com/repo.git', commit },
+  )
+  assert.deepEqual(
+    sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}&path:packages/mod`, 'repo'),
+    { kind: 'git', url: 'https://git.example.com/repo.git', commit, subdirectory: 'packages/mod' },
+  )
+  // An alias prefix must name the item slot itself.
+  assert.equal(sourceFromDependencySpec(`alias@git+https://git.example.com/repo.git#${commit}`, 'repo'), null)
+})
+
+test('Git sources refuse raw whitespace, control characters, auth, query, fragment and unsafe subdirectories', () => {
+  const commit = 'a'.repeat(40)
+  for (const spec of [
+    `git+https://forge.example.com/a/b.git#${commit} `,
+    ` git+https://forge.example.com/a/b.git#${commit}`,
+    `git+https://forge.example.com/a/b.git?x=1#${commit}`,
+    `git+https://forge.example.com/a/b.git?#${commit}`,
+    `git+https://user@forge.example.com/a/b.git#${commit}`,
+    `git+https://forge.example.com/a/b.git/#${commit}`,
+    `git+https://forge.example.com/a/b.git#${commit}&path:../x`,
+    `git+https://forge.example.com/a/b.git#${commit}&path:a b`,
+    `git+https://forge.example.com/a/b.git#${commit}&path:a//b`,
+    `https:forge.example.com/a/b.git#${commit}`,
+  ]) {
+    assert.equal(sourceFromDependencySpec(spec, 'repo'), null, spec)
+  }
 })

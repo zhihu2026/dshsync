@@ -100,6 +100,9 @@ export async function planPortableWrites({ roots, writes, blobs, transactionId }
     if (components.some((component) => CREDENTIAL_PATH_NAMES.has(component.toLowerCase()) || component === '.dshsync')) {
       return { ok: false, code: 'credential-path', message: `credential/excluded path components stay device-local: ${normalized}` }
     }
+    if (write.category !== undefined && !['instruction', 'skill'].includes(write.category)) {
+      return { ok: false, code: 'invalid-path', message: `unknown portable category: ${String(write.category)}` }
+    }
     if (write.category === 'instruction' && normalized !== 'AGENTS.md') {
       return { ok: false, code: 'invalid-path', message: `instruction files may only be AGENTS.md: ${normalized}` }
     }
@@ -107,8 +110,8 @@ export async function planPortableWrites({ roots, writes, blobs, transactionId }
       const parts = normalized.split('/')
       const valid = parts.length === 1
         ? /^[^/]+\.md$/.test(parts[0])
-        : parts.length >= 2 && parts[0].length > 0 && /^SKILL\.md$/.test(parts[parts.length - 1])
-      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/.../SKILL.md: ${normalized}` }
+        : parts.length >= 2 && parts[0].length > 0
+      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/...: ${normalized}` }
     }
     if (typeof write.contentDigest !== 'string' || !DIGEST.test(write.contentDigest)) {
       return { ok: false, code: 'invalid-request', message: `portable write must carry a verified content digest: ${normalized}` }
@@ -208,14 +211,16 @@ export async function planPortableDeletes({ roots, deletes, affected = [] }) {
     if (components.some((component) => CREDENTIAL_PATH_NAMES.has(component.toLowerCase()) || component === '.dshsync')) {
       return { ok: false, code: 'credential-path', message: `credential/excluded path components stay device-local: ${normalized}` }
     }
+    if (request.category !== undefined && !['instruction', 'skill'].includes(request.category)) {
+      return { ok: false, code: 'invalid-path', message: `unknown portable category: ${String(request.category)}` }
+    }
     if (request.category === 'instruction' && normalized !== 'AGENTS.md') {
       return { ok: false, code: 'invalid-path', message: `instruction files may only be AGENTS.md: ${normalized}` }
     }
     if (request.category === 'skill') {
       const parts = normalized.split('/')
-      const valid = parts.length === 1 ? /^[^/]+\.md$/.test(parts[0])
-        : parts.length >= 2 && parts[0].length > 0 && /^SKILL\.md$/.test(parts[parts.length - 1])
-      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/.../SKILL.md: ${normalized}` }
+      const valid = parts.length === 1 ? /^[^/]+\.md$/.test(parts[0]) : parts.length >= 2 && parts[0].length > 0
+      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/...: ${normalized}` }
     }
     const abs = resolve(portableBase(request, rootAbs), normalized)
     if (!within(rootAbs, abs)) return { ok: false, code: 'invalid-path', message: `path escapes its root: ${normalized}` }
@@ -236,9 +241,14 @@ export async function planPortableDeletes({ roots, deletes, affected = [] }) {
     } else if (info.isFile()) {
       const bytes = await readFile(abs)
       prior = { kind: 'file', base64: bytes.toString('base64'), mode: info.mode & 0o777 }
-      const expected = request.expectedContentDigest ?? affectedByKey.get(request.key)?.beforeFingerprint
+      const approvedBefore = affectedByKey.get(request.key)?.before
+      const expected = request.expectedContentDigest ?? approvedBefore?.digest
       if (typeof expected === 'string' && sha256(bytes) !== expected) {
         return { ok: false, code: 'local-changed-after-approval', message: `${normalized} no longer matches the approved content; re-preview before deleting` }
+      }
+      const expectedMode = request.expectedMode ?? approvedBefore?.mode
+      if (typeof expectedMode === 'number' && (info.mode & 0o777) !== expectedMode) {
+        return { ok: false, code: 'local-changed-after-approval', message: `${normalized} mode no longer matches the approved deletion` }
       }
     } else {
       return { ok: false, code: 'path-collision', message: `target is not a regular file or symlink: ${normalized}` }
@@ -343,9 +353,22 @@ export async function applyPortableWrites(effects) {
   return { ok: true, applied }
 }
 
+async function assertRestorable(effect) {
+  const chain = await inspectPathChain(effect.rootAbs, effect.abs)
+  if (chain.error !== undefined) throw new Error(`cannot restore ${effect.rel}: ${chain.error}`)
+  const unexpectedLinks = (chain.linkedAncestors ?? []).filter((ancestor) =>
+    !(effect.materialized ?? []).some((planned) => planned.abs === ancestor.abs))
+  if (unexpectedLinks.length > 0) throw new Error(`cannot restore ${effect.rel}: an unexpected symlink ancestor exists`)
+  const info = await optionalLstat(effect.abs)
+  if (info?.isDirectory() === true && effect.prior.kind !== 'absent') {
+    throw new Error(`cannot restore ${effect.rel}: the destination became a directory`)
+  }
+}
+
 /** Undo/rollback restore; removes only files/directories this transaction created. */
 export async function restorePortableWrites(effects) {
   for (const effect of [...effects].reverse()) {
+    await assertRestorable(effect)
     const info = await optionalLstat(effect.abs)
     if (effect.prior.kind === 'symlink') {
       if (info !== undefined) await rm(effect.abs, { force: true })
@@ -450,9 +473,13 @@ export async function portableWriteUnchanged(effect) {
 export async function restorePortableWritesAfter(effects) {
   for (const effect of effects) {
     if (effect.after === undefined) continue
+    await assertRestorable(effect)
     if (effect.operation === 'delete') {
       const info = await optionalLstat(effect.abs)
-      if (info !== undefined) await rm(effect.abs, { force: true })
+      if (info !== undefined) {
+        if (info.isDirectory()) throw new Error(`cannot restore ${effect.rel}: the destination became a directory`)
+        await rm(effect.abs, { force: true })
+      }
       continue
     }
     for (const ancestor of effect.materialized ?? []) {
@@ -465,7 +492,8 @@ export async function restorePortableWritesAfter(effects) {
       await mkdir(ancestor.abs, { recursive: true, mode: 0o755 })
     }
     const current = await optionalLstat(effect.abs)
-    if (current !== undefined) await rm(effect.abs, { recursive: true, force: true })
+    if (current?.isDirectory() === true) throw new Error(`cannot restore ${effect.rel}: the destination became a directory`)
+    if (current !== undefined) await rm(effect.abs, { force: true })
     await writeFileAtomicBytes(effect.abs, effect.bytes, { mode: effect.after.mode })
   }
 }

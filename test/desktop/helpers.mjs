@@ -285,10 +285,21 @@ export class FixtureRunner {
       return { exitCode: 0, stdout: `added ${String(entries.length)} package(s)\n`, stderr: '' }
     }
     if (args[0] === 'install') {
+      if (args.includes('--lockfile-only')) {
+        const manifest = JSON.parse(await readFile(join(cwd, 'package.json'), 'utf8'))
+        const entries = []
+        for (const [name, specifier] of Object.entries(manifest.dependencies ?? {})) {
+          try { entries.push(this.recordedEntry(name, specifier)) }
+          catch (error) { return { exitCode: 1, stdout: '', stderr: `${error.message}\n` } }
+        }
+        await this.writeLockfile(cwd, entries)
+        return { exitCode: 0, stdout: 'lockfile updated\n', stderr: '' }
+      }
       const frozen = args.includes('--frozen-lockfile')
       if (frozen) {
         if (this.failFrozen.length > 0) {
           const failure = this.failFrozen.shift()
+          failure.onFailure?.()
           return { exitCode: 1, stdout: '', stderr: failure.message ?? 'ERR_PNPM_FETCH_404: unavailable\n' }
         }
         const lockfile = parseLockfile(await readFile(join(cwd, 'pnpm-lock.yaml'), 'utf8'))
@@ -439,11 +450,14 @@ export async function makeFixture(options = {}) {
       try { manifestJson = JSON.parse(await readFile(join(profileDir, 'node_modules', name, 'package.json'), 'utf8')) } catch { manifestJson = undefined }
       const info = await lstat(join(profileDir, 'node_modules', name)).catch(() => undefined)
       const source = info?.isSymbolicLink() === true ? { kind: 'local' }
-        : manifestJson?.gitHead === undefined ? { kind: 'registry', name, version: manifestJson?.version }
-        : { kind: 'git', url: fixture.packages.get(name)?.url, commit: manifestJson.gitHead }
+        : manifestJson?.gitHead === undefined
+          ? { kind: 'registry', name: manifestJson?.name ?? name, version: manifestJson?.version, ...(manifestJson?.name !== undefined && manifestJson.name !== name ? { alias: name } : {}) }
+          : { kind: 'git', url: fixture.packages.get(name)?.url, commit: manifestJson.gitHead }
+      const loadedVersion = manifestJson?.version ?? null
       plugins.push({
-        name: manifestJson?.name ?? name, slot: name, version: manifestJson?.version ?? null, source,
+        name: manifestJson?.name ?? name, slot: name, version: loadedVersion, source,
         enabled: true, active: true, fiberPhase: 'active', entryId: `entry:${name}`, moduleName: name,
+        loadedVersion, loadedPackageName: manifestJson?.name ?? name, loadedOriginVerified: manifestJson !== undefined,
         contentFingerprint: manifestJson === undefined
           ? undefined : await hashPackageTree(join(profileDir, 'node_modules', name)),
       })
@@ -452,10 +466,12 @@ export async function makeFixture(options = {}) {
       if (bundles.includes(name)) continue
       let manifestJson
       try { manifestJson = JSON.parse(await readFile(join(profileDir, 'node_modules', name, 'package.json'), 'utf8')) } catch { manifestJson = undefined }
+      const loadedVersion = manifestJson?.version ?? null
       plugins.push({
-        name: manifestJson?.name ?? name, slot: name, version: manifestJson?.version ?? null,
+        name: manifestJson?.name ?? name, slot: name, version: loadedVersion,
         source: { kind: 'registry', name: manifestJson?.name ?? name, version: manifestJson?.version },
         enabled: false, active: false, fiberPhase: 'pending', entryId: `entry:${name}`, moduleName: name,
+        loadedVersion, loadedPackageName: manifestJson?.name ?? name, loadedOriginVerified: manifestJson !== undefined,
         contentFingerprint: manifestJson === undefined ? undefined : await hashPackageTree(join(profileDir, 'node_modules', name)),
       })
     }

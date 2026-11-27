@@ -52,6 +52,37 @@ test('R1-1 verification fails closed on an inactive, disabled package with no so
   assert.ok(codes.includes('row-missing'))
 })
 
+test('R1-1b verification binds a registry plugin to its loaded origin and loaded version', () => {
+  const source = { kind: 'registry', name: 'x', version: '2.0.0' }
+  const fingerprint = `sha256:${'b'.repeat(64)}`
+  const proof = {
+    dshVersion: RELEASE.version,
+    plugins: [{ slot: 'x', name: 'x', version: '2.0.0', family: 'registry', source, fingerprint, enabled: true, active: true }],
+    managedNames: ['x'],
+    managedBundleOrder: ['x'],
+    rowOrder: [],
+    rowsDisabled: [],
+  }
+  const base = {
+    dshVersion: RELEASE.version, bundleOrder: ['x'], rowOrder: [], rows: [],
+    plugins: [{ slot: 'x', name: 'x', version: '2.0.0', source, contentFingerprint: fingerprint, enabled: true, active: true }],
+  }
+  const unverified = verifyInventoryProof(proof, { ...base, plugins: [{ ...base.plugins[0] }] })
+  assert.equal(unverified.ok, false)
+  assert.deepEqual(unverified.mismatches.map((mismatch) => mismatch.code), ['loaded-origin-unverified'])
+
+  const noLoadedVersion = verifyInventoryProof(proof, { ...base, plugins: [{ ...base.plugins[0], loadedOriginVerified: true }] })
+  assert.equal(noLoadedVersion.ok, false)
+  assert.deepEqual(noLoadedVersion.mismatches.map((mismatch) => mismatch.code), ['loaded-version-unavailable'])
+
+  const moved = verifyInventoryProof(proof, { ...base, plugins: [{ ...base.plugins[0], loadedOriginVerified: true, loadedVersion: '1.9.9' }] })
+  assert.equal(moved.ok, false)
+  assert.deepEqual(moved.mismatches.map((mismatch) => mismatch.code), ['loaded-version-mismatch'])
+
+  const clean = verifyInventoryProof(proof, { ...base, plugins: [{ ...base.plugins[0], loadedOriginVerified: true, loadedVersion: '2.0.0' }] })
+  assert.equal(clean.ok, true, JSON.stringify(clean.mismatches))
+})
+
 test('R1-2 a failed same-version live reinstall restores the previously usable package', async () => {
   const fixture = await makeFixture()
   const host = makeLiveHost(fixture)
@@ -83,7 +114,7 @@ test('R1-3 a pending journal blocks a second apply until recovery', async () => 
   const second = await tx.apply(requestWith({ packages: [await installNew(fixture)] }))
   assert.equal(second.ok, false)
   assert.equal(second.code, 'transaction-pending')
-  assert.equal(await tx.recover().then((result) => result.status), 'committed')
+  assert.equal(await tx.recover({ bootId: 'boot-after-r1' }).then((result) => result.status), 'committed')
 })
 
 async function installNew(fixture) {

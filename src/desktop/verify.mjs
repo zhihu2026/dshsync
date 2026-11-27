@@ -9,28 +9,60 @@ function slotOf(record) {
     : typeof record?.name === 'string' ? record.name : undefined
 }
 
+function decodeFieldPath(path) {
+  if (typeof path !== 'string' || path.length === 0) return undefined
+  const segments = []
+  for (const raw of path.split('.')) {
+    let output = ''
+    for (let index = 0; index < raw.length; index++) {
+      const char = raw[index]
+      if (char !== '%') { output += char; continue }
+      const hex = raw.slice(index + 1, index + 3).toUpperCase()
+      if (hex === '2E') { output += '.'; index += 2 } else if (hex === '25') { output += '%'; index += 2 } else return undefined
+    }
+    if (output.length === 0) return undefined
+    segments.push(output)
+  }
+  return segments
+}
+
 function isPlainObjectSegment(value, segment) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, segment)
 }
 
-function findPlugin(inventory, slot, name) {
-  const plugins = inventory?.plugins ?? []
-  return plugins.find((plugin) => slotOf(plugin) === slot)
-    ?? plugins.find((plugin) => plugin?.name === name)
+function findPlugin(inventory, slot) {
+  return (inventory?.plugins ?? []).find((plugin) => slotOf(plugin) === slot)
+}
+
+function sourceMatches(expected, actual) {
+  if (expected === undefined || expected === null) return true
+  if (actual === undefined || actual === null) return false
+  if (expected.kind !== actual.kind) return false
+  if (expected.kind === 'registry') {
+    return expected.name === actual.name && expected.version === actual.version
+      && (expected.alias ?? null) === (actual.alias ?? null)
+  }
+  if (expected.kind === 'git') {
+    return expected.url === actual.url && expected.commit === actual.commit
+      && (expected.alias ?? null) === (actual.alias ?? null)
+      && (expected.subdirectory ?? null) === (actual.subdirectory ?? null)
+  }
+  if (expected.kind === 'tarball') return expected.url === actual.url
+  return true
 }
 
 function rowOf(inventory, id) {
   return (inventory?.rows ?? []).find((row) => row.id === id)
 }
 
-export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames }) {
+export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder }) {
   const plugins = actionPlans
     .filter((plan) => plan.action === 'install' || plan.action === 'keep' || plan.action === 'keep-local')
     .filter((plan) => plan.family !== 'built-in')
     .map((plan) => ({
       slot: plan.slot, name: plan.name, version: plan.version,
       family: plan.family, fingerprint: plan.fingerprint,
-      enabled: true, active: true,
+      source: plan.source, enabled: true, active: true,
     }))
   return {
     dshVersion: expectedRelease.version,
@@ -41,6 +73,7 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets =
     managedNames: [...managedNames].sort(),
     managedBundleOrder: order.bundles === null ? null
       : [...order.bundles].filter((name) => (order.managedSlots ?? [...managedNames]).includes(name)),
+    bundleOrder: expectedBundleOrder ?? null,
     rowOrder: [...order.rows],
     rowsDisabled: rowChanges
       .filter((entry) => typeof entry.disabled === 'boolean')
@@ -56,22 +89,24 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets =
 export function proofFromInventory(inventory, managedNames) {
   const names = new Set(managedNames)
   const plugins = (inventory.plugins ?? [])
-    .filter((plugin) => names.has(slotOf(plugin)) && slotOf(plugin) !== undefined)
+    .filter((plugin) => plugin?.source?.kind !== 'built-in' && slotOf(plugin) !== undefined)
     .map((plugin) => ({
       slot: slotOf(plugin), name: plugin.name, version: plugin.version ?? null,
       family: plugin.source?.kind ?? null, fingerprint: plugin.contentFingerprint,
-      enabled: plugin.enabled === true, active: plugin.active === true,
+      source: plugin.source, enabled: plugin.enabled === true, active: plugin.active === true,
+      loadedOriginVerified: plugin.loadedOriginVerified === true, loadedVersion: plugin.loadedVersion,
       ...(plugin.error === undefined ? {} : { error: plugin.error }),
     }))
   return {
     dshVersion: inventory.dshVersion ?? null,
     plugins,
     managedNames: [...names].sort(),
+    bundleOrder: Array.isArray(inventory.bundleOrder) ? [...inventory.bundleOrder] : null,
     managedBundleOrder: managedBundleSubsequence(inventory.bundleOrder, names),
     rowOrder: [...(inventory.rowOrder ?? [])],
     rowsDisabled: (inventory.rows ?? []).map((row) => ({ id: row.id, disabled: row.disabled === true })),
     ...(Array.isArray(inventory.rows) && inventory.rows.every((row) => typeof row.config === 'object' && row.config !== null)
-      ? { rowsConfig: inventory.rows.map((row) => ({ id: row.id, config: row.config })) }
+      ? { rowConfigs: inventory.rows.map((row) => ({ id: row.id, config: row.config })) }
       : {}),
   }
 }
@@ -82,13 +117,13 @@ export function verifyInventoryProof(proof, inventory) {
     mismatches.push({ code: 'version-mismatch', expected: proof.dshVersion, actual: inventory?.dshVersion ?? null, scope: 'dsh' })
   }
   for (const expected of proof.pluginsAbsent ?? []) {
-    const actual = findPlugin(inventory, expected.slot, expected.name)
-    if (actual !== undefined && actual.version !== null && actual.version !== undefined) {
-      mismatches.push({ code: 'package-not-removed', slot: expected.slot, plugin: expected.name, actual: actual.version })
+    const actual = findPlugin(inventory, expected.slot)
+    if (actual !== undefined) {
+      mismatches.push({ code: 'package-not-removed', slot: expected.slot, plugin: expected.name, actual: actual.version ?? null })
     }
   }
   for (const expected of proof.plugins) {
-    const actual = findPlugin(inventory, expected.slot, expected.name)
+    const actual = findPlugin(inventory, expected.slot)
     if (actual === undefined) {
       mismatches.push({ code: 'missing-plugin', slot: expected.slot, plugin: expected.name, expected: expected.version, actual: null })
       continue
@@ -105,12 +140,21 @@ export function verifyInventoryProof(proof, inventory) {
     if (expected.enabled === true && actual.enabled !== true) {
       mismatches.push({ code: 'not-enabled', slot: expected.slot, plugin: expected.name, expected: true, actual: actual.enabled ?? null })
     }
+    if (actual.loadedOriginVerified !== true) {
+      mismatches.push({ code: 'loaded-origin-unverified', slot: expected.slot, plugin: expected.name })
+    } else if (expected.version !== undefined && actual.loadedVersion === undefined) {
+      mismatches.push({ code: 'loaded-version-unavailable', slot: expected.slot, plugin: expected.name, expected: expected.version })
+    } else if (expected.version !== undefined && actual.loadedVersion !== undefined && actual.loadedVersion !== expected.version) {
+      mismatches.push({ code: 'loaded-version-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.version, actual: actual.loadedVersion })
+    }
     const actualFamily = actual.source?.kind
     if (expected.family !== null) {
       if (actualFamily === undefined) {
         mismatches.push({ code: 'source-unavailable', slot: expected.slot, plugin: expected.name, expected: expected.family, actual: null })
       } else if (actualFamily !== expected.family && !(expected.family === 'registry' && actualFamily === 'tarball')) {
         mismatches.push({ code: 'source-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.family, actual: actualFamily })
+      } else if (typeof expected.source === 'object' && !sourceMatches(expected.source, actual.source)) {
+        mismatches.push({ code: 'source-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.source, actual: actual.source })
       }
     }
     if (expected.fingerprint !== undefined) {
@@ -119,6 +163,12 @@ export function verifyInventoryProof(proof, inventory) {
       } else if (expected.fingerprint !== actual.contentFingerprint) {
         mismatches.push({ code: 'fingerprint-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.fingerprint, actual: actual.contentFingerprint })
       }
+    }
+  }
+  if (Array.isArray(proof.bundleOrder)) {
+    const actual = Array.isArray(inventory?.bundleOrder) ? inventory.bundleOrder : []
+    if (JSON.stringify(actual) !== JSON.stringify(proof.bundleOrder)) {
+      mismatches.push({ code: 'order-mismatch', scope: 'full-bundles', expected: proof.bundleOrder, actual })
     }
   }
   if (proof.managedBundleOrder !== null) {
@@ -145,7 +195,9 @@ export function verifyInventoryProof(proof, inventory) {
       mismatches.push({ code: 'row-missing', scope: 'rows', rowId: row.id, expected: row.disabled, actual: null })
       continue
     }
-    if (typeof actual.disabled === 'boolean' && actual.disabled !== row.disabled) {
+    if (typeof actual.disabled !== 'boolean') {
+      mismatches.push({ code: 'row-enablement-unavailable', scope: 'rows', rowId: row.id, expected: row.disabled, actual: null })
+    } else if (actual.disabled !== row.disabled) {
       mismatches.push({ code: 'row-enablement-mismatch', scope: 'rows', rowId: row.id, expected: row.disabled, actual: actual.disabled })
     }
   }
@@ -157,13 +209,15 @@ export function verifyInventoryProof(proof, inventory) {
     }
     let cursor = actual.config
     let present = true
-    for (const segment of String(expected.field).split('.')) {
+    const segments = decodeFieldPath(expected.field)
+    if (segments === undefined) { mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id, field: expected.field }); continue }
+    for (const segment of segments) {
       if (!isPlainObjectSegment(cursor, segment)) { present = false; break }
       cursor = cursor[segment]
     }
     if (present) mismatches.push({ code: 'config-not-removed', scope: 'rows', rowId: expected.id, field: expected.field })
   }
-  for (const expected of proof.rowsConfig ?? []) {
+  for (const expected of proof.rowConfigs ?? []) {
     const actual = rowOf(inventory, expected.id)
     if (actual === undefined || actual.config === undefined) {
       mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id })

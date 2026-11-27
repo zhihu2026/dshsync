@@ -133,7 +133,7 @@ test('a successful write without an in-app verifier is restart-pending and recov
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
   assert.equal(journal.state, 'restart-pending')
 
-  const recovered = await tx.recover()
+  const recovered = await tx.recover({ bootId: 'boot-after-1' })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   assert.equal(recovered.status, 'committed')
   await assert.rejects(readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
@@ -173,7 +173,7 @@ test('recovery rolls back when the relaunched inventory does not match the plann
       return { ...inventory, plugins: inventory.plugins.map((plugin) => plugin.name === 'dsh-new-bundle' ? { ...plugin, version: '1.9.9' } : plugin) }
     },
   })
-  const recovered = await drifted.recover()
+  const recovered = await drifted.recover({ bootId: 'boot-after-2' })
   assert.equal(recovered.ok, false)
   assert.equal(recovered.status, 'rolled-back')
   assert.equal(recovered.verification.ok, false)
@@ -475,4 +475,37 @@ test('the staged fingerprint uses UTF-8 byte path lengths for non-ASCII names', 
     await symlink('../目录/包.js', join(root, '链接-文件'))
     assert.equal(await stagedPackageFingerprint(root), 'sha256:92ca37d6b0d42f135cbf1f4b8a35c06c4b7e347f17e33120bf71f1fe3a00e845')
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('the expected full order is stitched from the trusted inventory that excludes DSHSYNC self', async () => {
+  const fixture = await makeFixture({
+    packages: { 'dshsync-plugin': { name: 'dshsync-plugin', version: '0.1.0', bundle: true } },
+    initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dshsync-plugin': '0.1.0' },
+  })
+  const manifestWithSelf = JSON.parse(await fixture.file('package.json'))
+  manifestWithSelf.dsh.profile.bundles = [...manifestWithSelf.dsh.profile.bundles, 'dshsync-plugin']
+  await fixture.write('package.json', `${JSON.stringify(manifestWithSelf, null, 2)}\n`)
+  const isSelf = (name) => String(name).toLowerCase().includes('dshsync')
+  const filtered = async () => {
+    const inventory = await fixture.inventory()
+    return {
+      ...inventory,
+      plugins: inventory.plugins.filter((plugin) => !isSelf(plugin.slot ?? plugin.name)),
+      bundleOrder: inventory.bundleOrder.filter((name) => !isSelf(name)),
+      rows: inventory.rows.filter((row) => !isSelf(row.slot ?? row.name)),
+      rowOrder: inventory.rowOrder.filter((id) => !isSelf(id)),
+    }
+  }
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  assert.ok(manifest.dsh.profile.bundles.some((name) => isSelf(name)))
+  const tx = await createTransaction(fixture, { readInventory: filtered, verifyNow: filtered })
+  const result = await tx.apply(requestWith({
+    packages: [await installNewBundle(fixture)],
+    order: { bundles: ['dsh-new-bundle'], rows: [], managedSlots: ['dsh-new-bundle'] },
+  }))
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.status, 'committed')
+  const after = await filtered()
+  assert.ok(!after.bundleOrder.some((name) => isSelf(name)), JSON.stringify(after.bundleOrder))
+  assert.equal(after.bundleOrder.at(-1), 'dsh-new-bundle')
 })

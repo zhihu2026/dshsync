@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, digestFile,
@@ -83,7 +83,7 @@ test('a scoped order only reorders managed slots and leaves protected bundles un
   const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
   const request = requestWith({
     packages: [await installNew(fixture)],
-    order: { bundles: ['dsh-new-bundle', 'dsh-old-bundle'], rows: [], managedSlots: ['dsh-new-bundle'] },
+    order: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-new-bundle'], rows: [], managedSlots: ['dsh-new-bundle'] },
     target: { installed: [], localMappings: [], protectedPackages: ['dsh-old-bundle'] },
   })
   const result = await tx.apply(request)
@@ -102,4 +102,108 @@ test('live unset edits through ConfigEditor and live undo restores the previous 
   const undo = await tx.undo()
   assert.equal(undo.status, 'undo-committed')
   assert.equal(host.state.configs.get('llm-pi-ai').providers.zai.reasoning, 'high')
+})
+
+
+test('protected target slots cannot be replaced, and live order cannot move protected layers', async () => {
+  const fixture = await makeFixture()
+  const live = makeLiveHost(fixture)
+  const tx = await createTransaction(fixture, { host: live })
+  const protectedReplace = await tx.preflight(requestWith({
+    packages: [await installNew(fixture)],
+    target: { installed: [], localMappings: [], protectedPackages: ['dsh-new-bundle'] },
+  }))
+  assert.equal(protectedReplace.ok, false)
+  assert.equal(protectedReplace.code, 'protected-occupant')
+
+  const orderLive = makeLiveHost(fixture, { bundleReorder: true })
+  const orderTx = await createTransaction(fixture, { host: orderLive })
+  const order = await orderTx.preflight(requestWith({
+    packages: [await installNew(fixture)],
+    target: { installed: [], localMappings: [], protectedPackages: ['dsh-old-bundle'] },
+    order: {
+      bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-new-bundle', 'dsh-old-bundle'],
+      rows: [], managedSlots: ['dsh-new-bundle'],
+    },
+  }))
+  assert.equal(order.ok, false)
+  assert.equal(order.code, 'order-not-expressible')
+})
+
+test('live build approval requires a target-local pending undecided key before any mutation', async () => {
+  const fixture = await makeFixture()
+  const workspace = await fixture.file('pnpm-workspace.yaml')
+  const build = installAction('dsh-build-bundle', '1.0.0', { kind: 'registry', name: 'dsh-build-bundle', version: '1.0.0' }, {
+    contentFingerprint: await fixture.packageFingerprint('dsh-build-bundle', '1.0.0'),
+  })
+  const live = makeLiveHost(fixture)
+  const tx = await createTransaction(fixture, { host: live })
+  const notPending = await tx.apply(requestWith({ packages: [build], approvals: ['dsh-build-bundle'] }))
+  assert.equal(notPending.ok, false)
+  assert.equal(notPending.code, 'build-approval-not-pending')
+  assert.equal(live.calls.length, 0)
+
+  await fixture.write('pnpm-workspace.yaml', workspace.replace('  old-build: true', '  old-build: true\n  dsh-build-bundle: set this to true or false'))
+  const approved = await tx.apply(requestWith({ packages: [build], approvals: ['dsh-build-bundle'] }))
+  assert.equal(approved.ok, true, JSON.stringify(approved))
+  assert.equal(approved.status, 'committed')
+})
+
+test('M4 skill directories accept resources, unknown categories are refused, and workspace mode is preserved', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  const files = [
+    { key: 'file:skill-marker', category: 'skill', root: 'agents-home', path: 'demo/SKILL.md', data: '# demo\n', contentDigest: digestFile('# demo\n'), mode: 0o644 },
+    { key: 'file:skill-resource', category: 'skill', root: 'agents-home', path: 'demo/references/guide.txt', data: 'guide\n', contentDigest: digestFile('guide\n'), mode: 0o644 },
+  ]
+  const ok = await tx.apply(requestWith({ files: { writes: files } }))
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+  assert.equal(await readFile(join(fixture.agentsHome, 'skills', 'demo', 'references', 'guide.txt'), 'utf8'), 'guide\n')
+
+  const bogus = await tx.preflight(requestWith({
+    files: { writes: [{ category: 'bogus', root: 'agents-home', path: 'x.md', data: 'x', contentDigest: digestFile('x'), mode: 0o644 }] },
+  }))
+  assert.equal(bogus.ok, false)
+  assert.equal(bogus.code, 'invalid-path')
+
+  await chmod(join(fixture.profileDir, 'pnpm-workspace.yaml'), 0o644)
+  const modeTx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  await modeTx.apply(requestWith({ packages: [await installNew(fixture)] }))
+  assert.equal((await stat(join(fixture.profileDir, 'pnpm-workspace.yaml'))).mode & 0o777, 0o644)
+})
+
+test('recovery refuses a pinned version mismatch before destructive rollback and keeps the journal', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture)
+  const applied = await tx.apply(requestWith({ packages: [await installNew(fixture)] }))
+  assert.equal(applied.status, 'restart-pending')
+  const mismatched = await createTransaction(fixture, {
+    readInventory: async () => ({ ...(await fixture.inventory()), dshVersion: '0.2.1' }),
+  })
+  const recovered = await mismatched.recover({ bootId: 'boot-after-version-gate' })
+  assert.equal(recovered.ok, false)
+  assert.equal(recovered.status, 'needs-attention')
+  assert.equal(recovered.code, 'version-mismatch')
+  assert.equal(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8').then(() => true, () => false), true)
+})
+
+test('an unverifiable rollback keeps the journal and never reports previousUsable', async () => {
+  const fixture = await makeFixture()
+  let sabotage = false
+  let calls = 0
+  const tx = await createTransaction(fixture, {
+    readInventory: async () => {
+      calls += 1
+      const inventory = await fixture.inventory()
+      if (!sabotage) return inventory
+      return { ...inventory, plugins: inventory.plugins.map((plugin) => plugin.slot === 'dsh-old-bundle' ? { ...plugin, version: '0.9.9' } : plugin) }
+    },
+  })
+  fixture.runner.failFrozen.push({ message: 'ERR_PNPM_FETCH_404\n', onFailure: () => { sabotage = true } })
+  const result = await tx.apply(requestWith({ packages: [await installNew(fixture)] }))
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'install-failed')
+  assert.equal(result.rollback.status, 'rollback-failed')
+  assert.equal(result.rollback.previousUsable, false)
+  assert.equal(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8').then(() => true, () => false), true)
 })

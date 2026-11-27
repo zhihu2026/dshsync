@@ -3,6 +3,7 @@
 // this adapter validates them but never invents or spoofs a release identity.
 import { execFile } from 'node:child_process'
 import { readFile, realpath } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { PINNED_RELEASE } from './constants.mjs'
@@ -37,28 +38,33 @@ function exactVersion(value) {
 /** Parse a trusted profile dependency spec into an M4 source descriptor, without guessing. */
 export function sourceFromDependencySpec(rawSpec, name, { requiresContentVerification = false } = {}) {
   if (typeof rawSpec !== 'string' || textEmpty(rawSpec)) return null
+  if (rawSpec !== rawSpec.trim() || /[\u0000-\u0020\u007f]/.test(rawSpec)) return null
   // rc.5 `dependencySpec` prefixes a non-registry source with the dependency
   // slot when the slot differs from the canonical package name: `slot@git+…`.
   let spec = rawSpec
   const tagged = /^(@[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+|[A-Za-z0-9._~-]+)@(git\+https:\/\/.*|https:\/\/[^?#]+\.git(?:#.*)?)$/.exec(rawSpec)
   if (tagged !== null) {
+    if (typeof name !== 'string' || tagged[1] !== name) return null
     spec = tagged[2]
   }
-  if (/^git\+/.test(spec) || /^https:\/\/[^/]+\/[^/]+\/[^/#]+\.git(?:#|$)/.test(spec)) {
+  if (/^git\+/.test(spec) || /^https:\/\/[^/?#]+\/[^/?#]+\.git(?:#.*)?$/.test(spec)) {
     const hash = spec.indexOf('#')
     const parameters = hash === -1 ? [] : spec.slice(hash + 1).split('&')
     const commits = parameters.filter((part) => !part.startsWith('path:'))
     const paths = parameters.filter((part) => part.startsWith('path:'))
     if (paths.length > 1 || commits.length !== 1 || !/^[0-9a-f]{40}$/i.test(commits[0])) return null
     const subdirectory = paths[0]?.slice('path:'.length).replace(/^\/+|\/+$/g, '')
-    if (subdirectory !== undefined && (subdirectory === '' || /[&#?]/.test(subdirectory)
+    if (subdirectory !== undefined && (subdirectory === '' || !/^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/.test(subdirectory)
       || subdirectory.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))) return null
     const url = spec.slice(spec.startsWith('git+') ? 4 : 0, hash === -1 ? undefined : hash)
-    if (!/^https:\/\//i.test(url)) return null
-    // M4/M5 canonical Git origins require at least two path segments after the host.
-    let segments
-    try { segments = new URL(url).pathname.split('/').filter((segment) => segment.length > 0) } catch { return null }
-    if (segments.length < 2) return null
+    if (!/^https:\/\//i.test(url) || /[\u0000-\u0020\u007f?#]/.test(url) || /^https:\/\/[^/]*@/i.test(url)) return null
+    let parsed
+    try { parsed = new URL(url) } catch { return null }
+    if (parsed.hostname.length === 0) return null
+    const path = parsed.pathname.replace(/^\/+/, '')
+    if (path.length === 0 || /\/$/.test(parsed.pathname)) return null
+    const segments = path.split('/')
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return null
     return {
       kind: 'git', url, commit: commits[0].toLowerCase(),
       ...(tagged === null ? {} : { alias: tagged[1] }),
@@ -211,6 +217,7 @@ export function createDesktopHostAdapter(options = {}) {
         if (typeof row?.entryId === 'string') bundleByEntry.set(row.entryId, { slot, row })
       }
     }
+    const loaderEntries = typeof services.loader?.entries === 'function' ? services.loader.entries() : []
     const plugins = []
     for (const [slot, record] of bundleByName) {
       if (excluded(slot)) continue
@@ -223,11 +230,30 @@ export function createDesktopHostAdapter(options = {}) {
         try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', slot))) } catch { contentFingerprint = undefined }
       }
       const entriesForBundle = (record.rows ?? []).map((row) => entryById.get(row.entryId)).filter((entry) => entry !== undefined)
-      const active = entriesForBundle.some((entry) => entry.fiberPhase === 'active')
+      const requiredEntries = entriesForBundle.filter((entry) => entry.enabled === true)
+      const active = requiredEntries.length > 0 && requiredEntries.every((entry) => entry.fiberPhase === 'active')
       const enabled = record.enabled === true && active
+      let loaded
+      for (const entry of requiredEntries) {
+        const loaderEntry = [...loaderEntries].find((candidate) => candidate.id === entry.entryId)
+        const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
+          ?? pathToFileURL(join(profileContext.dir, 'package.json')).href
+        const candidate = services.pluginPackages?.packageOf?.(loaderEntry?.options?.name ?? entry.moduleName, baseUrl)
+        if (candidate === undefined) continue
+        loaded = { name: candidate.name, version: candidate.version, dir: candidate.dir }
+        break
+      }
+      const loadedOriginVerified = loaded !== undefined
+        && loaded.name === name
+        && typeof loaded.version === 'string'
+        && (record.version === undefined || loaded.version === record.version)
+      const loadedVersion = loaded?.version
       const rowInfo = [...rowByEntry.values()].find((row) => record.rows?.some((declared) => declared.entryId === row.entryId))
       plugins.push({
-        slot, name, version: version ?? null,
+        slot, name, version: loadedVersion ?? version ?? null,
+        loadedVersion,
+        loadedPackageName: loaded?.name,
+        loadedOriginVerified,
         source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, slot),
         enabled, active, fiberPhase: active ? 'active' : entriesForBundle.find((entry) => entry?.fiberPhase)?.fiberPhase ?? null,
         ...(record.error === undefined ? {} : { error: record.error?.code ?? 'bundle-error' }),
@@ -248,7 +274,6 @@ export function createDesktopHostAdapter(options = {}) {
     }
     const rawDisabledByPatchId = new Map()
     const rawDisabledByEntryId = new Map()
-    const loaderEntries = typeof services.loader?.entries === 'function' ? services.loader.entries() : []
     for (const entry of loaderEntries) {
       if (typeof entry?.id !== 'string' || entry.options?.disabled === undefined) continue
       if (typeof entry.options.disabled !== 'boolean') rawDisabledByEntryId.set(entry.id, entry.options.disabled)
@@ -258,6 +283,12 @@ export function createDesktopHostAdapter(options = {}) {
       if (typeof id === 'string' && entry.options?.disabled !== undefined && typeof entry.options.disabled !== 'boolean') {
         rawDisabledByPatchId.set(id, entry.options.disabled)
       }
+    }
+    const effectiveConfigs = new Map()
+    for (const entry of (typeof services.configEditor.entries === 'function' ? services.configEditor.entries() : [])) {
+      const id = entry?.options?.id
+      if (typeof id !== 'string') continue
+      effectiveConfigs.set(id, isPlainObject(entry.options.config) ? clone(entry.options.config) : {})
     }
     const rowIds = []
     const rows = []
@@ -279,6 +310,7 @@ export function createDesktopHostAdapter(options = {}) {
       rows.push({
         id: row.patchId, entryId: entry.entryId, slot, name, managed: true,
         disabled,
+        ...(effectiveConfigs.has(row.patchId) ? { config: clone(effectiveConfigs.get(row.patchId)) } : {}),
         ...(rawDisabled === undefined ? {} : { disabledRaw: rawDisabled }),
       })
       if (entry.enabled === true && bundleEnabled && entry.fiberPhase === 'active') rowIds.push(row.patchId)

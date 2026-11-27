@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { makeFixture, createTransaction, requestWith, installAction, rowChange, changedEntries } from './helpers.mjs'
+import { makeFixture, createTransaction, requestWith, installAction, rowChange, changedEntries, digestFile } from './helpers.mjs'
 
 function withoutJournal(snapshot) {
   return Object.fromEntries(Object.entries(snapshot).filter(([key]) => !key.startsWith('.dshsync')))
@@ -83,7 +83,7 @@ test('an undo without an in-app verifier stays undo-pending and recovery commits
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
   assert.equal(journal.state, 'restart-pending')
 
-  const recovered = await later.recover()
+  const recovered = await later.recover({ bootId: 'boot-after-undo' })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   assert.equal(recovered.status, 'committed')
   const inventory = await fixture.inventory()
@@ -126,9 +126,68 @@ test('status exposes the pending transaction and undo availability without apply
   }))
   const pending = await tx.status()
   assert.equal(pending.transaction.state, 'restart-pending')
-  await tx.recover()
+  await tx.recover({ bootId: 'boot-after-status' })
   const committed = await tx.status()
   assert.equal(committed.transaction, null)
   assert.equal(committed.undoAvailable, true)
   assert.equal(committed.lastCommitted.state, 'committed')
+})
+
+test('an interruption after the in-flight journal write rolls the file back and never commits', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture, { testHooks: { interruptDuring: 'file-inflight' } })
+  const data = '# synced\n'
+  const result = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+  }))
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'interrupted')
+  const journalPath = join(fixture.profileDir, '.dshsync', 'transaction.json')
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'))
+  assert.equal(journal.state, 'applying')
+  assert.equal(journal.effects.files[0].inflight, true)
+  assert.equal(journal.effects.files[0].applied, false)
+
+  const recovered = await tx.recover()
+  assert.equal(recovered.ok, true, JSON.stringify(recovered))
+  assert.equal(recovered.status, 'rolled-back')
+  await assert.rejects(readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'))
+  await assert.rejects(readFile(journalPath, 'utf8'))
+})
+
+test('apply, recover and undo share one durable ownership lock and refuse on contention', async () => {
+  const fixture = await makeFixture()
+  const data = '# committed\n'
+  const tx = await createTransaction(fixture, {
+    verifyNow: async () => fixture.inventory(), isProcessAlive: () => true, lockWaitMs: 30,
+  })
+  const committed = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+  }))
+  assert.equal(committed.ok, true, JSON.stringify(committed))
+  assert.equal(committed.status, 'committed')
+  const before = withoutJournal(await fixture.snapshot())
+
+  const lockPath = join(fixture.profileDir, '.dshsync', 'package.json.lock')
+  await mkdir(join(fixture.profileDir, '.dshsync'), { recursive: true })
+  await writeFile(lockPath, `${process.pid}\n`, { mode: 0o600 })
+
+  const apply = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: '# other\n', contentDigest: digestFile('# other\n'), mode: 0o644 }] },
+  }))
+  assert.equal(apply.ok, false, JSON.stringify(apply))
+  assert.equal(apply.code, 'lock-timeout')
+  const undo = await tx.undo()
+  assert.equal(undo.ok, false, JSON.stringify(undo))
+  assert.equal(undo.code, 'lock-timeout')
+  const recover = await tx.recover()
+  assert.equal(recover.ok, false, JSON.stringify(recover))
+  assert.equal(recover.code, 'lock-timeout')
+
+  assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  assert.deepEqual(changedEntries(before, withoutJournal(await fixture.snapshot())), [])
+  assert.equal(await readFile(lockPath, 'utf8'), `${process.pid}\n`)
+  await assert.rejects(readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+  await rm(lockPath, { force: true })
+  assert.equal((await tx.undo()).ok, true)
 })

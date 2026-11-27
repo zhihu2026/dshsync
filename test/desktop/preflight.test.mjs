@@ -93,6 +93,24 @@ test('preflight names unsupported, unverified and fingerprint-less sources', asy
   assert.equal(git.ok, false)
   assert.equal(git.code, 'unsupported-source')
 
+  const commit = 'b'.repeat(40)
+  const singleSegment = await tx.preflight(requestWith({
+    packages: [installAction('dsh-git-bundle', '3.0.0', { kind: 'git', url: 'https://forge.example.com/repo.git', commit }, {
+      contentFingerprint: 'sha256:fixture',
+    })],
+  }))
+  assert.equal(singleSegment.ok, true, JSON.stringify(singleSegment.refusals))
+
+  const aliased = await tx.preflight(requestWith({
+    packages: [{
+      ...installAction('dsh-git-bundle', '3.0.0', { kind: 'git', url: 'https://forge.example.com/repo.git', commit, alias: 'alias-slot', subdirectory: 'packages/mod' }, {
+        contentFingerprint: 'sha256:fixture',
+      }),
+      slot: 'alias-slot',
+    }],
+  }))
+  assert.equal(aliased.ok, true, JSON.stringify(aliased.refusals))
+
   const tarball = await tx.preflight(requestWith({
     packages: [installAction('dsh-tarball-bundle', '1.0.0', { kind: 'tarball', url: 'https://example.invalid/pkg.tgz' }, {
       contentFingerprint: 'sha256:fixture',
@@ -233,15 +251,17 @@ test('preflight accepts a tarball only with explicit content verification and a 
   assert.equal(silentlyUnverified.code, 'unsupported-source')
 })
 
-test('preflight accepts a local mapping that matches the verified target', async () => {
+test('keep-local requires the trusted installed record, not only preview target facts', async () => {
   const fixture = await makeFixture()
   const tx = await createTransaction(fixture)
+  const fingerprint = `sha256:${'b'.repeat(64)}`
   const result = await tx.preflight(requestWith({
     target: {
-      installed: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
-      localMappings: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
+      installed: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: fingerprint }],
+      localMappings: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: fingerprint }],
     },
-    packages: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', action: 'keep-local', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
+    packages: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', action: 'keep-local', version: '1.0.0', contentFingerprint: fingerprint }],
   }))
-  assert.equal(result.ok, true, JSON.stringify(result.refusals))
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'plan-mismatch')
 })

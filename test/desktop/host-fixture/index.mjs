@@ -35,6 +35,7 @@ class M5HostSmokeService extends ServiceBase {
       services: {
         pluginManager: this.ctx.get('pluginManager'), configEditor: this.ctx.get('configEditor'),
         pluginInventory: this.ctx.get('pluginInventory'), loader: this.ctx.get('loader'),
+        pluginPackages: this.ctx.get('pluginPackages'),
       },
       profileContext: profile,
       dshVersion: process.env.DSH_CLIENT_VERSION,
@@ -70,8 +71,8 @@ class M5HostSmokeService extends ServiceBase {
       before: { plugins: before.plugins, bundleOrder: before.bundleOrder },
       afterV1: { plugins: afterV1.plugins, bundleOrder: afterV1.bundleOrder },
       after: { plugins: after.plugins, bundleOrder: after.bundleOrder },
-      v1: { status: v1.status, code: v1.code ?? null, rollback: v1.rollback?.status ?? null },
-      v2: { status: v2.status, code: v2.code ?? null, rollback: v2.rollback ?? null },
+      v1: { status: v1.status, code: v1.code ?? null, verification: v1.verification ?? null, rollback: v1.rollback ?? null },
+      v2: { status: v2.status, code: v2.code ?? null, verification: v2.verification ?? null, rollback: v2.rollback ?? null },
     }
   }
 }

@@ -38,6 +38,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R2 GREEN (after the reviewer-b fixes and the real Host rerun):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 91
+# pass 91
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -319,11 +328,12 @@ The reproducible fixture is committed at `test/desktop/host-fixture/` and built 
 node test/desktop/host-fixture/build.mjs /tmp/m5-host-smoke
 ```
 
-Build output used for the proof: tarball SHA-256
-`924ab923032d040b928a442f2ed1038dfb780e525b24f117ca502b4648337730`
-(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R2 tip), fixture
-package `m5host-fixture` v1 `sha256:014624…`, v2 broken-patch `sha256:9fe6e4…`.
-It has exactly one owner-only endpoint, no generic input:
+Build output used for the R2 proof: tarball SHA-256
+`1e163f15ce8983b6baa71d84e0d93456253cec6090d037bbd1d20b684f301a00`
+(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R2 tip including
+`pluginPackages`), fixture package `m5host-fixture` v1 `sha256:014624…`, v2
+broken-patch `sha256:9fe6e4…`. It has exactly one owner-only endpoint, no generic
+input:
 
 - owner cookie `POST /api/m5hostsmoke/run` with payload `{args:{}}`;
 - one fixed sequence: install v1 from a verified file tarball, then request a
@@ -332,9 +342,12 @@ It has exactly one owner-only endpoint, no generic input:
 
 Isolated real rc.5 (fresh `HOME`/`DSH_HOME`/`--user-data-dir`; no user DSH):
 
-- HTTP 200 `result.ok:true`; fixture v1 M5 result `committed`; independent owner
-  `pluginInventory/list` after v1 showed package `active:true`,
-  `fiberPhase:'active'`, version `1.0.0`, order base/web/v1.
+- HTTP 200 `result.ok:true`; fixture v1 M5 result `committed` with
+  `verification.ok:true` and no mismatches. Its package record carried
+  `loadedVersion:'1.0.0'`, `loadedPackageName:'m5host-fixture'`,
+  `loadedOriginVerified:true`, `enabled:true`, `active:true`,
+  `fiberPhase:'active'`, and bundle order base/web/v1 — so verification bound
+  the exact slot to the actual Loader origin, not only to the manifest.
 - The v2 request performed a real Host mutation (Host removed/replaced the
   slot) before returning `install-failed`; M5 rollback result
   `status:'rolled-back'`, `previousUsable:true`, verification `ok:true`.
@@ -344,7 +357,11 @@ Isolated real rc.5 (fresh `HOME`/`DSH_HOME`/`--user-data-dir`; no user DSH):
   `cordis.patch.yml` unchanged `[]`, bundle order restored; no remote writes.
 - The first real run exposed two genuine M5 defects (duplicate manifest
   dependency effects on live rollback, and requiring removal of an already
-  absent slot); both are fixed and this second run is from the committed tip.
+  absent slot); both were fixed. A later R2 rerun exposed a third: the expected
+  full bundle order was derived from raw `package.json`, which still lists the
+  excluded `m5hostsmoke` bundle, while the trusted inventory omits it. The
+  expected order is now stitched from the inventory itself; the rerun above is
+  the fixed result.
 
 Retry/exact-version/undo are covered by the scoped suite: same-version live
 replacement failure with an already-absent slot (`R1-2b`), exact replacement and
@@ -353,7 +370,87 @@ state, and package-removal undo. The real Host fixture exercises the failing
 replacement/rollback path; retry and undo on real Host remain M7/M8 integration
 follow-ups.
 
-## Known limits
+## R2 review fixes (reviewer-b 9 P1 items)
+
+The R2 suite is 91/91. Each item maps to behaviours exercised by the named
+tests; where a probe was first written RED, the old code accepted the probe.
+
+1. **Fail-closed runtime proof.** `verifyInventoryProof` finds plugins by exact
+   slot only (no name fallback), compares full source descriptors (registry
+   name/version/alias, Git url/commit/alias/subdirectory, tarball url), requires
+   every expected active row to be enabled+active, refuses any actual record for
+   a remove proof, reports missing row enablement as
+   `row-enablement-unavailable`, decodes `%2E`/`%25` typed unset paths, and
+   proves the full bundle order. New `R1-1b` asserts
+   `loaded-origin-unverified`, `loaded-version-unavailable` and
+   `loaded-version-mismatch`; the real rc.5 run reports
+   `loadedOriginVerified:true` with the actual Loader origin.
+2. **One durable ownership + write-ahead inverses.** `apply`, `recover` and
+   `undo` all run under the same `.dshsync` profile lock; contention returns a
+   structured `lock-timeout` refusal. The journal records the inverse before
+   every package/config/order/file mutation, checks before/after state, and
+   keeps `rollback-failed` when the prior state cannot be verified. Test:
+   `apply, recover and undo share one durable ownership lock and refuse on
+   contention`.
+3. **Recovery gates.** Recovery checks the pinned runtime version and keeps the
+   journal on mismatch; a live journal gates on the Host `bootId`; a Host
+   `restart-required` becomes `restart-pending` before any active-fiber claim.
+   Tests: `recovery refuses a pinned version mismatch…`,
+   `R1-9b a restart-pending live journal waits for a new Host boot…`,
+   `a live change the Host reports as restart-required stays pending…`.
+4. **Scoped revalidation and modes.** After staging, both paths re-check the
+   full scoped state: offline compares `stagedState.digest` with the planned
+   control digest and takes a fresh inventory before the writer; live re-reads
+   the digest and a fresh inventory and re-runs the package action. Control
+   files are written with their recorded modes (`writeProfileFiles(…, modes)`),
+   unrelated files/modes are untouched, and only typed set/unset leaves are
+   edited with scoped inverses. Tests: `live apply installs through the Host
+   plugin manager…`, `portable leaf unset removes only the approved typed path…`,
+   `only the M4 applied leaf fields are rewritten…`.
+5. **Build approvals are explicit limited support.** The live path refuses
+   before mutation unless the target profile already holds the exact undecided
+   pending build keys (`build-approval-not-pending`); recording a fresh pending
+   approval through an installation failure is stated as an M7 follow-up in
+   `src/desktop/README.md`. Offline staging still parses and requires the exact
+   pending keys. Test: `live build approval requires a target-local pending
+   undecided key before any mutation`.
+6. **Portable file layout and anchored chains.** M4 skill categories accept
+   resource paths under a skill directory, unknown categories are refused,
+   workspace modes are preserved, and every inverse revalidates the anchored
+   ancestor chain and refuses directory/digest-changed targets. Raw
+   `before/after {digest, mode, absent}` guards are compared to bytes (M4
+   semantic fingerprints are ignored). Each in-flight effect is journaled
+   before its write; new test
+   `an interruption after the in-flight journal write rolls the file back and
+   never commits` proves recovery rolls it back.
+7. **Order only applies reachable whole targets.** Preflight/plan stitch the
+   expected order from the trusted inventory (so excluded DSHSYNC/self bundles
+   do not leak into the proof), refuse `order-not-expressible` when preserved
+   layers would move, and live apply toggles only managed slots. Protected
+   target slots cannot be replaced or moved. New regression:
+   `the expected full order is stitched from the trusted inventory that
+   excludes DSHSYNC self`; tests `a scoped order only reorders managed slots…`
+   and `protected target slots cannot be replaced, and live order cannot move
+   protected layers`.
+8. **Removal stages its own lockfile.** Removal-only plans run
+   `pnpm install --lockfile-only` in staging, the staged lockfile is landed
+   before verification, absence is verified, and live undo/rollback skips a
+   second remove for an already-absent slot (`R1-2b`). Real bundled-pnpm removal
+   was also exercised manually (dependency null, bundle removed, lockfile free
+   of the slot).
+9. **Real Host evidence retained and extended.** The fixed-action rc.5 fixture
+   at the R2 tip reran end-to-end: v1 committed with genuine loaded origin and
+   order, v2 `install-failed` with a verified `previousUsable` rollback, and an
+   independent owner inventory after the failure still showed v1 active. See
+   the section above for the new tarball hash and the third defect the rerun
+   exposed and fixed.
+
+Source grammar was restored to M4 parity (M4 `35d23a2`): pinned `git+https`
+accepts single- and multi-segment repository paths, the alias prefix must name
+the slot, and raw whitespace/control characters, queries, fragments, auth, a
+trailing slash and unsafe subdirectories are refused.
+
+
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
   the supported path for automatic follow inside Desktop.

@@ -9,7 +9,7 @@ import { isPlainObject } from './util.mjs'
 const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 const GIT_COMMIT = /^[0-9a-f]{40}$/i
 const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
-const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/#?]+\/[^/#?]+(?:\/[^/#?]+)*(?:\.git)?$/
+const CANONICAL_HTTPS_GIT = /^https:\/\/[^/?#]+\/[^/?#]+(?:\/[^/?#]+)*(?:\.git)?$/
 const HTTP_USER_INFO = /^(?:git\+)?https?:\/\/[^/]*@/i
 const SAFE_SUBDIRECTORY = /^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/
 
@@ -77,12 +77,15 @@ export function normalizeSource(source, plugin) {
     if (typeof source.url !== 'string' || source.url.length === 0) {
       return { ok: false, code: 'unsupported-source', message: 'a Git source must carry a repository URL' }
     }
+    if (/[\u0000-\u0020\u007f]/.test(source.url)) {
+      return { ok: false, code: 'unsupported-source', message: 'a Git URL must not carry whitespace or control characters' }
+    }
     if (HTTP_USER_INFO.test(source.url)) {
       return { ok: false, code: 'unsupported-source', message: 'a Git URL must not carry credentials' }
     }
     const withoutGit = source.url.replace(/^git\+/, '')
     if (!CANONICAL_HTTPS_GIT.test(withoutGit)) {
-      return { ok: false, code: 'unsupported-source', message: 'only a canonical two-segment HTTPS Git origin is portable (no query, trailing slash or credentials)' }
+      return { ok: false, code: 'unsupported-source', message: 'only a canonical HTTPS Git origin is portable (no query, fragment, trailing slash or credentials)' }
     }
     if (!GIT_COMMIT.test(source.commit ?? '')) {
       return { ok: false, code: 'unsupported-source', message: 'a Git source must be pinned to exactly one full 40-character commit' }
@@ -106,7 +109,7 @@ export function normalizeSource(source, plugin) {
     return {
       ok: true, family: 'git', slot, name, version: plugin.version,
       installSpec, spec: installSpec, recorded: pinned,
-      source: { kind: 'git', url: base, commit: source.commit.toLowerCase(), ...(subdirectory === undefined ? {} : { subdirectory }) },
+      source: { kind: 'git', url: base, commit: source.commit.toLowerCase(), ...(subdirectory === undefined ? {} : { subdirectory }), ...(slot === name ? {} : { alias: slot }) },
     }
   }
   if (source.kind === 'tarball') {
@@ -187,7 +190,7 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
         message: `${slot} local mapping ${String(mapping.version)} does not match the portable ${String(action.version)} content`,
       }
     }
-    const trustedInstalled = installed ?? targetInstalled
+    const trustedInstalled = installed
     if (trustedInstalled === undefined) {
       return { ok: false, code: 'plan-mismatch', message: `${slot} has no trusted installed record for its local mapping` }
     }
@@ -244,6 +247,9 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
   }
   if (action.action !== 'install') {
     return { ok: false, code: 'invalid-request', message: `unsupported package action: ${String(action.action)}` }
+  }
+  if (target?.protectedPackages?.some?.((entry) => (entry.slot ?? entry) === slot)) {
+    return { ok: false, code: 'protected-occupant', message: `${slot} is protected on this target and cannot be replaced` }
   }
   if (isBuiltIn) {
     return { ok: false, code: 'built-in-mismatch', message: `${name} is supplied by the installation and cannot be installed into the profile` }

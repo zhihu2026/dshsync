@@ -49,9 +49,11 @@ export function installSpecs(installPlans) {
  */
 export async function stageInstall({
   profileDir, stageRoot, pnpmPath, runner, fingerprintPackage, timeoutMs,
-  installPlans, manifestText, requestedApprovals = [],
+  installPlans, removePlans = [], manifestText, requestedApprovals = [],
 }) {
-  if (installPlans.length === 0) return { ok: true, installPlans, evidence: [], approvals: [], textChanged: false }
+  if (installPlans.length === 0 && removePlans.length === 0) {
+    return { ok: true, installPlans, evidence: [], approvals: [], textChanged: false }
+  }
   const currentManifest = await optionalText(join(profileDir, 'package.json'))
   const currentLockfile = await optionalText(join(profileDir, 'pnpm-lock.yaml'))
   const currentWorkspace = await optionalText(join(profileDir, 'pnpm-workspace.yaml'))
@@ -69,7 +71,9 @@ export async function stageInstall({
       await writeFile(join(stageDir, 'pnpm-workspace.yaml'), workspace.text, { mode: 0o600 })
       return await runner.run({
         command: pnpmPath,
-        args: ['add', '--save-exact', ...installSpecs(installPlans)],
+        args: installPlans.length > 0
+          ? ['add', '--save-exact', ...installSpecs(installPlans)]
+          : ['install', '--lockfile-only'],
         cwd: stageDir,
         env: cleanEnvironment(),
         timeoutMs,

@@ -34,18 +34,16 @@ Methods:
 
 ```
 { planRevision, expectedLocalDigest|localDigest, dshVersion,
-  packages: { actions:[{ name, action:'install'|'keep'|'keep-local'|'blocked',
+  packages: { actions:[{ slot, name, action:'install'|'keep'|'keep-local'|'remove',
                          version, source, contentFingerprint, ... }], blocked },
   rows: { rows:[{ id, name, config, disabled? }], changes:[{ id, changed, patch }],
           applied:[{ rowId, field, value, changed }],
           unset:[{ rowId, field }] },
-  packages: { actions:[{ slot, name, action:'install'|'keep'|'keep-local'|'remove', ... }], blocked },
   order: { bundles:[package names], rows:[stable patchIds], managedSlots?:[slots] } | null,
   approvals: { builds:[exact allowBuilds keys] },
   files: { writes:[{ root, path, data|contentDigest, mode }],
            deletes:[{ key, category, root, path, expectedContentDigest? }],
            blobs?: Map },
-  affected:[{ key, kind, action, beforeFingerprint, afterFingerprint }],
   target: { installed:[], localMappings:[], protectedPackages?:[], rows? },
   affected: [{ key, kind, action, before:{ digest?, mode?, absent? }, after:{...} }] }
 ```
@@ -57,7 +55,7 @@ Production mount (M7) uses `createDesktopHostAdapter`, which consumes the real
 import { createDesktopHostAdapter } from './src/desktop/index.mjs'
 
 const adapter = createDesktopHostAdapter({
-  services: { pluginManager, configEditor, pluginInventory, loader }, // actual ctx services
+  services: { pluginManager, configEditor, pluginInventory, loader, pluginPackages }, // actual ctx services
   profileContext,                                            // ctx.profileContext
   dshVersion,                                                // exact validated runtime fact
   hostProtocolVersion,                                       // validated descriptor (4)
@@ -77,9 +75,18 @@ enabled rows only while `rows`/`pluginConfigs` include resolvable disabled rows.
 `rowOmissions` lists entries whose `patchId` could not be resolved. Rows carry
 `disabledRaw`/other raw Cordis condition fields when the loader exposes them;
 projected enablement is refused rather than flattening a conditional row.
+Package records carry `loadedVersion`, `loadedPackageName` and
+`loadedOriginVerified`: verification fails closed unless `pluginPackages.packageOf`
+resolved the actual Loader fiber origin to the inventory slot, name and version.
 
 Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
-journal and rollback) or live (rc.5 `installBundle`/`updateBundle`/
+journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 `setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
 `restart-pending` until `recover()` after quit + relaunch.
+
+Build approvals in the live path are limited support: a transaction may proceed
+only when the Host workspace already holds the exact undecided pending build keys
+(`build-approval-not-pending` refuses before mutation otherwise). Recording a new
+pending approval through an installation failure is an M7 integration follow-up;
+the offline staged path parses and requires the exact pending keys instead.
