@@ -15,6 +15,7 @@ import { mountDecision, readRuntimeVersion } from './desktop.mjs'
 import { createLocalSettings } from './settings.mjs'
 import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
+import { createFollowScheduler } from './scheduler.mjs'
 import { DshSyncService, SERVICE_KEY, typertProtocolAvailable } from './service.mjs'
 
 /** Cordis plugin name. */
@@ -24,6 +25,10 @@ export const name = 'dshsync'
 export const inject = ['credentials']
 
 export { DshSyncService, SERVICE_KEY }
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 function profileContextOf(ctx) {
   try {
@@ -82,9 +87,25 @@ export async function apply(ctx, config = {}) {
     ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}); the page will report it`)
   }
 
-  const service = new DshSyncService(ctx, { settings, secrets, desktop, coordinator, stateDir })
-  if (typeof ctx.effect === 'function' && typeof coordinator.coordinator?.dispose === 'function') {
-    ctx.effect(() => () => void coordinator.coordinator.dispose(), 'dshsync: coordinator disposal')
+  const service = new DshSyncService(ctx, { settings, secrets, desktop, coordinator, stateDir, scheduler: null })
+  const scheduler = createFollowScheduler({
+    poll: () => service.pollFollowOnce(),
+    onResult: (result) => {
+      if (isPlainObject(result) && result.status === 'unknown') {
+        ctx.logger?.warn?.('dshsync: follow poll outcome is unknown; showing it as pending')
+      }
+    },
+    onError: (error) => {
+      ctx.logger?.warn?.(`dshsync: follow poll failed: ${error instanceof Error ? error.message : String(error)}`)
+    },
+  })
+  service.scheduler = scheduler
+  service.configureScheduler(settings.get())
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      scheduler.dispose()
+      void coordinator.coordinator?.dispose?.()
+    }, 'dshsync: coordinator and follow scheduler disposal')
   }
   return service
 }

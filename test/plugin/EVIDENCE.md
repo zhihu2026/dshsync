@@ -82,6 +82,9 @@ $ node --test test/plugin/service.test.mjs
 $ node --test test/plugin/client.test.mjs
 # tests 9 # pass 9 # fail 0
 
+$ node --test test/plugin/scheduler.test.mjs
+# tests 3 # pass 3 # fail 0
+
 $ node --test test/plugin/pack.test.mjs
 # tests 3 # pass 3 # fail 0
 ```
@@ -90,10 +93,10 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 40
-# pass 40
+# tests 43
+# pass 43
 # fail 0
-# duration_ms ~480
+# duration_ms ~450
 ```
 
 ## 4. What each task's assertions prove
@@ -140,11 +143,16 @@ $ node --test 'test/plugin/*.test.mjs'
     and `unknown` outcomes never render as success.
   - Restore/repair send the validated `expectedHeadGeneration` + opaque
     `confirmationTag`; repair additionally needs the explicit confirmation switch.
+- **Follow scheduling**
+  - The plugin's own timer waits the device-local interval (default 3 minutes) and
+    calls the coordinator's pull-only `followOnce`; `0`/follow-off stops it, a
+    completed or failed poll schedules the next attempt, and dispose clears it. The
+    timer never publishes and never performs sync work itself.
 - **Installable package**
-  - `npm pack --dry-run --json --ignore-scripts` ships exactly 10 files:
+  - `npm pack --dry-run --json --ignore-scripts` ships exactly 11 files:
     `README.md`, `cordis.patch.yml`, `package.json`,
     `src/client/client.js`,
-    `src/plugin/{coordinator,desktop,index,secrets,service,settings}.mjs`.
+    `src/plugin/{coordinator,desktop,index,secrets,service,settings,scheduler}.mjs`.
   - No `test/`, `.tower/`, `node_modules/`, `.tgz`, `.env` or `.credentials` path.
   - `.gitignore` keeps `node_modules/`, `*.tgz`, `.env`, `.credentials.yaml` out of Git;
     `git ls-files` contains no archive or credential file.

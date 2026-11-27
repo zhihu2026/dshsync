@@ -18,6 +18,7 @@ test('npm pack ships the installable plugin without archives, tests or credentia
     'README.md',
     'src/plugin/index.mjs',
     'src/plugin/service.mjs',
+    'src/plugin/scheduler.mjs',
     'src/client/client.js',
   ]) {
     assert.ok(files.includes(required), `pack must include ${required}`)

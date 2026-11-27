@@ -133,6 +133,7 @@ export class DshSyncService extends ServiceBase {
     this.desktop = options.desktop
     this.coordinator = options.coordinator
     this.stateDir = options.stateDir
+    this.scheduler = options.scheduler ?? null
     this.lastPreview = null
   }
 
@@ -300,6 +301,7 @@ export class DshSyncService extends ServiceBase {
       const intervalMinutes = validateInterval(input.intervalMinutes)
       const enabled = input.enabled && intervalMinutes !== 0
       const settings = await this.settings.update({ follow: enabled, autoIntervalMinutes: intervalMinutes })
+      this.configureScheduler(settings)
       return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
     })
   }
@@ -404,6 +406,7 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
       const settings = await this.settings.update(input)
+      this.configureScheduler(settings)
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null) {
         await this.coordinator.coordinator.follow({
           enabled: settings.follow,
@@ -413,6 +416,41 @@ export class DshSyncService extends ServiceBase {
       }
       return { settings, status: await this.status() }
     })
+  }
+
+  /** Align the poll timer with the device-local follow settings. */
+  configureScheduler(settings) {
+    this.scheduler?.configure({ enabled: settings.follow, intervalMinutes: settings.autoIntervalMinutes })
+  }
+
+  /**
+   * One scheduler-driven, pull-only follow poll. It never publishes; it records
+   * the confirmed/pending outcome like any other apply result.
+   * @returns {Promise<unknown>} the coordinator result, or undefined without a coordinator.
+   */
+  async pollFollowOnce() {
+    if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) return undefined
+    try {
+      const result = await this.coordinator.coordinator.followOnce()
+      if (isPlainObject(result)) {
+        try {
+          await this.settings.recordLastResult({
+            status: typeof result.status === 'string' ? result.status : 'unknown',
+            summary: result.changed,
+            replacement: result.replacement,
+            undoRevision: typeof result.undoRevision === 'string' ? result.undoRevision : undefined,
+            revision: typeof result.planRevision === 'string' ? result.planRevision : undefined,
+            restartRequired: result.restartRequired,
+            transaction: result.transaction,
+          })
+        } catch {
+          // Advisory summary only.
+        }
+      }
+      return result
+    } catch (error) {
+      throw new Error(await this.redact(error))
+    }
   }
 
   async clearLastResult() {
