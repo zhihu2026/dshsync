@@ -140,7 +140,7 @@ export class DshSyncService extends ServiceBase {
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
-    this.connectionEpoch = 0
+    this.stateEpoch = 0
     this.lastPreviewEpoch = 0
     this.operationSecrets = []
   }
@@ -305,7 +305,7 @@ export class DshSyncService extends ServiceBase {
         expectedHeadGeneration: typeof request.expectedHeadGeneration === 'string' ? request.expectedHeadGeneration : null,
       })
       this.lastPreview = result
-      this.lastPreviewEpoch = this.connectionEpoch
+      this.lastPreviewEpoch = this.stateEpoch
       return result
     })
   }
@@ -315,8 +315,8 @@ export class DshSyncService extends ServiceBase {
     return await this.run('apply', async () => {
       const coordinator = this.coordinatorOrThrow('apply')
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'apply input must be an object', {})
-      if (this.lastPreviewEpoch !== this.connectionEpoch) {
-        throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection or vault changed; run Preview again before syncing', {})
+      if (this.lastPreviewEpoch !== this.stateEpoch) {
+        throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection, vault or sync settings changed; run Preview again before syncing', {})
       }
       const revision = nonEmptyString(input.revision, 'DSHSYNC_PLAN_REVISION_REQUIRED', 'revision')
       const result = await coordinator.apply({
@@ -339,6 +339,8 @@ export class DshSyncService extends ServiceBase {
       const intervalMinutes = validateInterval(input.intervalMinutes)
       const enabled = input.enabled && intervalMinutes !== 0
       const settings = await this.settings.update({ follow: enabled, autoIntervalMinutes: intervalMinutes })
+      this.stateEpoch += 1
+      this.lastPreview = null
       this.configureScheduler(settings)
       return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
     })
@@ -482,6 +484,8 @@ export class DshSyncService extends ServiceBase {
         })
       }
       const settings = await this.settings.update(patch)
+      this.stateEpoch += 1
+      this.lastPreview = null
       this.configureScheduler(settings)
       let followError = null
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null) {
@@ -589,7 +593,7 @@ export class DshSyncService extends ServiceBase {
     this.owner()
     return await this.run('saveWebDav', async () => {
       const connection = await this.secrets.saveWebDav(input)
-      this.connectionEpoch += 1
+      this.stateEpoch += 1
       this.lastPreview = null
       return { baseUrl: connection.baseUrl, username: connection.username, vaultId: connection.vaultId, namespace: connection.namespace }
     }, [input?.password])
@@ -599,7 +603,7 @@ export class DshSyncService extends ServiceBase {
     this.owner()
     return await this.run('forgetWebDav', async () => {
       await this.secrets.forgetWebDav()
-      this.connectionEpoch += 1
+      this.stateEpoch += 1
       this.lastPreview = null
       return await this.secrets.describe()
     })

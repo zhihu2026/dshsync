@@ -519,7 +519,7 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **85/85**; pack **15 files, 39,458 bytes**. A real linked-skill
+Final suite **90/90**; pack **15 files, 39,602 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
 
@@ -535,10 +535,10 @@ A test-only synthetic layout (outside the repo) used:
 Result:
 - captured `file:skill/agents-home/skill-one/SKILL.md` and `notes.txt`;
 - private canary absent from items and blobs;
-- `profile-link.txt` omission reason = `symlink-outside-approved`, **not** M4's
-  stated `private-profile` (the outside-approved check runs before the private
-  boundary). Routed to M4; M8 P21's name/value assertions still pass, reason
-  assertion would need M4 ordering fixed.
+- initial `6894cf7` reported `symlink-outside-approved`; M4 `f8bfd807` fixed the
+  ordering. Re-running the same synthetic layout against `f8bfd807` gives
+  `profile-link.txt` reason **`private-profile`**, with marker/resource still
+  captured and no canary in items/blobs.
 - M7 stores `approvedSourceRoots` as canonical realpaths; M8 must compare with
   `realpath(<run>/approved-library)`.
 
@@ -557,7 +557,10 @@ M7 fix:
 - UI shows/edits/copies the namespace; WebDAV save sends the draft/default;
 - consent keys include base+username+vault; apply requires a fresh preview after a
   connection/vault change (`DSHSYNC_RECONNECT_REQUIRED`);
-- `services.pluginPackages` is passed to the M5 direct adapter per `3cb4dfa`.
+- `services.pluginPackages` is passed to the M5 direct adapter per `3cb4dfa`;
+  ports test asserts the loaded-origin service reaches `createDesktopHostAdapter`.
+- Any settings change (mode/categories/interval) also increments the preview epoch;
+  apply after it requires a fresh preview, so stale sync state is not reused.
 
 Assertion RED→GREEN:
 - secrets default/explicit/invalid/legacy-preservation tests;
@@ -571,5 +574,5 @@ Assertion RED→GREEN:
   namespace PROPFIND 207. M6 owns the namespace-before-verify fix and connection
   identity isolation; routed.
 
-Final suite **89/89**, pack **15 files, 39,458 bytes**. No user DAV/profile; disposable
+Final suite **90/90**, pack **15 files, 39,602 bytes**. No user DAV/profile; disposable
 loopback server and isolated app only.

@@ -220,3 +220,12 @@ test('a WebDAV/vault change requires a fresh preview before apply', async () => 
     (error) => error.code === 'DSHSYNC_RECONNECT_REQUIRED',
   )
 })
+
+test('a sync-settings change requires a fresh preview before apply', async () => {
+  const { service } = await harness()
+  await service.updateSettings({ categories: { skills: false } })
+  await assert.rejects(
+    () => service.apply({ revision: 'old-revision', choices: [] }),
+    (error) => error.code === 'DSHSYNC_RECONNECT_REQUIRED',
+  )
+})
