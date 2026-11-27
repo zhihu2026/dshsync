@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 210
-# pass 208
+# tests 222
+# pass 220
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (212 pass / 0 fail). The M2 suite is
+qualification container below, both pass (222 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -476,8 +476,9 @@ retry reconciliation and partial-read refusal.
 Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
-fixes: **16 pass / 0 fail**. Full scoped suite: **208 pass / 2 skipped**
-without the Apache env, **212 pass / 0 fail** with it.
+fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
+regressions: **220 pass / 2 skipped** without the Apache env, **222 pass /
+0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
   (`Timeout: Second-N` in the LOCK response body, 1..3600), caps the client
@@ -522,6 +523,44 @@ without the Apache env, **212 pass / 0 fail** with it.
 - Probe cleanup failures are reported (`probe-cleanup-<status>` /
   `probe-cleanup-failed`) and clear `supported`; observation is still
   best-effort but no longer silent.
+
+### R1 reviewer-b fixes (b55faca)
+
+Behavior-level RED: `test/vault/dav-lock-review-b.test.mjs` against the exact
+b55faca product modules (new tests, old `src/vault`) produced **1 pass / 9
+fail**. GREEN after the fixes: **10 pass / 0 fail**.
+
+- Strong peer conditions are preserved: `putPeer` sends both caller
+  `If-Match` and `If-None-Match` on the strong path, so an ETag paired with a
+  matching `If-None-Match` still receives 412 and leaves the record unchanged.
+  Lock mode cannot express that combination and refuses it explicitly
+  (`INVALID_OPTION`) instead of silently dropping a condition; lock mode also
+  only accepts `If-None-Match: *` for creation.
+- Prequalification reads are content-bound and portable: before strategy
+  selection `readHead` keeps the server ETag for diagnostics but exposes a
+  `digest:<sha256>` `revisionToken`; `readPeer` exposes the content-bound
+  `"sha256-<digest>"` validator in `etag` so the signed-peer update path can
+  reuse the prequalification read. The same token works after selecting either
+  strategy: the ETag path resolves it through a complete same-response GET and
+  sends the current strong ETag; the lock path uses the digest under the held
+  lock. No ETag-only check is used in lock mode. First-use publish/peer updates
+  no longer require a write probe before the read.
+- Lock proof requires exactly one exclusive write lock: one activelock entry,
+  the operation token, explicit `exclusive` scope, a finite grant, and, when a
+  lockroot is present, the canonical request URL including authority and base.
+  Missing scope, duplicate token entries, or multiple proofs are ambiguous.
+  Header-token Apache responses without lockroot remain accepted; body-only
+  tokens still require lockroot.
+- Lease exhaustion is refused at use: an acquisition whose conservative lease
+  is already spent is released and reported `unknown`; a refresh whose new
+  lease expires before the response is `lost`; immediately before every lock
+  PUT the remaining lease must still be positive, otherwise no request is sent.
+- Ambiguous lock proofs keep their cause: an ambiguous LOCK during publish is
+  `unknown`/`lock-proof-ambiguous` (not a precondition conflict); 522/524
+  gateway/timeout statuses are ambiguous; an accepted but incomplete 202 create
+  with different readback is `unknown`, not `collision`.
+- Preview paths remain read-only: the new prequalification reads issue GET only
+  (no LOCK/PUT/HEAD mix), and the existing regression verifies it.
 
 ### Limits / follow-ups
 

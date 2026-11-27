@@ -114,7 +114,7 @@ export async function startLockDav(options = {}) {
   const basePath = typeof options.basePath === 'string' && options.basePath !== '/'
     ? options.basePath.replace(/\/$/, '')
     : '';
-  const lockTimeoutValue = options.lockTimeoutValue;
+  let lockTimeoutValue = options.lockTimeoutValue;
   const acceptInactiveTokens = options.acceptInactiveTokens === true;
   const omitLockRoot = options.omitLockRoot === true;
   let origin = '';
@@ -562,6 +562,9 @@ export async function startLockDav(options = {}) {
     },
     methodCount(method) {
       return requests.filter((entry) => entry.method === method).length;
+    },
+    setLockTimeoutValue(value) {
+      lockTimeoutValue = value;
     },
     close() {
       return new Promise((resolve) => {

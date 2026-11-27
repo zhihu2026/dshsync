@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 522, 524]);
 const DEFAULT_LOCK_TIMEOUT_SECONDS = 120;
 const MAX_LOCK_TIMEOUT_SECONDS = 3600;
 const DEFAULT_REFRESH_LEAD_MS = 30_000;
@@ -230,12 +230,15 @@ function lockFromResponse(path, response, options) {
     return { status: 'unknown', reason: 'lock-token-mismatch' };
   }
 
-  const detail = locks.find((lock) => lock.token === token) ?? null;
-  if (detail === null) {
+  if (locks.length !== 1) {
+    return { status: 'ambiguous', reason: 'multiple-lock-proofs' };
+  }
+  const detail = locks[0];
+  if (detail.token === null || detail.token !== token) {
     return { status: 'unknown', reason: 'missing-lock-metadata' };
   }
-  if (detail.scope === 'shared') {
-    return { status: 'ambiguous', reason: 'shared-lock-returned' };
+  if (detail.scope !== 'exclusive') {
+    return { status: 'ambiguous', reason: 'missing-or-inclusive-lockscope' };
   }
   if (detail.root !== null) {
     if (requestUrl === null || !sameResourceUrl(detail.root, requestUrl)) {
@@ -331,10 +334,12 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
       requestedTimeoutSeconds: timeoutSeconds,
     });
     if (parsed.status !== 'held') return parsed;
-    return {
-      status: 'held',
-      lock: makeLock(dav, target, parsed.token, parsed, { now, startedAt, requestUrl }),
-    };
+    const lock = makeLock(dav, target, parsed.token, parsed, { now, startedAt, requestUrl });
+    if (lock.remainingMs <= 0) {
+      await releaseLock(lock);
+      return { status: 'unknown', reason: 'lease-exhausted-before-use' };
+    }
+    return { status: 'held', lock };
   }
   if (status === 423) return { status: 'locked', httpStatus: status };
   if (status === 412) return { status: 'precondition-failed', httpStatus: status };
@@ -374,6 +379,10 @@ export async function refreshLock(lock, options = {}) {
       return { status: 'unknown', reason: parsed.reason ?? 'refresh-metadata-untrusted' };
     }
     const expiresAt = startedAt + parsed.timeoutSeconds * 1000;
+    if (expiresAt <= state.now()) {
+      state.closed = true;
+      return { status: 'lost', reason: 'refresh-lease-exhausted' };
+    }
     lock.setExpiry(expiresAt);
     lock.timeoutSeconds = parsed.timeoutSeconds;
     return { status: 'refreshed', timeoutSeconds: parsed.timeoutSeconds, expiresAt };
@@ -518,6 +527,9 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
   }
   const current = LOCK_STATE.get(options.lock);
   if (!current || current.closed) return { status: 'lock-lost', reason: 'no-lock' };
+  if (options.lock.remainingMs <= 0) {
+    return { status: 'lock-lost', reason: 'lease-exhausted-before-put' };
+  }
 
   const headers = { 'Content-Type': 'application/octet-stream' };
   headers.If = davConditionalHeader(options.lock, resourceUrl);
@@ -640,7 +652,12 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
     return { status: 'unknown', reason: 'create-verification-unavailable' };
   };
 
-  if (!transportFailure && isSuccess(response.status)) return verify(false);
+  if (!transportFailure && isSuccess(response.status)) {
+    if (response.status !== 200 && response.status !== 201 && response.status !== 204) {
+      return { status: 'unknown', reason: `create-not-completed-${response.status}`, httpStatus: response.status };
+    }
+    return verify(false);
+  }
   if (transportFailure) return verify(true);
   if (response.status === 412) {
     const current = await readUnderLock(dav, target);
