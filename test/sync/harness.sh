@@ -10,7 +10,7 @@ HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
-M4_SHA_EXPECTED="${M4_SHA:-35d23a20ea93a974f616bc57972a881f7661b026}"
+M4_SHA_EXPECTED="${M4_SHA:-04af7b7}"
 M5_SHA_EXPECTED="${M5_SHA:-3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi

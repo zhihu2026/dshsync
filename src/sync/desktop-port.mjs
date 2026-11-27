@@ -160,7 +160,11 @@ export function buildDesktopPort(options = {}) {
       source: snapshot.source,
       snapshot,
       blobs: snapshot.blobs instanceof Map ? snapshot.blobs : new Map(),
-      coverage: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? extraCapture.coverage ?? null,
+      coverage: {
+        sourceRoots: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? null,
+        hostCwd: extraCapture.hostCwd ?? null,
+        roots: extraCapture.roots ?? null,
+      },
     };
   }
 

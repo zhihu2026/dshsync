@@ -899,7 +899,7 @@ export function createSyncEngine(ports = {}) {
     for (const affected of record.affected) {
       if (present.has(affected.key)) continue;
       for (const omission of capture.omissions) {
-        if (omission.category === 'global' || omission.reason === 'omissions-truncated' || omission.reason === 'work-limit') {
+        if (omission.category === 'global' || ['omissions-truncated', 'work-limit', 'private-boundary-unavailable'].includes(omission.reason)) {
           covered.push(affected.key);
           break;
         }

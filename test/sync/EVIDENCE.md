@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `35d23a2`（review tip） |
+| M4 snapshot | wt-4 工作树 | `04af7b7`（review tip） |
 | M5 desktop transaction | wt-5 工作树 | `3cb4dfa` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -209,7 +209,7 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 
 真实依赖 pin（脚本会校验并在缺失/不匹配时 `exit 2`）：
 
-- M4 `35d23a20ea93a974f616bc57972a881f7661b026`
+- M4 `04af7b7`
 - M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`
 
 ### R2 覆盖映射
@@ -251,7 +251,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 # tests 80, pass 80, fail 0
 ```
 
-新增真实依赖 pin：M4 `35d23a20ea93a974f616bc57972a881f7661b026`，M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`。harness 显式运行实际 probes（`reviewer-c-probes.harness.mjs`, `review-m4-m5-effects.harness.mjs`）并归档 pinned commit；worktree 直接运行只执行 8 个不依赖上游的测试，其余显式 skip。
+新增真实依赖 pin：M4 `04af7b7`（hostCwd/private-boundary），M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`。harness 显式运行实际 probes（`reviewer-c-probes.harness.mjs`, `review-m4-m5-effects.harness.mjs`）并归档 pinned commit；worktree 直接运行只执行 8 个不依赖上游的测试，其余显式 skip。
 
 ### R3 覆盖映射
 
@@ -264,6 +264,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - P1.7：operation 持久化 `rejoinCategories/releasedKeys`，completion 只清除本次实际完成项；恢复也走同一 reducer 并 `updateFieldLedgerFromActions`；显式 restore bypass override 并采用服务器值。
 - P1.8：undo/restoreUndo 使用 affected-key omission proof，不再被无关 capture omission 阻断；undo 本地 proof 足够时 remote 读取 best-effort，恢复本地操作可在无远端可用时推进。
 - P1.9：damaged referenced revision 通过 M10 `prepareHeadRepair`（若存在）/兼容 publish fallback 修复，status 区分 missing/hash-mismatch/forbidden/auth/unavailable，仅 missing/hash-mismatch 生成确认 tag；原始 head 内容保留在 operation/quarantine id，不覆盖未观察数据。
+- M8/F0：connect 在连接验证前显式 `ensureNamespace`（loopback 空 DAV 测试验证集合创建）；`secrets.webdav().vaultId='default'` 原样使用，缺省由 base+username 派生；connectionId 绑定 base+user+vault。另：capture 透传 `hostCwd/approvedSourceRoots` 并纳入 proof；`private-boundary-unavailable` 按全局 omission 阻断。
 - M8/F0：connect 在连接验证前显式 `ensureNamespace`（user effect path，preview/status 不写），空 DAV connect 通过并注册；`vaultId:'default'` 原样使用，缺省时由规范化 base+username 派生稳定 ID；connectionId 绑定 base+user+vault，变化时无 pending 则清空 base/undo/preview，有 pending 拒绝。
 - P2：state 读前 stat 限额、写前序列化限额、phase-specific WAL 校验、JSON null 拒绝、retained blobs 校验；repair DTO 不含 revisionToken/raw validator；status 测试改为拒绝 raw validator 而非合法 `writeStrategy:'etag'`；harness 唯一 mktemp + pinned archive + 缺失即 exit 2。
 
