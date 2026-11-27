@@ -1,5 +1,5 @@
 import { SnapshotError } from './canonical.mjs';
-import { isDshSyncPackage, rowHasCondition, targetFacts } from './facts.mjs';
+import { excludedRowName, isDshSyncPackage, rowHasCondition, targetFacts } from './facts.mjs';
 import { assertItemCategory } from './items.mjs';
 import { isPackageName } from './policy.mjs';
 
@@ -108,15 +108,15 @@ export function projectOrders({ items, target } = {}) {
 
   const isExcludedPackage = (name) => typeof name === 'string' && (
     isDshSyncPackage(name)
-    || facts.selfPackages.has(name)
-    || facts.excludePackages.has(name)
-    || facts.protectedPackages.has(name)
+    || facts.selfSlots.has(name)
+    || facts.excludedSlots.has(name)
+    || facts.protectedSlots.has(name)
   );
   const isPreservedBundle = (name) => typeof name === 'string' && (
     isExcludedPackage(name)
-    || facts.builtinPackages.has(name)
-    || facts.localPackages.has(name)
-    || facts.preservedPackages.has(name)
+    || facts.builtinSlots.has(name)
+    || facts.localSlots.has(name)
+    || facts.preservedSlots.has(name)
   );
   const bundlesPresent = Object.hasOwn(orders, 'order:bundles');
   const rawBundles = orders['order:bundles'] ?? [];
@@ -144,12 +144,7 @@ export function projectOrders({ items, target } = {}) {
     if (row.local === true || row.deviceLocal === true || row.protected === true || row.managed === false) return true;
     if (rowHasCondition(row)) return true;
     if (facts.protectedRowIds.has(id)) return true;
-    return [id, row.slot, row.name].some((name) => typeof name === 'string' && (
-      isDshSyncPackage(name)
-      || facts.selfPackages.has(name)
-      || facts.excludePackages.has(name)
-      || facts.protectedPackages.has(name)
-    ));
+    return excludedRowName(facts, row.name, row.slot);
   };
   const rowsPresent = Object.hasOwn(orders, 'order:rows');
   const rawRows = orders['order:rows'] ?? [];

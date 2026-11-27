@@ -30,9 +30,8 @@ function cloneJson(value) {
 
 function occupantReason(facts, current, slot) {
   if (current === undefined) return undefined;
-  const names = [slot, current.slot, current.name, current.source?.name, current.source?.alias];
   if (current.source?.kind === 'built-in') return 'built-in-occupant';
-  const exclusion = packageExclusionReason(facts, ...names);
+  const exclusion = packageExclusionReason(facts, current.name, slot);
   if (exclusion !== undefined || current.protected === true) return 'protected-occupant';
   if (current.source?.kind === 'local') return 'unverified-local-occupant';
   return undefined;
@@ -212,7 +211,10 @@ export function projectPluginRows({ items, policy, target } = {}) {
       continue;
     }
     const targetRow = byId.get(parsed.id);
-    if (excludedRowName(facts, parsed.plugin) || (typeof targetRow?.slot === 'string' && excludedRowName(facts, targetRow.slot))) {
+    const targetSlot = typeof targetRow?.slot === 'string' && targetRow.slot.length > 0
+      ? targetRow.slot
+      : parsed.plugin;
+    if (excludedRowName(facts, parsed.plugin, targetSlot)) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'self-package' });
       continue;
     }
@@ -468,13 +470,7 @@ export function projectPluginPackages({ items, target } = {}) {
       });
       continue;
     }
-    const exclusion = packageExclusionReason(
-      facts,
-      slot,
-      canonicalName,
-      value.source?.name,
-      value.source?.alias,
-    );
+    const exclusion = packageExclusionReason(facts, canonicalName, slot);
     if (exclusion !== undefined) {
       actions.push({
         slot,

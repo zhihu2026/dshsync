@@ -33,90 +33,143 @@ export function containsCondition(value, depth = 0) {
   return false;
 }
 
-function namesOf(record) {
-  return [record?.name, record?.slot, record?.source?.name, record?.source?.alias]
-    .filter((name) => typeof name === 'string' && name.length > 0);
+function isName(value) {
+  return typeof value === 'string' && value.length > 0;
 }
 
+function aliasSlotsOf(record, canonical, slot) {
+  const aliases = new Set();
+  if (isName(slot)) aliases.add(slot);
+  if (isName(record?.source?.alias)) aliases.add(record.source.alias);
+  if (aliases.size === 0 && isName(canonical)) aliases.add(canonical);
+  return aliases;
+}
+
+function recordIdentity(record) {
+  const canonical = isName(record?.name) ? record.name : (isName(record?.slot) ? record.slot : undefined);
+  if (canonical === undefined) return undefined;
+  const slot = isName(record.slot) ? record.slot : canonical;
+  return { canonical, slot, aliases: aliasSlotsOf(record, canonical, slot), record };
+}
+
+function declaredMembership(declared, canonicalNames, slotNames) {
+  const canonical = new Set();
+  const slots = new Set();
+  for (const name of declared) {
+    if (canonicalNames.has(name)) canonical.add(name);
+    else if (slotNames.has(name)) slots.add(name);
+    else {
+      canonical.add(name);
+      slots.add(name);
+    }
+  }
+  return { canonical, slots };
+}
+
+/**
+ * Immutable target facts, kept structurally separate: declared and installed
+ * canonical names in one set family, explicit and canonically-derived slot
+ * identities in another. A canonical fact never becomes a canonical fact for
+ * another package merely because an alias string collides with its name.
+ */
 export function targetFacts(target) {
-  const excludePackages = new Set(Array.isArray(target?.excludePackages) ? target.excludePackages : []);
-  const protectedPackages = new Set(Array.isArray(target?.protectedPackages) ? target.protectedPackages : []);
-  const selfPackages = new Set();
-  const builtinPackages = new Set(Array.isArray(target?.builtinPackages) ? target.builtinPackages : []);
-  const localPackages = new Set(Array.isArray(target?.localPackages) ? target.localPackages : []);
-  const preservedPackages = new Set(Array.isArray(target?.preservedPackages) ? target.preservedPackages : []);
+  const records = [];
+  const canonicalNames = new Set();
+  const slotNames = new Set();
+  for (const record of Array.isArray(target?.installed) ? target.installed : []) {
+    if (record === null || typeof record !== 'object') continue;
+    const identity = recordIdentity(record);
+    if (identity === undefined) continue;
+    records.push(identity);
+    canonicalNames.add(identity.canonical);
+    for (const alias of identity.aliases) slotNames.add(alias);
+  }
+
+  const declaredExclude = Array.isArray(target?.excludePackages) ? target.excludePackages : [];
+  const declaredProtect = Array.isArray(target?.protectedPackages) ? target.protectedPackages : [];
+  const exclude = declaredMembership(declaredExclude, canonicalNames, slotNames);
+  const protect = declaredMembership(declaredProtect, canonicalNames, slotNames);
+
+  const selfCanonical = new Set();
+  const selfSlots = new Set();
+  const excludedSlots = exclude.slots;
+  const protectedSlots = protect.slots;
+  const builtinSlots = new Set(Array.isArray(target?.builtinPackages) ? target.builtinPackages : []);
+  const localSlots = new Set(Array.isArray(target?.localPackages) ? target.localPackages : []);
+  const preservedSlots = new Set(Array.isArray(target?.preservedPackages) ? target.preservedPackages : []);
+
+  for (const identity of records) {
+    const { canonical, record } = identity;
+    if (isDshSyncPackage(canonical)) {
+      selfCanonical.add(canonical);
+      for (const alias of identity.aliases) selfSlots.add(alias);
+    } else {
+      for (const alias of identity.aliases) if (isDshSyncPackage(alias)) selfSlots.add(alias);
+    }
+    if (exclude.canonical.has(canonical)) {
+      for (const alias of identity.aliases) excludedSlots.add(alias);
+    }
+    if (protect.canonical.has(canonical)) {
+      for (const alias of identity.aliases) protectedSlots.add(alias);
+    }
+    if (record.source?.kind === 'built-in') for (const alias of identity.aliases) builtinSlots.add(alias);
+    if (record.source?.kind === 'local') for (const alias of identity.aliases) localSlots.add(alias);
+  }
+
   const protectedRowIds = new Set([
     ...(Array.isArray(target?.protectedRowIds) ? target.protectedRowIds : []),
     ...(Array.isArray(target?.protectedRows) ? target.protectedRows : []),
   ]);
   const rowsById = new Map();
-  const installed = Array.isArray(target?.installed) ? target.installed : [];
-  for (const record of installed) {
-    if (record === null || typeof record !== 'object') continue;
-    const canonical = typeof record.name === 'string' && record.name.length > 0
-      ? record.name
-      : typeof record.slot === 'string' ? record.slot : undefined;
-    const slot = typeof record.slot === 'string' && record.slot.length > 0 ? record.slot : canonical;
-    const names = namesOf(record);
-    const canonicalExcluded = canonical !== undefined && excludePackages.has(canonical);
-    const canonicalProtected = canonical !== undefined && protectedPackages.has(canonical);
-    if (canonical !== undefined && isDshSyncPackage(canonical)) {
-      for (const name of names) selfPackages.add(name);
-    } else {
-      for (const name of names) if (isDshSyncPackage(name)) selfPackages.add(name);
-    }
-    if (canonicalExcluded) for (const name of names) excludePackages.add(name);
-    else if (slot !== undefined && names.some((name) => excludePackages.has(name))) {
-      for (const name of names) if (name !== canonical) excludePackages.add(name);
-    }
-    if (canonicalProtected) for (const name of names) protectedPackages.add(name);
-    else if (slot !== undefined && names.some((name) => protectedPackages.has(name))) {
-      for (const name of names) if (name !== canonical) protectedPackages.add(name);
-    }
-    if (record.source?.kind === 'built-in') for (const name of names) builtinPackages.add(name);
-    if (record.source?.kind === 'local') for (const name of names) localPackages.add(name);
-  }
   for (const row of Array.isArray(target?.rows) ? target.rows : []) {
-    if (row === null || typeof row !== 'object' || typeof row.id !== 'string') continue;
+    if (row === null || typeof row !== 'object' || !isName(row.id)) continue;
     rowsById.set(row.id, row);
-    const names = [row.id, row.slot, row.name].filter((name) => typeof name === 'string' && name.length > 0);
-    const slot = typeof row.slot === 'string' && row.slot.length > 0 ? row.slot : row.name;
-    if (row.protected === true || row.local === true || row.deviceLocal === true || row.managed === false) {
+    const rowName = isName(row.name) ? row.name : row.slot;
+    const rowSlot = isName(row.slot) ? row.slot : rowName;
+    if (row.protected === true || row.local === true || row.deviceLocal === true || row.managed === false
+      || (isName(rowName) && (
+        isDshSyncPackage(rowName)
+        || selfCanonical.has(rowName)
+        || exclude.canonical.has(rowName)
+        || protect.canonical.has(rowName)
+      ))
+      || (isName(rowSlot) && (
+        isDshSyncPackage(rowSlot)
+        || selfSlots.has(rowSlot)
+        || excludedSlots.has(rowSlot)
+        || protectedSlots.has(rowSlot)
+      ))) {
       protectedRowIds.add(row.id);
     }
-    if (names.some((name) => isDshSyncPackage(name))
-      || (typeof row.name === 'string' && excludePackages.has(row.name))
-      || (typeof slot === 'string' && (excludePackages.has(slot) || protectedPackages.has(slot)))) {
-      protectedRowIds.add(row.id);
-    }
-    if (names.some((name) => protectedPackages.has(name))) protectedRowIds.add(row.id);
   }
   return {
-    excludePackages,
-    protectedPackages,
-    selfPackages,
-    builtinPackages,
-    localPackages,
-    preservedPackages,
+    excludedCanonical: exclude.canonical,
+    protectedCanonical: protect.canonical,
+    selfCanonical,
+    excludedSlots,
+    protectedSlots,
+    selfSlots,
+    builtinSlots,
+    localSlots,
+    preservedSlots,
     protectedRowIds,
     rowsById,
     providerRoutes: Array.isArray(target?.providerRoutes) ? target.providerRoutes : [],
   };
 }
 
-export function packageExclusionReason(facts, ...names) {
-  const clean = names.filter((name) => typeof name === 'string' && name.length > 0);
-  if (clean.some((name) => isDshSyncPackage(name)
-    || facts.excludePackages.has(name) || facts.selfPackages.has(name))) return 'self-package';
-  if (clean.some((name) => facts.protectedPackages.has(name))) return 'protected-package';
+export function packageExclusionReason(facts, canonicalName, slotName) {
+  if (isDshSyncPackage(canonicalName)
+    || facts.selfCanonical.has(canonicalName)
+    || facts.selfSlots.has(slotName)
+    || facts.excludedCanonical.has(canonicalName)
+    || facts.excludedSlots.has(slotName)) return 'self-package';
+  if (facts.protectedCanonical.has(canonicalName) || facts.protectedSlots.has(slotName)) return 'protected-package';
   return undefined;
 }
 
-export function excludedRowName(facts, ...names) {
-  return names.some((name) => typeof name === 'string' && (
-    isDshSyncPackage(name)
-    || facts.excludePackages.has(name)
-    || facts.selfPackages.has(name)
-    || facts.protectedPackages.has(name)
-  ));
+export function excludedRowName(facts, canonicalName, slotName) {
+  if (isDshSyncPackage(canonicalName) || facts.selfCanonical.has(canonicalName) || facts.selfSlots.has(slotName)) return true;
+  if (facts.excludedCanonical.has(canonicalName) || facts.excludedSlots.has(slotName)) return true;
+  return facts.protectedCanonical.has(canonicalName) || facts.protectedSlots.has(slotName);
 }

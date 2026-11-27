@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 10)
+# M4 evidence — portable snapshot and privacy boundary (review round 11)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -71,12 +71,22 @@ node --test 'test/snapshot/*.test.mjs'
     was closed over the canonical name, so `sibling` was blocked and explicit-empty
     order removal depended on installed-record order. No missing exports.
     Reviewer-i independently reproduced the same findings.
-11. Existing tests were updated only for intentional API/reason shifts; failures
+11. After reviewer-j, `test/snapshot/review-j.test.mjs` added 4 tests and was run at the
+   exact reviewed tip **35d23a2** (contemporaneous, `/tmp/m4-reviewj-35d23-red.log`):
+   **all 4 failed with ordinary `AssertionError`** — the initial timestamped Profile
+   backup and a relative credentials-local path resolved against the trusted Host cwd
+   still entered blobs/M2 ZIP; ordinary `dshHome`/`agentsHome`/`customSkillDirs` config
+   made authorized homes private; a canonical-derived slot string (`peer`) blocked the
+   independent package whose real name is `peer` and changed explicit order results with
+   installed-record order; and 64 recovery copies were probed despite `maxVisitedEntries`
+   without a fail-closed result. A fifth post-RED guard covers a relative credential
+   path with no trusted cwd.
+12. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **111 tests, 111 pass, 0 fail** (`/tmp/m4-postcommit-i.log`).
+Final run: **116 tests, 116 pass, 0 fail** (`/tmp/m4-postcommit-j.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -86,6 +96,7 @@ Final run: **111 tests, 111 pass, 0 fail** (`/tmp/m4-postcommit-i.log`).
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
 | `review-h.test.mjs` | 4 | round-8 reviewer: hard-link control identity (BigInt dev/ino, anchored read), source:null fail-closed siblings, installed alias protection across order/row/package, raw HTTPS whitespace/control rejection |
 | `review-i.test.mjs` | 3 | round-9 reviewer: bounded private sources (Profile recovery backup, home `.env`, configured credential-store path) and unverified multiply linked files stay out of raw/M2 ZIP, with logical path-only omissions; canonical-name and slot-only membership stay distinct and order-independent through the M2 ZIP pipeline |
+| `review-j.test.mjs` | 5 | round-10 reviewer: both initial and ordinal Profile backup names and a trusted-cwd-relative credentials-local path stay out of raw/M2 ZIP; ordinary skill-filesystem home/dir config keeps authorized homes and skills; canonical and slot facts survive a canonical/slot name collision with permutation independence and real M2 ZIP; bounded private discovery fails closed (`private-boundary-unavailable`) without naming paths, including a relative credential path lacking a trusted cwd |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -123,7 +134,8 @@ Evidence highlights:
 `src/snapshot/index.mjs`:
 
 - `captureSnapshot({profileDir,dshHome,agentsHome,dshVersion?,inventory,
-  pluginConfigs,policy,approvedSourceRoots,excludePackages,privatePaths,limits})` →
+  pluginConfigs,policy,approvedSourceRoots,excludePackages,privatePaths,hostCwd,
+  limits})` →
   `{schema:'dshsync/snapshot@1', source:{kind:'dsh-desktop',dshVersion,os,
   profile}, items, omissions, blobs:Map<contentDigest,Buffer>, stats}`.
 - `inventory` (trusted Desktop metadata):
@@ -181,12 +193,23 @@ Evidence highlights:
   incompatible target containers and preserves the original.
 - `captureSnapshot` passes canonical `profileDir`, DSH `profiles`, home package/patch
   overlays, home credential overlays, `$DSH_HOME/.env`/`.env.local`, the agents-home
-  `.env` pair, every existing `cordis.patch.yml.bak-<milliseconds>-<ordinal>` recovery
-  copy (names enumerated without reading content), and absolute path-valued leaves of
-  trusted `pluginConfigs` (plus an explicit `privatePaths` array) as private roots to
-  the same admission gate; they are refused (`private-profile`) even under a broad
-  approved ancestor, while unrelated authorized skill resources still capture.
-  Omissions carry only the logical path and reason, never a private canonical path.
+  `.env` pair, every existing `cordis.patch.yml.bak-<milliseconds>` and
+  `cordis.patch.yml.bak-<milliseconds>-<ordinal>` recovery copy (names streamed
+  without reading content), positively identified `@deepseek-ai/dsh-credentials-local`
+  provider facts, and an explicit `privatePaths` array as private roots to the same
+  admission gate; they are refused (`private-profile`) even under a broad approved
+  ancestor, while unrelated authorized skill resources still capture. Ordinary
+  `dshHome`/`agentsHome`/`customSkillDirs` and other plugin keys stay authorized content.
+  A provider `path`/`dshHome` is resolved only with a trusted absolute `hostCwd` fact
+  (tagged credentials-local resolves against the Host working directory); an
+  unresolvable relative provider path fails closed. Omissions carry only the logical
+  path and reason, never a private canonical path.
+- Private discovery is bounded by the `maxVisitedEntries` budget while enumerating
+  Profile recovery names and provider paths, before any `realpath`/`stat` of discovered
+  roots. Exhausting the budget, an unreadable Profile directory, an unresolvable
+  relative provider path, or too many discovered roots yields one redacted
+  `{category:'global',scope:'$',reason:'private-boundary-unavailable'}` omission and no
+  file bytes instead of an unbounded probe of possible private data.
 - A file whose opened inode is multiply linked (`nlink > 1`) and whose private identity
   cannot be ruled out is refused as `hardlink-unverified` before any byte is read; known
   private identities are refused first as `private-profile`. The identity, `nlink`, size
@@ -194,11 +217,14 @@ Evidence highlights:
   `read-failed` omission (no partial bytes, no raw error or absolute path) while other
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
-- Target membership derives canonical and slot facts separately from immutable
-  installed records: a trusted canonical exclusion/protection covers all of its alias
-  slots, while a slot-only exclusion/protection touches that slot's rows and bundles
-  only and never promotes the canonical name. Result is independent of the installed
-  record order, including explicit-empty bundle/row orders; canonical-name/self
+- Target membership keeps three structurally separate set families: declared/installed
+  canonical names, explicitly declared slots, and canonically-derived alias slots. A
+  trusted canonical exclusion/protection covers only its own installed alias slots and
+  never becomes a canonical fact for another package whose real name collides with one
+  of those aliases; package, config, row and order consumers consult the matching
+  family (`canonical` name for canonical membership, slot identity for slot
+  membership). Result is independent of installed-record order, including
+  explicit-empty and explicit-request bundle/row orders; canonical-name/self
   exclusions still suppress every corresponding slot.
 - `projectOrders` validates order arrays/categories/identities/duplicates and merges
   requested orders with target protected/built-in/local bundle and row order,

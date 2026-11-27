@@ -710,6 +710,14 @@ export async function captureGlobalFiles(options) {
   }
   const policy = options.policy ?? createPortablePolicy();
   const limits = resolveLimits(policy, options.limits);
+  if (options.privateBoundaryIncomplete === true) {
+    return {
+      items: [],
+      blobs: new Map(),
+      omissions: [{ category: 'global', scope: '$', reason: 'private-boundary-unavailable' }],
+      stats: { fileCount: 0, totalBytes: 0 },
+    };
+  }
   const approvedRoots = await canonicalApprovedRoots(options.approvedSourceRoots);
   const privateRoots = await canonicalPrivateRoots(options.privateRoots);
   const privateIdentities = await privateIdentityState(privateRoots);

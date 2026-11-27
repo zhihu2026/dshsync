@@ -1,5 +1,5 @@
-import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { lstat, opendir, readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
 import { itemFingerprint, SnapshotError } from './canonical.mjs';
 import { stagedPackageFingerprint } from './package.mjs';
 import {
@@ -464,41 +464,84 @@ function enabledRowOrder(inventory, rows) {
   return order;
 }
 
-const PROFILE_BACKUP_PATTERN = /^cordis\.patch\.yml\.bak-[0-9]+-[0-9]+$/;
-const PRIVATE_PATH_KEY = /path|dir|file|store|credential|credentials|home/i;
+const PROFILE_BACKUP_PATTERN = /^cordis\.patch\.yml\.bak-[0-9]+(?:-[0-9]+)?$/;
+const CREDENTIALS_LOCAL_PATTERN = /^(?:@[^/]+\/)?dsh-credentials-local$/;
+const CREDENTIALS_FILENAME = '.credentials.yaml';
 
-async function profileBackupPrivatePaths(profileDir) {
-  let entries;
-  try {
-    entries = await readdir(profileDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => PROFILE_BACKUP_PATTERN.test(entry.name))
-    .map((entry) => join(profileDir, entry.name));
+function isCredentialsLocalRecord(record) {
+  return [record?.name, record?.slot].some((name) => (
+    typeof name === 'string' && CREDENTIALS_LOCAL_PATTERN.test(name)
+  ));
 }
 
-function privatePathValues(value, depth = 0) {
-  if (depth > 8 || value === null) return [];
-  if (typeof value === 'string') return isAbsolute(value) ? [value] : [];
-  if (Array.isArray(value)) return value.flatMap((entry) => privatePathValues(entry, depth + 1));
-  if (typeof value !== 'object') return [];
-  const paths = [];
-  for (const [key, entry] of Object.entries(value)) {
-    if (!PRIVATE_PATH_KEY.test(key)) continue;
-    paths.push(...privatePathValues(entry, depth + 1));
-  }
-  return paths;
+function trustedResolve(base, value) {
+  if (isAbsolute(value)) return value;
+  if (typeof base === 'string' && isAbsolute(base)) return resolve(base, value);
+  return undefined;
 }
 
-function configuredPrivatePaths(pluginConfigs) {
+/**
+ * Provider-specific facts only: the tagged credentials-local provider resolves
+ * an explicit `path` (or `dshHome` plus its fixed filename) against its Host
+ * working directory. Any other plugin config field is ordinary content.
+ */
+function credentialsLocalPrivatePaths(pluginConfigs, hostCwd) {
   const paths = [];
+  let incomplete = false;
+  const base = typeof hostCwd === 'string' && isAbsolute(hostCwd) ? hostCwd : undefined;
   for (const record of Array.isArray(pluginConfigs) ? pluginConfigs : []) {
-    if (record === null || typeof record !== 'object') continue;
-    paths.push(...privatePathValues(record.config));
+    if (record === null || typeof record !== 'object' || record.config === null
+      || typeof record.config !== 'object' || !isCredentialsLocalRecord(record)) continue;
+    const explicitPath = typeof record.config.path === 'string' && record.config.path.trim().length > 0
+      ? record.config.path.trim()
+      : undefined;
+    const home = typeof record.config.dshHome === 'string' && record.config.dshHome.trim().length > 0
+      ? record.config.dshHome.trim()
+      : undefined;
+    if (explicitPath !== undefined) {
+      const resolved = trustedResolve(base, explicitPath);
+      if (resolved === undefined) incomplete = true;
+      else paths.push(resolved);
+      continue;
+    }
+    if (home !== undefined) {
+      const resolved = trustedResolve(base, home);
+      if (resolved === undefined) incomplete = true;
+      else paths.push(join(resolved, CREDENTIALS_FILENAME));
+    }
   }
-  return paths;
+  return { paths, complete: !incomplete };
+}
+
+async function profileBackupPrivatePaths(profileDir, limit) {
+  const paths = [];
+  let visited = 0;
+  let complete = true;
+  let dir;
+  try {
+    dir = await opendir(profileDir);
+  } catch (error) {
+    return { paths, visited, complete: error?.code === 'ENOENT' || error?.code === 'ENOTDIR' };
+  }
+  try {
+    for await (const entry of dir) {
+      if (visited >= limit) {
+        complete = false;
+        break;
+      }
+      visited += 1;
+      if (PROFILE_BACKUP_PATTERN.test(entry.name)) paths.push(join(profileDir, entry.name));
+    }
+  } catch {
+    complete = false;
+  } finally {
+    try {
+      await dir.close();
+    } catch (error) {
+      if (error?.code !== 'ERR_DIR_CLOSED') complete = false;
+    }
+  }
+  return { paths, visited, complete };
 }
 
 function explicitPrivatePaths(value) {
@@ -752,6 +795,22 @@ export async function captureSnapshot(options = {}) {
       };
     });
 
+  const discoveryLimit = typeof options.limits?.maxVisitedEntries === 'number'
+    && Number.isSafeInteger(options.limits.maxVisitedEntries)
+    && options.limits.maxVisitedEntries >= 1
+    ? options.limits.maxVisitedEntries
+    : policy.limits.maxVisitedEntries;
+  const backups = await profileBackupPrivatePaths(options.profileDir, discoveryLimit);
+  const credentials = credentialsLocalPrivatePaths(options.pluginConfigs, options.hostCwd);
+  const discoveredPrivate = [
+    ...backups.paths,
+    ...credentials.paths,
+    ...explicitPrivatePaths(options.privatePaths),
+  ];
+  const privateBoundaryIncomplete = backups.complete === false
+    || credentials.complete === false
+    || backups.visited > discoveryLimit
+    || discoveredPrivate.length > discoveryLimit;
   const privateRoots = [
     options.profileDir,
     join(options.profileDir, 'package.json'),
@@ -761,7 +820,6 @@ export async function captureSnapshot(options = {}) {
     join(options.profileDir, 'compatibility.json'),
     join(options.profileDir, '.plugin-manager'),
     join(options.profileDir, '.dsh-module-fallback'),
-    ...await profileBackupPrivatePaths(options.profileDir),
     join(options.dshHome, 'profiles'),
     join(options.dshHome, 'package.json'),
     join(options.dshHome, 'cordis.patch.yml'),
@@ -772,8 +830,7 @@ export async function captureSnapshot(options = {}) {
     join(options.agentsHome, '.credentials.yaml'),
     join(options.agentsHome, '.env'),
     join(options.agentsHome, '.env.local'),
-    ...configuredPrivatePaths(options.pluginConfigs),
-    ...explicitPrivatePaths(options.privatePaths),
+    ...discoveredPrivate,
   ];
   const fileCapture = await captureGlobalFiles({
     dshHome: options.dshHome,
@@ -782,6 +839,7 @@ export async function captureSnapshot(options = {}) {
     limits: options.limits,
     approvedSourceRoots: options.approvedSourceRoots,
     privateRoots,
+    privateBoundaryIncomplete,
   });
   omissions.push(...fileCapture.omissions);
 

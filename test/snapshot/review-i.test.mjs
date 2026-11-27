@@ -107,9 +107,9 @@ test('bounded private sources and unverified hard links stay out of the raw snap
     approvedSourceRoots: [library],
     pluginConfigs: [{
       id: 'row-custom',
-      slot: '@acme/custom',
-      name: '@acme/custom',
-      config: { credentialsPath: customStore },
+      slot: '@deepseek-ai/dsh-credentials-local',
+      name: '@deepseek-ai/dsh-credentials-local',
+      config: { path: customStore },
     }],
   });
 
