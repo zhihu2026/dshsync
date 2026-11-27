@@ -519,7 +519,7 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **90/90**; pack **15 files, 39,710 bytes**. A real linked-skill
+Final suite **90/90**; pack **15 files, 40,046 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
 
@@ -574,7 +574,7 @@ Assertion RED→GREEN:
   namespace PROPFIND 207. M6 owns the namespace-before-verify fix and connection
   identity isolation; routed.
 
-Final suite **90/90**, pack **15 files, 39,710 bytes**. No user DAV/profile; disposable
+Final suite **90/90**, pack **15 files, 40,046 bytes**. No user DAV/profile; disposable
 loopback server and isolated app only.
 
 ## 16. Trusted Host cwd/home capture facts + preview fault projection
@@ -611,4 +611,29 @@ M5 `f6dc728` requires non-empty `bootId` and `services.pluginPackages.packageOf`
 M7 passes both (plus absolute hostCwd/hostHome) to the direct adapter. Build
 approvals remain a single flat list owned by M5/M6; M7 forwards refusals unchanged.
 
-Final suite **92/92**, pack **15 files, 39,710 bytes**.
+Final suite **92/92**, pack **15 files, 40,046 bytes**.
+
+## 17. M7 flags -> M6 canonical category array (F1)
+
+M8 F1 was `status:'blocked', operation:'preview', code:'invalid-settings',
+message:'categories must be an array'`: M7 `service.preview()` forwarded its
+device-local boolean flags object to M6.
+
+Fix:
+- `settings.mjs` exports `CATEGORY_SETTING_KEYS`, `categoriesFromSettings`, and
+  `coordinatorSettingsOf`; mapping is exactly `plugins→plugin`,
+  `instructions→instruction`, `skills→skill`, only flags that are exactly true.
+  All false is `[]` (M6 honors “sync nothing”), never `undefined`/default-all.
+- The mount boundary, `preview` per-call override, and `updateSettings` mirror all
+  use the mapped array. `updateSettings` calls M6 `updateSettings` with the
+  canonical shape before `follow`, so apply/automaticTick use the same categories.
+- M7 keeps its boolean settings/UI shape; `validateCategories` still validates the
+  local merge, then maps.
+
+Tests (actual service Remote wrapper with an M6-shaped coordinator):
+- ordered mapping, all-false `[]`, one-category-off;
+- preview receives array only; explicit all-false never becomes undefined;
+- updateSettings pushes mapped array into the coordinator settings mirror and an
+  all-off update sends `[]`.
+
+Final suite **95/95**, pack **15 files, 40,046 bytes**.

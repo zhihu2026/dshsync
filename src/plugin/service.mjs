@@ -6,7 +6,7 @@
  * @module dshsync/plugin/service
  */
 
-import { AUTO_INTERVALS, CATEGORIES, MODES } from './settings.mjs'
+import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
@@ -296,7 +296,7 @@ export class DshSyncService extends ServiceBase {
       const settings = this.settings.get()
       const request = input === undefined ? {} : input
       if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'preview input must be an object', {})
-      const categories = validateCategories(request.categories, settings.categories)
+      const categories = categoriesFromSettings(validateCategories(request.categories, settings.categories))
       const result = await coordinator.preview({
         silent: request.silent === true,
         mode: settings.mode,
@@ -488,6 +488,13 @@ export class DshSyncService extends ServiceBase {
       this.lastPreview = null
       this.configureScheduler(settings)
       let followError = null
+      if (this.coordinator?.available === true && this.coordinator?.coordinator != null && typeof this.coordinator.coordinator.updateSettings === 'function') {
+        try {
+          await this.coordinator.coordinator.updateSettings(coordinatorSettingsOf(settings))
+        } catch (error) {
+          followError = typeof error?.code === 'string' ? error.code : 'settings-not-configured'
+        }
+      }
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null) {
         try {
           await this.coordinator.coordinator.follow({

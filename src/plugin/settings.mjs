@@ -17,6 +17,37 @@ export const AUTO_INTERVALS = Object.freeze([0, 3, 15, 30, 60])
 /** Merge categories, matching the snapshot categories. */
 export const CATEGORIES = Object.freeze(['plugins', 'instructions', 'skills'])
 
+/** Exact M7 flag -> M6 canonical category mapping. */
+export const CATEGORY_SETTING_KEYS = Object.freeze({ plugins: 'plugin', instructions: 'instruction', skills: 'skill' })
+
+/**
+ * Map device-local category flags to M6's canonical ordered array.
+ * All false maps to `[]`, which M6 honors as "sync nothing".
+ * @param {object} flags - M7 boolean flags.
+ * @returns {string[]} enabled M6 category names.
+ */
+export function categoriesFromSettings(flags = {}) {
+  const categories = []
+  for (const [setting, category] of Object.entries(CATEGORY_SETTING_KEYS)) {
+    if (flags?.[setting] === true) categories.push(category)
+  }
+  return categories
+}
+
+/**
+ * M7 settings object -> M6 coordinator settings shape.
+ * @param {object} settings - device-local settings.
+ * @returns {{ mode: string, follow: boolean, intervalMinutes: number, categories: string[] }}
+ */
+export function coordinatorSettingsOf(settings) {
+  return {
+    mode: settings.mode,
+    follow: settings.follow,
+    intervalMinutes: settings.autoIntervalMinutes,
+    categories: categoriesFromSettings(settings.categories),
+  }
+}
+
 /** Sync modes. Follow mode converges to the server and never publishes. */
 export const MODES = Object.freeze(['follow-server', 'bidirectional'])
 

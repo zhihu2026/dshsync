@@ -12,7 +12,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
-import { createLocalSettings } from './settings.mjs'
+import { createLocalSettings, coordinatorSettingsOf } from './settings.mjs'
 import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
 import { loadDesktopPort } from './ports.mjs'
@@ -29,20 +29,6 @@ export { DshSyncService, SERVICE_KEY }
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Map M7's device-local settings object to M6's array-category settings shape. */
-function coordinatorSettingsOf(settings) {
-  const categories = []
-  if (settings.categories?.plugins === true) categories.push('plugin')
-  if (settings.categories?.instructions === true) categories.push('instruction')
-  if (settings.categories?.skills === true) categories.push('skill')
-  return {
-    mode: settings.mode,
-    follow: settings.follow,
-    intervalMinutes: settings.autoIntervalMinutes,
-    categories,
-  }
 }
 
 function profileContextOf(ctx) {

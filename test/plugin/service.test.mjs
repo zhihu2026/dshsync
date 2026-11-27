@@ -35,7 +35,7 @@ test('preview is a silent read-only plan that never writes device settings', asy
   assert.deepEqual(coordinator.calls[0], ['preview', {
     silent: true,
     mode: 'follow-server',
-    categories: { plugins: true, instructions: true, skills: true },
+    categories: ['plugin', 'instruction', 'skill'],
     planRevision: null,
     expectedHeadGeneration: null,
   }])
