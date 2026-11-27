@@ -34,7 +34,7 @@ function status(overrides = {}) {
     desktop: { profile: 'desktop', platform: 'darwin', supported: true, version: '0.2.2-rc.5', hostProtocolVersion: 4 },
     mode: 'follow-server',
     settings: { version: 1, mode: 'follow-server', follow: true, autoIntervalMinutes: 3, categories: { plugins: true, instructions: true, skills: true }, approvedSourceRoots: ['/tmp/approved-library'], lastResult: null, lastRestore: null },
-    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' } },
+    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' } },
     coordinator: { available: true, reason: null },
     sync: {
       schemaVersion: 1, vaultId: 'vault-1', deviceId: 'device-A', connected: true, paired: true,
@@ -116,6 +116,20 @@ test('approved skill source roots are visible, addable and removable as device-l
   await controller.removeSourceRoot('/tmp/approved-library')
   const remove = calls.filter(([method]) => method === 'updateSettings').at(-1)
   assert.deepEqual(remove[1], { approvedSourceRoots: ['/tmp/another-library'] })
+})
+
+test('the shared vault default is visible/copyable and is sent with WebDAV saves', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  const text = textOf(treeOf(controller))
+  assert.ok(text.includes('dshsync/v1/default/'))
+  assert.ok(text.includes('default'))
+  controller.setDraft('vaultId', 'team-alpha')
+  calls.length = 0
+  await controller.saveConnection()
+  const save = calls.find(([method]) => method === 'saveWebDav')
+  assert.equal(save[1].vaultId, 'team-alpha')
+  assert.equal(controller.getSnapshot().data.secrets.webdav.vaultId, 'default')
 })
 
 test('the page renders the two-sided diff, exclusions, digests and local-only markers', async () => {

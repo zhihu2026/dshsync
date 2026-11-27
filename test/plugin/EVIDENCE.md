@@ -95,8 +95,8 @@ Whole suite:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 85
-# pass 85
+# tests 89
+# pass 89
 # fail 0
 # duration_ms ~480
 ```
@@ -213,8 +213,8 @@ The 25 failures were the review findings themselves:
 
 ```text
 $ node --test 'test/plugin/*.test.mjs'
-# tests 85
-# pass 85
+# tests 89
+# pass 89
 # fail 0
 ```
 
@@ -519,7 +519,7 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **85/85**; pack **15 files, 38,546 bytes**. A real linked-skill
+Final suite **85/85**; pack **15 files, 39,458 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
 
@@ -541,3 +541,35 @@ Result:
   assertion would need M4 ordering fixed.
 - M7 stores `approvedSourceRoots` as canonical realpaths; M8 must compare with
   `realpath(<run>/approved-library)`.
+
+## 15. WebDAV vault identifier default (F0)
+
+F0 from M8: passphrase/WebDAV stored, but `connect` threw
+`not-configured “尚未配置同步目录标识。”` because M7 stored only URL/user/password
+while M6 requires `webdav.vaultId`.
+
+M7 fix:
+- `secrets.webdav()` always returns a shared `vaultId` (constant `default`, namespace
+  `dshsync/v1/default/`), never a per-device generated id;
+- an optional explicit identifier must match `[A-Za-z0-9][A-Za-z0-9._-]{2,63}`;
+  legacy/no-field updates preserve the stored identifier;
+- `describe()`/status expose `vaultId` + `namespace` (copyable metadata, never credentials);
+- UI shows/edits/copies the namespace; WebDAV save sends the draft/default;
+- consent keys include base+username+vault; apply requires a fresh preview after a
+  connection/vault change (`DSHSYNC_RECONNECT_REQUIRED`);
+- `services.pluginPackages` is passed to the M5 direct adapter per `3cb4dfa`.
+
+Assertion RED→GREEN:
+- secrets default/explicit/invalid/legacy-preservation tests;
+- status/UI metadata; vault change resets conflicts and blocks stale apply;
+- service apply after WebDAV save requires preview;
+- ports adapter receives `pluginPackages`;
+- real loopback WsgiDAV owner smoke: empty DAV root has `/dshsync/v1/default` 404;
+  `connect` with default vault returns `dshsync/connection` because M6 verifies before
+  creating the namespace; after MKCOL `/dshsync`, `/dshsync/v1`, `/dshsync/v1/default`
+  (201/201/201), `connect` returns 200 ok, `vaultId:'default'`, status `connected:true`,
+  namespace PROPFIND 207. M6 owns the namespace-before-verify fix and connection
+  identity isolation; routed.
+
+Final suite **89/89**, pack **15 files, 39,458 bytes**. No user DAV/profile; disposable
+loopback server and isolated app only.

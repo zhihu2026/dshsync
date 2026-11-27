@@ -140,6 +140,8 @@ export class DshSyncService extends ServiceBase {
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
+    this.connectionEpoch = 0
+    this.lastPreviewEpoch = 0
     this.operationSecrets = []
   }
 
@@ -303,6 +305,7 @@ export class DshSyncService extends ServiceBase {
         expectedHeadGeneration: typeof request.expectedHeadGeneration === 'string' ? request.expectedHeadGeneration : null,
       })
       this.lastPreview = result
+      this.lastPreviewEpoch = this.connectionEpoch
       return result
     })
   }
@@ -312,6 +315,9 @@ export class DshSyncService extends ServiceBase {
     return await this.run('apply', async () => {
       const coordinator = this.coordinatorOrThrow('apply')
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'apply input must be an object', {})
+      if (this.lastPreviewEpoch !== this.connectionEpoch) {
+        throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection or vault changed; run Preview again before syncing', {})
+      }
       const revision = nonEmptyString(input.revision, 'DSHSYNC_PLAN_REVISION_REQUIRED', 'revision')
       const result = await coordinator.apply({
         revision,
@@ -583,7 +589,9 @@ export class DshSyncService extends ServiceBase {
     this.owner()
     return await this.run('saveWebDav', async () => {
       const connection = await this.secrets.saveWebDav(input)
-      return { baseUrl: connection.baseUrl, username: connection.username }
+      this.connectionEpoch += 1
+      this.lastPreview = null
+      return { baseUrl: connection.baseUrl, username: connection.username, vaultId: connection.vaultId, namespace: connection.namespace }
     }, [input?.password])
   }
 
@@ -591,6 +599,8 @@ export class DshSyncService extends ServiceBase {
     this.owner()
     return await this.run('forgetWebDav', async () => {
       await this.secrets.forgetWebDav()
+      this.connectionEpoch += 1
+      this.lastPreview = null
       return await this.secrets.describe()
     })
   }

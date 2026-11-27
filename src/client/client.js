@@ -46,6 +46,10 @@ window.__ModuleLoader__.load({
       connIntro: '密码绑定服务地址与用户名；两者任一改变都需要重新录入密码。',
       baseUrl: '服务地址',
       username: '用户名',
+      vaultId: '同步目录标识',
+      vaultIdHint: '默认 default，共用同一 WebDAV 目录；多组同步可用不同的安全标识。',
+      namespace: '目录命名空间',
+      copyNamespace: '复制命名空间',
       password: 'WebDAV 密码',
       passwordBound: '密码已绑定 {baseUrl}（{username}）；修改地址或用户名后需重新输入。',
       saveConnection: '保存连接',
@@ -152,6 +156,10 @@ window.__ModuleLoader__.load({
       connIntro: 'The password is bound to the base URL and username; changing either requires entering it again.',
       baseUrl: 'Base URL',
       username: 'Username',
+      vaultId: 'Vault identifier',
+      vaultIdHint: 'Default `default` shares the WebDAV folder; use another safe identifier for a separate sync group.',
+      namespace: 'Namespace',
+      copyNamespace: 'Copy namespace',
       password: 'WebDAV password',
       passwordBound: 'Password bound to {baseUrl} ({username}); re-enter it after changing either.',
       saveConnection: 'Save connection',
@@ -304,7 +312,7 @@ window.__ModuleLoader__.load({
         error: null,
         busy: null,
         notice: null,
-        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '' },
+        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '' },
         conflicts: {},
         seed: false,
         repairConfirmed: false,
@@ -320,7 +328,7 @@ window.__ModuleLoader__.load({
       function seedDrafts(data) {
         const webdav = data?.secrets?.webdav
         if (webdav?.configured === true && state.drafts.baseUrl === '' && state.drafts.username === '') {
-          publish({ drafts: { ...state.drafts, baseUrl: webdav.baseUrl ?? '', username: webdav.username ?? '' } })
+          publish({ drafts: { ...state.drafts, baseUrl: webdav.baseUrl ?? '', username: webdav.username ?? '', vaultId: webdav.vaultId ?? 'default' } })
         }
       }
 
@@ -337,7 +345,7 @@ window.__ModuleLoader__.load({
           headGeneration,
           confirmationTag,
           deviceId: data?.sync?.deviceId ?? null,
-          connection: webdav?.configured === true ? [webdav.baseUrl ?? null, webdav.username ?? null] : null,
+          connection: webdav?.configured === true ? [webdav.baseUrl ?? null, webdav.username ?? null, webdav.vaultId ?? 'default'] : null,
           categories: plan?.categories ?? data?.settings?.categories ?? null,
           firstJoin: plan?.firstJoin === true,
           firstJoinAuthority: plan?.firstJoinAuthority ?? null,
@@ -488,13 +496,14 @@ window.__ModuleLoader__.load({
               baseUrl: state.drafts.baseUrl,
               username: state.drafts.username,
               password: state.drafts.password,
+              vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
             })
             const data = state.data
             if (data !== null) {
               publish({
                 data: {
                   ...data,
-                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username } },
+                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username, vaultId: result.vaultId ?? 'default', namespace: result.namespace ?? `dshsync/v1/${result.vaultId ?? 'default'}/` } },
                 },
                 drafts: { ...state.drafts, password: '' },
                 notice: { kind: 'ok', message: 'WebDAV connection saved' },
@@ -702,6 +711,20 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async copyNamespace() {
+          const text = state.data?.secrets?.webdav?.namespace
+          if (typeof text !== 'string' || text.length === 0) {
+            publish({ notice: { kind: 'error', message: 'There is no WebDAV namespace to copy' } })
+            return
+          }
+          try {
+            await navigator.clipboard.writeText(text)
+            publish({ notice: { kind: 'ok', message: 'Namespace copied' } })
+          } catch {
+            publish({ notice: { kind: 'error', message: 'Clipboard is unavailable; select the namespace text instead' } })
+          }
+        },
+
         async addSourceRoot() {
           await controller.run('addSourceRoot', async () => {
             const path = state.drafts.sourceRoot.trim()
@@ -886,6 +909,9 @@ window.__ModuleLoader__.load({
           h('h3', null, t('connHeading')),
           h('p', { className: 'dshsync-hint' }, t('connIntro')),
           webdav?.configured ? h('p', { className: 'dshsync-hint' }, tr(t, 'passwordBound', { baseUrl: webdav.baseUrl, username: webdav.username })) : null,
+          webdav?.configured ? h('div', { className: 'dshsync-row' },
+            h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('namespace')}: ${webdav.namespace ?? `dshsync/v1/${webdav.vaultId ?? 'default'}/`}`),
+            h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.copyNamespace() } }, t('copyNamespace'))) : null,
           h('div', { className: 'dshsync-row' },
             h(Field, { label: t('baseUrl') }, h(Input, {
               value: snapshot.drafts.baseUrl, 'aria-label': t('baseUrl'), autoComplete: 'url',
@@ -899,7 +925,12 @@ window.__ModuleLoader__.load({
               value: snapshot.drafts.password, type: 'password', 'aria-label': t('password'), autoComplete: 'current-password',
               placeholder: webdav?.configured ? '••••••••' : '',
               onChange: event => controller.setDraft('password', event.target.value),
+            })),
+            h(Field, { label: t('vaultId') }, h(Input, {
+              value: snapshot.drafts.vaultId, 'aria-label': t('vaultId'), placeholder: 'default',
+              onChange: event => controller.setDraft('vaultId', event.target.value),
             }))),
+          h('p', { className: 'dshsync-hint' }, t('vaultIdHint')),
           h('div', { className: 'dshsync-row' },
             h(Button, { variant: 'primary', onClick: () => { void controller.saveConnection() } }, t('saveConnection')),
             h(Button, { variant: 'outline', onClick: () => { void controller.forgetConnection() } }, t('forgetConnection'))),

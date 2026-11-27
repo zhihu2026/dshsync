@@ -6,6 +6,7 @@ function facts(overrides = {}) {
   const services = {
     pluginManager: { listPlugins: async () => [] },
     configEditor: { entries: async () => [] },
+    pluginPackages: { packageOf: () => undefined },
     pluginInventory: { list: async () => ({ entries: [] }) },
   }
   const ctx = {
@@ -13,6 +14,7 @@ function facts(overrides = {}) {
       if (key === 'pluginManager') return services.pluginManager
       if (key === 'configEditor') return services.configEditor
       if (key === 'pluginInventory') return services.pluginInventory
+      if (key === 'pluginPackages') return services.pluginPackages
       return undefined
     },
   }
@@ -83,6 +85,7 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.ok(Array.isArray(adapterInput.excludePackages))
   assert.equal(adapterInput.services.pluginManager, base.ctx.get('pluginManager'))
   assert.equal(adapterInput.services.loader, base.ctx.get('loader'))
+  assert.equal(adapterInput.services.pluginPackages, base.ctx.get('pluginPackages'))
   assert.equal(typeof adapterInput.bootId, 'string')
   assert.ok(adapterInput.bootId.length > 0)
 

@@ -41,6 +41,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approve
     configEditor: ctx.get('configEditor'),
     pluginInventory: ctx.get('pluginInventory'),
     loader: ctx.get('loader'),
+    pluginPackages: ctx.get('pluginPackages'),
   }
   if (services.pluginManager === undefined || services.configEditor === undefined || services.pluginInventory === undefined) {
     return { available: false, reason: 'host-services-unavailable' }
@@ -81,6 +82,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approve
         configEditor: services.configEditor,
         pluginInventory: services.pluginInventory,
         loader: services.loader,
+        pluginPackages: services.pluginPackages,
       },
       profileContext: profile,
       dshVersion: desktop.version,

@@ -17,7 +17,7 @@ const PLAN_KEYS = ['mode', 'status', 'firstJoin', 'firstJoinAuthority', 'categor
 const ITEM_KEYS = ['key', 'kind', 'category', 'action', 'item', 'previousLocal', 'previousRemote', 'overwritesLocal', 'overwritesRemote', 'resolution', 'fingerprint']
 const CONFLICT_KEYS = ['key', 'kind', 'category', 'reason', 'base', 'local', 'remote', 'choices', 'fingerprint']
 const LOCAL_ONLY_KEYS = ['key', 'kind', 'category', 'label', 'reason', 'action']
-const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured']
+const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'namespace', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured']
 const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'lastResult', 'lastRestore', 'undoRevision']
 const DEVICE_KEYS = ['id', 'name', 'version', 'current', 'upgradeRequired', 'trusted']
 
@@ -118,7 +118,7 @@ export function projectStatus(status, secrets = []) {
   if (isPlainObject(status.desktop)) out.desktop = pickKeys(status.desktop, ['profile', 'platform', 'version', 'hostProtocolVersion', 'supported', 'hostAdapterAvailable', 'hostAdapterReason', 'hostAdapterError'], secrets, 2)
   if (isPlainObject(status.settings)) out.settings = projectSettings(status.settings, secrets)
   if (isPlainObject(status.secrets)) {
-    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'writeStrategy'], secrets, 2) : { configured: false } }
+    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy'], secrets, 2) : { configured: false } }
   }
   if (isPlainObject(status.coordinator)) out.coordinator = pickKeys(status.coordinator, ['available', 'reason', 'schemaVersion'], secrets, 2)
   if (isPlainObject(status.sync)) out.sync = projectSync(status.sync, secrets)
@@ -193,7 +193,7 @@ export function projectSecrets(value, secrets = []) {
   if (!isPlainObject(value)) return sanitizeValue(value, secrets)
   return {
     passphrase: { configured: value.passphrase?.configured === true },
-    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'writeStrategy'], secrets, 2) : { configured: false },
+    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy'], secrets, 2) : { configured: false },
   }
 }
 

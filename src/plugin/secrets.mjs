@@ -18,6 +18,12 @@ export const PASS_KEY = 'dshsync/passphrase'
 /** Record key of the WebDAV connection, including its password. */
 export const WEBDAV_KEY = 'dshsync/webdav'
 
+/** Shared default vault identifier; never device-unique. */
+export const DEFAULT_VAULT_ID = 'default'
+
+/** Actual vault namespace grammar (M2 contract). */
+export const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/
+
 /** A refused secret-store operation. */
 export class SecretError extends Error {
   /**
@@ -59,6 +65,13 @@ function normalizeBaseUrl(value) {
   }
   const normalized = url.toString().replace(/\/+$/, '')
   return normalized
+}
+
+function normalizeVaultId(value) {
+  if (typeof value !== 'string' || !VAULT_ID_PATTERN.test(value)) {
+    throw new SecretError('DSHSYNC_INVALID_VAULT_ID', 'vaultId must match [A-Za-z0-9][A-Za-z0-9._-]{2,63}')
+  }
+  return value
 }
 
 function payloadOf(record) {
@@ -103,6 +116,7 @@ export function createSecretStore({ credentials }) {
     async saveWebDav(input) {
       const baseUrl = normalizeBaseUrl(input?.baseUrl)
       const username = nonEmptyString(input?.username, 'username')
+      const requestedVaultId = input?.vaultId === undefined ? undefined : normalizeVaultId(input.vaultId)
       const password = input?.password
       if (password !== undefined && typeof password !== 'string') {
         throw new SecretError('DSHSYNC_INVALID_SECRET', 'password must be a string')
@@ -127,7 +141,8 @@ export function createSecretStore({ credentials }) {
         if (typeof nextPassword !== 'string' || nextPassword.length === 0) {
           throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
         }
-        resolved = { baseUrl, username, password: nextPassword }
+        const vaultId = requestedVaultId ?? (typeof existing?.vaultId === 'string' && existing.vaultId.length > 0 ? existing.vaultId : DEFAULT_VAULT_ID)
+        resolved = { baseUrl, username, password: nextPassword, vaultId, namespace: `dshsync/v1/${vaultId}/` }
         return { kind: 'grant', payload: resolved }
       })
       return resolved
@@ -137,7 +152,8 @@ export function createSecretStore({ credentials }) {
       const payload = await readPayload(WEBDAV_KEY)
       if (payload === undefined) return undefined
       if (typeof payload.baseUrl !== 'string' || typeof payload.username !== 'string' || typeof payload.password !== 'string') return undefined
-      return { baseUrl: payload.baseUrl, username: payload.username, password: payload.password }
+      const vaultId = typeof payload.vaultId === 'string' && payload.vaultId.length > 0 ? payload.vaultId : DEFAULT_VAULT_ID
+      return { baseUrl: payload.baseUrl, username: payload.username, password: payload.password, vaultId, namespace: `dshsync/v1/${vaultId}/` }
     },
 
     async forgetWebDav() {
@@ -151,7 +167,13 @@ export function createSecretStore({ credentials }) {
         passphrase: { configured: typeof passphrase?.secret === 'string' && passphrase.secret.length > 0 },
         webdav: webdav === undefined || typeof webdav.baseUrl !== 'string' || typeof webdav.username !== 'string'
           ? { configured: false }
-          : { configured: true, baseUrl: webdav.baseUrl, username: webdav.username },
+          : {
+            configured: true,
+            baseUrl: webdav.baseUrl,
+            username: webdav.username,
+            vaultId: typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID,
+            namespace: `dshsync/v1/${typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID}/`,
+          },
       }
       return described
     },

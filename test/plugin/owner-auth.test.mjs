@@ -99,7 +99,7 @@ test('status exposes desktop identity, redacted secrets and device version guida
   assert.equal(status.desktop.hostProtocolVersion, 4)
   assert.deepEqual(status.secrets, {
     passphrase: { configured: true },
-    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' },
+    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
   })
   assert.equal(status.sync.devices.length, 2)
   assert.equal(status.sync.upgradeFirst, null)

@@ -152,6 +152,21 @@ test('restore requires a preview observation, not a status-level tag', async () 
   assert.equal(calls.some(([method]) => method === 'restore'), false, 'restore must not accept a status-only generation')
 })
 
+test('a changed vault identifier invalidates destructive consent even when base/user/revision repeat', async () => {
+  const first = baseStatus()
+  const second = baseStatus({ secrets: { ...first.secrets, webdav: { ...first.secrets.webdav, vaultId: 'team-alpha', namespace: 'dshsync/v1/team-alpha/' } } })
+  let current = first
+  const { controller, calls } = harness({ status: () => current })
+  await controller.load()
+  controller.selectConflict('plugin:beta', 'remote')
+  controller.setSeed(true)
+  current = second
+  await controller.refreshStatus()
+  assert.deepEqual(controller.getSnapshot().conflicts, {}, 'a vault change invalidates choices')
+  calls.length = 0
+  await controller.apply()
+  assert.equal(calls.some(([method]) => method === 'apply'), false)
+})
 test('a changed connection invalidates destructive consent even when the plan revision repeats', async () => {
   const first = baseStatus()
   const second = baseStatus({

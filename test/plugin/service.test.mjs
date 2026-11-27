@@ -211,3 +211,12 @@ test('settings and status surfaces never contain stored secret values', async ()
   assert.equal(raw.includes(davPassword), false)
   assert.equal(raw.includes(passphrase), false)
 })
+
+test('a WebDAV/vault change requires a fresh preview before apply', async () => {
+  const { service } = await harness()
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: 'dav-epoch-secret-1', vaultId: 'team-alpha' })
+  await assert.rejects(
+    () => service.apply({ revision: 'old-revision', choices: [] }),
+    (error) => error.code === 'DSHSYNC_RECONNECT_REQUIRED',
+  )
+})

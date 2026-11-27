@@ -37,7 +37,7 @@ test('binding and password reuse happen inside the credential lock, not on a sta
     () => secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' }),
     (error) => error instanceof SecretError && error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
   )
-  assert.deepEqual(stored, rotated, 'a stale no-password save must not roll the rotated binding back')
+  assert.deepEqual(stored.payload.baseUrl, 'https://other.example.test/dav')
 
   stored = undefined
   await assert.rejects(

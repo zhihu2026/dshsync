@@ -10,6 +10,7 @@ DSHSYNC 是一个**独立的本地可安装 Cordis 插件包**，只挂载在 ma
 - **分类开关**：插件与配置、指令（AGENTS.md）、技能三类的开关，默认全开；关闭的分类不同步，各设备保留自己的数据，并在预览中标出。
 - **仅本机保留**：口令、WebDAV 登录、登录态、私有 Profile 永远不进入快照；插件配置中的设备侧字段列在预览的“仅本机保留”里，并提供“重新跟随”入口。
 - **外部技能库**：Magpie 式外链技能库需要在页面的“已批准的技能来源”里逐个添加本机目录；插件只批准该窄目录，绝不允许 `/`、DSH home、agents home、Profile 或凭据目录，也不读取链接目标内容来批准。
+- **同步目录标识**：WebDAV 默认使用共享 `vaultId: default`（命名空间 `dshsync/v1/default/`）；同一目录多组同步可填写另一个安全标识（`[A-Za-z0-9][A-Za-z0-9._-]{2,63}`）。密码仍绑定服务地址与用户名；地址、用户名或目录标识变化后预览/确认失效，需重新预览。
 - **设备与版本**：使用本机保留的 `vaultId` 与设备 ID 配对；设备列表直接显示哪台设备需要先升级。
 
 插件页使用 DSH 自有组件（Button / Input / Switch / SegmentedControl / Tag / StateDot）并注册到内建的 Plugins 页（`settings.plugins.tab`），不会新增一个竞争性的 Settings 导航项。所有操作经由 Host 的 owner-only Remote 服务 `dshSync` 执行；Gateway 默认拒绝无策略的 non-owner，插件本身不注册任何放开策略。

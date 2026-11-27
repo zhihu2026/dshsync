@@ -221,6 +221,7 @@ test('connection and passphrase saves call the host with typed drafts and clear 
     baseUrl: 'https://dav.example.test/dav',
     username: 'alice',
     password: DAV_PASSWORD,
+    vaultId: 'default',
   }])
   assert.equal(controller.getSnapshot().drafts.password, '')
 
