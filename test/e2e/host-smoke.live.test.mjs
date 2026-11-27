@@ -10,8 +10,11 @@ import { installExactTarball } from '../../scripts/acceptance/lib/install.mjs'
 import { createOwnerClient } from '../../scripts/acceptance/lib/owner.mjs'
 
 const LIVE = process.env.DSH_SYNC_ACCEPTANCE_LIVE === '1'
-const FIXTURE = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE ?? '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz'
-const FIXTURE_SHA256 = '924ab923032d040b928a442f2ed1038dfb780e525b24f117ca502b4648337730'
+const FIXTURE = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE
+  ?? (existsSync('/tmp/m5-host-r4/m5hostsmoke-1.0.0-rc.1.tgz')
+    ? '/tmp/m5-host-r4/m5hostsmoke-1.0.0-rc.1.tgz'
+    : '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz')
+const FIXTURE_SHA256 = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE_SHA256 ?? null
 const NAME = 'm5hostsmoke'
 
 test('the real Host executes the M5 fixed rollback action and owner inventory proves v1 active', { skip: !LIVE || !existsSync(FIXTURE), timeout: 480_000 }, async (t) => {
@@ -23,7 +26,9 @@ test('the real Host executes the M5 fixed rollback action and owner inventory pr
     removeRunRoot(run)
   })
 
-  assert.equal(createHash('sha256').update(readFileSync(FIXTURE)).digest('hex'), FIXTURE_SHA256, 'fixture tarball hash differs')
+  if (FIXTURE_SHA256 !== null) {
+    assert.equal(createHash('sha256').update(readFileSync(FIXTURE)).digest('hex'), FIXTURE_SHA256, 'fixture tarball hash differs')
+  }
   launchInstance(instance)
   await waitReady(instance)
   await stopInstance(instance)

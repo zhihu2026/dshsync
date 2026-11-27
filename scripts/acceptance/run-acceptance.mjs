@@ -439,7 +439,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     v2: { url: managedOrigin.urlFor('/acceptance-managed-v2.tgz'), version: wrapperV2.version, fingerprint: fingerprintV2 },
     verified: portableSourceVerified,
   }
-  const hostFixture = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE ?? '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz'
+  const hostFixture = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE
+    ?? (existsSyncFs('/tmp/m5-host-r4/m5hostsmoke-1.0.0-rc.1.tgz')
+      ? '/tmp/m5-host-r4/m5hostsmoke-1.0.0-rc.1.tgz'
+      : '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz')
   const hostRollbackAction = existsSyncFs(hostFixture) ? async () => {
     const instance = instances[0]
     await stopIsolatedDesktops([instance])
