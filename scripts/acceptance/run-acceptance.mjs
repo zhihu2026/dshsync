@@ -18,6 +18,8 @@ import { runTransactionFixtureDriver } from './lib/transaction-fixture.mjs'
 import { buildFixturePackage, packFixturePackage } from './lib/fixture-package.mjs'
 import { readFixtureLabel, writeFixtureLabelOverride } from './lib/fixture-field.mjs'
 import { buildApprovedRootsFixture } from './lib/approved-roots.mjs'
+import { buildManagedWrapper, startManagedHttpsOrigin, managedInstallEvidence } from './lib/managed-fixture.mjs'
+import { existsSync as existsSyncFs, readFileSync as readFileSyncFs, appendFileSync as appendFileSyncFs } from 'node:fs'
 import {
   loadSnapshotModule, assertPortableLeaf, assertNonPortableFileSource, assertPortableRegistrySource,
   findManagedRow, effectiveLeafValue,
@@ -321,7 +323,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     return { executed: false, contracts }
   }
 
-  const rpcs = instances.map((instance, index) => createProductRpc({
+  let rpcs = instances.map((instance, index) => createProductRpc({
     client: createOwnerClient({ instance }),
     contract: contracts[index],
   }))
@@ -364,6 +366,60 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     patchId: leaf.patchId,
     field: leaf.field,
   })
+  // Managed userspace wrapper around a real default-schema package, installed only
+  // through a test-only local HTTPS origin trusted by the temporary CLI process.
+  const wrapper = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper') })
+  const managedOrigin = await startManagedHttpsOrigin({ run, wrapper })
+  const managedEvidence = []
+  for (const instance of instances) {
+    await stopIsolatedDesktops([instance])
+    clearSingletonResidue(instance)
+    await installExactTarball({
+      instance,
+      tarball: managedOrigin.url,
+      packageName: wrapper.name,
+      timeoutMs: 400_000,
+      envExtra: { NODE_EXTRA_CA_CERTS: managedOrigin.certPath },
+    })
+    managedEvidence.push(managedInstallEvidence({ profileDir: instance.profilePath, wrapper, snapshot: await loadSnapshotModule(snapshotModulePath) }))
+    launchInstance(instance)
+    await waitReady(instance)
+  }
+  managedLeaf = {
+    pluginName: wrapper.realName,
+    field: wrapper.field,
+    patchId: wrapper.rowId,
+    runtimeConfig: { [wrapper.field]: wrapper.value },
+    values: { server: 8_000_000, local: 2_000_000 },
+    policyVerified: true,
+    managed: true,
+  }
+  portableSourceVerified = managedEvidence.every(evidence => evidence.bundle && evidence.managedRow
+    && evidence.sourceKind === 'tarball' && evidence.requiresContentVerification
+    && evidence.installedRealVersion === wrapper.realVersion)
+  rpcs = instances.map((instance, index) => createProductRpc({
+    client: createOwnerClient({ instance }),
+    contract: contracts[index],
+  }))
+  const hostFixture = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE ?? '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz'
+  const hostRollbackAction = existsSyncFs(hostFixture) ? async () => {
+    const instance = instances[0]
+    await stopIsolatedDesktops([instance])
+    clearSingletonResidue(instance)
+    await installExactTarball({ instance, tarball: hostFixture, packageName: 'm5hostsmoke', timeoutMs: 400_000 })
+    launchInstance(instance)
+    await waitReady(instance)
+    const owner = createOwnerClient({ instance })
+    const action = await owner.call('m5hostsmoke/run', {}, { payload: { args: {} }, timeoutMs: 240_000 })
+    const inventory = await owner.call('pluginInventory/list', {})
+    return {
+      status: action.status,
+      dto: action.body?.result?.value,
+      inventory: inventory.body?.result?.value,
+      patchBefore: readFileSyncFs(join(instance.profilePath, 'cordis.patch.yml'), 'utf8'),
+      profileDir: instance.profilePath,
+    }
+  } : undefined
   const installFixture = async (instance, tarball) => {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
@@ -410,6 +466,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       readEffectiveLeaf,
       buildApprovedRoots: instance => buildApprovedRootsFixture({ run, instance }),
       portableSourceVerified,
+      hostRollbackAction,
+      managedEvidence,
       readFixtureLabel: (instance, name) => readFixtureLabel(instance.profilePath, name),
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
@@ -438,6 +496,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   for (const [id, reason] of Object.entries(PENDING_SCENARIOS)) {
     recordScenario(report, { id, title: PENDING_TITLES[id] ?? id, status: 'blocked', reason: `not executed: ${reason}` })
   }
+  await managedOrigin.stop().catch(() => {})
   return { executed: true, contracts, rpcs }
 }
 

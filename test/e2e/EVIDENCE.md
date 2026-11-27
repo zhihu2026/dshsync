@@ -393,3 +393,45 @@ supporting only), and after an independent relaunch the real Host owner
   Outside-private links may be refused as `symlink-outside-approved` or
   `private-profile`; acceptance asserts the privacy outcome, not one omission
   reason, and broad-approval bypass stays covered by M4 unit tests.
+
+## Managed userspace leaf + test-only HTTPS exact source (P20/P15 preflight)
+
+```
+$ DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/managed-fixture.live.test.mjs
+ok 1 - managed wrapper installs from a test-only HTTPS tarball and capture sees the allowlisted leaf
+# pass 1  # fail 0
+```
+
+A test-only wrapper bundle (`acceptance-managed-agent-instructions`, no `dshsync`
+name so M4 does not exclude it) declares `dsh.bundle` and mounts the real
+`@deepseek-ai/dsh-agent-instructions@0.2.2-rc.5` as a managed userspace row
+(`id acceptance-agent-instructions`) with `maxBytes: 2000000`. Its tarball is
+served only on `127.0.0.1` over HTTPS with a self-signed certificate trusted only
+through `NODE_EXTRA_CA_CERTS` for the temporary CLI process; no global trust,
+publication or user install. On both isolated instances the app's own CLI
+installed it, and the profile showed: dependency
+`https://127.0.0.1:<port>/acceptance-managed.tgz`, wrapper in
+`dsh.profile.bundles`, managed row present, installed real plugin version
+`0.2.2-rc.5`, M4 `parsePackageSource` source kind `tarball` with
+`requiresContentVerification`, and the real Host `pluginInventory/list` had the
+row `enabled:true`. `collectPortableConfig` sees `maxBytes`. P20 therefore drives
+this managed leaf (profile-local `update:` overrides) instead of the built-in
+row, and P15's portable-source gate now comes from a tarball-exact installation.
+
+## Real Host rollback supporting proof (P8)
+
+```
+$ DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/host-smoke.live.test.mjs
+ok 1 - the real Host executes the M5 fixed rollback action and owner inventory proves v1 active
+# pass 1  # fail 0
+```
+
+M5 fixture `m5hostsmoke@1.0.0-rc.1` (sha256 `924ab923…7730`) was installed into
+an isolated profile; the owner-only `m5hostsmoke/run` action made the **real
+Host** commit fixture v1, fail a broken v2 with `install-failed`, roll back
+(`rolled-back`, `previousUsable:true`), and read inventory again. Acceptance
+verified the returned DTO (v1 active 1.0.0, v2 absent, bundle order stable), the
+profile `package.json`/`pnpm-lock` modes 0600, unchanged `cordis.patch.yml`, and
+independently queried owner `pluginInventory/list` for the active row. P8 keeps a
+distinct final-package requirement; this is the fixed-action Host smoke tracked
+as supporting evidence.

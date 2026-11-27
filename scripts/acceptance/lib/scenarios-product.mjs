@@ -702,6 +702,30 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     requires: ['status', 'apply'],
     async run(session) {
       const supporting = []
+      if (session.hostRollbackAction !== undefined) {
+        const action = await session.hostRollbackAction()
+        assert.equal(action.status, 200, `host rollback action HTTP ${String(action.status)}`)
+        const dto = action.dto
+        assert.equal(dto?.v1?.status, 'committed', 'host v1 install did not commit')
+        assert.equal(dto?.v2?.status, 'failed', 'host broken v2 did not fail')
+        assert.equal(dto?.v2?.code, 'install-failed')
+        assert.equal(dto?.v2?.rollback?.status, 'rolled-back')
+        assert.equal(dto?.v2?.rollback?.previousUsable, true)
+        const afterFixture = (dto?.after?.plugins ?? []).filter(plugin => plugin.slot === dto.slot || plugin.name === dto.slot
+          || String(plugin.name).includes(dto.slot) || String(plugin.slot).includes(dto.slot))
+        assert(afterFixture.length > 0 && afterFixture.every(plugin => plugin.version === '1.0.0'
+          && plugin.active === true && plugin.fiberPhase === 'active'), 'host rollback did not leave v1 active')
+        assert.deepEqual(dto?.afterV1?.bundleOrder, dto?.after?.bundleOrder, 'host rollback changed the bundle order')
+        assert(!(dto?.after?.plugins ?? []).some(plugin => plugin.version === '2.0.0'), 'host rollback left v2 installed')
+        const inventoryEntries = action.inventory?.entries ?? []
+        assert(inventoryEntries.some(entry => entry.enabled === true
+          && (String(entry.entryId).includes('m5hostsmoke') || String(entry.moduleName).includes('m5hostsmoke'))),
+          'independent owner inventory has no active host fixture row')
+        supporting.push(
+          { source: 'observed', detail: 'real Host executed M5 v1 commit, broken v2 install-failed and rolled-back/previousUsable' },
+          { source: 'observed', detail: 'host DTO after inventory keeps v1 1.0.0 active and order stable; independent owner pluginInventory confirms the row' },
+        )
+      }
       if (session.transactionDriver !== undefined && session.transactionDriver !== null) {
         const result = await session.transactionDriver({ instance: session.a, packageName: session.fixtureName ?? 'dshsync-fixture' })
         assert(result.status === 'failed' || result.status === 'rolled-back', `transaction driver reported ${String(result.status)}`)

@@ -22,7 +22,7 @@ export function appCli(appPath) {
 }
 
 /** Run one bundled-CLI command inside an isolated instance home with the app quit. */
-export async function runAppCli({ instance, cliPath = appCli(instance.appPath), args, timeoutMs = 240_000 }) {
+export async function runAppCli({ instance, cliPath = appCli(instance.appPath), args, timeoutMs = 240_000, envExtra = {} }) {
   const command = cliPath
   if (!existsSync(command)) throw new InstallError('cli-missing', `no bundled CLI at ${command}`)
   try {
@@ -31,6 +31,7 @@ export async function runAppCli({ instance, cliPath = appCli(instance.appPath), 
         ...process.env,
         DSH_HOME: instance.home,
         DSH_AGENTS_HOME: instance.agents,
+        ...envExtra,
       },
       timeout: timeoutMs,
       maxBuffer: 32 * 1024 * 1024,
@@ -83,7 +84,7 @@ export function installedPackageState(profileDir, packageName) {
  * Install one exact local tarball through the bundled CLI while the app is stopped,
  * then verify the profile really lists the package and its exact version.
  */
-export async function installExactTarball({ instance, tarball, packageName, allowVersion, timeoutMs }) {
+export async function installExactTarball({ instance, tarball, packageName, allowVersion, timeoutMs, envExtra = {} }) {
   const args = installCommandArguments(tarball)
   if (allowVersion !== undefined) {
     const exemption = await runAppCli({
@@ -94,7 +95,7 @@ export async function installExactTarball({ instance, tarball, packageName, allo
       throw new InstallError('exemption-rejected', `CLI refused the exact version exemption: ${exemption.stderr.slice(0, 400)}`, { args: exemption.args })
     }
   }
-  const result = await runAppCli({ instance, args, timeoutMs })
+  const result = await runAppCli({ instance, args, timeoutMs, envExtra })
   if (result.code !== 0) {
     throw new InstallError('cli-failed', `plugin add exited ${String(result.code)}: ${result.stderr.slice(-600)}`, { args: result.args })
   }

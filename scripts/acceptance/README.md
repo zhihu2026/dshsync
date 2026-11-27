@@ -131,6 +131,14 @@ acceptance tools only; they are not the product package.
 
 ## Schedule and transaction seams
 
+- Managed userspace P20 leaf: a test-only wrapper bundle (no `dshsync` name)
+  mounts the real `@deepseek-ai/dsh-agent-instructions@0.2.2-rc.5` and is installed
+  only from a local HTTPS tarball origin trusted by `NODE_EXTRA_CA_CERTS` for the
+  temporary CLI. This gives a managed row (not the M4-excluded built-in), a
+  `tarball` source with content verification and an exact version, and lets P20
+  drive `maxBytes` through profile-local overrides. P8 also runs M5's fixed
+  `m5hostsmoke/run` Host action as supporting evidence (v1 commit, broken v2
+  install-failed, rollback, independent owner inventory).
 - P21 runs last and switches to its own `<baseUrl>-p21` two-device namespace:
   approved library with protected links inside the skill subtree, canonical
   realpath assertion, broad-root refusal, preview logical paths only, seed,
