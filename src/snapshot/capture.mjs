@@ -1,5 +1,5 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { itemFingerprint, SnapshotError } from './canonical.mjs';
 import { stagedPackageFingerprint } from './package.mjs';
 import {
@@ -464,6 +464,51 @@ function enabledRowOrder(inventory, rows) {
   return order;
 }
 
+const PROFILE_BACKUP_PATTERN = /^cordis\.patch\.yml\.bak-[0-9]+-[0-9]+$/;
+const PRIVATE_PATH_KEY = /path|dir|file|store|credential|credentials|home/i;
+
+async function profileBackupPrivatePaths(profileDir) {
+  let entries;
+  try {
+    entries = await readdir(profileDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => PROFILE_BACKUP_PATTERN.test(entry.name))
+    .map((entry) => join(profileDir, entry.name));
+}
+
+function privatePathValues(value, depth = 0) {
+  if (depth > 8 || value === null) return [];
+  if (typeof value === 'string') return isAbsolute(value) ? [value] : [];
+  if (Array.isArray(value)) return value.flatMap((entry) => privatePathValues(entry, depth + 1));
+  if (typeof value !== 'object') return [];
+  const paths = [];
+  for (const [key, entry] of Object.entries(value)) {
+    if (!PRIVATE_PATH_KEY.test(key)) continue;
+    paths.push(...privatePathValues(entry, depth + 1));
+  }
+  return paths;
+}
+
+function configuredPrivatePaths(pluginConfigs) {
+  const paths = [];
+  for (const record of Array.isArray(pluginConfigs) ? pluginConfigs : []) {
+    if (record === null || typeof record !== 'object') continue;
+    paths.push(...privatePathValues(record.config));
+  }
+  return paths;
+}
+
+function explicitPrivatePaths(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new SnapshotError('INVALID_PRIVATE_ROOT', 'privatePaths must be an array');
+  }
+  return value;
+}
+
 /**
  * Capture one Desktop user-global profile using trusted Desktop metadata.
  * Exact versions/sources, selected bundle order, effective row order, portable
@@ -707,28 +752,36 @@ export async function captureSnapshot(options = {}) {
       };
     });
 
+  const privateRoots = [
+    options.profileDir,
+    join(options.profileDir, 'package.json'),
+    join(options.profileDir, 'cordis.patch.yml'),
+    join(options.profileDir, 'pnpm-lock.yaml'),
+    join(options.profileDir, 'pnpm-workspace.yaml'),
+    join(options.profileDir, 'compatibility.json'),
+    join(options.profileDir, '.plugin-manager'),
+    join(options.profileDir, '.dsh-module-fallback'),
+    ...await profileBackupPrivatePaths(options.profileDir),
+    join(options.dshHome, 'profiles'),
+    join(options.dshHome, 'package.json'),
+    join(options.dshHome, 'cordis.patch.yml'),
+    join(options.dshHome, '.credentials.yaml'),
+    join(options.dshHome, '.env'),
+    join(options.dshHome, '.env.local'),
+    join(options.agentsHome, 'cordis.patch.yml'),
+    join(options.agentsHome, '.credentials.yaml'),
+    join(options.agentsHome, '.env'),
+    join(options.agentsHome, '.env.local'),
+    ...configuredPrivatePaths(options.pluginConfigs),
+    ...explicitPrivatePaths(options.privatePaths),
+  ];
   const fileCapture = await captureGlobalFiles({
     dshHome: options.dshHome,
     agentsHome: options.agentsHome,
     policy,
     limits: options.limits,
     approvedSourceRoots: options.approvedSourceRoots,
-    privateRoots: [
-      options.profileDir,
-      join(options.profileDir, 'package.json'),
-      join(options.profileDir, 'cordis.patch.yml'),
-      join(options.profileDir, 'pnpm-lock.yaml'),
-      join(options.profileDir, 'pnpm-workspace.yaml'),
-      join(options.profileDir, 'compatibility.json'),
-      join(options.profileDir, '.plugin-manager'),
-      join(options.profileDir, '.dsh-module-fallback'),
-      join(options.dshHome, 'profiles'),
-      join(options.dshHome, 'package.json'),
-      join(options.dshHome, 'cordis.patch.yml'),
-      join(options.dshHome, '.credentials.yaml'),
-      join(options.agentsHome, 'cordis.patch.yml'),
-      join(options.agentsHome, '.credentials.yaml'),
-    ],
+    privateRoots,
   });
   omissions.push(...fileCapture.omissions);
 

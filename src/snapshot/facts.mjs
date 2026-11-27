@@ -53,10 +53,26 @@ export function targetFacts(target) {
   const installed = Array.isArray(target?.installed) ? target.installed : [];
   for (const record of installed) {
     if (record === null || typeof record !== 'object') continue;
+    const canonical = typeof record.name === 'string' && record.name.length > 0
+      ? record.name
+      : typeof record.slot === 'string' ? record.slot : undefined;
+    const slot = typeof record.slot === 'string' && record.slot.length > 0 ? record.slot : canonical;
     const names = namesOf(record);
-    if (names.some((name) => isDshSyncPackage(name))) for (const name of names) selfPackages.add(name);
-    if (names.some((name) => protectedPackages.has(name))) for (const name of names) protectedPackages.add(name);
-    if (names.some((name) => excludePackages.has(name))) for (const name of names) excludePackages.add(name);
+    const canonicalExcluded = canonical !== undefined && excludePackages.has(canonical);
+    const canonicalProtected = canonical !== undefined && protectedPackages.has(canonical);
+    if (canonical !== undefined && isDshSyncPackage(canonical)) {
+      for (const name of names) selfPackages.add(name);
+    } else {
+      for (const name of names) if (isDshSyncPackage(name)) selfPackages.add(name);
+    }
+    if (canonicalExcluded) for (const name of names) excludePackages.add(name);
+    else if (slot !== undefined && names.some((name) => excludePackages.has(name))) {
+      for (const name of names) if (name !== canonical) excludePackages.add(name);
+    }
+    if (canonicalProtected) for (const name of names) protectedPackages.add(name);
+    else if (slot !== undefined && names.some((name) => protectedPackages.has(name))) {
+      for (const name of names) if (name !== canonical) protectedPackages.add(name);
+    }
     if (record.source?.kind === 'built-in') for (const name of names) builtinPackages.add(name);
     if (record.source?.kind === 'local') for (const name of names) localPackages.add(name);
   }
@@ -64,13 +80,16 @@ export function targetFacts(target) {
     if (row === null || typeof row !== 'object' || typeof row.id !== 'string') continue;
     rowsById.set(row.id, row);
     const names = [row.id, row.slot, row.name].filter((name) => typeof name === 'string' && name.length > 0);
+    const slot = typeof row.slot === 'string' && row.slot.length > 0 ? row.slot : row.name;
     if (row.protected === true || row.local === true || row.deviceLocal === true || row.managed === false) {
       protectedRowIds.add(row.id);
     }
-    if (names.some((name) => isDshSyncPackage(name)) || names.some((name) => excludePackages.has(name))) {
-      for (const name of names) selfPackages.add(name);
+    if (names.some((name) => isDshSyncPackage(name))
+      || (typeof row.name === 'string' && excludePackages.has(row.name))
+      || (typeof slot === 'string' && (excludePackages.has(slot) || protectedPackages.has(slot)))) {
+      protectedRowIds.add(row.id);
     }
-    if (names.some((name) => protectedPackages.has(name))) for (const name of names) protectedPackages.add(name);
+    if (names.some((name) => protectedPackages.has(name))) protectedRowIds.add(row.id);
   }
   return {
     excludePackages,

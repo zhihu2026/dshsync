@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 9)
+# M4 evidence — portable snapshot and privacy boundary (review round 10)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -62,12 +62,21 @@ node --test 'test/snapshot/*.test.mjs'
    3 ordinary behaviour assertions and 1 `TypeError` on `source:null`; no missing
    exports. Log `/tmp/m4-reviewh-dc69-red2.log`. Reviewer-h independently
    reproduced the same findings.
-10. Existing tests were updated only for intentional API/reason shifts; failures
+10. After reviewer-i, `test/snapshot/review-i.test.mjs` added 3 tests and was run
+    at the exact reviewed tip **0e1b579** (contemporaneous, `/tmp/m4-reviewi-0e1b-red.log`):
+    **1 compatibility test passed** (active Profile control hard link already refused
+    by identity) and **2 assertion-level behaviour failures** — Profile backup,
+    home `.env` and plugin-config credential-store hard links plus an unverified
+    multiply linked resource entered blobs/entries/ZIP; and a slot-only exclusion
+    was closed over the canonical name, so `sibling` was blocked and explicit-empty
+    order removal depended on installed-record order. No missing exports.
+    Reviewer-i independently reproduced the same findings.
+11. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **108 tests, 108 pass, 0 fail** (`/tmp/m4-allh2.log`).
+Final run: **111 tests, 111 pass, 0 fail** (`/tmp/m4-postcommit-i.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -76,6 +85,7 @@ Final run: **108 tests, 108 pass, 0 fail** (`/tmp/m4-allh2.log`).
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
 | `review-h.test.mjs` | 4 | round-8 reviewer: hard-link control identity (BigInt dev/ino, anchored read), source:null fail-closed siblings, installed alias protection across order/row/package, raw HTTPS whitespace/control rejection |
+| `review-i.test.mjs` | 3 | round-9 reviewer: bounded private sources (Profile recovery backup, home `.env`, configured credential-store path) and unverified multiply linked files stay out of raw/M2 ZIP, with logical path-only omissions; canonical-name and slot-only membership stay distinct and order-independent through the M2 ZIP pipeline |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -113,7 +123,7 @@ Evidence highlights:
 `src/snapshot/index.mjs`:
 
 - `captureSnapshot({profileDir,dshHome,agentsHome,dshVersion?,inventory,
-  pluginConfigs,policy,approvedSourceRoots,excludePackages,limits})` →
+  pluginConfigs,policy,approvedSourceRoots,excludePackages,privatePaths,limits})` →
   `{schema:'dshsync/snapshot@1', source:{kind:'dsh-desktop',dshVersion,os,
   profile}, items, omissions, blobs:Map<contentDigest,Buffer>, stats}`.
 - `inventory` (trusted Desktop metadata):
@@ -170,12 +180,26 @@ Evidence highlights:
   `projectPluginRows` refuses updates through target `!!js` expressions or
   incompatible target containers and preserves the original.
 - `captureSnapshot` passes canonical `profileDir`, DSH `profiles`, home package/patch
-  overlays and home credential overlays as private roots to the same admission
-  gate; they are refused (`private-profile`) even under a broad approved ancestor,
-  while unrelated authorized skill resources still capture.
-- Canonical-name/self exclusions suppress every corresponding slot; an ordinary
-  alias cannot survive in bundle order, while a sibling canonical-name slot remains
-  when only another alias is excluded.
+  overlays, home credential overlays, `$DSH_HOME/.env`/`.env.local`, the agents-home
+  `.env` pair, every existing `cordis.patch.yml.bak-<milliseconds>-<ordinal>` recovery
+  copy (names enumerated without reading content), and absolute path-valued leaves of
+  trusted `pluginConfigs` (plus an explicit `privatePaths` array) as private roots to
+  the same admission gate; they are refused (`private-profile`) even under a broad
+  approved ancestor, while unrelated authorized skill resources still capture.
+  Omissions carry only the logical path and reason, never a private canonical path.
+- A file whose opened inode is multiply linked (`nlink > 1`) and whose private identity
+  cannot be ruled out is refused as `hardlink-unverified` before any byte is read; known
+  private identities are refused first as `private-profile`. The identity, `nlink`, size
+  probe and read all use the same opened handle. Read and close failures become a logical
+  `read-failed` omission (no partial bytes, no raw error or absolute path) while other
+  valid siblings continue; only an unrecoverable identity probe emits
+  `file-identity-unavailable`.
+- Target membership derives canonical and slot facts separately from immutable
+  installed records: a trusted canonical exclusion/protection covers all of its alias
+  slots, while a slot-only exclusion/protection touches that slot's rows and bundles
+  only and never promotes the canonical name. Result is independent of the installed
+  record order, including explicit-empty bundle/row orders; canonical-name/self
+  exclusions still suppress every corresponding slot.
 - `projectOrders` validates order arrays/categories/identities/duplicates and merges
   requested orders with target protected/built-in/local bundle and row order,
   returning `requested/preserved/before/effective/removed`; M6 must apply the
@@ -216,8 +240,8 @@ Evidence highlights:
   `{name: canonical package, slot, version, source, contentFingerprint}`; projection
   actions carry both `slot` and canonical `name`, and an unaliased target package
   does not satisfy an aliased dependency slot. Registry descriptors require exact
-  semver; HTTPS tarballs are classified before hosted repositories, and any
-  two-segment HTTPS repository is Git.
+  semver; HTTPS tarballs are classified before hosted repositories, and single- or
+  multi-segment pinned HTTPS Git origins (tagged rc.5/M4 parity) are Git.
 - Membership is resolved once: built-in, self and unmanaged rows cannot reappear
   through `pluginConfigs`; config, enablement, both orders and package items
   use the same eligible row set. Self install aliases are filtered from bundle

@@ -228,35 +228,49 @@ async function openAndReadBounded(realPath, maxBytes, privateIdentities) {
   } catch {
     return { reason: 'read-failed' };
   }
+  let outcome;
   try {
-    let info;
-    try {
-      info = await handle.stat({ bigint: true });
-    } catch {
-      return { reason: 'file-identity-unavailable' };
-    }
-    if (privateIdentities.uncertain) return { reason: 'file-identity-unavailable' };
-    if (privateIdentities.identities.has(identityKey(info))) return { reason: 'private-profile' };
-    const size = Number(info.size);
-    if (!Number.isSafeInteger(size)) return { reason: 'file-too-large', size: Number.MAX_SAFE_INTEGER };
-    if (size > maxBytes) return { reason: 'size-over-budget', size };
-    const chunks = [];
-    let total = 0;
-    while (total <= maxBytes) {
-      const readSize = Math.min(64 * 1024, maxBytes + 1 - total);
-      if (readSize <= 0) break;
-      const chunk = Buffer.allocUnsafe(readSize);
-      const { bytesRead } = await handle.read(chunk, 0, readSize, null);
-      if (bytesRead === 0) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      total += bytesRead;
-      if (total > maxBytes) return { reason: 'size-over-budget', size: total };
-    }
-    if (total !== size) return { reason: 'size-over-budget', size: total };
-    return { bytes: Buffer.concat(chunks), size, mode: Number(info.mode & 0o7777n) };
-  } finally {
-    await handle.close();
+    outcome = await readHandleBounded(handle, maxBytes, privateIdentities);
+  } catch {
+    outcome = { reason: 'read-failed' };
   }
+  let closeFailed = false;
+  try {
+    await handle.close();
+  } catch {
+    closeFailed = true;
+  }
+  if (closeFailed && outcome.reason === undefined) return { reason: 'read-failed' };
+  return outcome;
+}
+
+async function readHandleBounded(handle, maxBytes, privateIdentities) {
+  let info;
+  try {
+    info = await handle.stat({ bigint: true });
+  } catch {
+    return { reason: 'file-identity-unavailable' };
+  }
+  if (privateIdentities.uncertain) return { reason: 'file-identity-unavailable' };
+  if (privateIdentities.identities.has(identityKey(info))) return { reason: 'private-profile' };
+  if (info.nlink > 1n) return { reason: 'hardlink-unverified' };
+  const size = Number(info.size);
+  if (!Number.isSafeInteger(size)) return { reason: 'file-too-large', size: Number.MAX_SAFE_INTEGER };
+  if (size > maxBytes) return { reason: 'size-over-budget', size };
+  const chunks = [];
+  let total = 0;
+  while (total <= maxBytes) {
+    const readSize = Math.min(64 * 1024, maxBytes + 1 - total);
+    if (readSize <= 0) break;
+    const chunk = Buffer.allocUnsafe(readSize);
+    const { bytesRead } = await handle.read(chunk, 0, readSize, null);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    total += bytesRead;
+    if (total > maxBytes) return { reason: 'size-over-budget', size: total };
+  }
+  if (total !== size) return { reason: 'size-over-budget', size: total };
+  return { bytes: Buffer.concat(chunks), size, mode: Number(info.mode & 0o7777n) };
 }
 
 async function privateIdentityState(privateRoots) {
