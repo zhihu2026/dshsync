@@ -806,6 +806,7 @@ export function createVaultStore(options = {}) {
     history: `${base}/snapshots/history/`,
     peers: `${base}/peers/`,
     quarantine: `${base}/quarantine/heads/`,
+    quarantineRevisions: `${base}/quarantine/revisions/`,
     probe: `${base}/_probe/`,
   });
   const namespaceDirectories = [
@@ -818,6 +819,7 @@ export function createVaultStore(options = {}) {
     paths.peers,
     `${base}/quarantine/`,
     paths.quarantine,
+    paths.quarantineRevisions,
     paths.probe,
   ];
 
@@ -1590,6 +1592,39 @@ export function createVaultStore(options = {}) {
     };
   }
 
+  async function readRevisionStatus(revisionId) {
+    if (typeof revisionId !== 'string' || !REVISION_ID_PATTERN.test(revisionId)) {
+      return { status: 'malformed' };
+    }
+    let response;
+    try {
+      response = await transport.get(`${paths.revisions}${revisionId}.seal`);
+    } catch (error) {
+      if (error instanceof DavError && error.code === 'RESPONSE_TOO_LARGE') {
+        return { status: 'too-large' };
+      }
+      return { status: 'unavailable' };
+    }
+    if (response.status === 404) return { status: 'missing' };
+    if (response.status === 401) return { status: 'auth' };
+    if (response.status === 403) return { status: 'forbidden' };
+    if (response.status !== 200 || response.headers.get('content-range') !== null) {
+      return { status: 'incomplete', httpStatus: response.status };
+    }
+    const bytes = Buffer.from(response.bytes ?? []);
+    if (bytes.length > maxRevisionBytes) return { status: 'too-large', bytes: bytes.length };
+    const digest = sha256Hex(bytes);
+    const base = {
+      bytes,
+      digest,
+      etag: response.etag ?? null,
+      revisionToken: `digest:${digest}`,
+    };
+    return digest === revisionId
+      ? { status: 'ok', ...base }
+      : { status: 'hash-mismatch', ...base };
+  }
+
   async function readPeer(deviceIdToRead) {
     validateDeviceId(deviceIdToRead);
     return readRaw(`${paths.peers}${deviceIdToRead}.json`, { allowMissingEtag: true });
@@ -2103,7 +2138,395 @@ export function createVaultStore(options = {}) {
     return { head: Object.freeze(reparsed), bytes };
   }
 
+  function buildRepairOriginal(options) {
+    if (options.kind === 'invalid-head') {
+      const invalid = options.invalid;
+      if (!invalid || !Buffer.isBuffer(invalid.bytes)) {
+        throw new VaultError('INVALID_OPTION', 'invalid-head repair requires the exact invalid bytes');
+      }
+      const bytes = Buffer.from(invalid.bytes);
+      const digest = sha256Hex(bytes);
+      if (invalid.digest !== undefined && invalid.digest !== digest) {
+        throw new VaultError('INVALID_OPTION', 'invalid-head digest does not match its bytes');
+      }
+      return {
+        original: Object.freeze({
+          kind: 'invalid-head',
+          bytes,
+          digest,
+          etag: typeof invalid.etag === 'string' ? invalid.etag : null,
+          revisionToken: `digest:${digest}`,
+        }),
+      };
+    }
+    if (options.kind === 'damaged-revision') {
+      const observed = options.observedHead;
+      const damage = options.damage;
+      if (!observed || !Buffer.isBuffer(observed.bytes) || !damage || typeof damage !== 'object') {
+        throw new VaultError('INVALID_OPTION', 'damaged-revision repair requires observed head bytes and damage');
+      }
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        throw new VaultError('INVALID_OPTION', 'only confirmed missing or hash-mismatched revisions are damage');
+      }
+      const bytes = Buffer.from(observed.bytes);
+      const digest = sha256Hex(bytes);
+      if (observed.digest !== undefined && observed.digest !== digest) {
+        throw new VaultError('INVALID_OPTION', 'observed head digest does not match its bytes');
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        throw new VaultError('INVALID_OPTION', 'damaged-revision repair requires a structurally valid observed head');
+      }
+      const reason = validateHeadValue(parsed);
+      if (reason !== null) {
+        throw new VaultError('INVALID_OPTION', `observed head is not repairable: ${reason}`);
+      }
+      if (typeof damage.revision !== 'string' || !REVISION_ID_PATTERN.test(damage.revision)) {
+        throw new VaultError('INVALID_OPTION', 'damage.revision must be a revision id');
+      }
+      if (damage.revision !== parsed.revision) {
+        throw new VaultError('INVALID_OPTION', 'damage.revision does not match the observed head');
+      }
+      return {
+        original: Object.freeze({
+          kind: 'damaged-revision',
+          bytes,
+          digest,
+          etag: typeof observed.etag === 'string' ? observed.etag : null,
+          revisionToken: `digest:${digest}`,
+          head: Object.freeze(parsed),
+        }),
+        damage: Object.freeze({ revision: damage.revision, status: damage.status }),
+      };
+    }
+    throw new VaultError('INVALID_OPTION', 'repair kind must be invalid-head or damaged-revision');
+  }
+
+  function prepareHeadRepair(options = {}) {
+    const built = buildRepairOriginal(options);
+    const candidate = snapshotHeadCandidate(options.newHead);
+    assertMetadataSize('repair-head', candidate.bytes);
+    const digest = sha256Hex(candidate.bytes);
+    return Object.freeze({
+      kind: options.kind,
+      generation: candidate.head.generation,
+      head: candidate.head,
+      bytes: candidate.bytes,
+      digest,
+      revisionToken: `digest:${digest}`,
+      original: built.original,
+      ...(built.damage ? { damage: built.damage } : {}),
+    });
+  }
+
+  function validateRepairAttempt(attempt) {
+    if (attempt === null || typeof attempt !== 'object' || Array.isArray(attempt)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt must be a candidate object');
+    }
+    if (attempt.kind !== 'invalid-head' && attempt.kind !== 'damaged-revision') {
+      throw new VaultError('INVALID_OPTION', 'repair attempt kind is invalid');
+    }
+    if (!Buffer.isBuffer(attempt.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are required');
+    }
+    const bytes = Buffer.from(attempt.bytes);
+    const digest = sha256Hex(bytes);
+    if (attempt.digest !== digest || attempt.revisionToken !== `digest:${digest}`) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt digest does not match its bytes');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'));
+    } catch {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are not JSON');
+    }
+    const reason = validateHeadValue(parsed);
+    if (reason !== null) throw new VaultError('INVALID_OPTION', `repair attempt head is invalid: ${reason}`);
+    if (!bytesEqual(Buffer.from(JSON.stringify(parsed), 'utf8'), bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt bytes are not canonical');
+    }
+    if (attempt.generation !== parsed.generation || attempt.generation !== attempt.head?.generation) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt generation does not match its head');
+    }
+    for (const key of HEAD_KEYS) {
+      if (attempt.head?.[key] !== parsed[key]) {
+        throw new VaultError('INVALID_OPTION', `repair attempt head field ${key} does not match its bytes`);
+      }
+    }
+    assertMetadataSize('repair-head', bytes);
+
+    const original = attempt.original;
+    if (original === null || typeof original !== 'object' || !Buffer.isBuffer(original.bytes)) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original bytes are required');
+    }
+    if (original.etag !== undefined && original.etag !== null && typeof original.etag !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original etag must be a string or null');
+    }
+    const originalBytes = Buffer.from(original.bytes);
+    const originalDigest = sha256Hex(originalBytes);
+    if (original.kind !== attempt.kind || original.digest !== originalDigest
+      || original.revisionToken !== `digest:${originalDigest}`) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt original identity is invalid');
+    }
+    if (attempt.kind === 'damaged-revision') {
+      let originalHead;
+      try {
+        originalHead = JSON.parse(originalBytes.toString('utf8'));
+      } catch {
+        throw new VaultError('INVALID_OPTION', 'damaged repair original head is not JSON');
+      }
+      const originalReason = validateHeadValue(originalHead);
+      if (originalReason !== null) {
+        throw new VaultError('INVALID_OPTION', `damaged repair original head is invalid: ${originalReason}`);
+      }
+      if (attempt.damage?.revision !== originalHead.revision
+        || (attempt.damage.status !== 'missing' && attempt.damage.status !== 'hash-mismatch')) {
+        throw new VaultError('INVALID_OPTION', 'repair attempt damage identity is invalid');
+      }
+    }
+    return {
+      kind: attempt.kind,
+      generation: parsed.generation,
+      head: parsed,
+      bytes,
+      digest,
+      original: { ...original, bytes: originalBytes, digest: originalDigest },
+      damage: attempt.damage ? { ...attempt.damage } : null,
+    };
+  }
+
+  async function repairHeadAttempt(attemptInput) {
+    const attempt = validateRepairAttempt(attemptInput);
+    await ensureCapabilities();
+    if (writeState?.strategy !== 'lock' && attempt.original.etag === null) {
+      throw new VaultError('INVALID_OPTION', 'repair attempt requires a raw ETag on the strong ETag path');
+    }
+
+    const exact = (current) => current.raw !== null && bytesEqual(current.raw, attempt.bytes);
+    const matchesOriginal = (current) => {
+      if (attempt.kind === 'invalid-head') {
+        return current.invalid !== null && bytesEqual(current.invalid.bytes, attempt.original.bytes);
+      }
+      return current.head !== null
+        && bytesEqual(current.raw, attempt.original.bytes)
+        && current.head.revision === attempt.damage.revision;
+    };
+    const observation = (current) => ({
+      head: current.head,
+      invalid: current.invalid ? { reason: current.invalid.reason, digest: current.invalid.digest } : null,
+      etag: current.etag,
+      revisionToken: current.token,
+    });
+
+    const first = await readHead();
+    if (exact(first)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: first.etag,
+        revisionToken: first.token,
+      };
+    }
+    if (!matchesOriginal(first)) {
+      return { status: 'superseded', candidateDigest: attempt.digest, generation: attempt.generation, current: observation(first) };
+    }
+    if (attempt.kind === 'invalid-head') {
+      if (first.invalid.reason === 'unsupported-format' || first.invalid.reason === 'head-too-large') {
+        return {
+          status: 'refused',
+          reason: 'head-not-repairable',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          current: observation(first),
+        };
+      }
+    } else {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          revisionStatus: damage.status,
+        };
+      }
+    }
+
+    const targetRevision = await readRevision(attempt.head.revision);
+    try {
+      const header = inspectSealHeader(targetRevision.bytes);
+      if (header.ciphertextLength !== header.plaintextLength) {
+        throw new SealError('BAD_ENVELOPE', 'repair target has inconsistent seal framing');
+      }
+    } catch (error) {
+      if (error instanceof SealError) {
+        throw new VaultError('INVALID_SEALED_BYTES', 'repair target is not a supported sealed revision', { reason: error.code });
+      }
+      throw error;
+    }
+    if (attempt.head.parent !== null) await readRevision(attempt.head.parent);
+
+    let retainedRevision = null;
+    if (attempt.kind === 'damaged-revision') {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          revisionStatus: damage.status,
+        };
+      }
+      if (damage.status === 'hash-mismatch') {
+        const retained = await putImmutable(
+          `${paths.quarantineRevisions}${sha256Hex(damage.bytes)}.json`,
+          damage.bytes,
+        );
+        if (retained.status === 'collision' || retained.status === 'unknown' || retained.status === 'failed') {
+          throw new VaultError('REVISION_RETENTION_FAILED', 'damaged revision bytes could not be preserved', {
+            reason: retained.status,
+          });
+        }
+        retainedRevision = {
+          revisionId: attempt.damage.revision,
+          digest: sha256Hex(damage.bytes),
+          quarantineId: sha256Hex(damage.bytes),
+        };
+      }
+    }
+
+    const quarantinedId = sha256Hex(attempt.original.bytes);
+    const quarantine = await putImmutable(`${paths.quarantine}${quarantinedId}.json`, attempt.original.bytes);
+    if (quarantine.status === 'collision') {
+      throw new VaultError('QUARANTINE_COLLISION', 'quarantine object already contains different bytes');
+    }
+    if (quarantine.status === 'unknown') {
+      throw new VaultError('WRITE_OUTCOME_UNKNOWN', 'quarantine outcome could not be verified', { reason: quarantine.reason });
+    }
+
+    const recheck = await readHead();
+    if (exact(recheck)) {
+      return {
+        status: 'exact-landed',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        quarantinedId,
+        ...(retainedRevision ? { retainedRevision } : {}),
+      };
+    }
+    if (!matchesOriginal(recheck)) {
+      return { status: 'superseded', candidateDigest: attempt.digest, generation: attempt.generation, current: observation(recheck), quarantinedId };
+    }
+    if (attempt.kind === 'damaged-revision') {
+      const damage = await readRevisionStatus(attempt.damage.revision);
+      if (damage.status !== 'missing' && damage.status !== 'hash-mismatch') {
+        return {
+          status: 'refused',
+          reason: damage.status === 'ok' ? 'not-damaged' : `revision-status-${damage.status}`,
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          revisionStatus: damage.status,
+        };
+      }
+      if (damage.status === 'hash-mismatch' && retainedRevision !== null
+        && sha256Hex(damage.bytes) !== retainedRevision.digest) {
+        return {
+          status: 'refused',
+          reason: 'damage-changed',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          revisionStatus: damage.status,
+        };
+      }
+    }
+
+    const currentForWrite = attempt.kind === 'invalid-head'
+      ? {
+        etag: attempt.original.etag,
+        digest: attempt.original.digest,
+        token: writeState?.strategy === 'lock'
+          ? `digest:${attempt.original.digest}`
+          : `etag:${attempt.original.etag}`,
+      }
+      : {
+        etag: recheck.etag,
+        digest: recheck.digest,
+        token: recheck.token,
+      };
+    const result = await putMutable(paths.head, attempt.bytes, { current: currentForWrite });
+    if (result.status === 'applied') {
+      const historyRecorded = await recordHistory(attempt.bytes);
+      return {
+        status: 'applied',
+        outcome: 'applied',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        head: attempt.head,
+        etag: result.etag,
+        revisionToken: result.revisionToken,
+        quarantinedId,
+        ...(retainedRevision ? { retainedRevision } : {}),
+        historyRecorded,
+        ...(result.recovery ? { recovery: result.recovery } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+      };
+    }
+    if (result.status === 'precondition-failed') {
+      const latest = await readHead();
+      if (exact(latest)) {
+        return {
+          status: 'exact-landed',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          ...(retainedRevision ? { retainedRevision } : {}),
+        };
+      }
+      if (matchesOriginal(latest)) {
+        return {
+          status: 'unchanged-original',
+          candidateDigest: attempt.digest,
+          generation: attempt.generation,
+          quarantinedId,
+          current: observation(latest),
+          reason: result.reason ?? 'guarded-write-rejected',
+          ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        };
+      }
+      return {
+        status: 'superseded',
+        candidateDigest: attempt.digest,
+        generation: attempt.generation,
+        current: observation(latest),
+        quarantinedId,
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      };
+    }
+    return {
+      status: 'unknown',
+      candidateDigest: attempt.digest,
+      generation: attempt.generation,
+      quarantinedId,
+      reason: result.reason ?? 'repair-outcome-unknown',
+      ...(retainedRevision ? { retainedRevision } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
+    };
+  }
+
   async function repairHead(repairOptions = {}) {
+    if (repairOptions.attempt !== undefined) {
+      return repairHeadAttempt(repairOptions.attempt);
+    }
     const invalidInput = repairOptions.invalid;
     if (!invalidInput || !Buffer.isBuffer(invalidInput.bytes)) {
       throw new VaultError('INVALID_OPTION', 'repairHead requires invalid head bytes');
@@ -2233,6 +2656,8 @@ export function createVaultStore(options = {}) {
     listHistory,
     listPeerIds,
     readRevision,
+    readRevisionStatus,
+    prepareHeadRepair,
     readPeer,
     putPeer,
     publish,

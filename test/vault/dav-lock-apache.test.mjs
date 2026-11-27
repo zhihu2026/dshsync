@@ -135,6 +135,97 @@ function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+test('stock Apache repairs a confirmed damaged referenced revision with a persisted candidate', { skip }, async (t) => {
+  const vaultId = `apache-repair-${randomUUID().slice(0, 8)}`;
+  const transport = createWebDavTransport({
+    baseUrl: APACHE_URL,
+    username: APACHE_USER,
+    password: APACHE_PASSWORD,
+  });
+  const store = createVaultStore({ transport, vaultId, deviceId: 'device-apache-repair' });
+  await store.ensureNamespace();
+  await store.qualifyWriteStrategy();
+  const headPath = vaultPath(vaultId, '/snapshots/head.json');
+  const revision = (id) => vaultPath(vaultId, `/snapshots/revisions/${id}.seal`);
+  const targetSealed = seal(Buffer.from('apache repair target'), PASSPHRASE);
+  const targetId = sha256Hex(targetSealed);
+  await transport.put(revision(targetId), targetSealed, { 'If-None-Match': '*' });
+
+  const headBytesFor = (id, generation) => Buffer.from(JSON.stringify({
+    format: 'dshsync.head/1',
+    generation,
+    revision: id,
+    parent: null,
+    deviceId: 'device-apache-repair',
+    createdAt: '2026-01-04T05:06:07.000Z',
+  }), 'utf8');
+  const missingRevision = 'a'.repeat(64);
+  const missingHead = headBytesFor(missingRevision, randomUUID());
+  await transport.put(headPath, missingHead, { 'If-None-Match': '*' });
+  const read = await store.readHead();
+  assert.equal(read.head.revision, missingRevision);
+  assert.equal((await store.readRevisionStatus(missingRevision)).status, 'missing');
+  const candidate = store.prepareHeadRepair({
+    kind: 'damaged-revision',
+    observedHead: {
+      bytes: read.raw,
+      etag: read.etag,
+      digest: read.digest,
+      revisionToken: read.token,
+      head: read.head,
+    },
+    damage: { revision: missingRevision, status: 'missing' },
+    newHead: {
+      format: 'dshsync.head/1',
+      revision: targetId,
+      parent: null,
+      deviceId: 'device-apache-repair',
+      createdAt: '2026-01-04T05:06:07.000Z',
+    },
+  });
+  const repaired = await store.repairHead({ attempt: candidate });
+  assert.equal(repaired.status, 'applied', JSON.stringify(repaired));
+  const quarantine = await transport.get(vaultPath(vaultId, `/quarantine/heads/${sha256Hex(missingHead)}.json`));
+  assert.equal(quarantine.status, 200);
+  assert.deepEqual(quarantine.bytes, missingHead);
+  assert.equal((await transport.get(revision(missingRevision))).status, 404);
+
+  const corruptRevision = 'c'.repeat(64);
+  const corrupt = Buffer.from('corrupt apache revision bytes');
+  await transport.put(revision(corruptRevision), corrupt, { 'If-None-Match': '*' });
+  const corruptHead = headBytesFor(corruptRevision, randomUUID());
+  await transport.put(headPath, corruptHead, { 'If-Match': '*' });
+  const second = await store.readHead();
+  assert.equal(second.head.revision, corruptRevision);
+  assert.equal((await store.readRevisionStatus(corruptRevision)).status, 'hash-mismatch');
+  const secondCandidate = store.prepareHeadRepair({
+    kind: 'damaged-revision',
+    observedHead: {
+      bytes: second.raw,
+      etag: second.etag,
+      digest: second.digest,
+      revisionToken: second.token,
+      head: second.head,
+    },
+    damage: { revision: corruptRevision, status: 'hash-mismatch' },
+    newHead: {
+      format: 'dshsync.head/1',
+      revision: targetId,
+      parent: null,
+      deviceId: 'device-apache-repair',
+      createdAt: '2026-01-04T05:06:07.000Z',
+    },
+  });
+  const repairedSecond = await store.repairHead({ attempt: secondCandidate });
+  assert.equal(repairedSecond.status, 'applied', JSON.stringify(repairedSecond));
+  assert.equal(repairedSecond.retainedRevision.quarantineId, sha256Hex(corrupt));
+  const retained = await transport.get(vaultPath(vaultId, `/quarantine/revisions/${sha256Hex(corrupt)}.json`));
+  assert.equal(retained.status, 200);
+  assert.deepEqual(retained.bytes, corrupt);
+  const untouched = await transport.get(revision(corruptRevision));
+  assert.deepEqual(untouched.bytes, corrupt);
+});
+
 test('stock Apache weak ETags are rejected as HTTP CAS validators', { skip }, async (t) => {
   const vaultId = `apache-etag-${randomUUID().slice(0, 8)}`;
   const transport = createWebDavTransport({

@@ -406,16 +406,16 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 264
-# pass 262
+# tests 274
+# pass 271
 # fail 0
-# skipped 2
+# skipped 3
 ```
 
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (264 pass / 0 fail). The M2 suite is
+qualification container below, both pass (274 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **262 pass / 2 skipped** without the Apache env, **264 pass /
+regressions: **271 pass / 3 skipped** without the Apache env, **274 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -773,6 +773,45 @@ product modules with the new tests: **0 pass / 7 fail**. GREEN after the fixes:
 - Acquisition and refresh malformed-proof regressions assert zero target PUT,
   unchanged bytes, and one safe UNLOCK for the proven refresh token; Apache's
   legal rootless proof still qualifies.
+
+### M6 review-c repair-candidate seam
+
+Behavior-level RED (contemporaneous run before the implementation; recorded
+2026-11-27T22:33:29Z): `test/vault/dav-repair-candidate.test.mjs` failed
+**0 pass / 9 fail** because the methods did not exist. GREEN: **9 pass / 0
+fail**. The Apache-gated suite additionally exercises the seam on real
+stock mod_dav at both bases.
+
+- `store.prepareHeadRepair({kind, invalid|observedHead, damage, newHead})` is
+  pure (no remote I/O), issues the generation exactly once and returns the
+  frozen durable candidate `{kind, generation, head, bytes, digest,
+  revisionToken, original, damage}`. It validates the head schema, metadata
+  size, original digest, damage type and revision identity, and only accepts
+  `damage.status` `missing|hash-mismatch`; 403/timeout/range/unsupported/AEAD
+  are not damage.
+- `store.repairHead({attempt})` validates every reconstructed candidate field
+  (canonical serialized bytes, generation/head fields, digest/token, original
+  identity, damage revision) before use, so a persisted candidate is executed
+  exactly. It returns `applied`, `exact-landed`, `unchanged-original`
+  (only for a known rejected/precondition-failed write), `superseded`,
+  `refused` (`not-damaged`, `revision-status-*`, changed damage) or `unknown`
+  for ambiguous effects. A readback equal to the original after a
+  transport-unknown/202/ambiguous write remains `unknown`; it is not treated as
+  proven non-execution.
+- Just before the conditional pointer update the repair rechecks the original
+  head bytes/digest and the referenced revision status. Only a still-missing or
+  still-hash-mismatched revision proceeds. The exact original head bytes are
+  quarantined content-addressed before the pointer changes; the damaged
+  revision object is never rewritten or deleted. Readable hash-mismatch bytes
+  are copied to `quarantine/revisions/<sha256(bytes)>.json` and returned as
+  `retainedRevision: {revisionId, digest, quarantineId}`.
+- `store.readRevisionStatus(id)` returns `ok`, `missing`, `hash-mismatch`,
+  `forbidden`, `auth`, `unavailable`, `incomplete`, `too-large` or `malformed`
+  without throwing for those conditions; only missing/hash-mismatch qualify as
+  damage.
+- Legacy `repairHead({invalid,newHead})` behavior is unchanged and still green.
+  Apache proves a missing referenced revision repair and a hash-mismatch
+  retention + repair under both root and `/dav-test/` bases.
 
 ### Limits / follow-ups
 
