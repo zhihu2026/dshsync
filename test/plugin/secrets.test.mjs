@@ -1,0 +1,104 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  createSecretStore,
+  PASS_KEY,
+  WEBDAV_KEY,
+  SecretError,
+} from '../../src/plugin/secrets.mjs'
+import { createMemoryCredentials } from './helpers.mjs'
+
+const PASSPHRASE = 'correct horse battery staple'
+const DAV_PASSWORD = 'dav-pass-8f2c71'
+
+test('passphrase and WebDAV login live only in the credential record store', async () => {
+  const credentials = createMemoryCredentials()
+  const secrets = createSecretStore({ credentials })
+
+  await secrets.savePassphrase({ passphrase: PASSPHRASE })
+  assert.equal(await secrets.readPassphrase(), PASSPHRASE)
+  assert.equal(credentials.records.has(PASS_KEY), true)
+  assert.equal(credentials.records.get(PASS_KEY).kind, 'grant')
+  assert.equal(credentials.records.get(PASS_KEY).payload.secret, PASSPHRASE)
+
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/remote.php/dav/files/alice', username: 'alice', password: DAV_PASSWORD })
+  assert.equal(credentials.records.has(WEBDAV_KEY), true)
+  assert.deepEqual(await secrets.readWebDav(), {
+    baseUrl: 'https://dav.example.test/remote.php/dav/files/alice',
+    username: 'alice',
+    password: DAV_PASSWORD,
+  })
+})
+
+test('describe returns only configured flags and non-secret binding fields', async () => {
+  const credentials = createMemoryCredentials()
+  const secrets = createSecretStore({ credentials })
+  await secrets.savePassphrase({ passphrase: PASSPHRASE })
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
+
+  const described = await secrets.describe()
+  assert.deepEqual(described, {
+    passphrase: { configured: true },
+    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' },
+  })
+  const serialized = JSON.stringify(described)
+  assert.equal(serialized.includes(PASSPHRASE), false)
+  assert.equal(serialized.includes(DAV_PASSWORD), false)
+})
+
+test('the WebDAV password is bound to base URL and username', async () => {
+  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
+
+  await assert.rejects(
+    () => secrets.saveWebDav({ baseUrl: 'https://other.example.test/dav', username: 'alice' }),
+    (error) => error instanceof SecretError && error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
+  )
+  await assert.rejects(
+    () => secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'bob' }),
+    (error) => error instanceof SecretError && error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
+  )
+
+  const unchanged = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' })
+  assert.deepEqual(unchanged, { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
+
+  const second = 'dav-pass-2a9e44'
+  const replaced = await secrets.saveWebDav({ baseUrl: 'https://other.example.test/dav', username: 'alice', password: second })
+  assert.equal(replaced.password, second)
+})
+
+test('a fresh connection requires a password and URLs cannot embed credentials', async () => {
+  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
+  await assert.rejects(
+    () => secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' }),
+    (error) => error instanceof SecretError && error.code === 'DSHSYNC_PASSWORD_REQUIRED',
+  )
+  await assert.rejects(
+    () => secrets.saveWebDav({ baseUrl: 'https://alice:url-pass-7c1d@dav.example.test/dav', username: 'alice', password: 'x' }),
+    (error) => error instanceof SecretError && error.code === 'DSHSYNC_INVALID_WEBDAV_URL',
+  )
+  await assert.rejects(
+    () => secrets.saveWebDav({ baseUrl: 'ftp://dav.example.test/dav', username: 'alice', password: 'x' }),
+    (error) => error instanceof SecretError && error.code === 'DSHSYNC_INVALID_WEBDAV_URL',
+  )
+})
+
+test('forget removes records and secretValues feeds redaction', async () => {
+  const credentials = createMemoryCredentials()
+  const secrets = createSecretStore({ credentials })
+  await secrets.savePassphrase({ passphrase: PASSPHRASE })
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
+
+  const values = await secrets.secretValues()
+  assert.deepEqual(values.sort(), [DAV_PASSWORD, PASSPHRASE].sort())
+
+  await secrets.forgetPassphrase()
+  await secrets.forgetWebDav()
+  assert.equal(await secrets.readPassphrase(), undefined)
+  assert.equal(await secrets.readWebDav(), undefined)
+  assert.deepEqual(await secrets.describe(), {
+    passphrase: { configured: false },
+    webdav: { configured: false },
+  })
+  assert.deepEqual(await secrets.secretValues(), [])
+})

@@ -1,0 +1,9 @@
+# DSHSYNC bundle patch: one host row, composed only by the macOS Desktop profile.
+#
+# `dsh.bundle.platforms: ["darwin"]` refuses non-Darwin hosts at install and
+# composition time. This guard refuses every other DSH profile (web, headless,
+# acp, sdk, safe mode) before the plugin body runs.
+- insert:
+    - id: dshsync
+      name: dshsync
+      disabled: !!js "process.platform !== 'darwin' || ctx.get('profileContext')?.name !== 'desktop'"

@@ -1,0 +1,80 @@
+# DSHSYNC — macOS Desktop 同步插件
+
+DSHSYNC 是一个**独立的本地可安装 Cordis 插件包**，只挂载在 macOS Desktop 的 DeepSeek Harness（本机基准 `0.2.2-rc.5`）中。它把 DSH 的插件/配置、指令与技能在设备之间做可预览的同步：
+
+- **预览**：只读，不写本机或服务器；显示本机/服务器两侧差异、冲突、仅本机保留项。
+- **立即同步**：仅在预览为“可应用”且冲突已选择时执行。
+- **跟随服务器**：默认开启，默认每 **3 分钟**轮询；可改为 3/15/30/60 分钟或关闭。
+- **撤销**：撤销上一次同步；**从服务器恢复**有独立的撤销入口。
+- **冲突选择**：逐项选择“用本机 / 用服务器 / 删除”。
+- **分类开关**：插件与配置、指令（AGENTS.md）、技能三类的开关，默认全开；关闭的分类不同步，各设备保留自己的数据，并在预览中标出。
+- **仅本机保留**：口令、WebDAV 登录、登录态、私有 Profile 永远不进入快照；插件配置中的设备侧字段列在预览的“仅本机保留”里，并提供“重新跟随”入口。
+- **设备与版本**：使用本机保留的 `vaultId` 与设备 ID 配对；设备列表直接显示哪台设备需要先升级。
+
+插件页使用 DSH 自有组件（Button / Input / Switch / SegmentedControl / Tag / StateDot）并注册到内建的 Plugins 页（`settings.plugins.tab`），不会新增一个竞争性的 Settings 导航项。所有操作经由 Host 的 owner-only Remote 服务 `dshSync` 执行；Gateway 默认拒绝无策略的 non-owner，插件本身不注册任何放开策略。
+
+## 安装（macOS Desktop，rc.5）
+
+打包范围只覆盖 macOS Desktop。**先完全退出 DeepSeek Harness**，再使用应用自带的 CLI（不要用 PATH 上的 `dsh`，那是另一份 rc.1 安装，会把版本门禁锚错）：
+
+```bash
+cd /path/to/dshsync
+npm pack
+# 生成 dshsync-0.1.0-rc.1.tgz（构建产物已被 .gitignore 忽略，不要提交）
+
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
+  plugin --profile desktop add /path/to/dshsync-0.1.0-rc.1.tgz
+```
+
+`plugin add` 会把包安装进 Desktop profile 并自动把 `dshsync` 追加到 `dsh.profile.bundles`（包声明了 `dsh.bundle`）。随后重新打开 DeepSeek Harness，进入 **设置 → 插件 → DSHSYNC 同步** 页。
+
+> 打包版 rc.5 **没有重启 RPC**。若页面显示“需要重启”或应用事务待确认，唯一正确的路径是**退出应用并重新打开**；不要把它当作已实时生效。
+
+## 两个设备的完整流程
+
+前提：两台 macOS 设备都安装同一版本的应用（`0.2.2-rc.5`）和同一个 `dshsync` 压缩包；各自准备一个 WebDAV 地址与账号（测试时使用独立命名空间，不要复用真实数据）。
+
+1. **设备 A**：DSHSYNC 页填写 WebDAV 服务地址、用户名、密码 → “保存连接”；再录入独立的密封口令 → “保存口令”。
+2. **设备 B**：填入**同一个 WebDAV 服务地址与用户名**，以及该账号的密码；录入**同一个密封口令**。口令不同会导致无法解密远端快照（页面会显示失败，且不会改动本机）。
+3. **配对**：在两台设备的页面上互相填写对方的设备 ID（页面“设备”区显示本机 ID），点“建立配对”。插件只接受本机保留的设备 ID，不会仅凭任意远端 ID 触发版本门禁。
+4. **设备 A 首次发布**：预览 → 确认“首次发布本机状态”开关 → 立即同步。首次加入若服务器已有快照，则以服务器为准，本机独有内容会先备份；预览会明确提示。
+5. **设备 B**：点“预览”确认差异 → “立即同步”。之后默认“跟随服务器 + 3 分钟”会自动轮询；可关闭或改间隔。
+6. **冲突**：预览显示逐项冲突，选择“用本机 / 用服务器 / 删除”后再次“立即同步”。存在未解决冲突时不会应用整个计划。
+7. **撤销 / 恢复**：需要回退上一次同步时点“撤销上次同步”；需要从服务器整体恢复时点“从服务器恢复”，恢复后可用“撤销该恢复”单独回退它。
+8. **损坏的服务器数据**：当远端 head 无效时，页面显示“上传修复”；必须勾选确认（保留远端旧对象）后才上传。修复与恢复都绑定当前预览的 head generation 与不透明确认标记；若远端在此期间变化，会被判为过期预览而拒绝。
+
+## 凭据与本地数据
+
+- **密封口令**：`ctx.credentials` 记录 `dshsync/passphrase`。
+- **WebDAV 登录**：`ctx.credentials` 记录 `dshsync/webdav`，密码与**服务地址 + 用户名**绑定；任一改变后必须重新录入密码，否则保存会被拒绝（`DSHSYNC_CONNECTION_REENTRY_REQUIRED`）。地址中不允许内嵌账号或口令。
+- 凭据存储由 DSH 的 `credentials-local` 提供（默认 `~/.dsh/.credentials.yaml`，仅当前系统用户可读）。它们**不会**进入同步快照、预览、日志或状态输出；Host 的错误输出会按已知口令/密码做 `[redacted]` 处理。
+- **设备本地设置**：`<DSH_HOME>/state/dshsync/settings.json`（默认 `~/.dsh/state/dshsync/settings.json`），目录 `0700`、文件 `0600`，原子写入。内容只有模式、跟随开关、间隔、分类、最近结果/恢复摘要；没有口令或密码。
+- 插件页与状态只返回“是否已配置”和服务地址/用户名，从不返回值本身。
+
+## 兼容性与限制
+
+- 仅 `darwin` + `profileContext.name === 'desktop'` 挂载；`dsh.bundle.platforms` 在安装/组合阶段就会拒绝其他平台。
+- `engines.dsh: ^0.2.2-rc.5`；peer `@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-typert-protocol` 由 Host 的运行时解析提供，插件包自身没有运行时依赖。
+- 同步引擎（暂存、WebDAV I/O、跟随轮询、冲突执行、撤销/恢复、设备记录）由 `src/sync/index.mjs` 的 `createSyncCoordinator` 提供。缺少该模块时，页面会明确显示“同步协调器不可用”，不会伪装成功。
+- 若应用以“禁用插件”从启动失败中恢复，`dsh.profile.bundles` 可能被重写为 base+web-app，需要重新安装本插件。
+- 测试使用模拟凭据与临时目录，不访问真实 WebDAV、不修改系统设置或现有应用。
+
+## 开发与验证
+
+```bash
+npm test                 # node --test 'test/plugin/*.test.mjs'
+npm run pack:check       # npm pack --dry-run --json --ignore-scripts
+```
+
+RED/GREEN 证据在 `test/plugin/EVIDENCE.md`。打包出的 `.tgz` 和任何本地凭据均不得加入 Git（见 `.gitignore`）。
+
+## 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 安装时提示 `not-bundle` / 版本不符 | 使用应用自带 CLI；确认包版本与应用都是 `0.2.2-rc.5` |
+| `desktop project: another profile operation is active` | 完全退出应用后重试；不要与启动操作重叠 |
+| 页面提示“同步协调器不可用” | 安装的包缺少 `src/sync`；这是同步引擎，不属于 M7 范围 |
+| 页面提示“需要重启” | 退出并重新打开 DeepSeek Harness |
+| WebDAV 保存被拒绝 | 地址或用户名变化后必须重新输入密码 |
+| 远端数据无效 | 先预览，再显式“上传修复”；远端旧对象会保留 |

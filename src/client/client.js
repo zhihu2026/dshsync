@@ -1,0 +1,934 @@
+/**
+ * DSHSYNC native Plugins page (browser half).
+ *
+ * Registers one tab into the built-in Plugins settings section
+ * (`settings.plugins.tab`) and talks to the owner-only Host service through the
+ * existing Connection RPC channel. It renders with DSH's own primitives and
+ * locale service; no secret value ever reaches the page.
+ */
+window.__ModuleLoader__.load({
+  id: 'dshsync',
+  factory(require) {
+    const React = require('react')
+    const { Button, Input, Switch, SegmentedControl, Tag, StateDot } = require('@deepseek-ai/dsh-client-ui-primitives')
+    const h = React.createElement
+
+    /** Locale namespace owned by this plugin. */
+    const NS = 'settings.dshsync'
+    const SERVICE = 'dshSync'
+    const INTERVALS = [0, 3, 15, 30, 60]
+    const CATEGORIES = ['plugins', 'instructions', 'skills']
+
+    const zh = {
+      tab: 'DSHSYNC 同步',
+      title: 'DSHSYNC 同步',
+      intro: '在 macOS Desktop 之间同步插件、指令与技能；口令和 WebDAV 登录只留在本机。',
+      statusHeading: '状态',
+      desktop: '运行环境',
+      desktopValue: '{profile} · {platform} · {version}',
+      unsupported: '此页面只在 macOS Desktop 中可用。',
+      coordinator: '同步协调器',
+      coordinatorUnavailable: '同步协调器不可用（{reason}），预览与同步操作暂不可用。',
+      connection: 'WebDAV 连接',
+      passphrase: '密封口令',
+      configured: '已配置',
+      missing: '未配置',
+      refresh: '刷新',
+      lastResult: '最近结果',
+      noResult: '还没有同步结果',
+      clear: '清除',
+      replacement: '替换摘要',
+      lastRestore: '最近恢复',
+      transactionPending: '应用事务待确认：{reason}',
+      transactionUnknown: '应用事务结果未知：{reason}，请刷新或重新打开后再确认。',
+      restart: '打包版 rc.5 没有重启 RPC；请退出 DeepSeek Harness 并重新打开以应用更改。',
+      connHeading: '连接',
+      connIntro: '密码绑定服务地址与用户名；两者任一改变都需要重新录入密码。',
+      baseUrl: '服务地址',
+      username: '用户名',
+      password: 'WebDAV 密码',
+      passwordBound: '密码已绑定 {baseUrl}（{username}）；修改地址或用户名后需重新输入。',
+      saveConnection: '保存连接',
+      forgetConnection: '移除连接',
+      passphraseHint: '独立的口令用于密封快照；不会随同步传输。',
+      savePassphrase: '保存口令',
+      forgetPassphrase: '移除口令',
+      localNote: '以下内容仅本机保留，不进入快照：口令、WebDAV 登录、登录态与私有 Profile。',
+      syncHeading: '同步行为',
+      mode: '模式',
+      modeFollow: '跟随服务器',
+      modeTwoWay: '双向同步',
+      follow: '跟随服务器（自动轮询）',
+      interval: '自动间隔',
+      intervalOff: '关',
+      categories: '同步分类',
+      categoryPlugins: '插件与配置',
+      categoryInstructions: '指令（AGENTS.md）',
+      categorySkills: '技能',
+      categoriesHint: '关闭的分类不会同步，各设备保留自己的数据；预览中仍会标出。',
+      localOnlyHeading: '仅本机保留',
+      refollow: '重新跟随',
+      previewHeading: '预览与冲突',
+      preview: '预览',
+      previewHint: '预览只读，不会写入本机或服务器。',
+      planReady: '可应用',
+      planConflict: '有冲突',
+      planBlocked: '已阻止',
+      planNoop: '无变化',
+      planStale: '预览已过期',
+      firstJoin: '首次加入：服务器快照将替换本机；本机独有内容会先备份。',
+      seed: '首次发布本机状态',
+      deviceLocal: '仅本机',
+      conflictsHeading: '需要选择',
+      conflictLocal: '用本机',
+      conflictRemote: '用服务器',
+      conflictDelete: '删除',
+      digest: '摘要',
+      previewEmpty: '还没有预览；点击“预览”读取服务器状态。',
+      actionsHeading: '操作',
+      apply: '立即同步',
+      applyHint: '只有预览为“可应用”且冲突都已选择时才能执行。',
+      undo: '撤销上次同步',
+      restore: '从服务器恢复',
+      restoreUndo: '撤销该恢复',
+      repair: '上传修复',
+      repairConfirm: '我确认保留远端旧对象并上传修复快照',
+      repairHint: '服务器数据无效时，只有显式上传修复才会写入；远端旧对象会保留。',
+      devicesHeading: '设备',
+      devicesIntro: '每台设备用本机保留的设备 ID 配对；版本不一致时先升级提示中的设备。',
+      deviceId: '设备 ID',
+      deviceVersion: '版本',
+      deviceCurrent: '本机',
+      deviceTrusted: '已认证',
+      upgradeFirst: '请先升级设备：{device}',
+      pairWith: '配对设备 ID（逗号分隔）',
+      pair: '建立配对',
+      noticeOk: '已完成：{message}',
+      noticeError: '失败：{message}',
+      noticePending: '已提交，等待确认：{message}',
+      noticeUnknown: '结果未知：{message}',
+      noticeStale: '预览已过期，请重新预览。',
+      busy: '处理中…',
+      unknown: '未知',
+    }
+
+    const en = {
+      tab: 'DSHSYNC sync',
+      title: 'DSHSYNC sync',
+      intro: 'Sync plugins, instructions and skills between macOS Desktop devices; passphrases and WebDAV logins stay on this device.',
+      statusHeading: 'Status',
+      desktop: 'Runtime',
+      desktopValue: '{profile} · {platform} · {version}',
+      unsupported: 'This page is available only in macOS Desktop.',
+      coordinator: 'Sync coordinator',
+      coordinatorUnavailable: 'The sync coordinator is unavailable ({reason}); preview and sync actions are disabled.',
+      connection: 'WebDAV connection',
+      passphrase: 'Sealing passphrase',
+      configured: 'configured',
+      missing: 'not configured',
+      refresh: 'Refresh',
+      lastResult: 'Last result',
+      noResult: 'No sync result yet',
+      clear: 'Clear',
+      replacement: 'Replacement summary',
+      lastRestore: 'Last restore',
+      transactionPending: 'Application transaction pending: {reason}',
+      transactionUnknown: 'Application outcome unknown: {reason}; refresh or reopen before treating it as done.',
+      restart: 'Packaged rc.5 has no restart RPC; quit and reopen DeepSeek Harness to apply changes.',
+      connHeading: 'Connection',
+      connIntro: 'The password is bound to the base URL and username; changing either requires entering it again.',
+      baseUrl: 'Base URL',
+      username: 'Username',
+      password: 'WebDAV password',
+      passwordBound: 'Password bound to {baseUrl} ({username}); re-enter it after changing either.',
+      saveConnection: 'Save connection',
+      forgetConnection: 'Remove connection',
+      passphraseHint: 'A separate passphrase seals snapshots; it is never sent with sync data.',
+      savePassphrase: 'Save passphrase',
+      forgetPassphrase: 'Remove passphrase',
+      localNote: 'Kept only on this device and never snapshotted: passphrase, WebDAV login, login state and private profiles.',
+      syncHeading: 'Sync behavior',
+      mode: 'Mode',
+      modeFollow: 'Follow server',
+      modeTwoWay: 'Two-way',
+      follow: 'Follow the server (automatic polling)',
+      interval: 'Automatic interval',
+      intervalOff: 'Off',
+      categories: 'Sync categories',
+      categoryPlugins: 'Plugins and config',
+      categoryInstructions: 'Instructions (AGENTS.md)',
+      categorySkills: 'Skills',
+      categoriesHint: 'A disabled category is not synced; each device keeps its own data and the preview still marks it.',
+      localOnlyHeading: 'Kept only on this device',
+      refollow: 'Re-follow',
+      previewHeading: 'Preview and conflicts',
+      preview: 'Preview',
+      previewHint: 'Preview is read-only and writes neither locally nor remotely.',
+      planReady: 'Ready',
+      planConflict: 'Conflicts',
+      planBlocked: 'Blocked',
+      planNoop: 'No changes',
+      planStale: 'Preview is stale',
+      firstJoin: 'First join: the server snapshot replaces this device; local-only content is backed up first.',
+      seed: 'Publish this device state for the first time',
+      deviceLocal: 'device-local',
+      conflictsHeading: 'Choose',
+      conflictLocal: 'Keep local',
+      conflictRemote: 'Use server',
+      conflictDelete: 'Delete',
+      digest: 'Digest',
+      previewEmpty: 'No preview yet; run Preview to read the server state.',
+      actionsHeading: 'Actions',
+      apply: 'Sync now',
+      applyHint: 'Only a ready preview with every conflict resolved can be applied.',
+      undo: 'Undo last sync',
+      restore: 'Restore from server',
+      restoreUndo: 'Undo that restore',
+      repair: 'Upload repair',
+      repairConfirm: 'I confirm the old remote object is preserved and a repair snapshot is uploaded',
+      repairHint: 'When remote data is invalid, only an explicit upload repair writes; the old remote object is preserved.',
+      devicesHeading: 'Devices',
+      devicesIntro: 'Pair each device by its locally retained device ID; upgrade the named device first when versions differ.',
+      deviceId: 'Device ID',
+      deviceVersion: 'Version',
+      deviceCurrent: 'This device',
+      deviceTrusted: 'Authenticated',
+      upgradeFirst: 'Upgrade this device first: {device}',
+      pairWith: 'Device IDs to pair (comma separated)',
+      pair: 'Pair',
+      noticeOk: 'Done: {message}',
+      noticeError: 'Failed: {message}',
+      noticePending: 'Submitted, awaiting confirmation: {message}',
+      noticeUnknown: 'Outcome unknown: {message}',
+      noticeStale: 'Preview is stale; run Preview again.',
+      busy: 'Working…',
+      unknown: 'unknown',
+    }
+
+    const dictionaries = { zh, en }
+
+    const STYLE = `
+      .dshsync-page { display: flex; flex-direction: column; gap: 18px; max-width: 820px; color: var(--dsw-alias-label-primary); }
+      .dshsync-page h2, .dshsync-page h3 { margin: 0; }
+      .dshsync-section { display: flex; flex-direction: column; gap: 10px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); padding: 14px; }
+      .dshsync-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .dshsync-field { display: flex; flex-direction: column; gap: 4px; min-width: 220px; flex: 1 1 220px; }
+      .dshsync-field > span { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .dshsync-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+      .dshsync-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 20px; }
+      .dshsync-item { display: flex; gap: 8px; align-items: center; justify-content: space-between; font-size: 13px; }
+      .dshsync-notice { border-radius: var(--dsw-radius-md); padding: 8px 10px; font-size: 13px; }
+      .dshsync-notice[data-kind='ok'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2f9e44) 12%, transparent); }
+      .dshsync-notice[data-kind='pending'], .dshsync-notice[data-kind='stale'] { background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #d29922) 14%, transparent); }
+      .dshsync-notice[data-kind='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 12%, transparent); }
+      .dshsync-mono { font-family: var(--dsw-font-mono, ui-monospace); font-size: 12px; }
+    `
+
+    function ensureStyles() {
+      if (typeof document === 'undefined') return
+      if (document.querySelector('style[data-plugin="dshsync"]') !== null) return
+      const style = document.createElement('style')
+      style.setAttribute('data-plugin', 'dshsync')
+      style.textContent = STYLE
+      document.head.append(style)
+    }
+
+    function tr(t, key, params) {
+      let text = t(key)
+      if (params !== undefined) {
+        for (const [name, value] of Object.entries(params)) text = String(text).split(`{${name}}`).join(String(value))
+      }
+      return text
+    }
+
+    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult'])
+
+    function rpcCall(ctx, method, args) {
+      const payload = NO_INPUT.has(method) ? { args: {} } : { args: { input: args ?? {} } }
+      return ctx.connection.rpc.call('/api', `${SERVICE}/${method}`, payload).then((result) => {
+        if (result !== null && typeof result === 'object' && 'ok' in result) {
+          if (result.ok !== true) {
+            const error = new Error(result.error?.message ?? `dshSync/${method} failed`)
+            error.code = result.error?.code
+            throw error
+          }
+          return result.value
+        }
+        return result
+      })
+    }
+
+    function noticeForStatus(status, result) {
+      const detail = result?.pending?.reason ?? result?.reason ?? result?.code ?? result?.status ?? 'unknown'
+      switch (status) {
+        case 'applied': return { kind: 'ok', code: 'noticeOk', params: { message: detail }, message: `Applied (${detail})` }
+        case 'noop': return { kind: 'ok', code: 'noticeOk', params: { message: detail }, message: 'No changes' }
+        case 'stale-preview': return { kind: 'stale', code: 'noticeStale', params: {}, message: 'Preview is stale; run Preview again.' }
+        case 'pending': return { kind: 'pending', code: 'noticePending', params: { message: detail }, message: `Submitted, awaiting confirmation (${detail}). Quit and reopen DeepSeek Harness if a restart is required.` }
+        case 'unknown': return { kind: 'pending', code: 'noticeUnknown', params: { message: detail }, message: `Outcome unknown (${detail}); refresh or reopen before treating it as done.` }
+        default: return { kind: 'error', code: 'noticeError', params: { message: detail }, message: `${status}: ${detail}` }
+      }
+    }
+
+    function createController({ call }) {
+      let state = {
+        phase: 'loading',
+        data: null,
+        preview: null,
+        error: null,
+        busy: null,
+        notice: null,
+        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '' },
+        conflicts: {},
+        seed: false,
+        repairConfirmed: false,
+      }
+      const listeners = new Set()
+      const publish = (patch) => {
+        state = { ...state, ...patch }
+        for (const listener of listeners) listener()
+      }
+
+      function seedDrafts(data) {
+        const webdav = data?.secrets?.webdav
+        if (webdav?.configured === true && state.drafts.baseUrl === '' && state.drafts.username === '') {
+          publish({ drafts: { ...state.drafts, baseUrl: webdav.baseUrl ?? '', username: webdav.username ?? '' } })
+        }
+      }
+
+      function bindingOf() {
+        const observation = state.preview?.observation
+        if (observation !== undefined && typeof observation.headGeneration === 'string' && typeof observation.confirmationTag === 'string') {
+          return { expectedHeadGeneration: observation.headGeneration, confirmationTag: observation.confirmationTag }
+        }
+        const confirmation = state.preview?.confirmation
+        if (confirmation !== undefined && typeof confirmation.headGeneration === 'string' && typeof confirmation.tag === 'string') {
+          return { expectedHeadGeneration: confirmation.headGeneration, confirmationTag: confirmation.tag }
+        }
+        const remote = state.data?.sync?.remote
+        if (remote !== undefined && typeof remote.headGeneration === 'string' && typeof remote.confirmationTag === 'string') {
+          return { expectedHeadGeneration: remote.headGeneration, confirmationTag: remote.confirmationTag }
+        }
+        return null
+      }
+
+      function repairBindingOf() {
+        const remote = state.data?.sync?.remote
+        if (remote === undefined || remote.invalid === undefined) return null
+        const tag = remote.invalid.confirmationTag ?? remote.confirmationTag
+        if (typeof remote.headGeneration === 'string' && typeof tag === 'string') {
+          return { expectedHeadGeneration: remote.headGeneration, confirmationTag: tag }
+        }
+        return null
+      }
+
+      const controller = {
+        getSnapshot: () => state,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        setDraft(field, value) {
+          publish({ drafts: { ...state.drafts, [field]: value } })
+        },
+        setSeed(value) { publish({ seed: value === true }) },
+        setRepairConfirmed(value) { publish({ repairConfirmed: value === true }) },
+        selectConflict(key, choice) {
+          const conflicts = { ...state.conflicts }
+          if (choice === undefined) delete conflicts[key]
+          else conflicts[key] = choice
+          publish({ conflicts })
+        },
+
+        async run(key, operation) {
+          publish({ busy: key, notice: null })
+          try {
+            await operation()
+          } catch (error) {
+            publish({ notice: { kind: 'error', code: 'noticeError', params: { message: error?.message ?? String(error) }, message: error?.message ?? String(error) } })
+          } finally {
+            publish({ busy: null })
+          }
+        },
+
+        async load() {
+          publish({ phase: 'loading', error: null })
+          try {
+            const data = await call('status')
+            publish({ phase: 'ready', data })
+            seedDrafts(data)
+          } catch (error) {
+            publish({ phase: 'error', error: error?.message ?? String(error) })
+            return
+          }
+          if (state.data?.coordinator?.available === true) {
+            try {
+              await controller.preview({ silent: true })
+            } catch {
+              // A preview failure leaves the status usable and the notice visible.
+            }
+          }
+        },
+
+        async refreshStatus() {
+          return await controller.run('refresh', async () => {
+            const data = await call('status')
+            publish({ phase: 'ready', data, error: null })
+            seedDrafts(data)
+          })
+        },
+
+        async preview({ silent = false } = {}) {
+          const data = state.data
+          const planRevision = typeof state.preview?.observation?.planRevision === 'string' ? state.preview.observation.planRevision : null
+          const expectedHeadGeneration = typeof state.preview?.observation?.headGeneration === 'string' ? state.preview.observation.headGeneration : null
+          const result = await call('preview', {
+            silent,
+            categories: data?.settings?.categories ?? { plugins: true, instructions: true, skills: true },
+            mode: data?.settings?.mode ?? 'follow-server',
+            planRevision,
+            expectedHeadGeneration,
+          })
+          publish({ preview: result })
+          return result
+        },
+
+        async saveConnection() {
+          await controller.run('saveConnection', async () => {
+            const result = await call('saveWebDav', {
+              baseUrl: state.drafts.baseUrl,
+              username: state.drafts.username,
+              password: state.drafts.password,
+            })
+            const data = state.data
+            if (data !== null) {
+              publish({
+                data: {
+                  ...data,
+                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username } },
+                },
+                drafts: { ...state.drafts, password: '' },
+                notice: { kind: 'ok', message: 'WebDAV connection saved' },
+              })
+            } else {
+              publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
+            }
+          })
+        },
+
+        async forgetConnection() {
+          await controller.run('forgetConnection', async () => {
+            const result = await call('forgetWebDav')
+            const data = state.data
+            if (data !== null) {
+              publish({ data: { ...data, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } } })
+            }
+            publish({ notice: { kind: 'ok', message: 'WebDAV connection removed' } })
+          })
+        },
+
+        async savePassphrase() {
+          await controller.run('savePassphrase', async () => {
+            const result = await call('savePassphrase', { passphrase: state.drafts.passphrase })
+            const data = state.data
+            if (data !== null) {
+              publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: true } } } })
+            }
+            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase saved' } })
+          })
+        },
+
+        async forgetPassphrase() {
+          await controller.run('forgetPassphrase', async () => {
+            const result = await call('forgetPassphrase')
+            const data = state.data
+            if (data !== null) {
+              publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: false } } } })
+            }
+            publish({ notice: { kind: 'ok', message: 'Passphrase removed' } })
+          })
+        },
+
+        async apply() {
+          await controller.run('apply', async () => {
+            const plan = state.preview?.plan
+            if (plan === undefined || plan === null) {
+              publish({ notice: { kind: 'error', message: 'Run Preview before syncing' } })
+              return
+            }
+            if (plan.status !== 'ready' && plan.status !== 'conflict') {
+              publish({ notice: { kind: 'error', message: `The plan is ${plan.status}; nothing was applied` } })
+              return
+            }
+            if (plan.firstJoin === true && state.seed !== true) {
+              publish({ notice: { kind: 'error', message: 'First join needs the explicit seed confirmation' } })
+              return
+            }
+            const choices = Object.entries(state.conflicts)
+              .filter(([key]) => (plan.conflicts ?? []).some(conflict => conflict.key === key))
+              .map(([key, choice]) => ({ key, choice }))
+            const result = await call('apply', { revision: plan.revision, choices, seed: state.seed === true })
+            publish({ notice: noticeForStatus(result?.status, result) })
+            if (result?.status === 'applied' || result?.status === 'noop') {
+              const data = state.data
+              if (data !== null) {
+                publish({
+                  data: { ...data, lastResult: { at: new Date().toISOString(), status: result.status, undoRevision: result.undoRevision, replacement: result.replacement } },
+                  preview: null,
+                  conflicts: {},
+                  seed: false,
+                })
+              }
+            }
+          })
+        },
+
+        async undo() {
+          await controller.run('undo', async () => {
+            const revision = state.data?.lastResult?.undoRevision
+            if (typeof revision !== 'string' || revision.length === 0) {
+              publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
+              return
+            }
+            const result = await call('undo', { revision })
+            publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
+          })
+        },
+
+        async restore() {
+          await controller.run('restore', async () => {
+            const binding = bindingOf()
+            if (binding === null) {
+              publish({ notice: { kind: 'error', message: 'Run Preview first so the restore binds to a validated head' } })
+              return
+            }
+            const result = await call('restore', binding)
+            publish({ notice: noticeForStatus(result?.status === 'restored' ? 'applied' : result?.status, result) })
+            if (result?.status === 'restored') {
+              const data = state.data
+              if (data !== null) {
+                publish({ data: { ...data, lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision } } })
+              }
+            }
+          })
+        },
+
+        async restoreUndo() {
+          await controller.run('restoreUndo', async () => {
+            const restoreRevision = state.data?.lastRestore?.revision
+            const result = await call('restoreUndo', { restoreRevision })
+            publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
+            const data = state.data
+            if (data !== null) publish({ data: { ...data, lastRestore: null } })
+          })
+        },
+
+        async repair() {
+          await controller.run('repair', async () => {
+            const binding = repairBindingOf()
+            if (binding === null) {
+              publish({ notice: { kind: 'error', message: 'There is no invalid remote head to repair' } })
+              return
+            }
+            if (state.repairConfirmed !== true) {
+              publish({ notice: { kind: 'error', message: 'Confirm that the old remote object is preserved before uploading a repair' } })
+              return
+            }
+            const result = await call('repairRemote', binding)
+            publish({ notice: noticeForStatus(result?.status === 'repaired' ? 'applied' : result?.status, result) })
+          })
+        },
+
+        async setCategory(category, value) {
+          await controller.run('setCategory', async () => {
+            const result = await call('updateSettings', { categories: { [category]: value } })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings !== undefined
+                ? { ...result.settings, categories: { ...result.settings.categories, [category]: value } }
+                : { ...data.settings, categories: { ...data.settings.categories, [category]: value } }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
+        async setInterval(intervalMinutes) {
+          await controller.run('setInterval', async () => {
+            const result = await call('updateSettings', { autoIntervalMinutes: intervalMinutes })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings ?? { ...data.settings, autoIntervalMinutes: intervalMinutes, follow: intervalMinutes === 0 ? false : data.settings.follow }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
+        async setMode(mode) {
+          await controller.run('setMode', async () => {
+            const result = await call('updateSettings', { mode })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings ?? { ...data.settings, mode }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
+        async setFollow(enabled) {
+          await controller.run('setFollow', async () => {
+            const intervalMinutes = state.data?.settings?.autoIntervalMinutes ?? 3
+            const result = await call('follow', { enabled, intervalMinutes })
+            const data = state.data
+            if (data !== null) {
+              publish({ data: { ...data, settings: { ...data.settings, follow: result.enabled }, mode: result.mode ?? data.settings.mode } })
+            }
+          })
+        },
+
+        async clearLastResult() {
+          await controller.run('clearLastResult', async () => {
+            await call('clearLastResult')
+            const data = state.data
+            if (data !== null) publish({ data: { ...data, lastResult: null, settings: { ...data.settings, lastResult: null } } })
+          })
+        },
+
+        async pairDevice() {
+          await controller.run('pairDevice', async () => {
+            const own = state.data?.sync?.deviceId
+            const others = state.drafts.pairWith.split(/[,\s]+/).map(value => value.trim()).filter(Boolean)
+            const pairWith = [...new Set([own, ...others].filter(value => typeof value === 'string' && value.length > 0))]
+            if (pairWith.length === 0) {
+              publish({ notice: { kind: 'error', message: 'Enter the device IDs to pair' } })
+              return
+            }
+            const result = await call('connect', { pairWith })
+            const data = state.data
+            if (data !== null) {
+              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing saved' } })
+            }
+          })
+        },
+
+        bindingOf,
+        repairBindingOf,
+      }
+      return controller
+    }
+
+    function createPage({ React, primitives }) {
+      const { Button, Input, Switch, SegmentedControl, Tag } = primitives
+
+      function Field({ label, children }) {
+        return h('label', { className: 'dshsync-field' }, h('span', null, label), children)
+      }
+
+      function renderNotice(snapshot, t) {
+        if (snapshot.notice === null) return null
+        const text = snapshot.notice.code !== undefined
+          ? tr(t, snapshot.notice.code, snapshot.notice.params)
+          : snapshot.notice.message
+        return h('div', { className: 'dshsync-notice', 'data-kind': snapshot.notice.kind, role: 'status' }, text)
+      }
+
+      function renderStatus(snapshot, t, controller) {
+        const data = snapshot.data
+        if (data === null || data === undefined) return null
+        const desktop = data.desktop ?? {}
+        const sync = data.sync ?? null
+        const transaction = data.transaction ?? sync?.transaction ?? null
+        const last = data.lastResult ?? null
+        const lastRestore = data.lastRestore ?? null
+        const webdav = data.secrets?.webdav
+        const passphrase = data.secrets?.passphrase
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('statusHeading')),
+          h('div', { className: 'dshsync-row' },
+            h(Tag, { tone: desktop.supported ? 'success' : 'danger' }, tr(t, 'desktopValue', { profile: desktop.profile ?? t('unknown'), platform: desktop.platform ?? t('unknown'), version: desktop.version ?? t('unknown') })),
+            h(Tag, { tone: webdav?.configured ? 'success' : 'warning' }, `${t('connection')}: ${webdav?.configured ? t('configured') : t('missing')}`),
+            h(Tag, { tone: passphrase?.configured ? 'success' : 'warning' }, `${t('passphrase')}: ${passphrase?.configured ? t('configured') : t('missing')}`),
+            h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.refreshStatus() } }, t('refresh'))),
+          desktop.supported === false ? h('p', { className: 'dshsync-hint' }, t('unsupported')) : null,
+          data.coordinator?.available === false
+            ? h('p', { className: 'dshsync-hint' }, tr(t, 'coordinatorUnavailable', { reason: data.coordinator.reason ?? t('unknown') }))
+            : null,
+          last !== null
+            ? h('div', { className: 'dshsync-item' },
+              h('span', null, `${t('lastResult')}: ${last.status}${last.replacement !== undefined ? ` · ${t('replacement')} ${JSON.stringify(last.replacement)}` : ''}`),
+              h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.clearLastResult() } }, t('clear')))
+            : h('p', { className: 'dshsync-hint' }, t('noResult')),
+          lastRestore !== null ? h('p', { className: 'dshsync-hint' }, `${t('lastRestore')}: ${lastRestore.status} (${lastRestore.revision ?? t('unknown')})`) : null,
+          transaction?.state === 'pending'
+            ? h('p', { className: 'dshsync-hint' }, tr(t, 'transactionPending', { reason: transaction.reason ?? t('unknown') }))
+            : null,
+          transaction?.state === 'unknown'
+            ? h('p', { className: 'dshsync-hint' }, tr(t, 'transactionUnknown', { reason: transaction.reason ?? t('unknown') }))
+            : null,
+          transaction?.restartRequired === true || transaction?.state === 'pending'
+            ? h('p', { className: 'dshsync-hint' }, t('restart'))
+            : null)
+      }
+
+      function renderConnection(snapshot, t, controller) {
+        const data = snapshot.data
+        const webdav = data?.secrets?.webdav
+        const passphrase = data?.secrets?.passphrase
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('connHeading')),
+          h('p', { className: 'dshsync-hint' }, t('connIntro')),
+          webdav?.configured ? h('p', { className: 'dshsync-hint' }, tr(t, 'passwordBound', { baseUrl: webdav.baseUrl, username: webdav.username })) : null,
+          h('div', { className: 'dshsync-row' },
+            h(Field, { label: t('baseUrl') }, h(Input, {
+              value: snapshot.drafts.baseUrl, 'aria-label': t('baseUrl'), autoComplete: 'url',
+              onChange: event => controller.setDraft('baseUrl', event.target.value),
+            })),
+            h(Field, { label: t('username') }, h(Input, {
+              value: snapshot.drafts.username, 'aria-label': t('username'), autoComplete: 'username',
+              onChange: event => controller.setDraft('username', event.target.value),
+            })),
+            h(Field, { label: t('password') }, h(Input, {
+              value: snapshot.drafts.password, type: 'password', 'aria-label': t('password'), autoComplete: 'current-password',
+              placeholder: webdav?.configured ? '••••••••' : '',
+              onChange: event => controller.setDraft('password', event.target.value),
+            }))),
+          h('div', { className: 'dshsync-row' },
+            h(Button, { variant: 'primary', onClick: () => { void controller.saveConnection() } }, t('saveConnection')),
+            h(Button, { variant: 'outline', onClick: () => { void controller.forgetConnection() } }, t('forgetConnection'))),
+          h('p', { className: 'dshsync-hint' }, t('passphraseHint')),
+          h('div', { className: 'dshsync-row' },
+            h(Field, { label: t('passphrase') }, h(Input, {
+              value: snapshot.drafts.passphrase, type: 'password', 'aria-label': t('passphrase'), autoComplete: 'new-password',
+              placeholder: passphrase?.configured ? '••••••••' : '',
+              onChange: event => controller.setDraft('passphrase', event.target.value),
+            })),
+            h(Button, { variant: 'primary', onClick: () => { void controller.savePassphrase() } }, t('savePassphrase')),
+            h(Button, { variant: 'outline', onClick: () => { void controller.forgetPassphrase() } }, t('forgetPassphrase'))),
+          h('p', { className: 'dshsync-hint' }, t('localNote')))
+      }
+
+      function renderSync(snapshot, t, controller) {
+        const data = snapshot.data
+        if (data === null) return null
+        const settings = data.settings
+        const categoryKeys = { plugins: 'categoryPlugins', instructions: 'categoryInstructions', skills: 'categorySkills' }
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('syncHeading')),
+          h('div', { className: 'dshsync-row' },
+            h('span', null, t('mode')),
+            h(SegmentedControl, {
+              id: 'dshsync-mode', value: settings.mode, label: t('mode'),
+              options: [{ value: 'follow-server', label: t('modeFollow') }, { value: 'bidirectional', label: t('modeTwoWay') }],
+              onChange: value => { void controller.setMode(value) },
+            })),
+          h('div', { className: 'dshsync-row' },
+            h(Switch, { checked: settings.follow, label: t('follow'), onChange: value => { void controller.setFollow(value) } }),
+            h('span', null, t('follow')),
+            h('span', null, t('interval')),
+            h(SegmentedControl, {
+              id: 'dshsync-interval', value: String(settings.autoIntervalMinutes), label: t('interval'),
+              options: INTERVALS.map(minutes => ({ value: String(minutes), label: minutes === 0 ? t('intervalOff') : String(minutes) })),
+              onChange: value => { void controller.setInterval(Number(value)) },
+            })),
+          h('h4', null, t('categories')),
+          h('div', { className: 'dshsync-row' },
+            ...CATEGORIES.map(category => h('div', { className: 'dshsync-row', key: category },
+              h(Switch, { checked: settings.categories[category], label: t(categoryKeys[category]), onChange: value => { void controller.setCategory(category, value) } }),
+              h('span', null, t(categoryKeys[category]))))),
+          h('p', { className: 'dshsync-hint' }, t('categoriesHint')),
+          h('h4', null, t('localOnlyHeading')),
+          snapshot.preview?.localOnly !== undefined && snapshot.preview.localOnly.length > 0
+            ? h('ul', { className: 'dshsync-list' }, ...snapshot.preview.localOnly.map(entry => h('li', { key: entry.key },
+              h('div', { className: 'dshsync-item' },
+                h('span', null, `${entry.label ?? entry.key} — ${entry.reason ?? t('deviceLocal')}`),
+                h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.preview({ silent: true }) } }, t('refollow'))))))
+            : h('p', { className: 'dshsync-hint' }, t('localNote')))
+      }
+
+      function renderPreview(snapshot, t, controller) {
+        const preview = snapshot.preview
+        const plan = preview?.plan
+        const status = plan?.status ?? preview?.status ?? 'unknown'
+        const statusTone = status === 'ready' ? 'success'
+          : status === 'conflict' ? 'warning'
+            : status === 'noop' ? 'neutral'
+              : 'danger'
+        const statusLabel = {
+          ready: t('planReady'),
+          conflict: t('planConflict'),
+          blocked: t('planBlocked'),
+          noop: t('planNoop'),
+          'stale-preview': t('planStale'),
+        }[status] ?? status
+        const deviceLocalKeys = new Set((preview?.localOnly ?? []).map(entry => entry.key))
+        const items = plan?.items ?? []
+        const itemList = items.length === 0 ? null : h('ul', { className: 'dshsync-list' },
+          ...items.map(item => h('li', { key: item.key, className: 'dshsync-mono' },
+            `${item.key} · ${item.action}${deviceLocalKeys.has(item.key) ? ` · ${t('deviceLocal')}` : ''}`)))
+        const conflicts = plan?.conflicts ?? []
+        const conflictList = conflicts.length === 0 ? null : h('div', null,
+          h('h4', null, t('conflictsHeading')),
+          h('ul', { className: 'dshsync-list' },
+            ...conflicts.map((conflict) => {
+              const labels = { local: t('conflictLocal'), remote: t('conflictRemote'), delete: t('conflictDelete') }
+              return h('li', { key: conflict.key },
+                h('div', { className: 'dshsync-item' },
+                  h('span', { className: 'dshsync-mono' }, `${conflict.key} · ${conflict.reason}`),
+                  h('div', { className: 'dshsync-row' },
+                    ...['local', 'remote', 'delete'].map(choice => h(Button, {
+                      key: choice,
+                      size: 'sm',
+                      variant: snapshot.conflicts[conflict.key] === choice ? 'primary' : 'outline',
+                      onClick: () => controller.selectConflict(conflict.key, choice),
+                    }, labels[choice])))))
+            })))
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('previewHeading')),
+          h('p', { className: 'dshsync-hint' }, t('previewHint')),
+          h('div', { className: 'dshsync-row' },
+            h(Button, {
+              variant: 'primary',
+              onClick: () => { void controller.run('preview', () => controller.preview({ silent: false })) },
+            }, t('preview'))),
+          preview === null
+            ? h('p', { className: 'dshsync-hint' }, t('previewEmpty'))
+            : plan === undefined
+              ? h('div', { className: 'dshsync-section' },
+                h(Tag, { tone: statusTone }, statusLabel))
+              : h('div', { className: 'dshsync-section' },
+              h('div', { className: 'dshsync-row' },
+                h(Tag, { tone: statusTone }, statusLabel),
+                h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`),
+                plan.firstJoin === true
+                  ? h('div', { className: 'dshsync-row' },
+                    h(Switch, { checked: snapshot.seed, label: t('seed'), onChange: value => controller.setSeed(value) }),
+                    h('span', null, t('firstJoin')))
+                  : null),
+              itemList,
+              conflictList))
+      }
+
+      function renderActions(snapshot, t, controller) {
+        const preview = snapshot.preview
+        const plan = preview?.plan
+        const conflictsUnresolved = (plan?.conflicts ?? []).some(conflict => snapshot.conflicts[conflict.key] === undefined)
+        const applyDisabled = plan === undefined || plan === null || conflictsUnresolved || (plan.status !== 'ready' && plan.status !== 'conflict')
+        const undoRevision = snapshot.data?.lastResult?.undoRevision
+        const restoreBinding = controller.bindingOf()
+        const restoreAvailable = restoreBinding !== null
+        const restoreUndoAvailable = typeof snapshot.data?.lastRestore?.revision === 'string'
+        const invalid = snapshot.data?.sync?.remote?.invalid
+
+        const actions = h('div', { className: 'dshsync-row' },
+          h(Button, { variant: 'primary', disabled: applyDisabled, onClick: () => { void controller.apply() } }, t('apply')),
+          h(Button, { variant: 'outline', disabled: !(typeof undoRevision === 'string'), onClick: () => { void controller.undo() } }, t('undo')),
+          h(Button, { variant: 'outline', disabled: !restoreAvailable, onClick: () => { void controller.restore() } }, t('restore')),
+          h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')))
+
+        const repairPanel = invalid === undefined ? null : h('div', { className: 'dshsync-section' },
+          h('p', { className: 'dshsync-hint' }, t('repairHint')),
+          h('div', { className: 'dshsync-row' },
+            h(Switch, { checked: snapshot.repairConfirmed, label: t('repairConfirm'), onChange: value => controller.setRepairConfirmed(value) }),
+            h('span', null, t('repairConfirm')),
+            h(Button, { variant: 'outline', disabled: !snapshot.repairConfirmed, onClick: () => { void controller.repair() } }, t('repair'))))
+
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('actionsHeading')),
+          h('p', { className: 'dshsync-hint' }, t('applyHint')),
+          actions,
+          repairPanel)
+      }
+
+      function renderDevices(snapshot, t, controller) {
+        const sync = snapshot.data?.sync
+        if (sync === null || sync === undefined) return null
+        const devices = sync.devices ?? []
+        const upgrade = sync.upgradeFirst !== null && sync.upgradeFirst !== undefined
+          ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
+          : null
+        const deviceRows = devices.map((device) => {
+          const tags = []
+          if (device.current === true) tags.push(h(Tag, { key: 'current', tone: 'info' }, t('deviceCurrent')))
+          if (device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade', tone: 'warning' }, tr(t, 'upgradeFirst', { device: device.id })))
+          if (device.trusted === true) tags.push(h(Tag, { key: 'trusted', tone: 'success' }, t('deviceTrusted')))
+          return h('li', { key: device.id },
+            h('div', { className: 'dshsync-item' },
+              h('span', { className: 'dshsync-mono' }, `${device.name ?? device.id} · ${device.id} · ${t('deviceVersion')} ${device.version ?? t('unknown')}`),
+              h('div', { className: 'dshsync-row' }, ...tags)))
+        })
+        const pairing = h('div', { className: 'dshsync-row' },
+          h(Field, { label: t('pairWith') }, h(Input, {
+            value: snapshot.drafts.pairWith,
+            'aria-label': t('pairWith'),
+            onChange: event => controller.setDraft('pairWith', event.target.value),
+          })),
+          h(Button, { variant: 'outline', onClick: () => { void controller.pairDevice() } }, t('pair')))
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('devicesHeading')),
+          h('p', { className: 'dshsync-hint' }, t('devicesIntro')),
+          upgrade,
+          h('ul', { className: 'dshsync-list' }, ...deviceRows),
+          pairing)
+      }
+
+      function Page(props) {
+        const t = props.t
+        const controller = props.controller
+        const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+        React.useEffect(() => {
+          if (controller.getSnapshot().data === null && controller.getSnapshot().phase === 'loading') {
+            void controller.load()
+          }
+        }, [controller])
+        if (snapshot.phase === 'loading' && snapshot.data === null) {
+          return h('div', { className: 'dshsync-page' }, h('p', { className: 'dshsync-hint', role: 'status' }, t('busy')))
+        }
+        if (snapshot.phase === 'error') {
+          return h('div', { className: 'dshsync-page' },
+            h('h2', null, t('title')),
+            h('p', { className: 'dshsync-hint', role: 'status' }, `${t('noticeError')}: ${snapshot.error}`),
+            h(Button, { onClick: () => { void controller.load() } }, t('refresh')))
+        }
+        return h('div', { className: 'dshsync-page' },
+          h('h2', null, t('title')),
+          h('p', { className: 'dshsync-hint' }, t('intro')),
+          renderNotice(snapshot, t),
+          renderStatus(snapshot, t, controller),
+          renderConnection(snapshot, t, controller),
+          renderSync(snapshot, t, controller),
+          renderPreview(snapshot, t, controller),
+          renderActions(snapshot, t, controller),
+          renderDevices(snapshot, t, controller))
+      }
+
+      return Page
+    }
+
+    const Page = createPage({ React, primitives: { Button, Input, Switch, SegmentedControl, Tag, StateDot } })
+
+    const plugin = {
+      name: 'dshsync',
+      inject: ['connection', 'slots', 'locale'],
+      apply(ctx) {
+        ensureStyles()
+        const t = ctx.locale.bind(NS)
+        ctx.effect(() => ctx.locale.register(NS, dictionaries), 'dshsync: dictionaries')
+        ctx.slots.inject('settings.plugins.tab', () => {
+          const controller = createController({ call: (method, args) => rpcCall(ctx, method, args) })
+          return ctx.slots.register({
+            name: 'settings.plugins.tab',
+            id: 'dshsync',
+            order: 40,
+            label: () => t('tab'),
+            locale: NS,
+            inject: () => ({ controller }),
+          }, Page)
+        })
+      },
+      __test: { createController, Page },
+    }
+    return plugin
+  },
+})

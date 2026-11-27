@@ -1,0 +1,161 @@
+/**
+ * DSHSYNC device-local secrets.
+ *
+ * The sealing passphrase and the WebDAV login are stored as plugin-owned
+ * records through `ctx.credentials`, which is the Host's private, per-machine
+ * store. They never enter settings files, previews, status values, logs, or the
+ * client wire. The WebDAV password is bound to the base URL and username: if
+ * either changes, the password must be entered again.
+ * @module dshsync/plugin/secrets
+ */
+
+/** Credential record scope. */
+export const SECRET_SCOPE = 'dshsync'
+
+/** Record key of the snapshot sealing passphrase. */
+export const PASS_KEY = 'dshsync/passphrase'
+
+/** Record key of the WebDAV connection, including its password. */
+export const WEBDAV_KEY = 'dshsync/webdav'
+
+/** A refused secret-store operation. */
+export class SecretError extends Error {
+  /**
+   * @param {string} code - stable failure code for the UI.
+   * @param {string} message - human diagnostic without secret values.
+   */
+  constructor(code, message) {
+    super(message)
+    this.name = 'SecretError'
+    this.code = code
+  }
+}
+
+function nonEmptyString(value, field) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new SecretError('DSHSYNC_INVALID_SECRET', `${field} must be a non-empty string`)
+  }
+  return value
+}
+
+function normalizeBaseUrl(value) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is required')
+  }
+  let url
+  try {
+    url = new URL(value.trim())
+  } catch {
+    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is not a valid URL')
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must use http or https')
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not embed credentials')
+  }
+  const normalized = url.toString().replace(/\/+$/, '')
+  return normalized
+}
+
+function payloadOf(record) {
+  return record !== undefined && record.kind === 'grant' && typeof record.payload === 'object' && record.payload !== null
+    ? record.payload
+    : undefined
+}
+
+/**
+ * Create the secret store over the Host credential provider.
+ * @param {object} options - the credential service.
+ * @returns the secret operations.
+ */
+export function createSecretStore({ credentials }) {
+  if (credentials === undefined || credentials === null) throw new TypeError('createSecretStore: ctx.credentials is required')
+
+  async function readPayload(key) {
+    return payloadOf(await credentials.readRecord(key))
+  }
+
+  async function write(key, payload) {
+    await credentials.modifyRecord(key, async () => ({ kind: 'grant', payload }))
+    return payload
+  }
+
+  return {
+    async savePassphrase(input) {
+      const secret = nonEmptyString(input?.passphrase, 'passphrase')
+      await write(PASS_KEY, { secret })
+      return { configured: true }
+    },
+
+    async readPassphrase() {
+      const payload = await readPayload(PASS_KEY)
+      return typeof payload?.secret === 'string' && payload.secret.length > 0 ? payload.secret : undefined
+    },
+
+    async forgetPassphrase() {
+      await credentials.deleteRecord(PASS_KEY)
+    },
+
+    async saveWebDav(input) {
+      const baseUrl = normalizeBaseUrl(input?.baseUrl)
+      const username = nonEmptyString(input?.username, 'username')
+      const password = input?.password
+      if (password !== undefined && typeof password !== 'string') {
+        throw new SecretError('DSHSYNC_INVALID_SECRET', 'password must be a string')
+      }
+      const existing = await readPayload(WEBDAV_KEY)
+      const existingUrl = typeof existing?.baseUrl === 'string' ? existing.baseUrl : undefined
+      const existingUser = typeof existing?.username === 'string' ? existing.username : undefined
+      const bindingChanged = existingUrl !== undefined && (existingUrl !== baseUrl || existingUser !== username)
+
+      if (bindingChanged && (password === undefined || password.length === 0)) {
+        throw new SecretError(
+          'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
+          'The WebDAV password is bound to its base URL and username; enter it again after changing either',
+        )
+      }
+      if (existing === undefined && (password === undefined || password.length === 0)) {
+        throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
+      }
+      const resolved = password !== undefined && password.length > 0
+        ? password
+        : existing.password
+      if (typeof resolved !== 'string' || resolved.length === 0) {
+        throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
+      }
+      await write(WEBDAV_KEY, { baseUrl, username, password: resolved })
+      return { baseUrl, username, password: resolved }
+    },
+
+    async readWebDav() {
+      const payload = await readPayload(WEBDAV_KEY)
+      if (payload === undefined) return undefined
+      if (typeof payload.baseUrl !== 'string' || typeof payload.username !== 'string' || typeof payload.password !== 'string') return undefined
+      return { baseUrl: payload.baseUrl, username: payload.username, password: payload.password }
+    },
+
+    async forgetWebDav() {
+      await credentials.deleteRecord(WEBDAV_KEY)
+    },
+
+    async describe() {
+      const passphrase = await readPayload(PASS_KEY)
+      const webdav = await readPayload(WEBDAV_KEY)
+      const described = {
+        passphrase: { configured: typeof passphrase?.secret === 'string' && passphrase.secret.length > 0 },
+        webdav: webdav === undefined || typeof webdav.baseUrl !== 'string' || typeof webdav.username !== 'string'
+          ? { configured: false }
+          : { configured: true, baseUrl: webdav.baseUrl, username: webdav.username },
+      }
+      return described
+    },
+
+    /** Values a diagnostic must redact. */
+    async secretValues() {
+      const passphrase = await readPayload(PASS_KEY)
+      const webdav = await readPayload(WEBDAV_KEY)
+      return [passphrase?.secret, webdav?.password].filter(value => typeof value === 'string' && value.length > 0)
+    },
+  }
+}

@@ -1,0 +1,312 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+const DAV_PASSWORD = 'dav-draft-u2jv70'
+const PASS_DRAFT = 'pass-draft-w8lq3m'
+
+const registered = []
+globalThis.window = {
+  __ModuleLoader__: {
+    load(definition) { registered.push(definition) },
+  },
+}
+
+await import('../../src/client/client.js?test=1')
+
+function fakeReact() {
+  const createElement = (type, props, ...children) => {
+    const merged = { ...(props ?? {}), children: children.length === 0 ? undefined : children.length === 1 ? children[0] : children }
+    if (typeof type === 'function') return type(merged)
+    return { type, props: merged }
+  }
+  return {
+    createElement,
+    useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useEffect: (effect) => { effect() },
+    useMemo: (factory) => factory(),
+    useRef: (value) => ({ current: value }),
+    useId: () => 'test-id',
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+  }
+}
+
+function fakePrimitives() {
+  const component = (name) => (props) => ({ type: name, props })
+  return {
+    Button: component('Button'),
+    Input: component('Input'),
+    Switch: component('Switch'),
+    SegmentedControl: component('SegmentedControl'),
+    Tag: component('Tag'),
+    StateDot: component('StateDot'),
+  }
+}
+
+function loadPlugin() {
+  const definition = registered[0]
+  assert.ok(definition, 'client.js must register one module factory')
+  assert.equal(definition.id, 'dshsync')
+  const primitives = fakePrimitives()
+  return definition.factory((name) => {
+    if (name === 'react') return fakeReact()
+    if (name === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+    throw new Error(`unexpected require: ${name}`)
+  })
+}
+
+function responseTable() {
+  const status = {
+    desktop: { profile: 'desktop', platform: 'darwin', supported: true, version: '0.2.2-rc.5', hostProtocolVersion: 4 },
+    mode: 'follow-server',
+    settings: {
+      version: 1,
+      mode: 'follow-server',
+      follow: true,
+      autoIntervalMinutes: 3,
+      categories: { plugins: true, instructions: true, skills: true },
+      lastResult: { at: '2026-11-28T00:00:00.000Z', status: 'applied', undoRevision: 'undo-1', replacement: { local: 1, remote: 0 } },
+      lastRestore: null,
+    },
+    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' } },
+    coordinator: { available: true, reason: null },
+    sync: {
+      vaultId: 'vault-1', deviceId: 'device-A', connected: true, paired: true,
+      devices: [
+        { id: 'device-A', name: 'MacBook', version: '0.2.2-rc.5', current: true, upgradeRequired: false },
+        { id: 'device-B', name: 'Mac mini', version: '0.2.2-rc.4', current: false, upgradeRequired: true },
+      ],
+      upgradeFirst: 'device-B',
+      remote: { valid: false, headGeneration: 'hg-1', confirmationTag: 'tag-1', invalid: { reason: 'schema-invalid' } },
+      transaction: { state: 'restart-required', reason: 'no-hmr', restartRequired: true },
+    },
+    lastResult: { at: '2026-11-28T00:00:00.000Z', status: 'applied', undoRevision: 'undo-1', replacement: { local: 1, remote: 0 } },
+    lastRestore: null,
+    transaction: { state: 'restart-required', reason: 'no-hmr', restartRequired: true },
+  }
+  const preview = {
+    plan: {
+      status: 'conflict', mode: 'follow-server', revision: 'rev-1', firstJoin: false,
+      items: [{ key: 'plugin:alpha', kind: 'plugin', action: 'pull', previousLocal: null, previousRemote: { name: 'alpha' } }],
+      conflicts: [{ key: 'plugin:beta', kind: 'plugin', reason: 'same-item' }],
+      summary: { added: 1, updated: 0, removed: 0, kept: 0, conflicts: 1, localOnly: 0 },
+      digests: { base: 'b', local: 'l', remote: 'r' },
+    },
+    confirmation: { headGeneration: 'hg-1', tag: 'tag-1' },
+    localOnly: [{ key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' }],
+  }
+  return {
+    status,
+    preview,
+    saveWebDav: { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD },
+    savePassphrase: { passphrase: { configured: true } },
+    forgetPassphrase: { passphrase: { configured: false } },
+    forgetWebDav: { webdav: { configured: false } },
+    updateSettings: { settings: status.settings, status },
+    apply: { status: 'pending', transaction: { state: 'pending', restartRequired: true } },
+    undo: { status: 'undone' },
+    restore: { status: 'restored', revision: 'rev-restore', undoRevision: 'undo-restore' },
+    restoreUndo: { status: 'undone' },
+    repairRemote: { status: 'repaired', quarantineId: 'q-1' },
+    devices: [],
+    clearLastResult: { lastResult: null },
+    connect: { vaultId: 'vault-1', deviceId: 'device-A', paired: true, devices: [] },
+    follow: { enabled: true, intervalMinutes: 15, nextPollAt: null, mode: 'follow-server' },
+  }
+}
+
+function harness() {
+  const plugin = loadPlugin()
+  const calls = []
+  const table = responseTable()
+  const call = async (method, args) => {
+    calls.push([method, args])
+    return table[method]
+  }
+  const controller = plugin.__test.createController({ call })
+  return { plugin, controller, calls, table }
+}
+
+test('the client plugin registers a native Plugins tab with DSH services', () => {
+  const plugin = loadPlugin()
+  assert.equal(plugin.name, 'dshsync')
+  assert.ok(plugin.inject.includes('connection'))
+  assert.ok(plugin.inject.includes('slots'))
+  assert.ok(plugin.inject.includes('locale'))
+
+  let registration
+  const ctx = {
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    slots: {
+      inject(name, factory) {
+        assert.equal(name, 'settings.plugins.tab')
+        factory()
+      },
+      register(options, component) { registration = { options, component } },
+    },
+    locale: {
+      register() {},
+      bind() { return (key) => key },
+    },
+    effect() {},
+  }
+  plugin.apply(ctx)
+  assert.equal(registration.options.id, 'dshsync')
+  assert.equal(registration.options.label(), 'tab')
+  assert.equal(typeof registration.component, 'function')
+})
+
+test('the wire wrapper sends one named input argument per Host method', async () => {
+  const plugin = loadPlugin()
+  const payloads = []
+  let injectedController
+  const ctx = {
+    connection: { rpc: { call: async (channel, endpoint, payload) => {
+      payloads.push([channel, endpoint, payload])
+      return { ok: true, value: endpoint === 'dshSync/status' ? responseTable().status : responseTable().preview }
+    } } },
+    slots: {
+      inject(_name, factory) { factory() },
+      register(options) { injectedController = options.inject().controller },
+    },
+    locale: { register() {}, bind() { return (key) => key } },
+    effect() {},
+  }
+  plugin.apply(ctx)
+  await injectedController.load()
+  assert.deepEqual(payloads[0], ['/api', 'dshSync/status', { args: {} }])
+  assert.deepEqual(payloads[1], ['/api', 'dshSync/preview', {
+    args: { input: {
+      silent: true,
+      categories: { plugins: true, instructions: true, skills: true },
+      mode: 'follow-server',
+      planRevision: null,
+      expectedHeadGeneration: null,
+    } },
+  }])
+  await injectedController.apply()
+  const applyCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/apply')
+  assert.equal(applyCall[2].args.input.revision, 'rev-1')
+  await injectedController.forgetConnection()
+  const forgetCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/forgetWebDav')
+  assert.deepEqual(forgetCall[2], { args: {} })
+})
+
+test('opening the page loads status and a silent read-only preview', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  assert.deepEqual(calls.map(([method]) => method), ['status', 'preview'])
+  assert.deepEqual(calls[1][1], {
+    silent: true,
+    categories: { plugins: true, instructions: true, skills: true },
+    mode: 'follow-server',
+    planRevision: null,
+    expectedHeadGeneration: null,
+  })
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.phase, 'ready')
+  assert.equal(snapshot.data.sync.upgradeFirst, 'device-B')
+  assert.equal(snapshot.preview.plan.conflicts.length, 1)
+})
+
+test('connection and passphrase saves call the host with typed drafts and clear password fields', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'https://dav.example.test/dav')
+  controller.setDraft('username', 'alice')
+  controller.setDraft('password', DAV_PASSWORD)
+  await controller.saveConnection()
+  assert.deepEqual(calls.at(-1), ['saveWebDav', {
+    baseUrl: 'https://dav.example.test/dav',
+    username: 'alice',
+    password: DAV_PASSWORD,
+  }])
+  assert.equal(controller.getSnapshot().drafts.password, '')
+
+  controller.setDraft('passphrase', PASS_DRAFT)
+  await controller.savePassphrase()
+  assert.deepEqual(calls.at(-1), ['savePassphrase', { passphrase: PASS_DRAFT }])
+  assert.equal(controller.getSnapshot().drafts.passphrase, '')
+})
+
+test('category changes persist device-locally and refresh the silent preview', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  calls.length = 0
+  await controller.setCategory('skills', false)
+  assert.deepEqual(calls[0], ['updateSettings', { categories: { skills: false } }])
+  assert.equal(calls[1][0], 'preview')
+  assert.equal(calls[1][1].categories.skills, false)
+  assert.equal(calls[1][1].silent, true)
+})
+
+test('apply sends revision, explicit seed and conflict choices; restart pending is not success', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.selectConflict('plugin:beta', 'remote')
+  controller.setSeed(true)
+  calls.length = 0
+  await controller.apply()
+  const [method, args] = calls.find(([name]) => name === 'apply')
+  assert.equal(method, 'apply')
+  assert.equal(args.revision, 'rev-1')
+  assert.equal(args.seed, true)
+  assert.deepEqual(args.choices, [{ key: 'plugin:beta', choice: 'remote' }])
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.notice.kind, 'pending')
+  assert.match(snapshot.notice.message, /quit|reopen|restart/i)
+})
+
+test('restore and repair send the validated head generation and opaque tag', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  calls.length = 0
+  await controller.restore()
+  assert.deepEqual(calls.at(-1), ['restore', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+  assert.equal(controller.getSnapshot().notice.kind, 'ok')
+
+  controller.setRepairConfirmed(false)
+  await controller.repair()
+  assert.equal(calls.some(([method]) => method === 'repairRemote'), false)
+  controller.setRepairConfirmed(true)
+  await controller.repair()
+  assert.deepEqual(calls.at(-1), ['repairRemote', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+})
+
+test('undo and undo-restore use recorded revisions; clear result removes the summary', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  calls.length = 0
+  await controller.undo()
+  assert.deepEqual(calls.at(-1), ['undo', { revision: 'undo-1' }])
+  await controller.restoreUndo()
+  assert.deepEqual(calls.at(-1), ['restoreUndo', { restoreRevision: undefined }])
+
+  await controller.clearLastResult()
+  assert.equal(calls.at(-1)[0], 'clearLastResult')
+})
+
+test('the page renders DSH controls, password fields and restart guidance', async () => {
+  const { controller } = harness()
+  await controller.load()
+  const { Page } = loadPlugin().__test
+  const tree = Page({ t: (key) => key, controller })
+  const nodes = []
+  const walk = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node === 'object' && node.props) {
+      nodes.push(node)
+      walk(node.props.children)
+    }
+  }
+  walk(tree)
+  const types = new Set(nodes.map(node => node.type).filter(type => typeof type === 'string'))
+  assert.ok(types.has('h3'))
+  assert.ok(nodes.some(node => node.type === 'Button'))
+  assert.ok(nodes.some(node => node.type === 'Switch'))
+  assert.ok(nodes.some(node => node.type === 'SegmentedControl'))
+  const passwordInputs = nodes.filter(node => node.type === 'Input' && node.props.type === 'password')
+  assert.equal(passwordInputs.length, 2, 'WebDAV password and passphrase are separate secret inputs')
+  assert.equal(JSON.stringify(tree).includes(DAV_PASSWORD), false)
+  assert.ok(JSON.stringify(tree).includes('restart'))
+})
