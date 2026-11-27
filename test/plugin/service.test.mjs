@@ -229,3 +229,10 @@ test('a sync-settings change requires a fresh preview before apply', async () =>
     (error) => error.code === 'DSHSYNC_RECONNECT_REQUIRED',
   )
 })
+
+test('the default preview sends follow-server mode and all three M6 categories', async () => {
+  const { service, coordinator } = await harness()
+  await service.preview({ silent: true })
+  assert.equal(coordinator.calls[0][1].mode, 'follow-server')
+  assert.deepEqual(coordinator.calls[0][1].categories, ['plugin', 'instruction', 'skill'])
+})

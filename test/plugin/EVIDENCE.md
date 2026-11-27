@@ -519,7 +519,7 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **90/90**; pack **15 files, 40,046 bytes**. A real linked-skill
+Final suite **90/90**; pack **15 files, 40,146 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
 
@@ -574,7 +574,7 @@ Assertion RED→GREEN:
   namespace PROPFIND 207. M6 owns the namespace-before-verify fix and connection
   identity isolation; routed.
 
-Final suite **90/90**, pack **15 files, 40,046 bytes**. No user DAV/profile; disposable
+Final suite **90/90**, pack **15 files, 40,146 bytes**. No user DAV/profile; disposable
 loopback server and isolated app only.
 
 ## 16. Trusted Host cwd/home capture facts + preview fault projection
@@ -611,7 +611,7 @@ M5 `f6dc728` requires non-empty `bootId` and `services.pluginPackages.packageOf`
 M7 passes both (plus absolute hostCwd/hostHome) to the direct adapter. Build
 approvals remain a single flat list owned by M5/M6; M7 forwards refusals unchanged.
 
-Final suite **92/92**, pack **15 files, 40,046 bytes**.
+Final suite **92/92**, pack **15 files, 40,146 bytes**.
 
 ## 17. M7 flags -> M6 canonical category array (F1)
 
@@ -636,4 +636,39 @@ Tests (actual service Remote wrapper with an M6-shaped coordinator):
 - updateSettings pushes mapped array into the coordinator settings mirror and an
   all-off update sends `[]`.
 
-Final suite **95/95**, pack **15 files, 40,046 bytes**.
+Final suite **95/95**, pack **15 files, 40,146 bytes**.
+
+## 18. F1 first-seed noop traced to M6 mode/confirmation boundary
+
+M8 pins: M7 `b30cb99`, M4 `24d6842`, M5 `f6dc728`, M6 `b9e7103`,
+M10 `f727960`, plan `ff10882`; tarball SHA-256 `b6ec9acb…55b`.
+
+Observed: F1 owner preview `{status:'noop',plan.summary.total:0,items:[],
+firstJoin:true,confirmation.kind:'initialize-publish',seedRequired:true}`;
+seed apply `noop`, no DAV revision. Direct M4 on the same fixture captures
+**5 items** (2 instructions + skill files).
+
+M7-side trace (all green):
+- preview payload mode `follow-server` (product default) and categories
+  `['plugin','instruction','skill']`; `ports` passes approved roots/
+  hostCwd/hostHome; `initProject`/M6 settings mirror uses the same mode.
+- M7's default follow mode is not filtering items; the same preview path was
+  tested through the actual Remote wrapper.
+
+M6/M3 boundary trace (M3 `ff10882`, plan direct):
+```text
+mode follow-server, base null, remote null, 1 local item
+  -> status noop, items 0, digests.remote null
+mode bidirectional, base null, remote null, 1 local item
+  -> status ready, items 1 (push), digests.remote null
+```
+M6 `confirmationOf()` treats `plan.digests.remote === null` as
+`initialize-publish`/`seedRequired` regardless of plan mode/status; a
+follow-server first seed therefore asks for seed but M3 deliberately no-ops.
+This is an M6 semantic/confirmation mismatch, not an M7 capture or category
+loss. M6 owns the fix (mode-aware confirmation: follow-server bare remote should
+be noop without seed, or initialize-publish must use bidirectional/local
+authority). M7 does not switch the user's follow mode implicitly.
+
+No user DSH/DAV; M8's real launch and F0/connect stayed green. F1 remains
+blocked pending the M6 fix; real capture fixture follows after unblock.

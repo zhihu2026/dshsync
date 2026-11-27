@@ -29,6 +29,7 @@ test('the Remote preview boundary receives an array and honors an all-false [] s
     coordinator: { available: true, reason: null, coordinator },
   })
   await service.preview({ silent: true })
+  assert.equal(seen[0].mode, 'follow-server', 'M7 forwards the product default mode unchanged')
   assert.deepEqual(seen[0].categories, [], 'all false must be [] and never undefined/default')
   assert.equal(typeof seen[0].categories, 'object')
 
