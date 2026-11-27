@@ -39,11 +39,16 @@ export function sourceFromDependencySpec(spec, name, { requiresContentVerificati
   if (typeof spec !== 'string' || textEmpty(spec)) return null
   if (/^git\+/.test(spec) || /^https:\/\/[^/]+\/[^/]+\/[^/#]+\.git(?:#|$)/.test(spec)) {
     const hash = spec.indexOf('#')
-    const commit = hash === -1 ? '' : spec.slice(hash + 1).split('&')[0]
-    if (!/^[0-9a-f]{40,64}$/i.test(commit)) return null
+    const parameters = hash === -1 ? [] : spec.slice(hash + 1).split('&')
+    const commits = parameters.filter((part) => !part.startsWith('path:'))
+    const paths = parameters.filter((part) => part.startsWith('path:'))
+    if (paths.length > 1 || commits.length !== 1 || !/^[0-9a-f]{40}$/i.test(commits[0])) return null
+    const subdirectory = paths[0]?.slice('path:'.length).replace(/^\/+|\/+$/g, '')
+    if (subdirectory !== undefined && (subdirectory === '' || /[&#?]/.test(subdirectory)
+      || subdirectory.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))) return null
     const url = spec.slice(spec.startsWith('git+') ? 4 : 0, hash === -1 ? undefined : hash)
     if (!/^https:\/\//i.test(url)) return null
-    return { kind: 'git', url, commit: commit.toLowerCase() }
+    return { kind: 'git', url, commit: commits[0].toLowerCase(), ...(subdirectory === undefined ? {} : { subdirectory }) }
   }
   if (/^https:\/\/.*\.(?:tgz|tar\.gz)$/i.test(spec)) {
     return { kind: 'tarball', url: spec, requiresContentVerification: true }

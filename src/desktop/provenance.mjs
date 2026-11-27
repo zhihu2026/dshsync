@@ -61,8 +61,8 @@ export function normalizeSource(source, plugin) {
     if (slot !== name && source.alias !== slot) {
       return { ok: false, code: 'unsupported-source', message: `registry alias descriptor must name slot ${slot}` }
     }
-    if (slot !== name && (!NPM_NAME.test(slot) || !NPM_NAME.test(name))) {
-      return { ok: false, code: 'unsupported-source', message: 'registry alias and canonical name must be valid npm package names' }
+    if (slot !== name && (!NPM_NAME.test(slot) || !NPM_NAME.test(name) || slot.length > 214 || name.length > 214)) {
+      return { ok: false, code: 'unsupported-source', message: 'registry alias and canonical name must be valid npm package names within 214 characters' }
     }
     const aliased = slot !== name
     return {
@@ -95,7 +95,8 @@ export function normalizeSource(source, plugin) {
     let subdirectory
     if (source.subdirectory !== undefined) {
       if (typeof source.subdirectory !== 'string' || !SAFE_SUBDIRECTORY.test(source.subdirectory)
-        || /[&#?]/.test(source.subdirectory)) {
+        || /[&#?]/.test(source.subdirectory)
+        || source.subdirectory.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) {
         return { ok: false, code: 'unsupported-source', message: 'a Git subdirectory must be a safe relative path' }
       }
       subdirectory = source.subdirectory
