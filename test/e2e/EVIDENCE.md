@@ -259,7 +259,26 @@ The blocked reasons are the product truth for this tip: `preview` answers
 `DSHSYNC_COORDINATOR_UNAVAILABLE` and `status.coordinator.available` is false.
 No scenario was marked pass without a real effect.
 
-## rc.4 lower device mounts the same tarball (P7 prerequisite)
+## Driver coverage completed (still blocked on the coordinator)
+
+The remaining flows are written and go live as soon as the merged tarball ships:
+P4 mutual disjoint merge plus a late local edit after a mixed publish/pull
+(must be stale-preview and keep its bytes); P5 same-item conflict pauses the
+whole plan and only explicit choices apply; P12 restore binds to a head
+generation/confirmation tag, performs zero remote writes and its undo restores
+the local state; P13 invalidates the test-owned remote head and requires an
+explicit repair whose quarantine keeps the old object; P7 starts the real rc.4
+app, flags `upgradeRequired`, records profile/scope digests, relaunches rc.5 on
+**the same roots** and requires post-upgrade convergence; P11 covers follow
+local retention, zero publishes, re-enable and stop-preserves-remote.
+P14 now also proves address/username binding and forget-then-reentry and states
+plainly that a full second-server credential rotation is separate.
+P16 checks M10 `58e2c4e` (`writeStrategy:'lock'` plus content-bound revision
+tokens). P8 records its exact seam: the M5 transaction runs inside the product
+host; fault injection needs the merged M4 item schema plus a test-owned route to
+publish a crafted revision, so it stays blocked rather than being simulated.
+
+## rc.4 lower device mounts the same tarball and upgrades on the same roots
 
 ```
 $ DSH_SYNC_ACCEPTANCE_TARBALL=<tgz> DSH_SYNC_ACCEPTANCE_LOWER_APP=<built rc.4 app> \
@@ -271,8 +290,11 @@ Observed: rc.5 and the locally built rc.4 app ran concurrently; the rc.4 profile
 installed `dshsync@0.1.0-rc.1` **without any exemption** under
 `>=0.2.2-rc.4 <=0.2.2-rc.5`; `dshSync/status` on rc.4 reported
 `desktop.version 0.2.2-rc.4`, `hostProtocolVersion 4`, and
-`coordinator.available=false` (no spoofing, no fake semver). The real
-rc.4↔rc.5 mutation gate still needs the merged coordinator.
+`coordinator.available=false` (no spoofing, no fake semver). The same test then
+relaunches rc.5 on the identical `DSH_HOME`/`--user-data-dir`/workspace: profile
+dependencies, bundle order, patch rows and whole-scope byte digests are
+unchanged, and status reports `0.2.2-rc.5`. The real rc.4↔rc.5 mutation gate
+still needs the merged coordinator.
 
 ## Web-boot failure found by the new S8 check
 

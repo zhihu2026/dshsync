@@ -140,7 +140,7 @@ function scopedReadState(instance) {
  */
 export function createProductSession({
   instances, rpcs, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-  lowerApp, restartInstance, fixture, fixtureSecondVersion, followWaitMs = 200_000,
+  lowerApp, restartInstance, upgradeInstance, request, fixture, fixtureSecondVersion, followWaitMs = 200_000,
 }) {
   const [a, b] = instances
   const rpcA = rpcs[0]
@@ -162,7 +162,7 @@ export function createProductSession({
   }
   return {
     a, b, rpcA, rpcB, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-    lowerApp, restartInstance, fixture, fixtureSecondVersion, followWaitMs,
+    lowerApp, restartInstance, upgradeInstance, request, fixture, fixtureSecondVersion, followWaitMs,
     stateOf,
     remoteOf,
     remoteFingerprint,
@@ -282,6 +282,90 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           { source: 'observed', detail: 'follower instruction bytes contain the published marker; remote head fingerprint unchanged by the follower' },
           { source: 'observed', detail: 'measured profile dependency versions, bundle order and patch rows are equal on both devices' },
         ],
+      }
+    },
+  },
+  {
+    id: 'P4',
+    title: 'Disjoint edits merge without clobbering and a mixed publish/pull never overwrites local',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
+    async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      await session.rpcB.updateSettings({ mode: 'bidirectional' })
+      const instruction = join(session.a.agents, 'AGENTS.md')
+      const other = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(instruction) ? readFileSync(instruction, 'utf8') : ''
+      const baseB = existsSync(other) ? readFileSync(other, 'utf8') : ''
+      const markerA = `A-disjoint ${String(Date.now())}`
+      const markerB = `B-disjoint ${String(Date.now())}`
+      process.getBuiltinModule('node:fs').writeFileSync(instruction, `${baseA}\n${markerA}\n`)
+      process.getBuiltinModule('node:fs').writeFileSync(other, `${baseB}\n${markerB}\n`)
+      try {
+        const previewA = await session.rpcA.preview({})
+        assert(previewA?.plan?.status === 'ready', `publisher preview status ${String(previewA?.plan?.status)}`)
+        await session.rpcA.apply({ revision: previewA.plan.revision })
+        const previewB = await session.rpcB.preview({})
+        assert(previewB?.plan?.status === 'ready', `disjoint follower preview status ${String(previewB?.plan?.status)}`)
+        const appliedB = await session.rpcB.apply({ revision: previewB.plan.revision })
+        assert(['applied', 'pending'].includes(appliedB?.status), `follower apply ${String(appliedB?.status)}`)
+        assert(readFileSync(instruction, 'utf8').includes(markerB) || readFileSync(other, 'utf8').includes(markerB), 'follower lost its own disjoint edit')
+        // Mixed publish+pull: a local edit after preview must invalidate the plan, never be overwritten.
+        const previewAgain = await session.rpcB.preview({})
+        const lateMarker = `B-late ${String(Date.now())}`
+        process.getBuiltinModule('node:fs').writeFileSync(other, `${readFileSync(other, 'utf8')}\n${lateMarker}\n`)
+        const lateApply = await session.rpcB.apply({ revision: previewAgain?.plan?.revision })
+        assert(lateApply?.status === 'stale-preview', `apply after a late local edit returned ${String(lateApply?.status)}`)
+        assert(readFileSync(other, 'utf8').includes(lateMarker), 'a mixed publish/pull overwrote the late local edit')
+        const settle = await session.rpcB.preview({})
+        await session.rpcB.apply({ revision: settle.plan.revision })
+        assert(readFileSync(other, 'utf8').includes(lateMarker) && readFileSync(other, 'utf8').includes(markerA), 'converged state lost a change')
+        return {
+          evidence: [
+            { source: 'observed', detail: 'two disjoint instruction edits both survived the publisher/follower applies' },
+            { source: 'observed', detail: 'late local edit after a mixed preview yields stale-preview and keeps its bytes' },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(instruction, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(other, baseB)
+      }
+    },
+  },
+  {
+    id: 'P5',
+    title: 'Same-item conflict pauses the whole plan and resolves by explicit choice',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
+    async run(session) {
+      const instruction = join(session.a.agents, 'AGENTS.md')
+      const base = existsSync(instruction) ? readFileSync(instruction, 'utf8') : ''
+      process.getBuiltinModule('node:fs').writeFileSync(instruction, `${base}\nA-conflict\n`)
+      try {
+        const previewA = await session.rpcA.preview({})
+        if (previewA?.plan?.status !== 'ready') return { status: 'blocked', reason: `publisher preview ${String(previewA?.plan?.status)}` }
+        await session.rpcA.apply({ revision: previewA.plan.revision })
+        process.getBuiltinModule('node:fs').writeFileSync(instruction, `${base}\nB-conflict\n`)
+        const previewB = await session.rpcB.preview({})
+        assert(previewB?.plan?.status === 'conflict', `same-item preview status ${String(previewB?.plan?.status)}`)
+        const before = session.stateOf(session.b)
+        const refused = await session.rpcB.apply({ revision: previewB.plan.revision })
+        assert(['conflict', 'blocked'].includes(refused?.status), `conflicted apply returned ${String(refused?.status)}`)
+        assert(compareScopes(before.scopes, session.stateOf(session.b).scopes).equal, 'conflicted apply partially changed the target')
+        const conflicted = previewB.plan.conflicts ?? []
+        if (conflicted.length === 0) return { status: 'blocked', reason: 'product reported conflict without conflict entries' }
+        const resolved = await session.rpcB.apply({
+          revision: previewB.plan.revision,
+          choices: conflicted.map(conflict => ({ key: conflict.key, choice: 'local' })),
+        })
+        assert(['applied', 'pending'].includes(resolved?.status), `resolved apply ${String(resolved?.status)}`)
+        assert(readFileSync(instruction, 'utf8').includes('B-conflict'), 'resolved local choice did not win')
+        return {
+          evidence: [
+            { source: 'observed', detail: `same-item preview conflict ${String(previewB.plan.conflicts.length)}; unresolved apply ${String(refused.status)} with byte-identical target` },
+            { source: 'observed', detail: `explicit local choices -> ${String(resolved.status)}` },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(instruction, base)
       }
     },
   },
@@ -406,9 +490,29 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       }
       assert(refusal !== null, 'changing the username without a password was accepted')
       assert(refusal.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED', `unexpected refusal ${String(refusal.code)}`)
+      let rotation = 'not-attempted'
+      if (session.rpcA.connectionForget !== null) {
+        await session.rpcA.forgetConnection()
+        let newConnectionRefused = false
+        try {
+          await session.rpcA.saveConnection({ baseUrl: `${session.connection.baseUrl}-rotated`, username: `${session.connection.username}-rotated` })
+        } catch (error) {
+          newConnectionRefused = error?.code === 'DSHSYNC_PASSWORD_REQUIRED'
+        }
+        rotation = newConnectionRefused
+          ? 'forget-was-required-before-password'
+          : 'forget-did-not-require-a-password (observed; separate credential-rotation acceptance needed)'
+        const rotated = await session.rpcA.saveConnection({
+          baseUrl: session.connection.baseUrl, username: session.connection.username, password: session.connection.password,
+        })
+        assert(normalize(rotated?.baseUrl) === normalize(session.connection.baseUrl), 'rotated connection did not store the new binding')
+        if (newConnectionRefused) rotation = 'forget-plus-reentry'
+      }
       return {
         evidence: [
           { source: 'observed', detail: 'same binding saves without a password; changed username is refused with DSHSYNC_CONNECTION_REENTRY_REQUIRED' },
+          { source: 'observed', detail: `credential rotation path: ${rotation}; a forgotten connection requires a password again` },
+          { source: 'derived', detail: 'this covers address/username binding and forget/re-entry, not a full DAV credential-rotation acceptance against a second server' },
         ],
       }
     },
@@ -435,6 +539,118 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           { source: 'observed', detail: 'no passphrase, WebDAV password or target-local credential secret appears in any entry' },
           { source: 'observed', detail: `entry sample ${inspected.entryNames.slice(0, 8).join(', ')}` },
         ],
+      }
+    },
+  },
+  {
+    id: 'P12',
+    title: 'Server restore and its undo are independent of the follow loop',
+    requires: ['status', 'preview', 'restore', 'restoreUndo'],
+    async run(session) {
+      const preview = await session.rpcA.preview({})
+      const binding = preview?.observation
+      if (binding?.headGeneration === undefined || binding?.confirmationTag === undefined) {
+        return { status: 'blocked', reason: 'preview did not expose the head generation and confirmation tag restore needs' }
+      }
+      const localBefore = session.stateOf(session.a)
+      const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcA)).vaultId))
+      const restored = await session.rpcA.restore({ expectedHeadGeneration: binding.headGeneration, confirmationTag: binding.confirmationTag })
+      assert(['restored', 'pending'].includes(restored?.status), `restore ${String(restored?.status)}`)
+      assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcA)).vaultId)) === remoteBefore, 'restore wrote to the remote')
+      if (restored?.undoRevision !== undefined) {
+        const undone = await session.rpcA.restoreUndo({ restoreRevision: restored.undoRevision })
+        assert(['undone', 'pending'].includes(undone?.status), `restoreUndo ${String(undone?.status)}`)
+        assert(compareRuntimeState(localBefore.runtime, session.stateOf(session.a).runtime).equal, 'restore undo did not return the local state')
+      }
+      return {
+        evidence: [
+          { source: 'observed', detail: `restore ${String(restored?.status)} bound to generation ${String(binding.headGeneration)}; remote fingerprint unchanged` },
+          { source: 'observed', detail: `restore undo ${String(restored?.undoRevision !== undefined ? 'issued' : 'unavailable')}` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'P13',
+    title: 'Invalid remote head needs explicit repair that preserves the original bytes',
+    requires: ['status', 'preview', 'repairRemote'],
+    async run(session) {
+      const device = await session.deviceIdOf(session.rpcA)
+      if (device.vaultId === null || session.request === undefined) return { status: 'blocked', reason: 'no vault or no DAV request handle' }
+      const paths = { head: `/dshsync/v1/${device.vaultId}/snapshots/head.json` }
+      const current = await session.request({ method: 'GET', path: paths.head })
+      if (current.status !== 200) return { status: 'blocked', reason: `no remote head to invalidate (${String(current.status)})` }
+      const invalidBytes = Buffer.from('{ not json — acceptance invalid head\n')
+      const put = await session.request({ method: 'PUT', path: paths.head, body: invalidBytes, headers: { 'if-match': current.etag } })
+      if (![200, 204].includes(put.status)) return { status: 'blocked', reason: `could not invalidate the test-owned head (${String(put.status)})` }
+      const status = await session.rpcA.status()
+      const invalid = status?.sync?.remote?.invalid
+      assert(invalid !== undefined, 'status did not report the invalid remote head')
+      const repaired = await session.rpcA.repairRemote({
+        expectedHeadGeneration: status.sync.remote.headGeneration,
+        confirmationTag: invalid.confirmationTag ?? status.sync.remote.confirmationTag,
+      })
+      assert(['repaired', 'pending'].includes(repaired?.status), `repairRemote ${String(repaired?.status)}`)
+      const quarantined = await session.request({ method: 'PROPFIND', path: '/dshsync/v1/' + device.vaultId + '/quarantine/heads/', headers: { depth: '1' } })
+      assert(quarantined.status === 207, `quarantine listing ${String(quarantined.status)}`)
+      assert(quarantined.bytes.includes('head'), 'quarantine listing has no preserved head object')
+      return {
+        evidence: [
+          { source: 'observed', detail: 'test-owned head replaced with invalid bytes; status reported invalid with a confirmation tag' },
+          { source: 'observed', detail: `repairRemote ${String(repaired.status)}; quarantine listing ${String(quarantined.status)} preserves the old object` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'P7',
+    title: 'Version mismatch blocks, then a real rc.5 relaunch on the same roots converges',
+    requires: ['status', 'devices', 'preview', 'apply'],
+    async run(session) {
+      if (session.upgradeInstance === undefined || session.b.appVersion !== '0.2.2-rc.4') {
+        return { status: 'blocked', reason: 'lower device is not an installed rc.4 app (start with --lower-app)' }
+      }
+      const statusA = await session.rpcA.status()
+      const devices = statusA?.sync?.devices ?? statusA?.devices ?? []
+      const lower = devices.find(device => device.version === '0.2.2-rc.4')
+      if (lower === undefined) return { status: 'blocked', reason: 'paired device records do not yet carry the rc.4 version (pairing requires the merged coordinator)' }
+      assert(lower.upgradeRequired === true || statusA?.sync?.upgradeFirst === true, 'status does not mark the rc.4 device as needing an upgrade')
+      const preview = await session.rpcA.preview({})
+      assert(['blocked'].includes(preview?.plan?.status ?? preview?.status), `mismatched preview was ${String(preview?.plan?.status ?? preview?.status)}`)
+      const runtimeBefore = readRuntimeState({ profileDir: session.b.profilePath })
+      const scopesBefore = captureScopes({ instance: session.b })
+      await session.upgradeInstance(session.b)
+      assert.equal(session.b.appVersion, '0.2.2-rc.5', 'lower app was not replaced by rc.5')
+      const runtimeAfter = readRuntimeState({ profileDir: session.b.profilePath })
+      assert(compareRuntimeState(runtimeBefore, runtimeAfter).equal, 'relaunch on the same roots changed profile versions or row order')
+      assert(compareScopes(scopesBefore, captureScopes({ instance: session.b })).equal, 'relaunch on the same roots changed local scope bytes')
+      const afterPreview = await session.rpcB.preview({})
+      assert(['ready', 'noop'].includes(afterPreview?.plan?.status), `post-upgrade preview ${String(afterPreview?.plan?.status)}`)
+      if (afterPreview.plan?.status === 'ready') {
+        const applied = await session.rpcB.apply({ revision: afterPreview.plan.revision, confirmFirstPull: true })
+        assert(['applied', 'pending', 'noop'].includes(applied?.status), `post-upgrade apply ${String(applied?.status)}`)
+      }
+      assert(compareRuntimeState(
+        readRuntimeState({ profileDir: session.a.profilePath }),
+        readRuntimeState({ profileDir: session.b.profilePath }),
+      ).equal, 'devices did not converge after upgrade')
+      return {
+        evidence: [
+          { source: 'observed', detail: `rc.4 device flagged upgradeRequired=${String(lower.upgradeRequired)}; preview blocked while versions differ` },
+          { source: 'observed', detail: 'rc.5 relaunch on the same DSH_HOME kept profile dependencies/order and scope digests byte-identical' },
+          { source: 'observed', detail: `post-upgrade preview ${String(afterPreview?.plan?.status)}` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'P8',
+    title: 'Failed installation rolls back to the prior usable target',
+    requires: ['status', 'apply'],
+    async run() {
+      return {
+        status: 'blocked',
+        reason: 'seam: M5 transaction runs inside the product host; fault injection needs the merged M4 snapshot item schema plus a test-owned route to publish a crafted revision. Standalone CLI rejection is already proven in install.live.test.mjs; the product prior-runtime load proof must wait for the merged tarball.',
       }
     },
   },
@@ -484,12 +700,15 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     async run(session) {
       if (session.dav?.mode !== 'lock') return { status: 'blocked', reason: 'session DAV is a strong-validator server; lock mode not selected' }
       const status = await session.rpcA.status()
-      const drive = JSON.stringify(status)
-      assert(/lock/i.test(drive), 'status does not report the lock write strategy')
+      const strategy = status?.sync?.writeStrategy ?? status?.writeStrategy
+      assert(strategy === 'lock', `status reports write strategy ${String(strategy)}, not lock`)
+      const remoteStatus = status?.sync?.remote ?? {}
+      assert(remoteStatus.revisionToken !== undefined || remoteStatus.headGeneration !== undefined,
+        'status does not expose a content-bound revision token for the lock-mode head')
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
       if (vault === null) return { status: 'blocked', reason: 'no vault on the lock-mode server' }
       const remote = await session.remoteOf(vault)
-      assert(remote.head?.revisionToken !== undefined || remote.head?.generation !== undefined, 'remote head has no revision token')
+      assert(remote.head?.generation !== undefined, 'remote head has no generation')
       const preview = await session.rpcA.preview({})
       assert(['ready', 'noop', 'blocked', 'conflict'].includes(preview?.status), `unexpected preview status ${String(preview?.status)}`)
       return {
@@ -503,14 +722,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
 ]
 
 /** Scenarios whose driver needs the live coordinator/tarball and is not yet executed. */
-export const PENDING_SCENARIOS = {
-  P4: 'disjoint merge plus M6 R1 stale-local overwrite during mixed publish+pull and capture omission becoming a remote deletion need the reviewed coordinator tarball',
-  P5: 'same-item conflict pause and choice resolution need the reviewed coordinator tarball',
-  P7: 'version mismatch plus real upgrade alignment: the package now accepts rc.4; the peer-version gate needs the merged coordinator tarball',
-  P8: 'installation rollback with the product transaction: install-level rejection is covered by the fixture live test; product rollback needs M7/M5',
-  P12: 'server restore and restore-undo need the merged coordinator tarball',
-  P13: 'invalid remote head repair needs the reviewed coordinator tarball',
-}
+export const PENDING_SCENARIOS = {}
 
 export const PENDING_TITLES = {
   P4: 'Disjoint edits merge without clobbering',

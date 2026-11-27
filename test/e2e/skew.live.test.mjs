@@ -9,6 +9,9 @@ import {
 import { createOwnerClient } from '../../scripts/acceptance/lib/owner.mjs'
 import { installExactTarball } from '../../scripts/acceptance/lib/install.mjs'
 import { readInstalledContract } from '../../scripts/acceptance/lib/contract.mjs'
+import { readRuntimeState, compareRuntimeState } from '../../scripts/acceptance/lib/profile-state.mjs'
+import { captureScopes, compareScopes } from '../../scripts/acceptance/lib/scenarios-product.mjs'
+import { relaunchInstance } from '../../scripts/acceptance/lib/desktop.mjs'
 import { snapshotUserSurfaces, diffUserSurfaces } from '../../scripts/acceptance/lib/user-surfaces.mjs'
 
 const LIVE = process.env.DSH_SYNC_ACCEPTANCE_LIVE === '1'
@@ -47,6 +50,18 @@ test('a second authentic app release runs beside the installed one at its own ve
       const lowerContract = await readInstalledContract({ profileDir: lower.profilePath })
       assert.equal(lowerContract.version, '0.1.0-rc.1')
       assert.equal(lowerContract.engines.dsh, '>=0.2.2-rc.4 <=0.2.2-rc.5')
+      const beforeUpgrade = {
+        runtime: readRuntimeState({ profileDir: lower.profilePath }),
+        scopes: captureScopes({ instance: lower }),
+      }
+      await relaunchInstance(lower, { appPath: DEFAULT_APP })
+      assert.equal(lower.appVersion, '0.2.2-rc.5', 'the same roots were not relaunched with rc.5')
+      assert.equal(compareRuntimeState(beforeUpgrade.runtime, readRuntimeState({ profileDir: lower.profilePath })).equal, true,
+        'relaunching rc.5 on the same roots changed profile versions or row order')
+      assert.equal(compareScopes(beforeUpgrade.scopes, captureScopes({ instance: lower })).equal, true,
+        'relaunching rc.5 on the same roots changed local scope bytes')
+      const upgradedStatus = await createOwnerClient({ instance: lower }).call('dshSync/status', {})
+      assert.equal(upgradedStatus.body.result.value.desktop.version, '0.2.2-rc.5')
     }
   } finally {
     if (instances !== undefined) await stopIsolatedDesktops(instances)

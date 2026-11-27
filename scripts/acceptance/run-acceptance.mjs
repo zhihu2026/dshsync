@@ -9,7 +9,7 @@ import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
-  launchInstance, waitReady, relaunchInstance,
+  launchInstance, waitReady, relaunchInstance, DEFAULT_APP,
 } from './lib/desktop.mjs'
 import { createOwnerClient, readPluginInventory } from './lib/owner.mjs'
 import { readInstalledContract, contractComplete } from './lib/contract.mjs'
@@ -23,7 +23,7 @@ import { snapshotUserSurfaces, diffUserSurfaces, newWebBootCrashesFor, userDeskt
 
 const LAYERS = ['dav', 'apache', 'desktop', 'product']
 const PRODUCT_PACKAGE = 'dshsync'
-const DRIVER_ORDER = ['P1', 'P2', 'P14', 'P6', 'P3', 'P15', 'P11', 'P9', 'P10', 'P16']
+const DRIVER_ORDER = ['P1', 'P2', 'P14', 'P6', 'P3', 'P4', 'P5', 'P12', 'P13', 'P7', 'P8', 'P15', 'P11', 'P9', 'P10', 'P16']
 
 function parseArguments(argv) {
   const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null }
@@ -273,7 +273,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       dav: { mode: 'none', origin: '', username: '', password: '' },
       passphrase, wrongPassphrase: `${passphrase}-wrong`, passphraseMarker: 'marker',
       connection: { baseUrl: 'http://127.0.0.1:1', username: 'x', password: 'x' },
-      lowerApp, restartInstance: instance => relaunchInstance(instance),
+      lowerApp,
+      restartInstance: instance => relaunchInstance(instance),
+      upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
+      request: undefined,
     })
     const outcomes = await runProductDrivers({ session: withoutCoordinator, scenarios: stillRunnable })
     for (const outcome of outcomes) {
@@ -324,7 +327,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       instances, rpcs, dav: { ...target, mode: target.mode },
       passphrase, wrongPassphrase, passphraseMarker,
       connection: { baseUrl: `${target.origin}/${target.namespace}`, username: target.username, password: target.password },
-      lowerApp, restartInstance: instance => relaunchInstance(instance),
+      lowerApp,
+      restartInstance: instance => relaunchInstance(instance),
+      upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
+      request,
     })
     await session.rpcA.saveConnection(session.connection)
     await session.rpcA.savePassphrase(passphrase)

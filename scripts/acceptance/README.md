@@ -105,6 +105,7 @@ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
   `status`/`devices`/`forget*`/`clearLastResult`. No argument-shape guessing and
   no retry of mutating calls; surface discovery touches only
   `status`/`devices`/`preview`.
+- Driver coverage: P4 mutual disjoint merge plus a late-local-edit stale check, P5 same-item conflict pause and explicit choices, P7 rc.4 start with a real rc.5 relaunch on the same roots (profile bytes/order digest before/after) and post-upgrade convergence, P12 restore plus its undo with a zero-write remote check, P13 test-owned invalid head repaired with the old object preserved in quarantine, P14 address/username binding and forget-then-reentry (full second-server credential rotation is stated as out of scope), P15 independent archive inspection, P16 M10 `writeStrategy:'lock'` and content-bound revision tokens. P8 is blocked on its exact seam: the M5 transaction runs inside the product host and fault injection needs the merged M4 item schema plus a test-owned route to publish a crafted revision; standalone CLI rejection is already proven.
 - Outcome attribution: `package-failure` (no coordinator / missing endpoints),
   `product-failure` (stable `DSHSYNC_*` refusal), `harness-defect` (transport or
   driver failure), or `blocked`. Any non-pass keeps the acceptance result
