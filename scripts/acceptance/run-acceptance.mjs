@@ -20,6 +20,7 @@ import { buildFixturePackage, packFixturePackage } from './lib/fixture-package.m
 import { readFixtureLabel, writeFixtureLabelOverride } from './lib/fixture-field.mjs'
 import { buildApprovedRootsFixture } from './lib/approved-roots.mjs'
 import { buildManagedWrapper, startManagedHttpsOrigin, managedInstallEvidence } from './lib/managed-fixture.mjs'
+import { preinitVaultNamespace } from './lib/vault-namespace.mjs'
 import { existsSync as existsSyncFs, readFileSync as readFileSyncFs, appendFileSync as appendFileSyncFs } from 'node:fs'
 import {
   loadSnapshotModule, assertPortableLeaf, assertNonPortableFileSource, assertPortableRegistrySource,
@@ -39,7 +40,7 @@ const DRIVER_ORDER = ['P1', 'P2', 'P14', 'P6', 'P3', 'P4', 'P5', 'P12', 'P13', '
 
 function parseArguments(argv) {
   const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null, followWaitMs: 190_000,
-    drivers: null, abortOnFail: false, disclosure: null }
+    drivers: null, abortOnFail: false, disclosure: null, preinitVault: false }
   for (const argument of argv) {
     if (argument.startsWith('--layers=')) options.layers = argument.slice('--layers='.length).split(',').filter(Boolean)
     else if (argument === '--keep') options.keep = true
@@ -49,6 +50,7 @@ function parseArguments(argv) {
     else if (argument.startsWith('--drivers=')) options.drivers = argument.slice('--drivers='.length).split(',').filter(Boolean)
     else if (argument === '--abort-on-fail') options.abortOnFail = true
     else if (argument.startsWith('--disclosure=')) options.disclosure = argument.slice('--disclosure='.length)
+    else if (argument === '--preinit-vault') options.preinitVault = true
     else throw new Error(`unknown argument ${argument}`)
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
@@ -232,7 +234,7 @@ function davTargets({ run, dav, apache }) {
   return targets
 }
 
-async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false }) {
+async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null }) {
   if (tarball === null) {
     for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
       recordScenario(report, {
@@ -488,6 +490,11 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   for (const target of davTargets({ run, dav, apache })) {
     const request = target.mode === 'strong' ? dav.request : apache.request
     await mkcolIfNeeded(request, `/${target.namespace}`)
+    const vaultBaseUrl = `${target.origin}/${target.namespace}`
+    if (preinitVault) {
+      await preinitVaultNamespace({ request, baseUrl: vaultBaseUrl, vaultId: 'default' })
+      report.notes.push(`preinitialized synthetic DAV collections under ${vaultBaseUrl}/dshsync/v1/default (no product records)`)
+    }
     const passphrase = `acceptance-passphrase-${randomBytes(12).toString('hex')}`
     const wrongPassphrase = `acceptance-passphrase-wrong-${randomBytes(12).toString('hex')}`
     const passphraseMarker = `marker-${randomBytes(10).toString('hex')}`
@@ -495,11 +502,12 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       instances, rpcs, rpcFactory: (instance, index) => createProductRpc({ client: createOwnerClient({ instance }), contract: contracts[index] }),
       dav: { ...target, mode: target.mode },
       passphrase, wrongPassphrase, passphraseMarker,
-      connection: { baseUrl: `${target.origin}/${target.namespace}`, username: target.username, password: target.password },
+      connection: { baseUrl: vaultBaseUrl, username: target.username, password: target.password },
       lowerApp,
       restartInstance: instance => relaunchInstance(instance),
       upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
       request,
+      preinitVault,
       followWaitMs,
       transactionDriver: transactionDriverFor(),
       fixtureV1Server: fixtureServer,

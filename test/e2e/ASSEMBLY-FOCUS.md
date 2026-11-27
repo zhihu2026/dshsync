@@ -61,3 +61,26 @@ before requiring it. All P1–P21 remain blocked until the exact merged tarball.
 
 Cleanup: both isolated instances stopped, run root removed, only the assembly/tarball
 temp paths and shared crash logs (if any) remain; no user DSH/NAS/credentials touched.
+
+
+## Second focused run (new M7/M6 pins)
+
+Pins: M7 `028d628`, M4 `04af7b7`, M5 `3cb4dfa`, M6 `a9ef741`, M10 `ac351da`,
+plan `ff10882`; tarball SHA-256
+`12214252986d41d8628da70da4cbbce629385a4b52d10fbef73eb43950cbf341`.
+Clean namespace confirmed absent before connect (PROPFIND 404).
+
+- **PASS F0** first connection/paired gate: default `vaultId:'default'`, namespace
+  `dshsync/v1/default/`, connect created the namespace, both peer records
+  trusted, `writeStrategy:'etag'`.
+- **FAIL F1** first seed: `dshSync/preview` returns HTTP 200 `result.ok:true`
+  with value exactly `{"schemaVersion":1}` — no plan/status/observation. F2 and
+  P2 were aborted with no further mutations.
+- Initialized-vault diagnostic (synthetic collections only, no product records):
+  same F0 pass and the same `{schemaVersion:1}` preview failure; F2/P2 aborted.
+
+Likely integration effect: M7 `projectPreview` keeps only
+`schemaVersion|plan|observation|confirmation|localOnly|settings`, so an M6
+`blocked`/fault preview (status/operation/code/message) is projected down to
+just `schemaVersion`; the underlying code is hidden. M6/M7 need to decide who
+preserves the blocked envelope. No pass is claimed for F1/F2/P2.

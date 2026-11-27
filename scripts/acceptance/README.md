@@ -141,6 +141,10 @@ acceptance tools only; they are not the product package.
   archive record and untouched target-local credentials). P8 also runs M5's fixed
   `m5hostsmoke/run` Host action as supporting evidence (v1 commit, broken v2
   install-failed, rollback, independent owner inventory).
+- `--preinit-vault` creates only synthetic DAV collections under
+  `<baseUrl>/dshsync/v1/default` (no head/peer/revision records) for an
+  initialized-vault diagnostic; focused runs use `--drivers=… --abort-on-fail`
+  and stop after the first failed/unknown step.
 - P21 runs last and switches to its own `<baseUrl>-p21` two-device namespace:
   approved library with protected links inside the skill subtree, canonical
   realpath assertion, broad-root refusal, preview logical paths only, seed,

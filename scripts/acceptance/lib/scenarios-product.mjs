@@ -183,7 +183,7 @@ function scopedReadState(instance) {
  */
 export function createProductSession({
   instances, rpcs, rpcFactory, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-  lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
+  lowerApp, restartInstance, upgradeInstance, request, preinitVault = false, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
   readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
 }) {
   const [a, b] = instances
@@ -213,7 +213,7 @@ export function createProductSession({
       return current
     },
     dav, passphrase, wrongPassphrase, passphraseMarker, connection,
-    lowerApp, restartInstance, upgradeInstance, request, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
+    lowerApp, restartInstance, upgradeInstance, request, preinitVault, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
     readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName, followWaitMs,
     stateOf,
     remoteOf,
@@ -230,6 +230,14 @@ function sameRuntime(before, after) {
 function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
+assert.equal = (actual, expected, message) => {
+  if (actual !== expected) throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+assert.deepEqual = (actual, expected, message) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(message ?? `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+  }
+}
 
 async function bothConfigured(session) {
   const left = await session.deviceIdOf(session.rpcA)
@@ -245,6 +253,11 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'First connection and paired authenticated gate',
     requires: ['status', 'devices', 'connect', 'savePassphrase'],
     async run(session) {
+      const namespacePath = new URL(session.connection.baseUrl).pathname.replace(/\/+$/u, '') + '/dshsync/v1/default'
+      if (session.request !== undefined && session.preinitVault !== true) {
+        const before = await session.request({ method: 'PROPFIND', path: namespacePath, headers: { depth: '0' } })
+        assert.equal(before.status, 404, `clean namespace was already present before connect (${String(before.status)})`)
+      }
       const configuredA = await session.configure(session.rpcA)
       const configuredB = await session.configure(session.rpcB)
       const statusA = await session.rpcA.status()
@@ -255,12 +268,25 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const deviceA = statusA?.sync?.deviceId ?? statusA?.deviceId
       const deviceB = statusB?.sync?.deviceId ?? statusB?.deviceId
       if (typeof deviceA !== 'string' || typeof deviceB !== 'string') throw new Error('status did not expose device IDs for pairing')
+      // Pairing is two-sided: both devices must register their own authenticated
+      // peer record before either can see the other as trusted.
+      await session.rpcA.connect({ pairWith: [deviceA, deviceB] })
+      await session.rpcB.connect({ pairWith: [deviceA, deviceB] })
       const pairing = await session.rpcA.connect({ pairWith: [deviceA, deviceB] })
       const pairingB = await session.rpcB.connect({ pairWith: [deviceA, deviceB] })
-      assert(pairing?.paired === true, `publisher pairing not confirmed (${JSON.stringify(pairing)}); status=${JSON.stringify(statusA?.sync ?? null)}; saved=${JSON.stringify(configuredA)}`)
-      assert(pairingB?.paired === true, `follower pairing not confirmed (${JSON.stringify(pairingB)}); status=${JSON.stringify(statusB?.sync ?? null)}; saved=${JSON.stringify(configuredB)}`)
+      assert(pairing?.paired === true, `publisher pairing not confirmed (${JSON.stringify(pairing)})`)
+      assert(pairingB?.paired === true, `follower pairing not confirmed (${JSON.stringify(pairingB)})`)
+      const trusted = (pairing?.devices ?? []).filter(device => device.trusted === true && device.current !== true)
+      assert(trusted.length >= 1, `publisher does not list the peer as a trusted record (${JSON.stringify(pairing?.devices ?? [])})`)
       assert(deviceA !== deviceB, 'devices share one device ID')
       const gate = await session.rpcA.status()
+      const secrets = gate?.secrets?.webdav ?? null
+      assert.equal(secrets?.vaultId, 'default', `status vaultId is ${String(secrets?.vaultId)}`)
+      assert.equal(secrets?.namespace, 'dshsync/v1/default/', `status namespace is ${String(secrets?.namespace)}`)
+      if (session.request !== undefined) {
+        const after = await session.request({ method: 'PROPFIND', path: namespacePath, headers: { depth: '0' } })
+        assert.equal(after.status, 207, `connect did not create the namespace collection (${String(after.status)})`)
+      }
       return {
         evidence: [
           { source: 'observed', detail: `device IDs ${deviceA}/${deviceB}; pairWith(local+peer) accepted on both (paired:true)` },
@@ -276,7 +302,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     async run(session) {
       const seed = await session.rpcA.preview({})
       if (seed?.confirmation?.seedRequired !== true && seed?.plan?.status !== 'ready') {
-        throw new Error(`seed preview not ready (${String(seed?.status ?? seed?.plan?.status)})`)
+        throw new Error(`seed preview not ready (${String(seed?.status ?? seed?.plan?.status)}): ${JSON.stringify(seed ?? null).slice(0, 900)}`)
       }
       const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: seed?.confirmation?.seedRequired === true })
       assert(['applied', 'pending'].includes(applied?.status), `seed apply ${String(applied?.status)}`)
