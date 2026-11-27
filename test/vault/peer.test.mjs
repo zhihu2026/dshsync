@@ -143,7 +143,7 @@ test('peer records are bound to the vault ID and passphrase', async (t) => {
   });
   const listedB = await registryB.list();
   assert.deepEqual(listedB.records, []);
-  assert.deepEqual(listedB.rejected, [{ deviceId: 'device-local-a', reason: 'invalid-mac' }]);
+  assert.deepEqual(listedB.rejected, [{ deviceId: 'device-local-a', reason: 'vault-id-mismatch' }]);
   assert.equal(await registryB.getVersionFloor(), 0);
 
   const wrongPassphrase = createPeerRegistry({

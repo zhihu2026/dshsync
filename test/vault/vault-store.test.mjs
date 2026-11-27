@@ -7,11 +7,16 @@ import {
   VaultError,
 } from '../../src/vault/webdav.mjs';
 import { startLoopbackDav } from './helpers/loopback-dav.mjs';
+import { seal } from '../../src/vault/seal.mjs';
 
 const VAULT_ID = 'vault-a';
 const BASE = `/dshsync/v1/${VAULT_ID}`;
 const HEAD_PATH = `${BASE}/snapshots/head.json`;
-const PASSPHRASE = 'not-used-by-store-tests';
+const PASSPHRASE = 'store test passphrase 1c2d';
+
+function sealText(text) {
+  return seal(Buffer.from(text), PASSPHRASE);
+}
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -56,7 +61,7 @@ function headFor(revision, parent, deviceId = 'device-local-a') {
 
 test('publishes an immutable revision and a conditional head without leaking content into metadata', async (t) => {
   const { server, store } = await setup(t);
-  const sealed = Buffer.from('sealed revision one 4a1c');
+  const sealed = sealText('sealed revision one 4a1c');
 
   const result = await store.publish({ sealedBytes: sealed });
   assert.equal(result.status, 'applied');
@@ -75,7 +80,7 @@ test('publishes an immutable revision and a conditional head without leaking con
   assert.equal(head.deviceId, 'device-local-a');
   assert.deepEqual(head, result.head);
 
-  const history = server.read(`${BASE}/snapshots/history/${result.revisionId}.json`);
+  const history = server.read(`${BASE}/snapshots/history/${sha256(headBytes)}.json`);
   assert.deepEqual(history, headBytes);
 
   assert.ok(server.filePaths().every((path) => path.startsWith(`${BASE}/`)));
@@ -85,7 +90,7 @@ test('publishes an immutable revision and a conditional head without leaking con
 test('refuses to publish when the server ignores conditional writes', async (t) => {
   const { server, store } = await setup(t);
   server.faults.ignoreConditions = true;
-  const sealed = Buffer.from('sealed revision');
+  const sealed = sealText('sealed revision');
   let failure;
   await assert.rejects(
     store.publish({ sealedBytes: sealed }),
@@ -106,8 +111,8 @@ test('concurrent publication has one winner, retains both revisions and supports
   const { server, transport } = await setup(t);
   const storeA = newStore(transport, VAULT_ID, 'device-local-a');
   const storeB = newStore(transport, VAULT_ID, 'device-local-b');
-  const sealedA = Buffer.from('concurrent revision A');
-  const sealedB = Buffer.from('concurrent revision B');
+  const sealedA = sealText('concurrent revision A');
+  const sealedB = sealText('concurrent revision B');
 
   server.faults.onRequest = ({ method, path }) => (
     method === 'GET' && path === HEAD_PATH ? { delayMs: 80 } : null
@@ -150,8 +155,8 @@ test('concurrent publication has one winner, retains both revisions and supports
 
 test('rejects a stale expected ETag before writing a revision', async (t) => {
   const { server, store } = await setup(t);
-  const first = await store.publish({ sealedBytes: Buffer.from('first revision') });
-  const stale = Buffer.from('stale revision');
+  const first = await store.publish({ sealedBytes: sealText('first revision') });
+  const stale = sealText('stale revision');
 
   const result = await store.publish({ sealedBytes: stale, expectedEtag: null });
   assert.equal(result.status, 'conflict');
@@ -163,8 +168,8 @@ test('rejects a stale expected ETag before writing a revision', async (t) => {
 
 test('classifies an ambiguous head write that landed on the server as applied', async (t) => {
   const { server, store } = await setup(t);
-  await store.publish({ sealedBytes: Buffer.from('baseline') });
-  const sealed = Buffer.from('ambiguous landed');
+  await store.publish({ sealedBytes: sealText('baseline') });
+  const sealed = sealText('ambiguous landed');
   server.requests.length = 0;
 
   let dropped = false;
@@ -187,8 +192,8 @@ test('classifies an ambiguous head write that landed on the server as applied', 
 
 test('retries an ambiguous head write only after proving it did not land', async (t) => {
   const { server, store } = await setup(t);
-  const first = await store.publish({ sealedBytes: Buffer.from('baseline') });
-  const sealed = Buffer.from('ambiguous not landed');
+  const first = await store.publish({ sealedBytes: sealText('baseline') });
+  const sealed = sealText('ambiguous not landed');
   server.requests.length = 0;
 
   let dropped = false;
@@ -214,8 +219,8 @@ test('retries an ambiguous head write only after proving it did not land', async
 
 test('returns unknown instead of retrying when an ambiguous write cannot be verified', async (t) => {
   const { server, store } = await setup(t);
-  const first = await store.publish({ sealedBytes: Buffer.from('baseline') });
-  const sealed = Buffer.from('ambiguous unknown');
+  const first = await store.publish({ sealedBytes: sealText('baseline') });
+  const sealed = sealText('ambiguous unknown');
   server.requests.length = 0;
 
   let dropped = false;
@@ -243,13 +248,13 @@ test('returns unknown instead of retrying when an ambiguous write cannot be veri
 
 test('surfaces a terminal storage failure without overwriting the head', async (t) => {
   const { server, store } = await setup(t);
-  const baseline = await store.publish({ sealedBytes: Buffer.from('baseline for storage failure') });
+  const baseline = await store.publish({ sealedBytes: sealText('baseline for storage failure') });
   server.faults.onRequest = ({ method, path }) => (
     method === 'PUT' && path.includes('/snapshots/revisions/') ? { status: 507 } : null
   );
 
   await assert.rejects(
-    store.publish({ sealedBytes: Buffer.from('storage failure revision') }),
+    store.publish({ sealedBytes: sealText('storage failure revision') }),
     (error) => error.code === 'INSUFFICIENT_STORAGE',
   );
   assert.equal(JSON.parse(server.read(HEAD_PATH).toString('utf8')).revision, baseline.revisionId);
@@ -269,7 +274,7 @@ test('surfaces authentication failures without writing or leaking credentials', 
   const store = createVaultStore({ transport, vaultId: VAULT_ID, deviceId: 'device-local-a' });
 
   await assert.rejects(
-    store.publish({ sealedBytes: Buffer.from('sealed') }),
+    store.publish({ sealedBytes: sealText('sealed') }),
     (error) => error.code === 'AUTH' && error.status === 401 && !error.message.includes(wrongCredential),
   );
   assert.deepEqual(server.filePaths(), []);
@@ -287,7 +292,7 @@ test('surfaces authentication failures without writing or leaking credentials', 
 
 test('diagnostics and connection verification are read-only and report state', async (t) => {
   const { server, store } = await setup(t);
-  const published = await store.publish({ sealedBytes: Buffer.from('diagnostic revision') });
+  const published = await store.publish({ sealedBytes: sealText('diagnostic revision') });
   server.requests.length = 0;
 
   const connection = await store.verifyConnection();
@@ -310,7 +315,7 @@ test('diagnostics and connection verification are read-only and report state', a
 
 test('capability probing writes only inside the isolated probe area and cleans up', async (t) => {
   const { server, store } = await setup(t);
-  await store.publish({ sealedBytes: Buffer.from('probe baseline') });
+  await store.publish({ sealedBytes: sealText('probe baseline') });
   server.requests.length = 0;
   server.faults.onRequest = null;
 
@@ -332,11 +337,11 @@ test('verifies ETags through HEAD when PUT omits the ETag header', async (t) => 
   const { server, store } = await setup(t);
   server.faults.omitPutEtag = true;
 
-  const first = await store.publish({ sealedBytes: Buffer.from('no put etag one') });
+  const first = await store.publish({ sealedBytes: sealText('no put etag one') });
   assert.equal(first.status, 'applied');
   assert.match(first.etag, /^"[0-9a-f]{64}"$/);
 
-  const second = await store.publish({ sealedBytes: Buffer.from('no put etag two') });
+  const second = await store.publish({ sealedBytes: sealText('no put etag two') });
   assert.equal(second.status, 'applied');
   assert.equal(JSON.parse(server.read(HEAD_PATH).toString('utf8')).parent, first.revisionId);
 });
@@ -355,7 +360,7 @@ test('preserves exact invalid head bytes and ETag, refuses automatic repair, and
 
   let publishFailure;
   await assert.rejects(
-    store.publish({ sealedBytes: Buffer.from('blocked by invalid head') }),
+    store.publish({ sealedBytes: sealText('blocked by invalid head') }),
     (error) => {
       publishFailure = error;
       assert.equal(error.code, 'INVALID_HEAD');
@@ -368,7 +373,7 @@ test('preserves exact invalid head bytes and ETag, refuses automatic repair, and
   assert.deepEqual(server.read(HEAD_PATH), invalidBytes);
   assert.equal(server.filePaths().filter((path) => path.includes('/revisions/')).length, 0);
 
-  const sealed = Buffer.from('repaired revision');
+  const sealed = sealText('repaired revision');
   server.seedFile(revisionPath(sealed), sealed);
   const repaired = await store.repairHead({
     invalid: read.invalid,
@@ -401,7 +406,7 @@ test('refuses repair when the invalid head changed or the head parses normally',
   );
   assert.deepEqual(server.read(HEAD_PATH), changed);
 
-  const sealed = Buffer.from('valid revision');
+  const sealed = sealText('valid revision');
   server.seedFile(revisionPath(sealed), sealed);
   const currentInvalid = await store.readHead();
   assert.ok(currentInvalid.invalid);
@@ -425,7 +430,7 @@ test('refuses repair when the invalid head changed or the head parses normally',
 
 test('does not repair or overwrite a valid head whose revision cannot be read', async (t) => {
   const { server, store } = await setup(t);
-  const sealed = Buffer.from('sealed to be tampered');
+  const sealed = sealText('sealed to be tampered');
   const published = await store.publish({ sealedBytes: sealed });
 
   server.seedFile(revisionPath(sealed), Buffer.from('tampered remote bytes'));
@@ -446,7 +451,7 @@ test('does not repair or overwrite a valid head whose revision cannot be read', 
 
 test('keeps remote revision history across publications', async (t) => {
   const { server, store } = await setup(t);
-  const payloads = [Buffer.from('history one'), Buffer.from('history two'), Buffer.from('history three')];
+  const payloads = [sealText('history one'), sealText('history two'), sealText('history three')];
   const published = [];
   for (const sealed of payloads) {
     published.push(await store.publish({ sealedBytes: sealed }));
@@ -482,16 +487,18 @@ test('isolates vault namespaces on one WebDAV service', async (t) => {
   const storeA = newStore(transport, 'vault-a', 'device-local-a');
   const storeB = newStore(transport, 'vault-b', 'device-local-b');
 
-  await storeA.publish({ sealedBytes: Buffer.from('vault a revision') });
+  const envelopeA = sealText('vault a revision');
+  const envelopeB = sealText('vault b revision');
+  await storeA.publish({ sealedBytes: envelopeA });
   assert.equal((await storeB.readHead()).head, null);
   assert.deepEqual(await storeB.listRevisions(), []);
 
-  await storeB.publish({ sealedBytes: Buffer.from('vault b revision') });
-  assert.equal((await storeA.readHead()).head.revision, sha256(Buffer.from('vault a revision')));
+  await storeB.publish({ sealedBytes: envelopeB });
+  assert.equal((await storeA.readHead()).head.revision, sha256(envelopeA));
   const revisionsA = await storeA.listRevisions();
   assert.equal(revisionsA.length, 1);
-  assert.equal(revisionsA[0].id, sha256(Buffer.from('vault a revision')));
-  assert.equal(revisionsA[0].size, Buffer.byteLength('vault a revision'));
+  assert.equal(revisionsA[0].id, sha256(envelopeA));
+  assert.equal(revisionsA[0].size, envelopeA.length);
   assert.match(revisionsA[0].etag, /^"[0-9a-f]{64}"$/);
 
   for (const path of server.filePaths()) {
@@ -528,7 +535,7 @@ test('validates vault IDs, device IDs and revision IDs', async (t) => {
 test('requires a device ID to publish', async (t) => {
   const { store } = await setup(t, { deviceId: null });
   await assert.rejects(
-    store.publish({ sealedBytes: Buffer.from('no device') }),
+    store.publish({ sealedBytes: sealText('no device') }),
     (error) => error.code === 'DEVICE_ID_REQUIRED',
   );
 });

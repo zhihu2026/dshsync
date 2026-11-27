@@ -131,7 +131,7 @@ test('keeps package paths and source content out of remote metadata', async (t) 
   });
 
   const headBytes = server.read(`${BASE}/snapshots/head.json`);
-  const historyBytes = server.read(`${BASE}/snapshots/history/${result.revisionId}.json`);
+  const historyBytes = server.read(`${BASE}/snapshots/history/${sha256(headBytes)}.json`);
   const revisionBytes = server.read(`${BASE}/snapshots/revisions/${result.revisionId}.seal`);
   for (const [label, bytes] of [['head', headBytes], ['history', historyBytes], ['revision', revisionBytes]]) {
     assert.ok(!bytes.toString('utf8').includes(marker), `${label} leaked source content`);

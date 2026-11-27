@@ -78,23 +78,32 @@ async function readBody(request) {
   return Buffer.concat(chunks);
 }
 
-function responseXml(path, entries, depth) {
-  const parts = ['<?xml version="1.0" encoding="utf-8"?>', '<D:multistatus xmlns:D="DAV:">'];
+function responseXml(entries, style = 'prefix', mixedPropstat = false) {
+  const prefix = style === 'arbitrary' ? 'x' : style === 'default' ? '' : 'D';
+  const tag = prefix === '' ? '' : `${prefix}:`;
+  const rootAttributes = style === 'default' ? ' xmlns="DAV:"' : ` xmlns:${prefix}="DAV:"`;
+  const parts = ['<?xml version="1.0" encoding="utf-8"?>', `<${tag}multistatus${rootAttributes}>`];
   for (const entry of entries) {
-    parts.push('<D:response>');
-    parts.push(`<D:href>${escapeXml(encodeHref(entry.href))}</D:href>`);
-    parts.push('<D:propstat><D:prop>');
-    if (entry.collection) {
-      parts.push('<D:resourcetype><D:collection/></D:resourcetype>');
-    } else {
-      parts.push('<D:resourcetype/>');
-      parts.push(`<D:getetag>${escapeXml(entry.etag)}</D:getetag>`);
-      parts.push(`<D:getcontentlength>${entry.size}</D:getcontentlength>`);
+    parts.push(`<${tag}response>`);
+    parts.push(`<${tag}href>${escapeXml(encodeHref(entry.href))}</${tag}href>`);
+    if (mixedPropstat) {
+      parts.push(`<${tag}propstat><${tag}prop>`);
+      parts.push(`<${tag}getetag>"bogus-propstat-etag"</${tag}getetag>`);
+      parts.push(`<${tag}getcontentlength>999999</${tag}getcontentlength>`);
+      parts.push(`</${tag}prop><${tag}status>HTTP/1.1 404 Not Found</${tag}status></${tag}propstat>`);
     }
-    parts.push('</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>');
-    parts.push('</D:response>');
+    parts.push(`<${tag}propstat><${tag}prop>`);
+    if (entry.collection) {
+      parts.push(`<${tag}resourcetype><${tag}collection/></${tag}resourcetype>`);
+    } else {
+      parts.push(`<${tag}resourcetype/>`);
+      parts.push(`<${tag}getetag>${escapeXml(entry.etag)}</${tag}getetag>`);
+      parts.push(`<${tag}getcontentlength>${entry.size}</${tag}getcontentlength>`);
+    }
+    parts.push(`</${tag}prop><${tag}status>HTTP/1.1 200 OK</${tag}status></${tag}propstat>`);
+    parts.push(`</${tag}response>`);
   }
-  parts.push('</D:multistatus>');
+  parts.push(`</${tag}multistatus>`);
   return parts.join('');
 }
 
@@ -118,6 +127,11 @@ export async function startLoopbackDav(options = {}) {
     collections.add(collection);
   }
 
+  function makeEtag(bytes) {
+    const strong = etagFor(bytes);
+    return faults.weakEtags ? `W/${strong}` : strong;
+  }
+
   function seedFile(path, bytes) {
     const file = asFile(path);
     let current = '/';
@@ -126,7 +140,7 @@ export async function startLoopbackDav(options = {}) {
       collections.add(current);
     }
     const body = Buffer.from(bytes);
-    files.set(file, { bytes: body, etag: etagFor(body) });
+    files.set(file, { bytes: body, etag: makeEtag(body) });
   }
 
   const server = createServer(async (request, response) => {
@@ -243,10 +257,34 @@ export async function startLoopbackDav(options = {}) {
         finish(409);
         return;
       }
-      const etag = etagFor(body);
+      const etag = makeEtag(body);
       files.set(path, { bytes: Buffer.from(body), etag });
+      if (typeof faults.afterWrite === 'function') {
+        await faults.afterWrite({ method: request.method, path, bytes: Buffer.from(body), seedFile });
+      }
       const headers = { 'Content-Length': '0' };
       if (!faults.omitPutEtag) headers.ETag = etag;
+      const bodyFault = typeof faults.bodyFault === 'function'
+        ? faults.bodyFault({ method: request.method, path })
+        : null;
+      if (bodyFault === 'cut') {
+        record.status = 'body-cut';
+        response.writeHead(existing ? 204 : 201, { ...headers, 'Content-Length': '100' });
+        response.flushHeaders();
+        response.write('partial');
+        setImmediate(() => response.destroy());
+        return;
+      }
+      if (bodyFault === 'stall') {
+        record.status = 'body-stall';
+        response.writeHead(existing ? 204 : 201, { ...headers, 'Content-Length': '100' });
+        response.flushHeaders();
+        const timer = setTimeout(() => {
+          if (!response.writableEnded) response.end('rest');
+        }, 300);
+        response.on('close', () => clearTimeout(timer));
+        return;
+      }
       finish(existing ? 204 : 201, headers);
       return;
     }
@@ -272,11 +310,51 @@ export async function startLoopbackDav(options = {}) {
         finish(404, { 'Content-Type': 'text/plain' }, request.method === 'HEAD' ? undefined : 'not found');
         return;
       }
-      finish(200, {
-        ETag: existing.etag,
+      const headers = {
         'Content-Length': String(existing.bytes.length),
         'Content-Type': 'application/octet-stream',
-      }, request.method === 'HEAD' ? undefined : existing.bytes);
+      };
+      if (!(request.method === 'GET' && faults.omitGetEtag) && !(request.method === 'HEAD' && faults.omitHeadEtag)) {
+        headers.ETag = existing.etag;
+      }
+      const bodyFault = typeof faults.bodyFault === 'function'
+        ? faults.bodyFault({ method: request.method, path })
+        : null;
+      if (request.method === 'GET' && bodyFault === 'cut') {
+        record.status = 'body-cut';
+        response.writeHead(200, headers);
+        response.flushHeaders();
+        response.write(existing.bytes.subarray(0, 2));
+        setImmediate(() => response.destroy());
+        return;
+      }
+      if (request.method === 'GET' && bodyFault === 'stall') {
+        record.status = 'body-stall';
+        response.writeHead(200, headers);
+        response.flushHeaders();
+        response.write(existing.bytes.subarray(0, 2));
+        const timer = setTimeout(() => {
+          if (!response.writableEnded) response.end(existing.bytes.subarray(2));
+        }, 300);
+        response.on('close', () => clearTimeout(timer));
+        return;
+      }
+      if (request.method === 'GET' && bodyFault === 'endless') {
+        record.status = 'body-endless';
+        response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        response.flushHeaders();
+        const timer = setInterval(() => response.write(Buffer.alloc(256, 0x41)), 5);
+        const stop = setTimeout(() => {
+          clearInterval(timer);
+          if (!response.writableEnded) response.end();
+        }, 1200);
+        response.on('close', () => {
+          clearInterval(timer);
+          clearTimeout(stop);
+        });
+        return;
+      }
+      finish(200, headers, request.method === 'HEAD' ? undefined : existing.bytes);
       return;
     }
 
@@ -320,7 +398,15 @@ export async function startLoopbackDav(options = {}) {
         }
         entries.push({ href: path, collection: false, etag: file.etag, size: file.bytes.length });
       }
-      finish(207, { 'Content-Type': 'application/xml; charset=utf-8' }, responseXml(path, entries, depth));
+      if (faults.brokenXml) {
+        finish(207, { 'Content-Type': 'application/xml; charset=utf-8' }, '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/broken');
+        return;
+      }
+      finish(207, { 'Content-Type': 'application/xml; charset=utf-8' }, responseXml(
+        entries,
+        faults.xmlStyle ?? 'prefix',
+        faults.mixedPropstat === true,
+      ));
       return;
     }
 

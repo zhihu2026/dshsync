@@ -38,16 +38,17 @@ TDD corrections made while watching failures, without weakening assertions:
 
 ## GREEN evidence
 
+Current scoped suite (round 1 complete):
+
 ```
-# tests 64
-# pass 64
+# tests 103
+# pass 103
 # fail 0
 # skipped 0
-# todo 0
-# duration_ms ~1.2s
+# duration_ms ~2.1s
 ```
 
-All four slices, including the loopback WebDAV service, pass together.
+All slices, the loopback WebDAV service, and the review-regression suite pass together.
 
 Real ZIP interoperability is exercised against macOS binaries:
 
@@ -141,8 +142,73 @@ Snapshot (`src/vault/snapshot.mjs`)
 Store methods: `ensureNamespace`, `probeConditionalWrites`, `verifyConnection`,
 `getStatus`, `readHead`, `listRevisions`, `listHistory`, `listPeerIds`,
 `readRevision`, `readPeer`, `putPeer`, `publish`, `repairHead`.
+Store options: `transport`, `vaultId`, `deviceId`, `maxRevisionBytes` (defaults
+to the transport read limit), `now`.
+`publish` accepts only a valid sealed envelope; history object names are the
+SHA-256 of the head-generation bytes; repeating the current head revision
+returns `{ status: "unchanged" }`.
 
 Peer registry methods: `register`, `list`, `getVersionFloor`.
+
+## Review round 1 evidence
+
+A dedicated behavior suite (`test/vault/review-round1.test.mjs`, 38 tests) was
+written before implementation changes and run against commit 5d70587:
+
+```
+# tests 38
+# pass 1
+# fail 37
+```
+
+RED examples observed:
+
+- 1 MiB of repeated text was written deflated and failed to reopen with
+  `ZIP_BOMB`.
+- A 2 KiB snapshot published under a 1 KiB transport read limit returned
+  `applied`.
+- `repairHead` and peer registration wrote to a server that ignored conditional
+  headers; weak ETags still passed capability probing.
+- `readHead` combined GET bytes with a later HEAD ETag; a PUT without ETag was
+  attributed to a superseding writer.
+- Stalled and endless response bodies bypassed the timeout/limit; a cut-off PUT
+  body escaped recovery.
+- `{ executable: true }` came back as `false`; malformed central/local framing
+  passed; a newer-format head was repairable.
+- Default-namespace DAV multistatus returned zero revisions.
+- Republishing the same envelope self-parented and returned `applied`;
+  plaintext bytes were accepted by `store.publish`.
+
+After the fixes, the full scoped suite is `103 pass / 0 fail`, including the
+previous macOS ZIP interoperability and all round-1 regressions.
+
+Round-1 behavior now enforced:
+
+- ZIP writer stores entries when deflate would exceed the reader ratio limit,
+  enforces `maxArchiveBytes`, and the store rejects envelopes larger than its
+  readable revision limit (`REVISION_TOO_LARGE`) before any write.
+- Every conditional mutation (`publish`, `putPeer`, `repairHead`) runs the
+  capability probe; weak/invalid ETags fail; the probe verifies representation
+  bytes and ETags through the production GET path.
+- GET reads require the strong ETag on the same representation; PUT ETag
+  fallback verifies the submitted bytes, and superseded outcomes are `unknown`.
+- Response-body timeout/limit stays active through body streaming; bodies are
+  read with a hard byte cap; PUT/DELETE bodies are not needed for status and are
+  skipped; ambiguous superseded writes stay `unknown`.
+- Logical `executable` is accepted and must agree with any explicit `mode`.
+- ZIP central range, local CRC/sizes/flags, strict UTF-8 names, Unix file kinds,
+  path tree conflicts and declared inflation size are validated.
+- Seal envelope and ciphertext sizes are bounded before copying/PBKDF2;
+  framing mismatches are `BAD_ENVELOPE`.
+- DAV multistatus is parsed by namespace, not prefix; only successful propstat
+  blocks are used; unusable XML is `DAV_DISCOVERY_INVALID`.
+- Unsupported head formats are `unsupported-format` and are not repairable.
+- Repeated publication of the current revision is `unchanged`; history uses
+  head-generation digests so revert/republish creates distinct history rows.
+- Peer register/list share one verifier requiring device-path, vault and MAC
+  agreement.
+- `store.publish` validates supported seal framing, so plaintext cannot enter
+  the revision namespace.
 
 ## Known limits / follow-ups
 
@@ -151,6 +217,7 @@ Peer registry methods: `register`, `list`, `getVersionFloor`.
   and head correct but no history record for that generation; diagnostics can
   show the count gap. Revisions are still retained.
 - Ambiguity resolution depends on the server exposing strong ETags; a server
-  without ETag readback is refused during capability probing.
+  without same-response ETag readback is refused during capability probing.
+- `repairHead` refuses newer head schema versions rather than migrating them.
 - Peer records authenticate pairings; they are not a substitute for the M6
   coordination/version policy, which consumes `getVersionFloor()`.

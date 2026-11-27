@@ -30,7 +30,7 @@ function dosDateTime(date) {
  * archives that the production writer refuses to produce (unsafe names,
  * duplicate names, bad CRCs, unsupported methods, encrypted flags).
  */
-export function buildStoredZip(entries) {
+export function buildStoredZip(entries, options = {}) {
   const now = new Date(2024, 0, 2, 3, 4, 6);
   const stamp = dosDateTime(now);
   const localParts = [];
@@ -38,11 +38,12 @@ export function buildStoredZip(entries) {
   let offset = 0;
 
   for (const entry of entries) {
-    const name = Buffer.from(entry.name, 'utf8');
+    const name = entry.nameBytes ? Buffer.from(entry.nameBytes) : Buffer.from(entry.name, 'utf8');
     const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data ?? '');
     const method = entry.method ?? 0;
     const flags = (entry.flags ?? 0) | UTF8_FLAG;
     const checksum = entry.crcOverride ?? crc32(data);
+    const uncompressedSize = entry.uncompressedSize ?? data.length;
     const externalAttributes = entry.externalAttributes
       ?? ((entry.mode ?? (name.toString().endsWith('/') ? 0o40755 : 0o100644)) << 16)
       | (name.toString().endsWith('/') ? 0x10 : 0);
@@ -50,13 +51,13 @@ export function buildStoredZip(entries) {
     const local = Buffer.concat([
       u32(LOCAL_SIGNATURE),
       u16(entry.versionNeeded ?? 20),
-      u16(flags),
+      u16(entry.localFlags ?? flags),
       u16(method),
       u16(stamp.time),
       u16(stamp.date),
-      u32(checksum),
-      u32(data.length),
-      u32(data.length),
+      u32(entry.localCrc ?? checksum),
+      u32(entry.localCompressedSize ?? data.length),
+      u32(entry.localUncompressedSize ?? uncompressedSize),
       u16(name.length),
       u16(0),
       name,
@@ -74,7 +75,7 @@ export function buildStoredZip(entries) {
       u16(stamp.date),
       u32(checksum),
       u32(data.length),
-      u32(data.length),
+      u32(uncompressedSize),
       u16(name.length),
       u16(0),
       u16(0),
@@ -96,7 +97,7 @@ export function buildStoredZip(entries) {
     u16(0),
     u16(entries.length),
     u16(entries.length),
-    u32(centralBlock.length),
+    u32(Math.max(0, centralBlock.length + (options.eocdCentralSizeDelta ?? 0))),
     u32(localBlock.length),
     u16(0),
   ]);

@@ -44,6 +44,16 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function decodeUtf8(bytes, label) {
+  try {
+    return UTF8_DECODER.decode(bytes);
+  } catch {
+    throw new ZipError('BAD_ARCHIVE', `ZIP ${label} is not valid UTF-8`);
+  }
+}
+
 function crc32(buffer) {
   let value = 0xffffffff;
   for (let index = 0; index < buffer.length; index += 1) {
@@ -157,6 +167,22 @@ export function createZip(entries, options = {}) {
     if (entry.type !== undefined && entry.type !== 'file' && entry.type !== 'directory') {
       throw new ZipError('INVALID_ENTRY', `unsupported ZIP entry type: ${String(entry.type)}`);
     }
+    if (entry.executable !== undefined && typeof entry.executable !== 'boolean') {
+      throw new ZipError('INVALID_ENTRY', 'ZIP entry executable must be a boolean');
+    }
+    if (directory && entry.executable !== undefined) {
+      throw new ZipError('INVALID_ENTRY', 'directory ZIP entries do not accept an executable marker');
+    }
+    const explicitMode = validMode(entry.mode);
+    let mode;
+    if (explicitMode !== undefined) {
+      if (entry.executable !== undefined && ((explicitMode & 0o111) !== 0) !== entry.executable) {
+        throw new ZipError('INVALID_ENTRY', 'ZIP entry executable disagrees with the supplied mode');
+      }
+      mode = explicitMode;
+    } else {
+      mode = directory ? 0o755 : entry.executable === true ? 0o755 : 0o644;
+    }
     const { path, name } = normalizeEntryPath(entry.path, directory, limits.maxPathBytes);
     if (seen.has(path)) {
       throw new ZipError('DUPLICATE_ENTRY', `duplicate ZIP entry path: ${path}`);
@@ -184,7 +210,6 @@ export function createZip(entries, options = {}) {
       throw new ZipError('TOTAL_TOO_LARGE', `ZIP contents exceed ${limits.maxTotalBytes} bytes`);
     }
 
-    const mode = validMode(entry.mode) ?? (directory ? 0o755 : 0o644);
     prepared.push({ path, name, directory, data, mode, mtime: entry.mtime });
   }
 
@@ -197,7 +222,11 @@ export function createZip(entries, options = {}) {
     const compressed = entry.directory || entry.data.length === 0
       ? entry.data
       : deflateRawSync(entry.data);
-    const useDeflate = !entry.directory && compressed.length < entry.data.length;
+    const ratioExceeded = !entry.directory
+      && entry.data.length >= limits.ratioMinBytes
+      && compressed.length > 0
+      && entry.data.length / compressed.length > limits.maxCompressionRatio;
+    const useDeflate = !entry.directory && compressed.length < entry.data.length && !ratioExceeded;
     const body = useDeflate ? compressed : entry.data;
     const method = useDeflate ? METHOD_DEFLATE : METHOD_STORE;
     const checksum = crc32(entry.data);
@@ -250,6 +279,10 @@ export function createZip(entries, options = {}) {
   const centralBlock = Buffer.concat(centralParts);
   if (prepared.length > 0xffff || localBlock.length > 0xffffffff || centralBlock.length > 0xffffffff) {
     throw new ZipError('ARCHIVE_TOO_LARGE', 'ZIP archive exceeds the non-ZIP64 limits');
+  }
+  const archiveLength = localBlock.length + centralBlock.length + EOCD_MIN_BYTES;
+  if (archiveLength > limits.maxArchiveBytes) {
+    throw new ZipError('ARCHIVE_TOO_LARGE', `ZIP archive exceeds ${limits.maxArchiveBytes} bytes`);
   }
   const eocd = Buffer.concat([
     u32(EOCD_SIGNATURE),
@@ -356,7 +389,7 @@ export function readZip(input, options = {}) {
       throw new ZipError('BAD_ARCHIVE', 'truncated ZIP central directory entry');
     }
 
-    const rawName = buffer.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+    const rawName = decodeUtf8(buffer.subarray(cursor + 46, cursor + 46 + nameLength), 'central entry name');
     if ((flags & ENCRYPTED_FLAG) !== 0) {
       throw new ZipError('UNSUPPORTED_FEATURE', `encrypted ZIP entry is not supported: ${rawName}`);
     }
@@ -400,6 +433,9 @@ export function readZip(input, options = {}) {
     }
     const localFlags = buffer.readUInt16LE(localOffset + 6);
     const localMethod = buffer.readUInt16LE(localOffset + 8);
+    const localChecksum = buffer.readUInt32LE(localOffset + 14);
+    const localCompressedSize = buffer.readUInt32LE(localOffset + 18);
+    const localUncompressedSize = buffer.readUInt32LE(localOffset + 22);
     const localNameLength = buffer.readUInt16LE(localOffset + 26);
     const localExtraLength = buffer.readUInt16LE(localOffset + 28);
     const localNameStart = localOffset + 30;
@@ -409,13 +445,24 @@ export function readZip(input, options = {}) {
     if (localNameEnd > buffer.length || dataEnd > buffer.length) {
       throw new ZipError('BAD_ARCHIVE', `truncated ZIP local entry for ${path}`);
     }
+    if (localOffset >= centralOffset || dataEnd > centralOffset) {
+      throw new ZipError('BAD_ARCHIVE', `ZIP local entry ${path} overlaps the central directory`);
+    }
+    if (localFlags !== flags) {
+      throw new ZipError('BAD_ARCHIVE', `ZIP local and central flags differ for ${path}`);
+    }
     if ((localFlags & ENCRYPTED_FLAG) !== 0 || (localFlags & DATA_DESCRIPTOR_FLAG) !== 0) {
       throw new ZipError('UNSUPPORTED_FEATURE', `unsupported ZIP local flags for ${path}`);
     }
     if (localMethod !== method) {
       throw new ZipError('BAD_ARCHIVE', `ZIP local and central methods differ for ${path}`);
     }
-    const localName = buffer.subarray(localNameStart, localNameEnd).toString('utf8');
+    if (localChecksum !== checksum
+      || localCompressedSize !== compressedSize
+      || localUncompressedSize !== uncompressedSize) {
+      throw new ZipError('BAD_ARCHIVE', `ZIP local and central sizes or CRC differ for ${path}`);
+    }
+    const localName = decodeUtf8(buffer.subarray(localNameStart, localNameEnd), 'local entry name');
     if (localName !== name) {
       throw new ZipError('BAD_ARCHIVE', `ZIP local and central names differ for ${path}`);
     }
@@ -430,12 +477,14 @@ export function readZip(input, options = {}) {
       data = Buffer.from(buffer.subarray(dataStart, dataEnd));
     } else {
       try {
-        data = inflateRawSync(buffer.subarray(dataStart, dataEnd), { maxOutputLength: limits.maxEntryBytes });
+        data = inflateRawSync(buffer.subarray(dataStart, dataEnd), {
+          maxOutputLength: Math.max(1, uncompressedSize),
+        });
       } catch {
-        throw new ZipError('BAD_ARCHIVE', `ZIP entry ${path} cannot be decompressed`);
+        throw new ZipError('BAD_ARCHIVE', `ZIP entry ${path} cannot be decompressed within its declared size`);
       }
       if (data.length !== uncompressedSize) {
-        throw new ZipError('INTEGRITY', `ZIP entry ${path} has an unexpected decompressed size`);
+        throw new ZipError('BAD_ARCHIVE', `ZIP entry ${path} has an unexpected decompressed size`);
       }
     }
 
@@ -443,7 +492,20 @@ export function readZip(input, options = {}) {
       throw new ZipError('INTEGRITY', `ZIP entry ${path} failed its CRC check`);
     }
 
-    const rawMode = (externalAttributes >>> 16) & 0o7777;
+    const rawModeFull = externalAttributes >>> 16;
+    const typeBits = rawModeFull & 0o170000;
+    if (typeBits !== 0) {
+      if (typeBits === 0o120000) {
+        throw new ZipError('UNSUPPORTED_FEATURE', `symlink ZIP entry is not supported: ${path}`);
+      }
+      if (typeBits !== 0o100000 && typeBits !== 0o040000) {
+        throw new ZipError('UNSUPPORTED_FEATURE', `unsupported Unix file kind for ZIP entry: ${path}`);
+      }
+      if ((typeBits === 0o040000) !== directory) {
+        throw new ZipError('BAD_ARCHIVE', `ZIP entry type disagrees with its path: ${path}`);
+      }
+    }
+    const rawMode = rawModeFull & 0o7777;
     const mode = rawMode === 0 ? (directory ? 0o755 : 0o644) : rawMode;
     entries.push({
       path,
@@ -455,6 +517,29 @@ export function readZip(input, options = {}) {
     });
 
     cursor = recordEnd;
+  }
+
+  if (cursor !== centralOffset + centralSize) {
+    throw new ZipError('BAD_ARCHIVE', 'ZIP central directory length does not match its declared range');
+  }
+
+  const entryTypes = new Map(entries.map((entry) => [entry.path, entry.type]));
+  const requiredDirectories = new Set();
+  for (const entry of entries) {
+    const segments = entry.path.split('/');
+    let prefix = '';
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      prefix = prefix === '' ? segments[index] : `${prefix}/${segments[index]}`;
+      requiredDirectories.add(prefix);
+      if (entryTypes.get(prefix) === 'file') {
+        throw new ZipError('BAD_ARCHIVE', `ZIP path tree conflict beneath file ${prefix}`);
+      }
+    }
+  }
+  for (const entry of entries) {
+    if (entry.type === 'file' && requiredDirectories.has(entry.path)) {
+      throw new ZipError('BAD_ARCHIVE', `ZIP path tree conflict: ${entry.path} is both a file and a directory`);
+    }
   }
 
   return entries;

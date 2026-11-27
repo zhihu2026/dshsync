@@ -17,6 +17,7 @@ const MAX_PASSPHRASE_BYTES = 1024;
 
 export const SEAL_LIMITS = Object.freeze({
   maxPlaintextBytes: 512 * 1024 * 1024,
+  maxEnvelopeBytes: 512 * 1024 * 1024 + HEADER_BYTES + TAG_BYTES,
 });
 
 export const SEAL_PARAMETERS = Object.freeze({
@@ -105,13 +106,20 @@ export function seal(payload, passphrase, options = {}) {
     cipher.setAAD(header);
     const ciphertext = Buffer.concat([cipher.update(body), cipher.final()]);
     const tag = cipher.getAuthTag();
-    return Buffer.concat([header, ciphertext, tag]);
+    const envelope = Buffer.concat([header, ciphertext, tag]);
+    if (envelope.length > SEAL_LIMITS.maxEnvelopeBytes) {
+      throw new SealError('PAYLOAD_TOO_LARGE', 'sealed envelope exceeds the supported size');
+    }
+    return envelope;
   } finally {
     key.fill(0);
   }
 }
 
-function decodeHeader(envelope) {
+function decodeHeader(envelope, maxEnvelopeBytes = SEAL_LIMITS.maxEnvelopeBytes) {
+  if (envelope.byteLength > maxEnvelopeBytes) {
+    throw new SealError('PAYLOAD_TOO_LARGE', `sealed envelope exceeds ${maxEnvelopeBytes} bytes`);
+  }
   const buffer = Buffer.from(envelope);
   if (buffer.length < HEADER_BYTES + TAG_BYTES) {
     throw new SealError('BAD_ENVELOPE', 'sealed envelope is too short', { envelopeBytes: buffer.length });
@@ -204,8 +212,14 @@ export function unseal(envelope, passphrase, options = {}) {
   if (!Buffer.isBuffer(envelope) && !(envelope instanceof Uint8Array)) {
     throw new SealError('BAD_ENVELOPE', 'sealed envelope must be a Buffer or Uint8Array');
   }
-  const decoded = decodeHeader(envelope);
   const maxPlaintextBytes = validateLimit(options.maxPlaintextBytes, SEAL_LIMITS.maxPlaintextBytes, 'maxPlaintextBytes');
+  const maxEnvelopeBytes = validateLimit(options.maxEnvelopeBytes, SEAL_LIMITS.maxEnvelopeBytes, 'maxEnvelopeBytes');
+  const decoded = decodeHeader(envelope, maxEnvelopeBytes);
+  if (decoded.ciphertextLength !== decoded.plaintextLength) {
+    throw new SealError('BAD_ENVELOPE', 'sealed envelope ciphertext length does not match its declared plaintext length', {
+      envelopeBytes: decoded.buffer.length,
+    });
+  }
   if (decoded.plaintextLength > maxPlaintextBytes) {
     throw new SealError('PAYLOAD_TOO_LARGE', `sealed payload exceeds ${maxPlaintextBytes} bytes`);
   }

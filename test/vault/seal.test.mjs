@@ -103,7 +103,7 @@ test('rejects tampering with header, ciphertext and authentication tag', () => {
   assertSealError(() => unseal(tamperedU32(envelope, OFFSETS.iterations, 1), PASSPHRASE), 'UNSUPPORTED_KDF');
   assertSealError(() => unseal(tampered(envelope, OFFSETS.iv, envelope[OFFSETS.iv] ^ 0xff), PASSPHRASE), 'AUTH_FAILED');
   assertSealError(() => unseal(tampered(envelope, OFFSETS.salt, envelope[OFFSETS.salt] ^ 0xff), PASSPHRASE), 'AUTH_FAILED');
-  assertSealError(() => unseal(tampered(envelope, OFFSETS.plaintextLength + 7, 0x7f), PASSPHRASE), 'AUTH_FAILED');
+  assertSealError(() => unseal(tampered(envelope, OFFSETS.plaintextLength + 7, 0x7f), PASSPHRASE), 'BAD_ENVELOPE');
   assertSealError(() => unseal(tampered(envelope, OFFSETS.ciphertext, envelope[OFFSETS.ciphertext] ^ 0xff), PASSPHRASE), 'AUTH_FAILED');
   assertSealError(() => unseal(tampered(envelope, envelope.length - 1, envelope[envelope.length - 1] ^ 0xff), PASSPHRASE), 'AUTH_FAILED');
 });
@@ -115,7 +115,7 @@ test('rejects malformed, truncated and unsupported envelopes before decryption',
   assertSealError(() => inspectSealHeader(Buffer.from('not a seal envelope')), 'BAD_ENVELOPE');
   assertSealError(() => inspectSealHeader(envelope.subarray(0, 40)), 'BAD_ENVELOPE');
   assertSealError(() => unseal(envelope.subarray(0, 40), PASSPHRASE), 'BAD_ENVELOPE');
-  assertSealError(() => unseal(envelope.subarray(0, envelope.length - 1), PASSPHRASE), 'AUTH_FAILED');
+  assertSealError(() => unseal(envelope.subarray(0, envelope.length - 1), PASSPHRASE), 'BAD_ENVELOPE');
 });
 
 test('rejects invalid passphrases', () => {

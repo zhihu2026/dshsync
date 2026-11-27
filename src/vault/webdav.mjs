@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { inspectSealHeader, SealError } from './seal.mjs';
 
 const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
@@ -92,6 +93,36 @@ function isSuccess(status) {
   return status >= 200 && status < 300;
 }
 
+function isStrongEtag(value) {
+  return typeof value === 'string' && /^"[^"]*"$/.test(value);
+}
+
+async function readLimitedBody(response, limit) {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Cancellation is best effort; the limit error below is the result.
+        }
+        throw new DavError('RESPONSE_TOO_LARGE', `response exceeds ${limit} bytes`, { limit });
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
 function isAmbiguousError(error) {
   return error instanceof DavError && (error.code === 'NETWORK' || error.code === 'TIMEOUT');
 }
@@ -138,29 +169,145 @@ function decodeXml(value) {
     .replaceAll('&amp;', '&');
 }
 
-function parseMultiStatus(xml) {
-  const blocks = xml.match(/<(?:D|d):response\b[\s\S]*?<\/(?:D|d):response>/g) ?? [];
-  const entries = [];
-  for (const block of blocks) {
-    const hrefMatch = block.match(/<(?:D|d):href>([\s\S]*?)<\/(?:D|d):href>/);
-    if (!hrefMatch) continue;
-    let href = decodeXml(hrefMatch[1]).trim();
-    if (/^https?:\/\//i.test(href)) {
-      href = new URL(href).pathname;
+function malformedDiscovery(message) {
+  return new VaultError('DAV_DISCOVERY_INVALID', message);
+}
+
+function parseAttributes(text) {
+  const attributes = {};
+  const regex = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  let consumed = 0;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    if (text.slice(consumed, match.index).trim() !== '') {
+      throw malformedDiscovery('malformed XML attributes');
     }
+    attributes[match[1]] = decodeXml(match[3] ?? match[4] ?? '');
+    consumed = regex.lastIndex;
+  }
+  if (text.slice(consumed).trim() !== '') {
+    throw malformedDiscovery('malformed XML attributes');
+  }
+  return attributes;
+}
+
+function parseXmlTree(xml) {
+  if (/<!DOCTYPE/i.test(xml)) throw malformedDiscovery('XML DTDs are not supported');
+  const root = { qname: '#document', local: '#document', ns: '', children: [], text: '' };
+  const stack = [{ node: root, namespaces: {} }];
+  let nodeCount = 0;
+  let cursor = 0;
+  const tagPattern = /<(?:"[^"]*"|'[^']*'|[^>"'])*>/g;
+  let match;
+  while ((match = tagPattern.exec(xml)) !== null) {
+    const text = xml.slice(cursor, match.index);
+    if (text.length > 0) stack.at(-1).node.text += decodeXml(text);
+    cursor = tagPattern.lastIndex;
+    const raw = match[0].slice(1, -1);
+    if (raw.startsWith('?') || (raw.startsWith('!') && !/^!DOCTYPE/i.test(raw))) {
+      if (raw.startsWith('![CDATA[')) throw malformedDiscovery('XML CDATA is not supported');
+      continue;
+    }
+    if (raw.startsWith('/')) {
+      const qname = raw.slice(1).trim();
+      if (stack.length === 1) throw malformedDiscovery('unexpected XML closing tag');
+      const current = stack.pop();
+      if (current.qname !== qname) throw malformedDiscovery('mismatched XML closing tag');
+      continue;
+    }
+    const selfClosing = raw.endsWith('/');
+    const content = selfClosing ? raw.slice(0, -1) : raw;
+    const space = content.search(/\s/);
+    const qname = (space === -1 ? content : content.slice(0, space)).trim();
+    if (qname === '') throw malformedDiscovery('empty XML element name');
+    const attributes = parseAttributes(space === -1 ? '' : content.slice(space + 1));
+    const parent = stack.at(-1);
+    const namespaces = { ...parent.namespaces };
+    for (const [name, value] of Object.entries(attributes)) {
+      if (name === 'xmlns') namespaces[''] = value;
+      else if (name.startsWith('xmlns:')) namespaces[name.slice(6)] = value;
+    }
+    const colon = qname.indexOf(':');
+    const prefix = colon === -1 ? '' : qname.slice(0, colon);
+    const local = colon === -1 ? qname : qname.slice(colon + 1);
+    const ns = prefix === '' ? (namespaces[''] ?? '') : namespaces[prefix];
+    if (ns === undefined) throw malformedDiscovery(`unknown XML namespace prefix: ${prefix}`);
+    const node = { qname, prefix, local, ns, attributes, children: [], text: '' };
+    nodeCount += 1;
+    if (nodeCount > 100000 || stack.length > 64) {
+      throw malformedDiscovery('XML document is too large or too deeply nested');
+    }
+    parent.node.children.push(node);
+    if (!selfClosing) stack.push({ node, qname, namespaces });
+  }
+  if (cursor < xml.length) stack.at(-1).node.text += decodeXml(xml.slice(cursor));
+  if (stack.length !== 1) throw malformedDiscovery('unclosed XML element');
+  return root;
+}
+
+function davChildren(node, local) {
+  return node.children.filter((child) => child.local === local && child.ns === 'DAV:');
+}
+
+function parseMultiStatus(xml) {
+  const document = parseXmlTree(xml);
+  const root = document.children.find((node) => node.local === 'multistatus' && node.ns === 'DAV:');
+  if (!root) throw malformedDiscovery('DAV multistatus root was not found');
+
+  const entries = [];
+  const unusable = [];
+  for (const response of davChildren(root, 'response')) {
+    const hrefNode = davChildren(response, 'href')[0];
+    if (!hrefNode) {
+      unusable.push('missing-href');
+      continue;
+    }
+    let href = hrefNode.text.trim();
+    if (/^https?:\/\//i.test(href)) href = new URL(href).pathname;
     try {
       href = decodeURIComponent(href);
     } catch {
+      unusable.push(href);
       continue;
     }
-    const etagMatch = block.match(/<(?:D|d):getetag>([\s\S]*?)<\/(?:D|d):getetag>/);
-    const sizeMatch = block.match(/<(?:D|d):getcontentlength>([\s\S]*?)<\/(?:D|d):getcontentlength>/);
+
+    const properties = new Map();
+    let successful = false;
+    for (const propstat of davChildren(response, 'propstat')) {
+      const statusNode = davChildren(propstat, 'status')[0];
+      const statusText = statusNode?.text.trim() ?? '';
+      const statusMatch = statusText.match(/^HTTP\/\d\.\d\s+(\d{3})/);
+      if (!statusMatch) continue;
+      const status = Number(statusMatch[1]);
+      if (status < 200 || status >= 300) continue;
+      const propNode = davChildren(propstat, 'prop')[0];
+      if (!propNode) continue;
+      successful = true;
+      for (const property of propNode.children) {
+        if (property.ns === 'DAV:') properties.set(property.local, property);
+      }
+    }
+    if (!successful) {
+      unusable.push(href);
+      continue;
+    }
+
+    const resourceType = properties.get('resourcetype');
+    const collection = resourceType !== undefined
+      && resourceType.children.some((child) => child.local === 'collection' && child.ns === 'DAV:');
+    const etagText = properties.get('getetag')?.text.trim();
+    const sizeText = properties.get('getcontentlength')?.text.trim();
+    const size = sizeText !== undefined && /^\d+$/.test(sizeText) ? Number(sizeText) : null;
     entries.push({
       href,
-      collection: href.endsWith('/'),
-      etag: etagMatch ? decodeXml(etagMatch[1]).trim() : null,
-      size: sizeMatch ? Number(decodeXml(sizeMatch[1]).trim()) : null,
+      collection,
+      etag: etagText === undefined ? null : etagText,
+      size,
     });
+  }
+
+  if (unusable.length > 0) {
+    throw new VaultError('DAV_DISCOVERY_INVALID', 'DAV multistatus contains unusable responses', { unusable });
   }
   return entries;
 }
@@ -246,9 +393,57 @@ export function createWebDavTransport(options = {}) {
         signal: controller.signal,
         redirect: 'manual',
       });
+
+      const limit = requestOptions.maxResponseBytes ?? maxResponseBytes;
+      const declaredLength = Number(response.headers.get('content-length'));
+      const needsBody = method === 'GET' || method === 'PROPFIND';
+      let bytes = Buffer.alloc(0);
+      if (needsBody) {
+        if (Number.isFinite(declaredLength) && declaredLength > limit) {
+          try {
+            await response.body?.cancel();
+          } catch {
+            // The size error below is authoritative.
+          }
+          throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
+            method,
+            path,
+            status: response.status,
+          });
+        }
+        bytes = await readLimitedBody(response, limit);
+        if (bytes.length > limit) {
+          throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
+            method,
+            path,
+            status: response.status,
+          });
+        }
+      } else {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // A request that does not need the body ignores cancellation failures.
+        }
+      }
+      return {
+        status: response.status,
+        ok: response.ok,
+        headers: response.headers,
+        etag: response.headers.get('etag'),
+        bytes,
+      };
     } catch (error) {
+      if (error instanceof DavError) throw error;
       if (controller.signal.aborted) {
         throw new DavError('TIMEOUT', `${method} ${path} timed out`, { method, path });
+      }
+      if (response !== undefined) {
+        throw new DavError('BODY_READ_FAILED', `${method} ${path} response body could not be read`, {
+          method,
+          path,
+          status: response.status,
+        });
       }
       throw new DavError('NETWORK', `${method} ${path} failed at the network layer`, {
         method,
@@ -258,34 +453,6 @@ export function createWebDavTransport(options = {}) {
     } finally {
       clearTimeout(timer);
     }
-
-    const limit = requestOptions.maxResponseBytes ?? maxResponseBytes;
-    const declaredLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declaredLength) && declaredLength > limit) {
-      throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
-        method,
-        path,
-        status: response.status,
-      });
-    }
-    let bytes = Buffer.alloc(0);
-    if (method !== 'HEAD') {
-      bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length > limit) {
-        throw new DavError('RESPONSE_TOO_LARGE', `${method} ${path} response exceeds ${limit} bytes`, {
-          method,
-          path,
-          status: response.status,
-        });
-      }
-    }
-    return {
-      status: response.status,
-      ok: response.ok,
-      headers: response.headers,
-      etag: response.headers.get('etag'),
-      bytes,
-    };
   }
 
   function request(method, path, requestOptions = {}) {
@@ -295,6 +462,8 @@ export function createWebDavTransport(options = {}) {
   }
 
   return {
+    maxResponseBytes,
+    timeoutMs,
     request,
     get(path, requestOptions) {
       return request('GET', path, requestOptions);
@@ -332,11 +501,13 @@ function validateHeadValue(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return 'not-an-object';
   }
+  if (typeof value.format !== 'string' || value.format !== HEAD_FORMAT) {
+    return 'unsupported-format';
+  }
   const keys = Object.keys(value);
   if (keys.length !== HEAD_KEYS.length || keys.some((key) => !HEAD_KEYS.includes(key))) {
     return 'unexpected-fields';
   }
-  if (value.format !== HEAD_FORMAT) return 'unsupported-format';
   if (typeof value.revision !== 'string' || !REVISION_ID_PATTERN.test(value.revision)) {
     return 'invalid-revision';
   }
@@ -383,7 +554,15 @@ export function createVaultStore(options = {}) {
     ? null
     : validateDeviceId(options.deviceId);
   const now = typeof options.now === 'function' ? options.now : () => new Date();
-  const requireConditionalWrites = options.requireConditionalWrites !== false;
+  const transportLimit = Number.isSafeInteger(transport.maxResponseBytes) && transport.maxResponseBytes > 0
+    ? transport.maxResponseBytes
+    : DEFAULT_MAX_RESPONSE_BYTES;
+  const maxRevisionBytes = options.maxRevisionBytes === undefined
+    ? transportLimit
+    : options.maxRevisionBytes;
+  if (!Number.isSafeInteger(maxRevisionBytes) || maxRevisionBytes <= 0) {
+    throw new VaultError('INVALID_OPTION', 'maxRevisionBytes must be a positive integer');
+  }
 
   const namespace = `dshsync/v1/${vaultId}`;
   const base = `/${namespace}`;
@@ -410,8 +589,6 @@ export function createVaultStore(options = {}) {
     paths.probe,
   ];
 
-  let capabilityCache = null;
-
   async function requireSuccess(response, method, path) {
     if (!isSuccess(response.status)) {
       throw davStatusError(response, method, path);
@@ -431,33 +608,13 @@ export function createVaultStore(options = {}) {
     const response = await transport.get(path);
     if (response.status === 404) return null;
     await requireSuccess(response, 'GET', path);
-    let etag = response.etag;
-    if (!etag) {
-      const head = await transport.head(path);
-      if (head.status === 404) return null;
-      await requireSuccess(head, 'HEAD', path);
-      etag = head.etag;
+    if (!isStrongEtag(response.etag)) {
+      throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
+        path,
+        etag: response.etag ?? null,
+      });
     }
-    if (!etag) {
-      throw new DavError('CAPABILITY', `server did not expose an ETag for ${path}`, { path });
-    }
-    return { bytes: response.bytes, etag };
-  }
-
-  async function headEtag(path) {
-    const response = await transport.head(path);
-    if (response.status === 404) return null;
-    await requireSuccess(response, 'HEAD', path);
-    return response.etag ?? null;
-  }
-
-  async function etagOf(response, path) {
-    if (response.etag) return response.etag;
-    const etag = await headEtag(path);
-    if (!etag) {
-      throw new DavError('CAPABILITY', `server did not expose an ETag for ${path}`, { path });
-    }
-    return etag;
+    return { bytes: response.bytes, etag: response.etag };
   }
 
   async function resolveAmbiguous(path, bytes, conditions) {
@@ -470,12 +627,16 @@ export function createVaultStore(options = {}) {
     if (current !== null && bytesEqual(current.bytes, bytes)) {
       return { status: 'applied', etag: current.etag, recovery: 'verified-applied' };
     }
-    if (current !== null || conditions.ifMatch !== undefined) {
-      if (!conditionsHold(current, conditions)) {
-        return { status: 'precondition-failed', etag: current?.etag ?? null, recovery: 'verified-changed' };
+    if (current !== null) {
+      if (conditionsHold(current, conditions)) {
+        return { status: 'not-applied', etag: current.etag, recovery: 'verified-not-applied' };
       }
+      return { status: 'unknown', etag: current.etag, reason: 'superseded' };
     }
-    return { status: 'not-applied', etag: current?.etag ?? null, recovery: 'verified-not-applied' };
+    if (conditions.ifMatch !== undefined) {
+      return { status: 'unknown', etag: null, reason: 'superseded' };
+    }
+    return { status: 'not-applied', etag: null, recovery: 'verified-not-applied' };
   }
 
   async function putWithConditions(path, bytes, conditions) {
@@ -504,7 +665,22 @@ export function createVaultStore(options = {}) {
       }
 
       if (isSuccess(response.status)) {
-        return { status: 'applied', etag: await etagOf(response, path) };
+        if (isStrongEtag(response.etag)) {
+          return { status: 'applied', etag: response.etag };
+        }
+        let current;
+        try {
+          current = await readRaw(path);
+        } catch {
+          return { status: 'unknown', reason: 'etag-verification-failed' };
+        }
+        if (current === null) {
+          return { status: 'unknown', reason: 'etag-verification-failed' };
+        }
+        if (bytesEqual(current.bytes, bytes)) {
+          return { status: 'applied', etag: current.etag, recovery: 'verified-representation' };
+        }
+        return { status: 'unknown', reason: 'superseded' };
       }
       if (response.status === 412) {
         return { status: 'precondition-failed', etag: response.etag ?? null };
@@ -678,6 +854,7 @@ export function createVaultStore(options = {}) {
     if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
       throw new VaultError('INVALID_OPTION', 'peer records require a conditional write');
     }
+    await ensureCapabilities();
     const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, Buffer.from(bytes), conditions);
     if (result.status === 'applied') return { status: 'applied', etag: result.etag, ...(result.recovery ? { recovery: result.recovery } : {}) };
     if (result.status === 'precondition-failed') return { status: 'conflict', etag: result.etag };
@@ -693,7 +870,23 @@ export function createVaultStore(options = {}) {
     let strongEtags = false;
     let etagSource = null;
     let create = null;
-    let update = null;
+
+    const observe = async (expected) => {
+      try {
+        const current = await readRaw(probePath);
+        if (current === null || !bytesEqual(current.bytes, expected)) {
+          reasons.push('probe-content-mismatch');
+          return null;
+        }
+        return current;
+      } catch (error) {
+        if (error instanceof DavError && error.code === 'MISSING_ETAG') {
+          reasons.push(typeof error.etag === 'string' && error.etag.startsWith('W/') ? 'weak-etags' : 'etag-unavailable');
+          return null;
+        }
+        throw error;
+      }
+    };
 
     try {
       create = await transport.put(probePath, Buffer.from('probe-1'), { 'If-None-Match': '*' });
@@ -703,14 +896,11 @@ export function createVaultStore(options = {}) {
       if (!isSuccess(create.status)) {
         reasons.push(`probe-create-${create.status}`);
       } else {
-        let firstEtag = create.etag;
-        etagSource = firstEtag ? 'put' : null;
-        if (!firstEtag) {
-          firstEtag = await headEtag(probePath);
-          if (firstEtag) etagSource = 'head';
-        }
-        if (!firstEtag) {
-          reasons.push('etag-unavailable');
+        const first = await observe(Buffer.from('probe-1'));
+        const firstEtag = first?.etag ?? null;
+        if (firstEtag !== null) etagSource = 'get';
+        if (firstEtag === null) {
+          // observe() already recorded the reason.
         } else {
           const duplicate = await transport.put(probePath, Buffer.from('probe-2'), { 'If-None-Match': '*' });
           immutableCreate = duplicate.status === 412;
@@ -719,19 +909,23 @@ export function createVaultStore(options = {}) {
           const wrong = await transport.put(probePath, Buffer.from('probe-3'), { 'If-Match': wrongEtag });
           if (wrong.status !== 412) reasons.push(`if-match-not-enforced-${wrong.status}`);
 
-          update = await transport.put(probePath, Buffer.from('probe-4'), { 'If-Match': firstEtag });
+          const update = await transport.put(probePath, Buffer.from('probe-4'), { 'If-Match': firstEtag });
           if (!isSuccess(update.status)) {
             reasons.push(`if-match-update-${update.status}`);
           } else {
-            let secondEtag = update.etag;
-            if (!secondEtag) secondEtag = await headEtag(probePath);
-            if (!secondEtag) reasons.push('etag-refresh-unavailable');
-            else if (secondEtag === firstEtag) reasons.push('etag-not-refreshed');
+            const second = await observe(Buffer.from('probe-4'));
+            const secondEtag = second?.etag ?? null;
+            if (secondEtag === null) {
+              // observe() already recorded the reason.
+            } else if (secondEtag === firstEtag) {
+              reasons.push('etag-not-refreshed');
+            }
 
             const stale = await transport.put(probePath, Buffer.from('probe-5'), { 'If-Match': firstEtag });
             if (stale.status !== 412) reasons.push(`stale-if-match-not-enforced-${stale.status}`);
 
-            strongEtags = !firstEtag.startsWith('W/') && (!secondEtag || !secondEtag.startsWith('W/'));
+            strongEtags = isStrongEtag(firstEtag) && isStrongEtag(secondEtag);
+            if (!strongEtags) reasons.push('weak-etags');
           }
         }
       }
@@ -744,7 +938,10 @@ export function createVaultStore(options = {}) {
     }
 
     return {
-      conditionalWrites: reasons.length === 0 && create !== null && isSuccess(create.status),
+      conditionalWrites: reasons.length === 0
+        && create !== null
+        && isSuccess(create.status)
+        && strongEtags,
       immutableCreate,
       strongEtags,
       etagSource,
@@ -753,8 +950,6 @@ export function createVaultStore(options = {}) {
   }
 
   async function ensureCapabilities() {
-    if (!requireConditionalWrites) return null;
-    if (capabilityCache !== null) return capabilityCache;
     const capability = await probeConditionalWrites();
     if (!capability.conditionalWrites) {
       throw new VaultError(
@@ -763,13 +958,12 @@ export function createVaultStore(options = {}) {
         { capability },
       );
     }
-    capabilityCache = capability;
     return capability;
   }
 
-  async function recordHistory(revisionId, headBytes) {
+  async function recordHistory(headBytes) {
     try {
-      const result = await putImmutable(`${paths.history}${revisionId}.json`, headBytes);
+      const result = await putImmutable(`${paths.history}${sha256Hex(headBytes)}.json`, headBytes);
       return result.status === 'created' || result.status === 'exists';
     } catch {
       return false;
@@ -784,6 +978,27 @@ export function createVaultStore(options = {}) {
     if (sealedBytes.length === 0) {
       throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes must not be empty');
     }
+    if (sealedBytes.length > maxRevisionBytes) {
+      throw new VaultError(
+        'REVISION_TOO_LARGE',
+        `sealed revision exceeds the readable limit of ${maxRevisionBytes} bytes`,
+        { bytes: sealedBytes.length, limit: maxRevisionBytes },
+      );
+    }
+    let header;
+    try {
+      header = inspectSealHeader(sealedBytes);
+    } catch (error) {
+      if (error instanceof SealError) {
+        throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes is not a supported sealed envelope', {
+          reason: error.code,
+        });
+      }
+      throw error;
+    }
+    if (header.ciphertextLength !== header.plaintextLength) {
+      throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes has inconsistent envelope framing');
+    }
     const publisherDeviceId = publishOptions.deviceId === undefined
       ? deviceId
       : publishOptions.deviceId;
@@ -795,9 +1010,6 @@ export function createVaultStore(options = {}) {
       && typeof publishOptions.expectedEtag !== 'string') {
       throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
     }
-
-    await ensureNamespace();
-    await ensureCapabilities();
 
     const current = await readHead();
     if (current.invalid !== null) {
@@ -821,6 +1033,21 @@ export function createVaultStore(options = {}) {
     }
 
     const revisionId = sha256Hex(sealedBytes);
+    if (current.head !== null && current.head.revision === revisionId) {
+      await readRevision(revisionId);
+      return {
+        status: 'unchanged',
+        revisionId,
+        revision: { status: 'exists' },
+        head: current.head,
+        etag: current.etag,
+        historyRecorded: true,
+      };
+    }
+
+    await ensureNamespace();
+    await ensureCapabilities();
+
     const revision = await putImmutable(`${paths.revisions}${revisionId}.seal`, sealedBytes);
     if (revision.status === 'collision') {
       throw new VaultError('REVISION_COLLISION', `remote revision ${revisionId} contains different bytes`);
@@ -852,7 +1079,7 @@ export function createVaultStore(options = {}) {
     const headResult = await putWithConditions(paths.head, headBytes, conditions);
 
     if (headResult.status === 'applied') {
-      const historyRecorded = await recordHistory(revisionId, headBytes);
+      const historyRecorded = await recordHistory(headBytes);
       return {
         status: 'applied',
         revisionId,
@@ -964,7 +1191,7 @@ export function createVaultStore(options = {}) {
     if (invalidReason !== null) {
       throw new VaultError('INVALID_OPTION', `repair head is invalid: ${invalidReason}`);
     }
-    await ensureNamespace();
+    await ensureCapabilities();
 
     const current = await readHead();
     if (current.head !== null) {
@@ -972,6 +1199,13 @@ export function createVaultStore(options = {}) {
     }
     if (current.invalid === null) {
       throw new VaultError('HEAD_NOT_INVALID', 'no invalid remote head is present to repair');
+    }
+    if (current.invalid.reason === 'unsupported-format') {
+      throw new VaultError(
+        'HEAD_VERSION_UNSUPPORTED',
+        'refusing to repair a head written by an unsupported schema version',
+        { reason: current.invalid.reason },
+      );
     }
     if (current.invalid.etag !== invalid.etag || !bytesEqual(current.invalid.bytes, invalid.bytes)) {
       throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
@@ -994,7 +1228,7 @@ export function createVaultStore(options = {}) {
     const headBytes = Buffer.from(JSON.stringify(newHead), 'utf8');
     const result = await putWithConditions(paths.head, headBytes, { ifMatch: invalid.etag });
     if (result.status === 'applied') {
-      const historyRecorded = await recordHistory(newHead.revision, headBytes);
+      const historyRecorded = await recordHistory(headBytes);
       return {
         status: 'applied',
         head: newHead,

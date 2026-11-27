@@ -125,6 +125,15 @@ function verifyMac(record, key) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+function verifyRecordForPath(record, expectedDeviceId, expectedVaultId, key) {
+  const schemaReason = recordSchemaReason(record);
+  if (schemaReason !== null) return { ok: false, reason: schemaReason };
+  if (record.deviceId !== expectedDeviceId) return { ok: false, reason: 'device-id-mismatch' };
+  if (record.vaultId !== expectedVaultId) return { ok: false, reason: 'vault-id-mismatch' };
+  if (!verifyMac(record, key)) return { ok: false, reason: 'invalid-mac' };
+  return { ok: true };
+}
+
 function signedRecord(record, key) {
   const mac = createHmac('sha256', key).update(macPayload(record)).digest('hex');
   return { ...record, auth: { algorithm: 'HMAC-SHA256', mac } };
@@ -195,9 +204,11 @@ export function createPeerRegistry(options = {}) {
       } catch {
         throw new PeerError('PEER_RECORD_UNTRUSTED', 'existing peer record is not valid JSON');
       }
-      const reason = recordSchemaReason(parsed);
-      if (reason !== null || !verifyMac(parsed, key)) {
-        throw new PeerError('PEER_RECORD_UNTRUSTED', 'existing peer record is not authenticated by this vault');
+      const verified = verifyRecordForPath(parsed, deviceId, vaultId, key);
+      if (!verified.ok) {
+        throw new PeerError('PEER_RECORD_UNTRUSTED', 'existing peer record is not authenticated by this vault', {
+          reason: verified.reason,
+        });
       }
     }
 
@@ -232,17 +243,9 @@ export function createPeerRegistry(options = {}) {
         rejected.push({ deviceId, reason: 'invalid-record' });
         continue;
       }
-      const reason = recordSchemaReason(parsed);
-      if (reason !== null) {
-        rejected.push({ deviceId, reason });
-        continue;
-      }
-      if (parsed.deviceId !== deviceId) {
-        rejected.push({ deviceId, reason: 'invalid-record' });
-        continue;
-      }
-      if (!verifyMac(parsed, key)) {
-        rejected.push({ deviceId, reason: 'invalid-mac' });
+      const verified = verifyRecordForPath(parsed, deviceId, vaultId, key);
+      if (!verified.ok) {
+        rejected.push({ deviceId, reason: verified.reason });
         continue;
       }
       records.push({ record: parsed, etag: raw.etag, trusted: paired.has(deviceId) });
