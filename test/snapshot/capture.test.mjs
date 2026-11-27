@@ -330,7 +330,23 @@ test('verifies the local package mapping and never serializes its absolute path'
 
 test('denies unknown plugin schemas and never writes credentials through omission details', async (t) => {
   const profile = await makeProfile(t, { plugins: [] });
+  const fingerprint = `sha256:${'d'.repeat(64)}`;
   const snapshot = await capture(profile, {
+    inventory: {
+      dshVersion: '0.2.2-rc.5',
+      plugins: [{
+        name: '@acme/unsupported',
+        version: '1.0.0',
+        source: { kind: 'registry', name: '@acme/unsupported', version: '1.0.0' },
+        enabled: true,
+        entryId: 'loader-unsupported',
+        patchId: 'row-unsupported',
+        contentFingerprint: fingerprint,
+      }],
+      bundleOrder: ['@acme/unsupported'],
+      rowOrder: ['row-unsupported'],
+      rows: [{ id: 'row-unsupported', entryId: 'loader-unsupported', name: '@acme/unsupported', disabled: false }],
+    },
     pluginConfigs: [{
       id: 'row-unsupported',
       name: '@acme/unsupported',
@@ -432,8 +448,9 @@ test('records the actual installed version instead of a range and keeps npm alia
     version: '1.2.4',
   });
 
-  const alias = byKey(snapshot.items, 'plugin:@acme/core');
+  const alias = byKey(snapshot.items, 'plugin:@acme/plugin-alias');
   assert.equal(alias.value.name, '@acme/core');
+  assert.equal(alias.value.slot, '@acme/plugin-alias');
   assert.equal(alias.value.version, '1.0.0');
   assert.deepEqual(alias.value.source, {
     kind: 'registry',

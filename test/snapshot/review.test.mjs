@@ -32,6 +32,8 @@ function trustedInventory(overrides = {}) {
   };
 }
 
+const REVIEW_FULL = `sha256:${'e'.repeat(64)}`;
+
 async function capture(profile, extra = {}) {
   return api.captureSnapshot({
     profileDir: profile.profileDir,
@@ -46,9 +48,26 @@ async function capture(profile, extra = {}) {
 
 test('default rc.5 provider schema captures only typed safe leaves and drops auth-bearing URLs and object subtrees', async (t) => {
   const profile = await makeProfile(t);
+  const rowId = 'row-provider';
+  const inventory = {
+    dshVersion: '0.2.2-rc.5',
+    plugins: [{
+      name: '@deepseek-ai/dsh-llm-pi-ai',
+      version: '0.2.2-rc.5',
+      source: { kind: 'registry', name: '@deepseek-ai/dsh-llm-pi-ai', version: '0.2.2-rc.5' },
+      enabled: true,
+      entryId: 'loader-provider',
+      patchId: rowId,
+      contentFingerprint: REVIEW_FULL,
+    }],
+    bundleOrder: ['@deepseek-ai/dsh-llm-pi-ai'],
+    rowOrder: [rowId],
+    rows: [{ id: rowId, entryId: 'loader-provider', name: '@deepseek-ai/dsh-llm-pi-ai', disabled: false }],
+  };
   const snapshot = await capture(profile, {
+    inventory,
     pluginConfigs: [{
-      id: 'row-provider',
+      id: rowId,
       name: '@deepseek-ai/dsh-llm-pi-ai',
       config: {
         providers: {
@@ -70,11 +89,8 @@ test('default rc.5 provider schema captures only typed safe leaves and drops aut
     }],
   });
 
-  assert.equal(configItem(snapshot, '@deepseek-ai/dsh-llm-pi-ai', 'providers.good.displayName').value, 'Good Route');
-  assert.equal(
-    configItem(snapshot, '@deepseek-ai/dsh-llm-pi-ai', 'providers.good.baseURL').value,
-    'https://gw.example.com/v1',
-  );
+  assert.equal(configItem(snapshot, '@deepseek-ai/dsh-llm-pi-ai', 'providers.good.displayName', rowId).value, 'Good Route');
+  assert.equal(snapshot.items.some((item) => item.key.endsWith('providers.good.baseURL')), false);
   assert.equal(
     configItem(snapshot, '@deepseek-ai/dsh-llm-pi-ai', 'providers.private.displayName').value,
     'Private Route',
@@ -83,7 +99,7 @@ test('default rc.5 provider schema captures only typed safe leaves and drops aut
   assert.equal(snapshot.items.some((item) => item.key.includes('compat')), false);
   assert.equal(snapshot.items.some((item) => item.key.includes('models')), false);
   assert.ok(snapshot.omissions.some((omission) => (
-    omission.path === 'providers.bad.baseURL' && omission.reason === 'invalid-value'
+    omission.path === 'providers.bad.baseURL' && omission.reason === 'device-local-field'
   )));
   assert.ok(snapshot.omissions.some((omission) => (
     omission.path === 'providers.private.compat' && omission.reason === 'unknown-field'
@@ -133,7 +149,7 @@ test('default rc.5 projection applies only typed leaves and retains private targ
   const result = api.projectPluginRows({ items, policy: api.createPortablePolicy(), target });
 
   const row = result.rows.find((entry) => entry.id === 'row-provider');
-  assert.equal(row.config.providers.deepseek.baseURL, 'https://new.example.com/v1');
+  assert.equal(row.config.providers.deepseek.baseURL, 'https://old.example.com/v1');
   assert.equal(row.config.providers.deepseek.displayName, 'New');
   assert.deepEqual(row.config.providers.deepseek.compat, { supportsStore: true, privateChild: 'keep-private' });
   assert.deepEqual(row.config.providers.deepseek.models, [{ id: 'old-model', private: 'keep-model' }]);
@@ -143,7 +159,8 @@ test('default rc.5 projection applies only typed leaves and retains private targ
     private: 'keep-bad',
   });
   assert.deepEqual(result.refused.map((entry) => entry.reason).sort(), [
-    'invalid-value',
+    'nonportable-field',
+    'nonportable-field',
     'nonportable-field',
     'nonportable-field',
   ]);
@@ -152,9 +169,26 @@ test('default rc.5 projection applies only typed leaves and retains private targ
 
 test('default rc.5 skill-filesystem schema enforces leaf types and ranges', async (t) => {
   const profile = await makeProfile(t);
+  const rowId = 'row-skill-fs';
+  const inventory = {
+    dshVersion: '0.2.2-rc.5',
+    plugins: [{
+      name: '@deepseek-ai/dsh-skill-filesystem',
+      version: '0.2.2-rc.5',
+      source: { kind: 'registry', name: '@deepseek-ai/dsh-skill-filesystem', version: '0.2.2-rc.5' },
+      enabled: true,
+      entryId: 'loader-skill-fs',
+      patchId: rowId,
+      contentFingerprint: REVIEW_FULL,
+    }],
+    bundleOrder: ['@deepseek-ai/dsh-skill-filesystem'],
+    rowOrder: [rowId],
+    rows: [{ id: rowId, entryId: 'loader-skill-fs', name: '@deepseek-ai/dsh-skill-filesystem', disabled: false }],
+  };
   const snapshot = await capture(profile, {
+    inventory,
     pluginConfigs: [{
-      id: 'row-skill-fs',
+      id: rowId,
       name: '@deepseek-ai/dsh-skill-filesystem',
       config: {
         watch: true,
@@ -165,7 +199,7 @@ test('default rc.5 skill-filesystem schema enforces leaf types and ranges', asyn
     }],
   });
 
-  assert.equal(configItem(snapshot, '@deepseek-ai/dsh-skill-filesystem', 'watch').value, true);
+  assert.equal(configItem(snapshot, '@deepseek-ai/dsh-skill-filesystem', 'watch', rowId).value, true);
   assert.equal(snapshot.items.some((item) => item.key.endsWith('watchMaxProjects')), false);
   assert.equal(snapshot.items.some((item) => item.key.endsWith('includeDefaultRoots')), false);
   assert.ok(snapshot.omissions.some((omission) => (

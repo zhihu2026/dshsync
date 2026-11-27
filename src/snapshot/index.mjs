@@ -17,6 +17,8 @@ export {
   isSensitiveFieldName,
   isDynamicValue,
   validatePortableValue,
+  encodeConfigFieldPath,
+  decodeConfigFieldPath,
   parsePackageSource,
   validatePackageSource,
   sanitizePackageSource,

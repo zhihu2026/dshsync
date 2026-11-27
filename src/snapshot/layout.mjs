@@ -77,9 +77,12 @@ export function validateSnapshotFiles(items) {
       if (path !== INSTRUCTION_FILE) throw invalid(`instruction path must be ${INSTRUCTION_FILE}: ${path}`);
     } else {
       const segments = path.split('/');
+      if (value.root === 'dsh-home' && (segments[0] === '.system' || path.startsWith('.system/'))) {
+        throw invalid(`.system skill content is not synced: ${path}`);
+      }
       if (segments.length === 1) {
-        if (!segments[0].toLowerCase().endsWith('.md')) {
-          throw invalid(`flat skill must be a Markdown file: ${path}`);
+        if (!segments[0].endsWith('.md')) {
+          throw invalid(`flat skill must be an exact .md file: ${path}`);
         }
       } else if (segments[0].length === 0) {
         throw invalid(`skill path has no directory: ${path}`);
@@ -93,8 +96,10 @@ export function validateSnapshotFiles(items) {
   }
 
   const filePaths = new Map();
+  const rawFilePaths = new Set();
   for (const file of files) {
     filePaths.set(logicalPathKey(`${file.category}/${file.value.root}/${file.path}`), file);
+    rawFilePaths.add(`${file.category}/${file.value.root}/${file.path}`);
   }
 
   for (const file of files) {
@@ -106,9 +111,9 @@ export function validateSnapshotFiles(items) {
       }
     }
     if (file.category === FILE_CATEGORIES.SKILL && segments.length >= 2) {
-      const marker = logicalPathKey(`${file.category}/${file.value.root}/${segments[0]}/SKILL.md`);
-      if (!filePaths.has(marker)) {
-        throw invalid(`skill bundle has no ${segments[0]}/SKILL.md marker`);
+      const marker = `${file.category}/${file.value.root}/${segments[0]}/SKILL.md`;
+      if (!rawFilePaths.has(marker)) {
+        throw invalid(`skill bundle has no exact ${segments[0]}/SKILL.md marker`);
       }
     }
   }

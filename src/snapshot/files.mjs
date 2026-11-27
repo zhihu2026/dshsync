@@ -1,6 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeRelativePath,
   blobRef,
@@ -152,7 +152,7 @@ async function resolveEntry(absolutePath, allowedRoots) {
     };
   }
   if (info.isDirectory()) return { kind: 'directory', realPath: await realpath(absolutePath), info };
-  if (info.isFile()) return { kind: 'file', realPath: absolutePath, info };
+  if (info.isFile()) return { kind: 'file', realPath: await realpath(absolutePath), info };
   return { kind: 'other', info };
 }
 
@@ -206,21 +206,21 @@ async function readFileBounded(realPath, maxBytes) {
 
 async function captureFile(state, options) {
   const { realPath, logicalPath, category, rootId, info } = options;
-  if (state.outputExhausted || state.workExhausted) return;
+  if (state.outputExhausted || state.workExhausted) return false;
   if (info.size > state.limits.maxFileBytes) {
     addOmission(state, category, rootId, logicalPath, 'file-too-large');
-    return;
+    return false;
   }
   if (state.fileCount + 1 > state.limits.maxFiles) {
     addOmission(state, category, rootId, logicalPath, 'too-many-files');
     state.outputExhausted = true;
-    return;
+    return false;
   }
   const remainingTotal = state.limits.maxTotalBytes - state.totalBytes;
   if (remainingTotal <= 0) {
     addOmission(state, category, rootId, logicalPath, 'total-too-large');
     state.outputExhausted = true;
-    return;
+    return false;
   }
   const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
   let read;
@@ -228,13 +228,13 @@ async function captureFile(state, options) {
     read = await readFileBounded(realPath, cap);
   } catch {
     addOmission(state, category, rootId, logicalPath, 'read-failed');
-    return;
+    return false;
   }
   if (read.tooLarge) {
     addOmission(state, category, rootId, logicalPath, read.size > state.limits.maxFileBytes ? 'file-too-large' : 'total-too-large');
-    if (read.size > state.limits.maxFileBytes) return;
+    if (read.size > state.limits.maxFileBytes) return false;
     state.outputExhausted = true;
-    return;
+    return false;
   }
   const bytes = read.bytes;
   const mode = normalizeMode(info.mode);
@@ -253,10 +253,11 @@ async function captureFile(state, options) {
   state.items.push(item);
   state.fileCount += 1;
   state.totalBytes += bytes.length;
+  return true;
 }
 
 async function captureSkillTree(state, options) {
-  const { directoryReal, rootReal, rootId, logicalPrefix, depth } = options;
+  const { directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker } = options;
   if (state.outputExhausted || state.workExhausted) return;
   if (depth > state.limits.maxDepth) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, 'too-deep');
@@ -276,6 +277,7 @@ async function captureSkillTree(state, options) {
 
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
+    if (skipMarker && depth === 0 && entry.name === 'SKILL.md') continue;
     if (EXCLUDED_FILES.has(entry.name)) continue;
     const absolutePath = join(directoryReal, entry.name);
     const logicalPath = `${logicalPrefix}/${entry.name}`;
@@ -334,6 +336,20 @@ async function captureSkillTree(state, options) {
   state.activeDirectories.delete(directoryReal);
 }
 
+function rootBoundaryCredentialReason(approvedRoots, rootReal, rootIsSymlink) {
+  const check = (value) => credentialPathReason(value) !== undefined;
+  if (check(rootReal)) return 'root-credential';
+  for (const root of approvedRoots) {
+    if (root !== rootReal && !isWithin(root, rootReal) && !isWithin(rootReal, root)) continue;
+    if (check(root)) return 'root-credential';
+    if (root !== rootReal && isWithin(root, rootReal) && check(relative(root, rootReal))) {
+      return 'root-credential';
+    }
+  }
+  if (rootIsSymlink && approvedRoots.length === 0) return 'root-outside-approved';
+  return undefined;
+}
+
 async function captureSkillRoot(state, options) {
   const { rootId, rootDir } = options;
   const rootInfo = await lstatOrNull(rootDir);
@@ -354,12 +370,21 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
+  const boundaryReason = rootBoundaryCredentialReason(state.approvedRoots, rootReal, rootInfo.isSymbolicLink());
+  if (boundaryReason !== undefined) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', boundaryReason);
+    return;
+  }
   const scopedRoots = [rootReal, ...state.approvedRoots];
   const previousAllowed = state.allowedRoots;
   state.allowedRoots = scopedRoots;
   const entries = await listDirBounded(state, rootReal);
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
+    if (options.skipSystem === true && entry.name === '.system') {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'excluded-system');
+      continue;
+    }
     if (EXCLUDED_FILES.has(entry.name)) continue;
     const absolutePath = join(rootDir, entry.name);
     if (isExcludedDirectory(entry.name)) {
@@ -394,18 +419,33 @@ async function captureSkillRoot(state, options) {
     }
     if (resolved.kind === 'directory') {
       if (isExcludedDirectory(entry.name)) continue;
+      if (state.traversedDirectories.has(resolved.realPath)) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'duplicate-target');
+        continue;
+      }
       const skillFile = join(resolved.realPath, 'SKILL.md');
       const skillResolved = await resolveEntry(skillFile, scopedRoots).catch(() => ({ kind: 'missing' }));
-      if (skillResolved.kind !== 'file') continue;
+      if (skillResolved.kind !== 'file' || basename(skillResolved.realPath) !== 'SKILL.md') continue;
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
+      const markerLogicalPath = `${entry.name}/SKILL.md`;
+      if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath)) continue;
+      const markerCaptured = await captureFile(state, {
+        realPath: skillResolved.realPath,
+        logicalPath: markerLogicalPath,
+        category: SNAPSHOT_CATEGORIES.SKILL,
+        rootId,
+        info: skillResolved.info,
+      });
+      if (!markerCaptured) continue;
       await captureSkillTree(state, {
         directoryReal: resolved.realPath,
         rootReal,
         rootId,
         logicalPrefix: entry.name,
         depth: 0,
+        skipMarker: true,
       });
-    } else if (entry.name.toLowerCase().endsWith('.md')) {
+    } else if (entry.name.endsWith('.md')) {
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
       await captureFile(state, {
         realPath: resolved.realPath,
@@ -501,10 +541,12 @@ export async function captureGlobalFiles(options) {
   await captureSkillRoot(state, {
     rootId: 'dsh-home',
     rootDir: join(options.dshHome, 'skills'),
+    skipSystem: true,
   });
   await captureSkillRoot(state, {
     rootId: 'agents-home',
     rootDir: join(options.agentsHome, 'skills'),
+    skipSystem: false,
   });
 
   state.items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));

@@ -25,8 +25,11 @@ function secret() {
   return Object.freeze({ portability: SECRET });
 }
 
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/;
+const SAFE_MARKER = /^[A-Za-z0-9.][A-Za-z0-9._ -]{0,127}$/;
 
 function stringArray(extra = {}) {
   return portable('string[]', {
@@ -63,11 +66,11 @@ export const DEFAULT_PLUGIN_SCHEMAS = deepFreeze({
   },
   '@deepseek-ai/dsh-agent-instructions': {
     fields: {
-      projectRootMarkers: stringArray({ maxItems: 16, maxItemLength: 128 }),
-      maxBytes: portable('integer', { min: 1, max: 10_000_000 }),
+      projectRootMarkers: stringArray({ maxItems: 16, maxItemLength: 128, itemPattern: SAFE_MARKER }),
+      maxBytes: portable('integer', { min: 0, max: 10_000_000 }),
       maxSourceBytes: portable('integer', { min: 1, max: 1_048_576 }),
-      instructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64 }),
-      localInstructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64 }),
+      instructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64, itemPattern: SAFE_MARKER }),
+      localInstructionFileCandidates: stringArray({ maxItems: 16, maxItemLength: 64, itemPattern: SAFE_MARKER }),
     },
   },
   '@deepseek-ai/dsh-llm-pi-ai': {
@@ -75,8 +78,8 @@ export const DEFAULT_PLUGIN_SCHEMAS = deepFreeze({
       providers: {
         '*': {
           displayName: portable('string', { maxLength: 128 }),
-          api: portable('string', { maxLength: 64, pattern: SAFE_ID }),
-          baseURL: portable('url', { maxLength: 2048 }),
+          api: deviceLocal(),
+          baseURL: deviceLocal(),
           apiKey: secret(),
           apiKeyEnv: deviceLocal(),
           requestHeaders: secret(),
@@ -154,11 +157,13 @@ export function classifyField(policy, pluginName, fieldPath) {
   const segments = Array.isArray(fieldPath) ? fieldPath : String(fieldPath).split('.');
   let node = schemaFields(policy, pluginName);
   if (node === undefined) return UNKNOWN_DESCRIPTOR;
-  for (const segment of segments) {
+  for (const [index, segment] of segments.entries()) {
     if (isSensitiveFieldName(segment)) return SECRET_DESCRIPTOR;
     node = childSchema(node, segment);
     if (node === undefined) return UNKNOWN_DESCRIPTOR;
-    if (typeof node.portability === 'string') return node;
+    if (typeof node.portability === 'string') {
+      return index === segments.length - 1 ? node : UNKNOWN_DESCRIPTOR;
+    }
   }
   return typeof node?.portability === 'string' ? node : UNKNOWN_DESCRIPTOR;
 }
@@ -271,6 +276,52 @@ function cloneJson(value, path) {
   throw new SnapshotError('INVALID_VALUE', `${path} is not JSON-compatible`);
 }
 
+function encodeConfigSegment(segment) {
+  return segment.replace(/%/g, '%25').replace(/\./g, '%2E');
+}
+
+function decodeConfigSegment(segment) {
+  let output = '';
+  for (let index = 0; index < segment.length; index += 1) {
+    const char = segment[index];
+    if (char !== '%') {
+      output += char;
+      continue;
+    }
+    const hex = segment.slice(index + 1, index + 3);
+    if (hex === '2E' || hex === '2e') {
+      output += '.';
+      index += 2;
+    } else if (hex === '25') {
+      output += '%';
+      index += 2;
+    } else {
+      return undefined;
+    }
+  }
+  return output.length === 0 ? undefined : output;
+}
+
+/** Encode path segments so dots inside a key never read as separators. */
+export function encodeConfigFieldPath(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return undefined;
+  return segments.map(encodeConfigSegment).join('.');
+}
+
+/** Decode an encoded dotted field path back into exact key segments. */
+export function decodeConfigFieldPath(path) {
+  if (typeof path !== 'string' || path.length === 0) return undefined;
+  const segments = [];
+  for (const raw of path.split('.')) {
+    const segment = decodeConfigSegment(raw);
+    if (segment === undefined || PROTECTED_FIELD_KEYS.has(segment)) return undefined;
+    segments.push(segment);
+  }
+  return segments;
+}
+
+const PROTECTED_FIELD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Extract only explicitly portable, typed and valid leaves. Omissions carry
  * paths and reasons, never values.
@@ -303,8 +354,8 @@ export function collectPortableConfig({ pluginName, config, policy }) {
       else if (node.portability !== PORTABLE) omissions.push({ path, reason: 'unknown-field' });
       else {
         const result = validatePortableValue(node, value);
-        if (!result.ok) omissions.push({ path, reason: result.reason });
-        else fields.push({ path, value: cloneJson(value, path) });
+        if (!result.ok) omissions.push({ path, segments: [...segments], reason: result.reason });
+        else fields.push({ path, segments: [...segments], value: cloneJson(value, path) });
       }
       return;
     }
@@ -341,67 +392,69 @@ export function parsePackageSource({ name, spec, actualName, actualVersion }) {
   }
   const trimmed = spec.trim();
   const resolvedName = actualName ?? name;
-  const registry = () => ({
-    source: {
-      kind: 'registry',
-      name: resolvedName,
-      version: actualVersion,
-      ...(resolvedName === name ? {} : { alias: name }),
-    },
-  });
-
-  if (trimmed.startsWith('npm:')) {
-    if (typeof actualVersion !== 'string' || actualVersion.length === 0) {
-      return { source: null, reason: 'invalid-source' };
+  const registry = () => {
+    if (typeof actualVersion !== 'string' || !EXACT_VERSION.test(actualVersion)) {
+      return { source: null, reason: 'mutable-version' };
     }
-    return registry();
-  }
+    return {
+      source: {
+        kind: 'registry',
+        name: resolvedName,
+        version: actualVersion,
+        ...(resolvedName === name ? {} : { alias: name }),
+      },
+    };
+  };
+
+  if (trimmed.startsWith('npm:')) return registry();
   if (/^(file:|link:)/.test(trimmed)) {
     const path = trimmed.replace(/^(file:|link:)/, '');
     if (!path.startsWith('/')) return { source: { kind: 'local' }, reason: 'invalid-path-source' };
     return { source: { kind: 'local' } };
   }
-  if (trimmed.startsWith('/')) {
-    return { source: { kind: 'local' } };
-  }
+  if (trimmed.startsWith('/')) return { source: { kind: 'local' } };
   if (trimmed.startsWith('.') || trimmed.startsWith('~')) {
     return { source: { kind: 'local' }, reason: 'invalid-path-source' };
   }
   if (/^(git\+ssh:|ssh:|git@)/.test(trimmed)) return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
   if (/^(git:\/\/)/.test(trimmed)) return { source: { kind: 'local' }, reason: 'insecure-source' };
   if (/^(git\+|github:|gitlab:|bitbucket:|gist:)/.test(trimmed)
-    || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(#.*)?$/.test(trimmed)
-    || /^https?:\/\/[^?#]*\.git(#.*)?$/i.test(trimmed)
-    || /^https?:\/\/(?:github\.com|gitlab\.com|bitbucket\.org)\/[^?#]+(#.*)?$/i.test(trimmed)) {
+    || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(#.*)?$/.test(trimmed)) {
     return parseGitSource(trimmed);
   }
   if (/^https?:\/\//i.test(trimmed)) {
     if (!trimmed.startsWith('https://')) return { source: { kind: 'local' }, reason: 'insecure-source' };
-    if (/^https:\/\/[^/]*@/.test(trimmed) || trimmed.includes('?') || trimmed.includes('#')) {
+    const rawBase = trimmed.split('#')[0];
+    if (/^https:\/\/[^/]*@/.test(rawBase) || rawBase.includes('?')) {
       return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
     }
     let parsed;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(rawBase);
     } catch {
       return { source: { kind: 'local' }, reason: 'unverified-source' };
     }
-    if (!/^\/.+\.(tgz|tar\.gz|tar)$/i.test(parsed.pathname)) {
-      return { source: { kind: 'local' }, reason: 'unverified-source' };
+    if (/\.(tgz|tar\.gz|tar)$/i.test(parsed.pathname)) {
+      return {
+        source: {
+          kind: 'tarball',
+          url: rawBase,
+          requiresContentVerification: true,
+        },
+      };
     }
-    return {
-      source: {
-        kind: 'tarball',
-        url: trimmed,
-        requiresContentVerification: true,
-      },
-    };
+    const repositoryPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    const segments = repositoryPath.split('/');
+    if (segments.length === 2 && segments.every((segment) => segment.length > 0)) {
+      return parseGitSource(trimmed);
+    }
+    if (/^https:\/\/[^?#]*\.git(#.*)?$/i.test(trimmed)) return parseGitSource(trimmed);
+    return { source: { kind: 'local' }, reason: 'unverified-source' };
   }
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) {
     return { source: { kind: 'local' }, reason: 'unverified-source' };
   }
-  if (typeof actualVersion === 'string' && actualVersion.length > 0) return registry();
-  return { source: null, reason: 'invalid-source' };
+  return registry();
 }
 
 function parseGitSource(rawSpec) {
@@ -412,6 +465,7 @@ function parseGitSource(rawSpec) {
   if (base.startsWith('git://') || base.startsWith('http://') || base.startsWith('git+http://')) {
     return { source: { kind: 'local' }, reason: 'insecure-source' };
   }
+  if (/^https:\/\/[^/]*@/.test(base)) return { source: { kind: 'local' }, reason: 'auth-bearing-source' };
   const parameters = fragment.length === 0 ? [] : fragment.split('&');
   const commits = parameters.filter((part) => /^[0-9a-f]{40,64}$/i.test(part));
   const paths = parameters.filter((part) => part.startsWith('path:'));
@@ -469,6 +523,7 @@ function urlValidationReason(url) {
 export function validatePackageSource({ name, version, source, contentFingerprint, alias }) {
   if (typeof name !== 'string' || name.length === 0) return { ok: false, reason: 'missing-name' };
   if (typeof version !== 'string' || version.length === 0) return { ok: false, reason: 'missing-version' };
+  if (!EXACT_VERSION.test(version)) return { ok: false, reason: 'mutable-version' };
   if (typeof contentFingerprint !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(contentFingerprint)) {
     return { ok: false, reason: 'missing-content-fingerprint' };
   }
@@ -491,11 +546,14 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     case 'built-in':
       return { ok: false, reason: 'built-in-not-portable' };
     case 'registry':
-      if (typeof source.name !== 'string' || source.name.length === 0) {
+      if (typeof source.name !== 'string' || !PACKAGE_NAME.test(source.name)) {
         return { ok: false, reason: 'missing-source-name' };
       }
       if (source.name !== name && (typeof alias !== 'string' || alias !== name)) {
         return { ok: false, reason: 'source-name-mismatch' };
+      }
+      if (typeof source.version !== 'string' || !EXACT_VERSION.test(source.version)) {
+        return { ok: false, reason: 'mutable-version' };
       }
       if (source.version !== version) return { ok: false, reason: 'source-version-mismatch' };
       return { ok: true };

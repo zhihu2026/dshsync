@@ -116,7 +116,7 @@ test('captures directory and flat skills, binary resources, and minimal modes', 
 test('applies bounded safe traversal and reports omissions without content', async (t) => {
   const home = await makeProfile(t);
   const alpha = join(home.dshHome, 'skills', 'alpha');
-  await writeText(join(alpha, 'SKILL.md'), 'skill\n');
+  await writeText(join(alpha, 'SKILL.md'), 's\n');
   await writeText(join(alpha, 'small.txt'), 'ok\n');
   await writeText(join(alpha, 'big.txt'), '0123456789');
   await writeText(join(alpha, 'deep', 'nested', 'file.txt'), 'deep\n');

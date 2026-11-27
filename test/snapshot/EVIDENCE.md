@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 2)
+# M4 evidence — portable snapshot and privacy boundary (review round 3)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -22,21 +22,25 @@ node --test 'test/snapshot/*.test.mjs'
    ordering, DSHSYNC self-exclusion, approved Magpie roots, read-only plan only,
    root/ancestor link reporting, archive layout, work/omission budgets, refused
    row creation, shared source validation and the versioned staged fingerprint.
-3. A few existing tests were updated for the intentional API changes (removed
-   writer, `order:bundles`/`order:rows`, removed manifest-spec provenance fallback,
-   typed descriptors, `symlink-outside-approved`). Their failures were reviewed
+3. After reviewer-b, `test/snapshot/review-b.test.mjs` added 10 more
+   assertion-level tests; all 10 failed on tip 1997670 (`/tmp/m4-reviewb-red.log`) before
+   the round-3 fixes.
+4. Existing tests were updated for intentional API changes (removed writer,
+   `order:bundles`/`order:rows`, typed descriptors, endpoint/API device-local, slot-keyed
+   packages, exact source versions, field encoding). Their failures were reviewed
    as API-delta assertions, not product regressions.
 
 ## GREEN
 
-Final run: **46 tests, 46 pass, 0 fail** (`/tmp/m4-final-round2b.log`).
+Final run: **56 tests, 56 pass, 0 fail** (`/tmp/m4-postrebase.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
 | `capture.test.mjs` | 7 | trusted exact versions/sources, pinned Git, npm alias, split bundle/row order, portable typed fields, multiple instances, trusted source rejection, deterministic output |
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
-| `review.test.mjs` | 18 | every round-1 P1/P2, typed default rc.5 schemas, required bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review-b.test.mjs` | 10 | round-2 reviewer: endpoint/API device-local, expression-safe leaf merge, marker-first admission, canonical flat containment + root-credential boundary, exact semver/tarball-first/custom-forge sources, slot identity, unified membership, rc.5 defaults/field encoding, `.system`/case eligibility |
 | `helpers.mjs` | 0 | synthetic fixtures/canaries only |
 
 Evidence highlights:
@@ -86,15 +90,35 @@ Evidence highlights:
     `{root,path,mode,contentDigest}`; fingerprint includes mode + content,
     `ref` is `blob:<contentDigest>`.
 - `createPortablePolicy`, `collectPortableConfig`, `validatePortableValue`:
-  typed leaf descriptors; default `providers.*` allows only typed
-  `displayName`/`api`/safe `baseURL`; `apiKey`/headers are secret; `apiKeyEnv`
-  is device-local; `compat`/`models`/retry objects are not portable.
+  typed leaf descriptors; default `providers.*` allows only typed `displayName`;
+  `baseURL`/`api` are device-local (an endpoint or route selector cannot change
+  the credential destination), API-key fields and headers are secret, `apiKeyEnv`
+  is device-local, and `compat`/`models`/retry objects are not portable.
+  `projectPluginRows` refuses updates through target `!!js` expressions or
+  incompatible target containers and preserves the original.
+- Capture uses dependency-slot identity: `plugin:<slot>` with
+  `{name: canonical package, slot, version, source, contentFingerprint}`; projection
+  actions carry both `slot` and canonical `name`, and an unaliased target package
+  does not satisfy an aliased dependency slot. Registry descriptors require exact
+  semver; HTTPS tarballs are classified before hosted repositories, and any
+  two-segment HTTPS repository is Git.
+- Membership is resolved once: built-in, self and unmanaged rows cannot reappear
+  through `pluginConfigs`; config, enablement, both orders and package items
+  use the same eligible row set. Self install aliases are filtered from bundle
+  order.
+- Skill capture admits the exact `SKILL.md` marker before any resource, so a
+  marker over a budget removes the whole bundle; dsh-home `.system` is omitted,
+  `.md`/`SKILL.md` case is exact, and approvals canonicalize flat files and
+  reject credential components at and above the approved root boundary.
 - `parsePackageSource`, `validatePackageSource`, `sanitizePackageSource`:
   exact registry version/name/alias agreement; HTTPS-only Git with full commit
   and at most one safe `path:` subdirectory; HTTPS tarball with required staged
   verification; absolute local paths become path-free local sources; SSH/SCP,
   HTTP, userinfo, query/fragment, mutable refs, unrecognized URLs become
   blocked local mappings with no raw URL.
+- `encodeConfigFieldPath` / `decodeConfigFieldPath`: exact key segments survive
+  dotted provider route names (`providers.team%2Ecloud.displayName`); projection
+  decodes them before classification.
 - `stagedPackageFingerprint` / `PACKAGE_TREE_ALGORITHM`:
   `sha256('dshsync-package-tree@1\n' + records)` with sorted, length-framed
   `F`/`L` records; file payload carries mode + content length + content bytes;

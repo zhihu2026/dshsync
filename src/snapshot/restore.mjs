@@ -6,6 +6,7 @@ import {
   validatePortableValue,
   validatePackageSource,
   sanitizePackageSource,
+  decodeConfigFieldPath,
   FIELD_PORTABILITY,
 } from './policy.mjs';
 import { planSnapshotFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
@@ -52,29 +53,49 @@ function parsePluginKey(key) {
 }
 
 function parseFieldPath(field) {
-  const segments = field.split('.');
-  if (segments.length === 0) return undefined;
-  for (const segment of segments) {
-    if (segment.length === 0 || PROTECTED_KEYS.has(segment)) return undefined;
+  return decodeConfigFieldPath(field);
+}
+
+function expectContainer(existing, nextSegment) {
+  const expectArray = INDEX_PATTERN.test(nextSegment ?? '');
+  if (existing === undefined) return { create: expectArray ? [] : {} };
+  if (isDynamicValue(existing)) return { error: 'target-expression' };
+  if (expectArray) {
+    if (!Array.isArray(existing)) return { error: 'path-conflict' };
+  } else if (Array.isArray(existing) || existing === null || typeof existing !== 'object') {
+    return { error: 'path-conflict' };
   }
-  return segments;
+  return { container: existing };
 }
 
 function ensureContainer(node, segment, nextSegment) {
+  if (isDynamicValue(node)) return { error: 'target-expression' };
   if (Array.isArray(node)) {
     if (!INDEX_PATTERN.test(segment)) return { error: 'path-conflict' };
     const index = Number(segment);
-    if (node[index] === undefined) node[index] = INDEX_PATTERN.test(nextSegment ?? '') ? [] : {};
-    if (node[index] === null || typeof node[index] !== 'object') return { error: 'path-conflict' };
+    const expected = expectContainer(node[index], nextSegment);
+    if (expected.error !== undefined) return expected;
+    if (expected.create !== undefined) node[index] = expected.create;
     return { container: node[index] };
   }
   if (node === null || typeof node !== 'object') return { error: 'path-conflict' };
-  if (node[segment] === undefined) node[segment] = INDEX_PATTERN.test(nextSegment ?? '') ? [] : {};
-  if (node[segment] === null || typeof node[segment] !== 'object') return { error: 'path-conflict' };
+  const expected = expectContainer(node[segment], nextSegment);
+  if (expected.error !== undefined) return expected;
+  if (expected.create !== undefined) node[segment] = expected.create;
   return { container: node[segment] };
 }
 
-function setField(config, segments, value) {
+function targetLeafError(descriptor, existing) {
+  if (existing === undefined) return undefined;
+  if (isDynamicValue(existing)) return 'target-expression';
+  const list = descriptor.type === 'string[]' || descriptor.type === 'integer[]';
+  if (list) return Array.isArray(existing) ? undefined : 'target-incompatible';
+  return Array.isArray(existing) || existing === null || typeof existing === 'object'
+    ? 'target-incompatible'
+    : undefined;
+}
+
+function setField(config, segments, value, descriptor) {
   let node = config;
   for (let index = 0; index < segments.length - 1; index += 1) {
     const result = ensureContainer(node, segments[index], segments[index + 1]);
@@ -87,9 +108,13 @@ function setField(config, segments, value) {
     if (!INDEX_PATTERN.test(last)) return { error: 'path-conflict' };
     const index = Number(last);
     previous = node[index];
+    const error = targetLeafError(descriptor, previous);
+    if (error !== undefined) return { error };
     node[index] = cloneJson(value);
   } else {
     previous = node[last];
+    const error = targetLeafError(descriptor, previous);
+    if (error !== undefined) return { error };
     node[last] = cloneJson(value);
   }
   return { previous };
@@ -236,7 +261,7 @@ export function projectPluginRows({ items, policy, target } = {}) {
       refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
       continue;
     }
-    const result = setField(row.config, segments, item.value);
+    const result = setField(row.config, segments, item.value, descriptor);
     if (result.error !== undefined) {
       if (created) {
         byId.delete(parsed.id);
@@ -270,12 +295,13 @@ export function projectPluginRows({ items, policy, target } = {}) {
 /** Backwards-compatible name for the row-aware projection. */
 export const projectPluginConfigs = projectPluginRows;
 
-function indexByName(records) {
+function indexBySlot(records) {
   const map = new Map();
   if (!Array.isArray(records)) return map;
   for (const record of records) {
     if (record !== null && typeof record === 'object' && typeof record.name === 'string') {
-      map.set(record.name, record);
+      const slot = typeof record.slot === 'string' && record.slot.length > 0 ? record.slot : record.name;
+      map.set(slot, record);
     }
   }
   return map;
@@ -288,55 +314,76 @@ function indexByName(records) {
  */
 export function projectPluginPackages({ items, target } = {}) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
-  const installed = indexByName(target?.installed);
-  const localMappings = indexByName(target?.localMappings);
+  const installed = indexBySlot(target?.installed);
+  const localMappings = indexBySlot(target?.localMappings);
   const actions = [];
 
   for (const item of items) {
     if (item?.kind !== 'plugin') continue;
-    const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.key;
+    const slot = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.key;
     const value = item.value;
-    if (value === null || typeof value !== 'object' || typeof value.version !== 'string') {
-      actions.push({ name, action: 'blocked', reason: 'invalid-plugin-item' });
+    if (value === null || typeof value !== 'object' || typeof value.version !== 'string'
+      || typeof value.name !== 'string') {
+      actions.push({ slot, name: slot, packageName: slot, action: 'blocked', reason: 'invalid-plugin-item', version: value?.version });
       continue;
     }
+    if (typeof value.slot === 'string' && value.slot !== slot) {
+      actions.push({ slot, name: value.name, packageName: value.name, action: 'blocked', reason: 'slot-mismatch', version: value.version });
+      continue;
+    }
+    const canonicalName = value.name;
     const validation = validatePackageSource({
-      name,
+      name: canonicalName,
       version: value.version,
       source: value.source,
       contentFingerprint: value.contentFingerprint,
-      alias: value.source?.alias,
+      alias: slot,
     });
     if (!validation.ok) {
       actions.push({
-        name,
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
         action: 'blocked',
         reason: validation.reason,
         version: value.version,
       });
       continue;
     }
-    const local = localMappings.get(name);
+    const sameIdentity = (record) => record.name === canonicalName;
+    const local = localMappings.get(slot);
     if (local !== undefined) {
-      if (local.version === value.version && local.contentFingerprint === value.contentFingerprint) {
+      if (sameIdentity(local) && local.version === value.version
+        && local.contentFingerprint === value.contentFingerprint) {
         actions.push({
-          name,
+          slot,
+          name: canonicalName,
+          packageName: canonicalName,
           action: 'keep-local',
           version: value.version,
           reason: 'local-mapping-match',
           contentFingerprint: value.contentFingerprint,
         });
       } else {
-        actions.push({ name, action: 'blocked', reason: 'local-mapping-mismatch', version: value.version });
+        actions.push({
+          slot,
+          name: canonicalName,
+          packageName: canonicalName,
+          action: 'blocked',
+          reason: 'local-mapping-mismatch',
+          version: value.version,
+        });
       }
       continue;
     }
-    const current = installed.get(name);
-    if (current !== undefined
+    const current = installed.get(slot);
+    if (current !== undefined && sameIdentity(current)
       && current.version === value.version
       && current.contentFingerprint === value.contentFingerprint) {
       actions.push({
-        name,
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
         action: 'keep',
         version: value.version,
         reason: 'installed-content-match',
@@ -345,11 +392,20 @@ export function projectPluginPackages({ items, target } = {}) {
       continue;
     }
     if (value.source.kind === 'local') {
-      actions.push({ name, action: 'blocked', reason: 'local-mapping-missing', version: value.version });
+      actions.push({
+        slot,
+        name: canonicalName,
+        packageName: canonicalName,
+        action: 'blocked',
+        reason: 'local-mapping-missing',
+        version: value.version,
+      });
       continue;
     }
     actions.push({
-      name,
+      slot,
+      name: canonicalName,
+      packageName: canonicalName,
       action: 'install',
       version: value.version,
       source: sanitizePackageSource(value.source),
@@ -364,7 +420,7 @@ export function projectPluginPackages({ items, target } = {}) {
     });
   }
 
-  actions.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  actions.sort((left, right) => (left.slot < right.slot ? -1 : left.slot > right.slot ? 1 : 0));
   return { actions, blocked: actions.some((action) => action.action === 'blocked') };
 }
 

@@ -5,6 +5,7 @@ import { stagedPackageFingerprint } from './package.mjs';
 import {
   collectPortableConfig,
   createPortablePolicy,
+  encodeConfigFieldPath,
   sanitizePackageSource,
   validatePackageSource,
 } from './policy.mjs';
@@ -84,12 +85,24 @@ function validFingerprint(value) {
 
 async function trustedPluginItems({ profileDir, inventory, omissions, excluded }) {
   const items = [];
-  const seenNames = new Set();
+  const seenSlots = new Set();
   const managed = new Map();
   const builtIn = new Set();
+  const excludedNames = new Set();
   for (const record of inventory.plugins ?? []) {
     if (record === null || typeof record !== 'object' || typeof record.name !== 'string') continue;
-    if (excluded(record.name)) continue;
+    const slot = typeof record.slot === 'string' && record.slot.length > 0
+      ? record.slot
+      : typeof record.dependencyName === 'string' && record.dependencyName.length > 0
+        ? record.dependencyName
+        : record.source?.kind === 'registry' && typeof record.source.alias === 'string' && record.source.alias.length > 0
+          ? record.source.alias
+          : record.name;
+    if (excluded(record.name) || excluded(slot)) {
+      excludedNames.add(record.name);
+      excludedNames.add(slot);
+      continue;
+    }
     if (record.source?.kind === 'built-in') {
       if (typeof record.patchId === 'string' && record.patchId.length > 0) builtIn.add(record.patchId);
       continue;
@@ -98,9 +111,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: record.name, reason: 'plugin-version-missing' });
       continue;
     }
-    const installKey = record.source?.kind === 'registry' && typeof record.source.alias === 'string'
-      ? record.source.alias
-      : record.name;
+    const installKey = slot;
     const installed = await installedPackage(profileDir, installKey);
     let contentFingerprint = record.contentFingerprint;
     if (installed !== undefined && !installed.unreadable) {
@@ -135,7 +146,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       version: record.version,
       source: record.source,
       contentFingerprint,
-      alias: record.source?.alias,
+      alias: slot,
     });
     if (!validation.ok) {
       omissions.push({
@@ -146,16 +157,20 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       });
       continue;
     }
+    const sanitizedSource = sanitizePackageSource(record.source);
     const value = {
       name: record.name,
+      slot,
       version: record.version,
-      source: sanitizePackageSource(record.source),
+      source: sanitizedSource?.kind === 'registry'
+        ? { ...sanitizedSource, ...(slot === record.name ? {} : { alias: slot }) }
+        : sanitizedSource,
       contentFingerprint,
     };
-    if (!seenNames.has(record.name)) {
-      seenNames.add(record.name);
+    if (!seenSlots.has(slot)) {
+      seenSlots.add(slot);
       items.push({
-        key: `plugin:${record.name}`,
+        key: `plugin:${slot}`,
         kind: 'plugin',
         category: SNAPSHOT_CATEGORIES.PLUGIN,
         value,
@@ -177,7 +192,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       });
     }
   }
-  return { items, managed, builtIn };
+  return { items, managed, builtIn, excludedNames };
 }
 
 async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }) {
@@ -225,6 +240,7 @@ async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }
     }
     const value = {
       name: installed.name,
+      slot: name,
       version: installed.version,
       source,
       contentFingerprint: installed.fingerprint,
@@ -252,7 +268,7 @@ function keysForRow(id, name) {
   };
 }
 
-function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded }) {
+function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded, eligibleRowIds }) {
   const items = [];
   if (pluginConfigs === undefined) return items;
   if (!Array.isArray(pluginConfigs)) {
@@ -274,7 +290,24 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded }) {
   }
   records.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   for (const record of records) {
-    if (excluded(record.name)) continue;
+    if (excluded(record.name)) {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        path: record.id,
+        reason: 'row-excluded',
+      });
+      continue;
+    }
+    if (!eligibleRowIds.has(record.id)) {
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: record.name,
+        path: record.id,
+        reason: 'row-not-managed',
+      });
+      continue;
+    }
     const existing = rows.get(record.id);
     if (existing !== undefined && existing.name !== record.name) {
       omissions.push({
@@ -294,8 +327,18 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded }) {
     const keys = keysForRow(record.id, record.name);
     for (const field of collected.fields) {
       const value = field.value;
+      const encodedField = encodeConfigFieldPath(field.segments);
+      if (encodedField === undefined) {
+        omissions.push({
+          category: SNAPSHOT_CATEGORIES.PLUGIN,
+          scope: record.name,
+          path: field.path,
+          reason: 'unrepresentable-field',
+        });
+        continue;
+      }
       items.push({
-        key: keys.config(field.path),
+        key: keys.config(encodedField),
         kind: 'setting',
         category: SNAPSHOT_CATEGORIES.PLUGIN,
         value,
@@ -314,12 +357,12 @@ function captureConfigs({ pluginConfigs, policy, omissions, rows, excluded }) {
   return items;
 }
 
-function selectedBundleOrder(manifest, inventory, excluded) {
+function selectedBundleOrder(manifest, inventory, excludedNames, excluded) {
   const source = Array.isArray(inventory?.bundleOrder) ? inventory.bundleOrder : manifest?.dsh?.profile?.bundles;
   if (!Array.isArray(source)) return [];
   const order = [];
   for (const name of source) {
-    if (typeof name !== 'string' || excluded(name) || order.includes(name)) continue;
+    if (typeof name !== 'string' || excludedNames.has(name) || excluded(name) || order.includes(name)) continue;
     order.push(name);
   }
   return order;
@@ -371,6 +414,8 @@ export async function captureSnapshot(options = {}) {
 
   let pluginItems;
   const rows = new Map();
+  let excludedNames = new Set();
+  let eligibleRowIds = new Set();
   if (inventory !== undefined) {
     if (inventory === null || typeof inventory !== 'object') {
       throw new SnapshotError('INVALID_INVENTORY', 'inventory must be trusted Desktop metadata');
@@ -386,8 +431,12 @@ export async function captureSnapshot(options = {}) {
       if (!rows.has(row.id)) rows.set(row.id, row);
     }
     const builtInRows = trusted.builtIn;
+    excludedNames = trusted.excludedNames;
     const orderedManagedIds = new Set(
       Array.isArray(inventory.rowOrder) ? inventory.rowOrder.filter((id) => typeof id === 'string') : [],
+    );
+    eligibleRowIds = new Set(
+      [...trusted.managed.keys(), ...orderedManagedIds].filter((id) => !builtInRows.has(id)),
     );
     for (const row of inventory.rows ?? []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) {
@@ -425,6 +474,7 @@ export async function captureSnapshot(options = {}) {
       omissions,
       excluded,
     });
+    eligibleRowIds = new Set(pluginItems.map((item) => item.value.slot ?? item.key.slice('plugin:'.length)));
   }
 
   const configItems = captureConfigs({
@@ -433,9 +483,10 @@ export async function captureSnapshot(options = {}) {
     omissions,
     rows,
     excluded,
+    eligibleRowIds,
   });
 
-  const bundles = selectedBundleOrder(manifest, inventory, excluded);
+  const bundles = selectedBundleOrder(manifest, inventory, excludedNames, excluded);
   const bundleItem = {
     key: 'order:bundles',
     kind: 'order',
