@@ -1,0 +1,161 @@
+# DSHSYNC 同步协调层（`src/sync`）
+
+> 依赖：M3 `src/plan`（三方决策）、M2 `src/vault`（密封与条件 WebDAV）、M4 `src/snapshot`（可移植快照）。
+> 本模块不读写用户凭据；口令与 WebDAV 登录由宿主（M7 `ctx.credentials`）按设备本机保存，协调器只在单次调用内使用。
+> Node ESM `.mjs`，仅标准库；无第三方依赖。
+
+## 模块布局
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.mjs` | M7 宿主门面 `createSyncCoordinator(input)`；解析凭据、装配默认端口、缓存引擎、导出设置常量。 |
+| `engine.mjs` | 协调状态机：preview / apply / syncNow / follow / followOnce / automaticTick / undo / restore / restoreUndo / repairRemote / recover / status / devices。 |
+| `documents.mjs` | M4 `snapshotEntries` / `snapshotFromEntries` 之上的条目编解码；保留未参与本次计划的远端条目。 |
+| `observation.mjs` | 观察令牌、`confirmationTag`、版本/peer 指纹、UI 脱敏。 |
+| `settings.mjs` | 模式（`bidirectional` / `follow-server`）、自动同步间隔（0/3/15/30/60）、分类（plugin/instruction/skill）。 |
+| `state.mjs` | 设备本地状态（内存/文件原子写），只保存非敏感协调状态。 |
+| `defaults.mjs` | 运行时动态加载 `../plan`、`../vault`、`../snapshot`，供宿主门面使用。 |
+
+## 宿主门面（M7 契约）
+
+```js
+const coordinator = await createSyncCoordinator({
+  profileDir, stateDir,
+  desktop: { version, hostProtocolVersion },     // 受信 rc.5 身份
+  settings: { get(), update(patch) },            // M7 设备本机设置
+  secrets: { passphrase(), webdav(), describe() }, // 只在设备本机；绝不进入同步快照
+  mode, seed, logger,
+  ports,                                          // 可选：测试/宿主注入的窄端口
+});
+```
+
+方法（全部返回 JSON 可序列化、已脱敏；错误抛 `SyncError`，字段 `{code,message,details}`）：
+
+- `status()` → `{vaultId, deviceId, connected, paired, mode, follow:{enabled,intervalMinutes}, devices:[{id,name,version,current,upgradeRequired,trusted}], upgradeFirst, version:{local,remote,comparison,equal,lowerDevice}, remote:{valid,headGeneration,invalid?:{reason,confirmationTag}}, transaction:{state:'confirmed'|'pending'|'unknown',reason,restartRequired}, lastResult, undoAvailable, restoreAvailable, baseRevisionId, code}`
+- `connect({pairWith})` → 只读连接检查后写入本机 peer 记录（含认证 `dshVersion`），返回 `{vaultId,deviceId,paired,devices}`；`pairWith` 是本地保留的设备 ID 数组，必须包含本机。
+- `preview({categories, expectedHeadGeneration?})` → `{status:'ready'|'conflict'|'blocked'|'noop', plan, observation:{planRevision,headGeneration,confirmationTag,...}, confirmation:{required,reasons}, localOnly, guidance}`
+- `apply({revision, choices, seed, confirmFirstPull})` → `{status:'applied'|'noop'|'conflict'|'blocked'|'pending'|'unknown'|'stale-preview', undoRevision?, changed:{local,remote}, replacement, headGeneration, transaction?, schemaVersion}`
+  - `seed:true` 只用于“服务器尚无快照”的首次上传；已有服务器快照的首次采用使用 `confirmFirstPull:true`（仍绑定同一 `revision` 观察）。
+- `resumeFollow({key|keys})` → 释放字段级“仅本机保留”，让下一次预览/应用/自动 tick 重新跟随服务器。
+- `follow({enabled, intervalMinutes})` → `{enabled, intervalMinutes, nextPollAt, mode}`；间隔与模式是独立状态。
+- `followOnce()` → 显式、单次、**pull-only** 跟随（永不 publish）；不是调度入口。
+- `resumeFollow` → `{status:'noop', code:'resume-follow-queued', released:[keys], localOverrides}`；未识别 ID → `blocked` `unknown-local-override`。
+- `automaticTick()` / `autoSyncTick()` → 按当前配置模式执行的自动 tick：`follow-server` 只拉取；`bidirectional` 可合并/推送；绝不自动 `seed`、自动提升首次加入权威、自动 restore/repair。重复 tick 串行执行。
+- `undo({revision})` → `{status:'undone'|'blocked'|'pending'|'unknown', reason?, undoRevision?}`；仅本机。
+- `restore({expectedHeadGeneration, confirmationTag})` → 显式从服务器恢复；`restoreUndo({restoreRevision})` 撤销该恢复。
+- `repairRemote({expectedHeadGeneration, confirmationTag})` → 仅在远端 head 明确无效时修复；`{status:'repaired'|'blocked'|'stale-preview', quarantineId?, revision?}`
+- `devices()`、`clearLastResult()`、`updateSettings(patch)`、`recover()`、`dispose()`、`syncNow(options)`（preview+apply 一步）。
+- 所有门面 DTO 带 `schemaVersion: 1`；`status` 暴露 `undoAvailable`/`undoRevision`、`restoreAvailable`/`restoreRevision`、`localOverrides`、`writeStrategy` 与 M5 `transaction`，均与 `lastResult` 独立。
+- 分类映射导出：`CATEGORY_SETTING_KEYS = {plugins:'plugin',instructions:'instruction',skills:'skill'}` 与 `categoriesFromSettings(flags)`。
+
+### 预览与确认绑定
+
+`preview` **只读**（不 PUT/不 MKCOL/不写本地状态文件）；观察令牌保存于本进程内，`apply`/`restore` 必须携带同一 `revision`/`headGeneration`/`confirmationTag`。应用前：
+
+1. 重新读取远端 head（generation/revision/validator）与认证 peer 记录（含 `dshVersion`、完整记录摘要）；
+2. 重新读取本机全量快照并比较适用域摘要；
+3. 用相同模式、分类、首次加入权威重算整份计划，比较 `plan.revision`；
+4. 冲突选择必须与当前冲突键集合完全一致，再按选择重建并再次要求 `ready`。
+
+任一项变化 → `stale-preview`（`head-changed` / `peer-changed` / `local-changed` / `override-changed` / `plan-changed` / `revision-mismatch` / `choice-set-mismatch`）。
+
+`preview.confirmation = {required, reasons, kind, firstJoin, needsInitialPublication, seedRequired, firstPullConfirmationRequired, requiredInput}`：
+- `initialize-publish`（远端无快照）：`seedRequired:true`，`requiredInput:'seed'`；
+- `first-join-server-authority` / `first-join-local-authority`（远端已有快照）：`firstPullConfirmationRequired:true`，`requiredInput:'confirmFirstPull'`；
+- 自动 tick 永不提供上述确认。
+
+## 内部端口（窄接口）
+
+```js
+createSyncEngine({
+  plan,        // M3: buildPlan, stateDigest, createUndoRecord, undoPlan, versionIdentity, compareDshVersions
+  store,       // M2 vault store: readHead, readRevision, publish, repairHead, verifyConnection
+  peers,       // M2 createPeerRegistry({store,passphrase,pairedDeviceIds})
+  snapshots,   // M2 packSnapshot/unpackSnapshot
+  documents,   // { decode(entries), encode({items,previous,source,readBlob}) }
+  desktop,     // 见下
+  stateStore, deviceId, vaultId, dshVersion, passphraseProvider, now
+})
+```
+
+Desktop 端口（M6 导出 `createDesktopPort({hostAdapter, captureSnapshot, projectSnapshot, roots, stageRoot, ...})`：使用 M5 `hostAdapter.transactionOptions()`/`readInventory()`/`pluginConfigs()` 与 M4 capture/projection；M7 只负责从真实 ctx 取得 Host 事实并注入，不重复实现映射。底层 `buildDesktopPort` 仍可单独使用）：
+- M5 `pluginConfigs()` 按 async 调用；`readInventory().rows` 包含可解析的 disabled 行，`rowOrder` 仅启用行。
+- `rowOmissions` 合并进 capture omissions；出现 `row-id-unresolved`/`row-name-mismatch` 时整次同步 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
+
+```js
+capture({ categories }) -> { items, dshVersion, omissions, absentKeys?, blobs?, source }
+readBlob(ref) -> Buffer
+apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs }) ->
+  { status: 'committed'|'restart-pending'|'activation-deferred'|'rolled-back'|'failed'|'unknown'|'rejected'|'applied', code? }
+```
+
+映射：
+- 只有 `committed` 视为 applied；`restart-pending`/`activation-deferred` 保持 `pending`，`transaction.restartRequired` 报告，直到后续验证。
+- `unknown`/`failed` 是**不确定副作用**：立即重读本机摘要，与计划前/计划后摘要比对；匹配计划后 → 视为已应用，匹配计划前 → 未应用，其他 → 本机被并发修改。
+- 已知 `rolled-back` 明确报告 `local-apply-rolled-back`，本机保持回滚后的可用状态，不重复发布。
+- `rejected`（`plan-mismatch` 等）不修改本机。
+
+## 版本门禁
+
+- 权威来源：M2 认证 peer 记录的 `dshVersion`（完整 SemVer，含 prerelease/build，HMAC 覆盖）。缺失/无法解析/未配对 → `blocked`（`peer-dsh-version-missing`、`dsh-version-invalid`、`peer-version-mismatch`、`peer-untrusted`）。
+- 整数 `version` 是独立的记录计数器，**不参与** DSH 一致性比较。
+- 全部已配对设备必须对同一完整版本；直接使用 `buildPlan` 的完整 SemVer 语义序与相等规则，`same-version-alignment` 也会暂停。
+- 启动/确认/提交前都重读并比较 peer 记录摘要；head 的 `deviceId` 必须属于已配对设备。
+- 升级后两端版本一致，下一次获批预览才会建立新快照（有实际变更时）；跟随模式不因升级自行发布。
+
+## 模式、自动同步与跟随
+
+- `bidirectional`：三方合并；同项双方修改 → `conflict`，整份计划暂停，不部分应用；选择 `local|remote|delete` 后重建计划。
+- `follow-server`：只产生 `keep`/`pull`/`delete-local`，协调器断言远端零变更；被替换的原内容进入 Desktop 保留副本与 M3 undo 记录。
+- 自动同步默认开启、3 分钟；可设 0/3/15/30/60；关闭只停止轮询，保留服务器版本。`automaticTick` 使用当前模式，绝不自动确认首次加入。
+- 关闭分类时，两侧各自保留该分类数据；预览把被禁用分类/被排除键列入 `localOnly`。重新开启分类时按首次加入决策（不是删除）。
+
+### 字段级“仅本机保留”与重新跟随
+
+- 仅对上一次成功同步 **pull 覆盖** 过的 `kind:'setting'`、`category:'plugin'`（可移植插件配置）字段。
+- 条件：本机当前值等于该次同步的 `previousLocal`，且远端该字段当前仍等于那次应用的值（按字段比较，不因无关远端改动而失效）。
+- 命中时该键从 planner 输入中排除（不 pull/push/delete），列入 `preview.localOnly` 与 `status.localOverrides`：`{key,kind,category,label,reason:'local-override',action:'resumeFollow'}`。
+- 双方都修改同一字段（包括本机“改回”）不推断胜出，仍走正常冲突；`resumeFollow` 显式释放后下一次应用才重新采用服务器值。
+
+## 冲突、撤销、恢复与修复
+
+- 冲突：`apply` 返回 `conflict` + 冲突键；未解决前不写本机、不写远端。
+- 撤销：`createUndoRecord` 的原始对象（含 M3 `recordDigest`）原样持久化；`undo` 用**未分类过滤**的当前本机全量捕获，受影响键要么存在要么被显式验证缺席；任一受影响键有新编辑 → `newer-local-edits`，不部分撤销。仅本机，远端不变。
+- 从服务器恢复：与普通跟随分离；要求预览的 `headGeneration` + `confirmationTag`，保存单独的恢复撤销记录。
+- 远端修复：仅 `readHead().invalid` 时可用；要求 `confirmationTag` + `headGeneration`，重验 peer 认证/版本，使用保存的有效 revision 建立新 head，原远端对象由 M2 隔离保存并以原修订条件更新。正常 head 一律拒绝；口令失败绝不覆盖。
+
+## 远端组合与保留
+
+远端发布使用上一版本解码出的**全量 items** 作为底图，只替换本次计划中的远端动作结果：
+
+- 计划外分类（关闭的分类）保持原值；
+- `excluded`（`ambiguous-kind` / `ambiguous-category`）键不生成删除或覆盖，保持远端原值；
+- 文件条目按路径与模式原样保留/复制；`readBlob` 优先使用本机/远端既有 blob，避免重复内容；
+- 跟随模式永不组合远端条目。
+
+## 正确性边界（必须明确）
+
+- 协调层不直接使用 HTTP `If-Match`，也不构造/比较原始弱 ETag。head 的 `revisionToken`（M10：`etag:<strong-etag>` 或 `digest:<sha256>`）优先作为不透明 validator；只有弱 ETag 且无 token → `blocked` `weak-etag`。
+- M10 写入策略资格化 `store.qualifyWriteStrategy()` 只在 `connect` 或首次实际写入前调用；纯 `preview`/`status` 绝不触发，也不在操作中途切换策略。
+- 版本登记与 head 发布**不是**一个原子跨资源条件：本实现的保证是“效果前立即重验已配对设备身份/完整版本/记录摘要 + head 语义 generation/validator 的 CAS + 效果后仍可检测并发变化”。它不能声称 head ETag 本身验证了设备版本；并发升级在写入后仍可能被检测为需要重新预览，而不是被原子阻止。
+- 不确定写入不盲目重试：保留 pending（attempted revision、写入前 head 观察、计划摘要），`recover()` 只做核对/清理，下一次发布必须来自新的获批预览。
+- 状态与错误输出只含脱敏摘要：无原始配置值、无 blob、无 DAV URL、无 ETag/凭据；计划项值与引用以 `[redacted]`/`[blob-ref]` 表示。
+
+## 测试
+
+```bash
+# 依赖合入 main 后（M2/M4 已存在）
+node --test test/sync/*.test.mjs
+
+# 依赖尚未合入时：把 M2/M4 分支真实模块复制到影子工作区运行（见 test/sync/EVIDENCE.md）
+test/sync/harness.sh
+```
+
+worktree 内若缺 `src/vault` / `src/snapshot`，集成测试会以明确原因 skip，不会伪装通过；`harness.sh` 给出真实 GREEN。`test/sync/desktop-port.test.mjs` 不依赖上游，可在 worktree 直接运行。
+
+## 尚未完成 / 需上游落地
+
+- 真实 Desktop 挂载：M6 已提供 `createDesktopPort`/`buildDesktopPort` glue；仍需要 M7 从真实 ctx 取得 M5 `hostAdapter` 与 M4 模块并注入。未注入时同步操作返回 `blocked` `desktop-unavailable`，不把未接入路径标记为已实现。
+- M5 的 `localDigest` 若由事务暴露，协调层用它作为 `expectedLocalDigest`；否则回退 M3 scoped digest。真实 M5 若要求其自身 profile 摘要，需要事务导出 `localDigest()`（已向 M5/tower 提出）。
+- M2/M4 分支尚未合入 main；本分支基于已合入的 M3 + 工作树中的 `src/sync`。
+- 真实 M4 分类/顺序键最终形态（`order:bundles` / `order:rows`）会由 M4 适配器映射；协调层按“每键独立 kind/category”处理，不推断顺序。
