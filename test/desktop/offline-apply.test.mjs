@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { lstat, mkdir, readFile, readdir, readlink, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  makeFixture, createTransaction, requestWith, installAction, rowChange, RELEASE, changedEntries, snapshotTree,
+  makeFixture, createTransaction, requestWith, installAction, rowChange, RELEASE, changedEntries, snapshotTree, digestFile,
 } from './helpers.mjs'
 
 function withoutJournal(snapshot) {
@@ -295,7 +296,7 @@ test('portable file writes back up a symlinked skill root and never write outsid
   await symlink(source, join(skills, 'magpie-skill'))
   const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
   const result = await tx.apply(requestWith({
-    files: { writes: [{ root: 'agents-home', path: 'skills/magpie-skill/SKILL.md', data: '# synced\n', mode: 0o644 }] },
+    files: { writes: [{ root: 'agents-home', path: 'skills/magpie-skill/SKILL.md', data: '# synced\n', contentDigest: digestFile('# synced\n'), mode: 0o644 }] },
   }))
   assert.equal(result.ok, true, JSON.stringify(result))
   const destination = join(skills, 'magpie-skill', 'SKILL.md')
@@ -326,9 +327,9 @@ async function readdirRecursive(root) {
 
 test('portable file writes refuse escapes, symlinked parent components and destinations that are directories', async () => {
   const fixture = await makeFixture()
-  const tx = await createTransaction(fixture)
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
   const escape = await tx.apply(requestWith({
-    files: { writes: [{ root: 'agents-home', path: '../outside.txt', data: 'x', mode: 0o644 }] },
+    files: { writes: [{ root: 'agents-home', path: '../outside.txt', data: 'x', contentDigest: digestFile('x'), mode: 0o644 }] },
   }))
   assert.equal(escape.ok, false)
   assert.equal(escape.code, 'invalid-path')
@@ -339,7 +340,7 @@ test('portable file writes refuse escapes, symlinked parent components and desti
   await writeFile(join(outside, 'existing.md'), 'outside stays untouched\n')
   await symlink(outside, join(fixture.agentsHome, 'linked-skills', 'child'))
   const parentLink = await tx.apply(requestWith({
-    files: { writes: [{ root: 'agents-home', path: 'linked-skills/child/SKILL.md', data: 'x', mode: 0o644 }] },
+    files: { writes: [{ root: 'agents-home', path: 'linked-skills/child/SKILL.md', data: 'x', contentDigest: digestFile('x'), mode: 0o644 }] },
   }))
   assert.equal(parentLink.ok, true, JSON.stringify(parentLink))
   const destinationInfo = await lstat(join(fixture.agentsHome, 'linked-skills', 'child', 'SKILL.md'))
@@ -349,7 +350,7 @@ test('portable file writes refuse escapes, symlinked parent components and desti
 
   await mkdir(join(fixture.agentsHome, 'AGENTS.md'), { recursive: true })
   const directory = await tx.apply(requestWith({
-    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: 'x', mode: 0o644 }] },
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: 'x', contentDigest: digestFile('x'), mode: 0o644 }] },
   }))
   assert.equal(directory.ok, false)
   assert.equal(directory.code, 'destination-is-directory')
@@ -368,7 +369,7 @@ test('a failed verification restores the symlinked skill root and the previous f
   const tx = await createTransaction(fixture)
   const result = await tx.apply(requestWith({
     packages: [await installNewBundle(fixture)],
-    files: { writes: [{ root: 'agents-home', path: 'skills/magpie-skill/SKILL.md', data: '# synced\n', mode: 0o644 }] },
+    files: { writes: [{ root: 'agents-home', path: 'skills/magpie-skill/SKILL.md', data: '# synced\n', contentDigest: digestFile('# synced\n'), mode: 0o644 }] },
   }))
   assert.equal(result.ok, false)
   assert.equal(result.rollback.status, 'rolled-back')
@@ -383,7 +384,7 @@ test('credential paths and unverified portable content are refused before any wr
   const credentialsBefore = await fixture.credentialsSnapshot()
   const tx = await createTransaction(fixture)
   const credential = await tx.apply(requestWith({
-    files: { writes: [{ root: 'dsh-home', path: '.credentials.yaml', data: 'stolen\n', mode: 0o600 }] },
+    files: { writes: [{ root: 'dsh-home', path: '.credentials.yaml', data: 'stolen\n', contentDigest: digestFile('stolen\n'), mode: 0o600 }] },
   }))
   assert.equal(credential.ok, false)
   assert.equal(credential.code, 'credential-path')
@@ -445,4 +446,33 @@ test('an inventory fingerprint that differs from the portable content fails and 
   assert.equal(result.code, 'verify-failed')
   assert.equal(result.rollback.status, 'rolled-back')
   assert.deepEqual(changedEntries(before, withoutJournal(await fixture.snapshot())), [])
+})
+
+
+test('an npm-aliased slot installs under its dependency key while the canonical package is verified', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  const result = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'alias-slot' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })].map((action) => ({ ...action, slot: 'alias-slot' })),
+  }))
+  assert.equal(result.ok, true, JSON.stringify(result))
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  assert.equal(manifest.dependencies['alias-slot'], 'npm:dsh-new-bundle@2.0.0')
+  const installed = JSON.parse(await readFile(join(fixture.profileDir, 'node_modules', 'alias-slot', 'package.json'), 'utf8'))
+  assert.equal(installed.name, 'dsh-new-bundle')
+  const inventory = await fixture.inventory()
+  assert.equal(inventory.plugins.find((plugin) => plugin.slot === 'alias-slot').name, 'dsh-new-bundle')
+})
+
+test('the staged fingerprint uses UTF-8 byte path lengths for non-ASCII names', async () => {
+  const { stagedPackageFingerprint } = await import('../../src/desktop/fingerprint.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'dshsync-fp-unicode-'))
+  try {
+    await mkdir(join(root, '目录'), { recursive: true })
+    await writeFile(join(root, '目录', '包.js'), 'x\n')
+    await symlink('../目录/包.js', join(root, '链接-文件'))
+    assert.equal(await stagedPackageFingerprint(root), 'sha256:92ca37d6b0d42f135cbf1f4b8a35c06c4b7e347f17e33120bf71f1fe3a00e845')
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

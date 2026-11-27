@@ -51,11 +51,12 @@ Production mount (M7) uses `createDesktopHostAdapter`, which consumes the real
 import { createDesktopHostAdapter } from './src/desktop/index.mjs'
 
 const adapter = createDesktopHostAdapter({
-  services: { pluginManager, configEditor, pluginInventory }, // actual ctx services
+  services: { pluginManager, configEditor, pluginInventory, loader }, // actual ctx services
   profileContext,                                            // ctx.profileContext
   dshVersion,                                                // exact validated runtime fact
   hostProtocolVersion,                                       // validated descriptor (4)
   hmr: ctx.get('hmr') !== undefined,
+  bootId,                                                    // M7 boot generation for restart verification
   roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
   fingerprintPackage: stagedPackageFingerprint,              // M4 export
 })
@@ -67,7 +68,9 @@ const tx = createDesktopTransaction(adapter.transactionOptions({ stageRoot }))
 
 `readInventory().bundleOrder` filters the sync plugin itself; `rowOrder` is
 enabled rows only while `rows`/`pluginConfigs` include resolvable disabled rows.
-`rowOmissions` lists entries whose `patchId` could not be resolved.
+`rowOmissions` lists entries whose `patchId` could not be resolved. Rows carry
+`disabledRaw`/other raw Cordis condition fields when the loader exposes them;
+projected enablement is refused rather than flattening a conditional row.
 
 Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`updateBundle`/

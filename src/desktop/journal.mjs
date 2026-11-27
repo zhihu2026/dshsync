@@ -1,6 +1,6 @@
 // Durable transaction state. The journal is written before any profile write,
 // and survives quit/relaunch so a packaged app can verify or roll back next boot.
-import { rm } from 'node:fs/promises'
+import { open, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { TRANSACTION_SCHEMA } from './constants.mjs'
 import { TRANSACTION_DIR, ensurePrivateDirectory, optionalText, writeFileAtomic } from './util.mjs'
@@ -60,4 +60,15 @@ export async function writeRecord(profileDir, kind, record) {
 
 export async function removeRecord(profileDir, kind) {
   await rm(recordPath(profileDir, kind), { force: true })
+}
+
+
+/** Create the durable journal exactly once; an existing journal must be recovered first. */
+export async function beginJournal(profileDir, journal) {
+  await ensurePrivateDirectory(transactionDirectory(profileDir), 0o700)
+  const handle = await open(journalPath(profileDir), 'wx', 0o600)
+  try {
+    await handle.writeFile(`${JSON.stringify(journal, null, 2)}\n`, 'utf8')
+    await handle.sync()
+  } finally { await handle.close() }
 }

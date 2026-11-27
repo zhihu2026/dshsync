@@ -33,8 +33,8 @@ Final GREEN:
 
 ```
 node --test test/desktop/*.test.mjs
-# tests 58
-# pass 58
+# tests 72
+# pass 72
 # fail 0
 ```
 
@@ -178,6 +178,106 @@ sha256:9692133ee12c57475662715cb608e07473076267742b7b79feabb0adef2b17a3
 sha256:9692133ee12c57475662715cb608e07473076267742b7b79feabb0adef2b17a3
 equal true
 ```
+
+## R1 review fixes (round 1 → round 2)
+
+Behavioral RED assertions were added before the fixes in
+`test/desktop/r1-regressions.test.mjs` (finding 1 fail-closed runtime proof,
+finding 2 failed live exact reinstall, finding 3 pending-journal exclusion,
+finding 4 unaddressable row refusal, finding 5 build approval policy,
+finding 7 YAML corruption/typed paths/raw conditions, finding 8 portable
+boundaries/binary prior, finding 9 live undo and undo rollback). They were RED
+where the old code accepted the probe, and are GREEN with the changes below.
+
+- **Runtime proof (P1 1)**: the adapter now correlates `BundleInfo.rows[].entryId`
+  with actual Loader entries, requires `fiberPhase === 'active'`, bundle
+  `enabled`, no `BundleInfo.error`, canonical installed name, slot identity and a
+  full content fingerprint; `verifyInventoryProof` fails on `not-active`,
+  `not-enabled`, `source-unavailable`, `fingerprint-unavailable`, missing rows
+  and row order. `proofFromInventory` now carries the previous row order,
+  enablement, configs and bundle order for rollback proof.
+- **Exact slot provenance/writer (P1 2)**: M4's `slot` is the dependency key;
+  registry aliases use `slot@npm:name@version` (`name@npm:...` in the manifest),
+  Git retains `commit` + `subdirectory` (`git+https…#commit&path:…`), tarball
+  stays verified, keep requires an exact installed fingerprint, keep-local
+  checks the trusted installed record, `replacesVersion`/`replacesFingerprint`
+  are compared. Live replacement never uses `updateBundle`; it records the exact
+  inverse (slot, name, version, recorded spec, bytes route) and performs
+  `removeBundle` + exact `installBundle` with `saveExact`/`expected`, so a same-
+  version reinstall or downgrade is expressible.
+- **Write-ahead journal (P1 3–5)**: the journal is created exactly once with
+  `open(…,'wx')`; a pending journal blocks a second apply and undo until
+  `recover()`. Package/config/enablement/order/file effects are recorded before
+  each destructive call, including complete prior configs; every Host result
+  (`failed`/`cancelled`/`overridden`/`restart-required`) is inspected. Failure
+  always attempts a verified rollback; the journal is deleted only when the
+  previous inventory (and portable file state) verifies, otherwise it stays
+  `rollback-failed`.
+- **No deferred commit (P1 4)**: unaddressable live rows and Hosts without
+  managed reorder are refused before mutation. A `restart-pending` live journal
+  carries the Host `bootId`; `recover()` on the same boot returns
+  `restart-pending`/`restart-not-observed` and only a new boot can commit.
+- **Preconditions (P1 5)**: offline preflight/apply/recover/undo inspect the
+  boot lock, grouped `.plugin-manager` run record, the actual Host process list
+  (a boot lock is not proof the Host stopped) and take the profile write lock;
+  recovery and undo are serialized. Offline apply re-reads inventory and the
+  local digest under the lock before staging, and the lockfile-only repair path
+  no longer falls back to an unfrozen install. Before the frozen run it removes
+  only the staged slots so a same-version local copy cannot survive; failure
+  still rolls back through the recorded inverse.
+- **Build approvals (P1 6)**: staging parses both `Ignored build scripts:` and
+  Git prepare (`allowBuilds`) diagnostics; approvals are a subset of the exact
+  keys pending for the current resolution (stale keys are `stale-approval`),
+  wildcard/credential keys are refused, explicit `false` policy is
+  `build-approval-denied`, and keys are YAML-quoted when needed.
+- **YAML correctness (P1 7)**: config edits are applied first, then the document
+  is re-parsed before writing `disabled` (the stale-offset corruption is fixed);
+  M4 applied fields use the `%2E`/`%25` path decoding; no projected config is
+  applied without M4 `applied` leaf fields (`invalid-config`); raw Cordis
+  disabled conditions are forwarded (`disabledRaw`) and enablement projections
+  are refused (`row-conditional`) instead of flattened. Effective row configs
+  are verified against inventory configs. The adapter forwards
+  `disabledRaw`/`condition` from `services.loader.entries()` and exposes
+  `bootId` in `facts`, `host` and `transactionOptions()`.
+- **Portable boundary (P1 8)**: writes require a verified content digest, enforce
+  M4 category layout and credential components at every path segment, revalidate
+  every anchored ancestor and final destination immediately before writing,
+  stop at the first applied effect (journal updated per file), store binary prior
+  bytes, restore them exactly, and check the whole effect during rollback and
+  recovery. Symlinked skill roots are still materialized only inside the
+  controlled root with the link backed up.
+- **Undo (P1 9)**: live undo is a journaled transaction with `beginJournal`,
+  checks each Host result, verifies the target inventory and rolls back to the
+  committed state on failure. Live `affectedStateChanged` compares configs,
+  installs, enablement, order and files against the committed record, so a
+  committed config edit no longer falsely reports `newer-local-edits`. Offline
+  undo failure restores the committed portable state (not the pre-apply state).
+
+### Packaged Desktop + bundled pnpm evidence (isolated, no user DSH/NAS)
+
+Using only a `mktemp` HOME/DSH_HOME/user-data and the installed rc.5 app:
+
+- Launch `Contents/MacOS/DeepSeek Harness` with `DSH_HOME=<tmp>`,
+  `--user-data-dir=<tmp>` created `profiles/desktop` with base/web bundles and
+  printed `dsh web: http://127.0.0.1:<port>`; relaunch after a profile change
+  also completed without boot failure and left no stale boot lock.
+- Bundled runtime: `runtime/primary-runtime/dependencies/pnpm/bin/pnpm.cjs`
+  reports **11.28.5**; app CLI reports **0.2.2-rc.5**.
+- Local fixture tarballs (`fixture-bundle-a` 1.0.0 and 2.0.0, produced by the
+  bundled pnpm) installed through the packaged CLI
+  (`dsh plugin --profile desktop add <tgz> --save-exact`), recording an exact
+  `file:` dependency and adding the bundle.
+- Installing a missing tarball exited 254 after bundled pnpm; `package.json` and
+  `pnpm-lock.yaml` SHA-256 stayed byte-identical and the old package remained
+  loadable at 1.0.0.
+- Exact replacement through the same CLI/bundled pnpm installed 2.0.0 into
+  `node_modules` and updated the profile dependency; this is the real
+  package-manager path behind the fixture tests.
+
+The Host RPC path itself still needs M7's mounted plugin to drive; M5's live
+adapter tests use real rc.5 service shapes and the actual tags were compared
+(host protocol 4, identical method signatures), but no user DSH profile was
+touched.
 
 ## Known limits
 

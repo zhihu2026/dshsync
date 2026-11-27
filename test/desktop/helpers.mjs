@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink,
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { stagedPackageFingerprint } from '../../src/desktop/fingerprint.mjs'
+import { readRowConfigValues } from '../../src/desktop/yaml.mjs'
 
 export const RELEASE = Object.freeze({
   version: '0.2.2-rc.5',
@@ -48,6 +49,28 @@ export async function snapshotTree(root) {
   }
   await walk(root, '')
   return entries
+}
+
+function readRowDisabled(patch, id) {
+  let inRow = false
+  for (const line of patch.split('\n')) {
+    if (/^- id:\s*/.test(line)) {
+      if (inRow) break
+      if (line.trim() === `- id: ${id}`) inRow = true
+      continue
+    }
+    if (inRow) {
+      const match = /^ {2}disabled:\s*(true|false)$/.exec(line)
+      if (match !== null) return match[1] === 'true'
+    }
+  }
+  return undefined
+}
+
+function readRowName(patch, id) {
+  const match = new RegExp(`^- id:\\s*${id.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\s*$\\n(?:  .*\\n)*?  name:\\s*(.*)$`, 'm').exec(patch)
+  if (match === null) return undefined
+  return match[1].trim().replace(/^"|^'|"$|'$/g, '')
 }
 
 export function changedEntries(before, after) {
@@ -137,8 +160,14 @@ export class FixtureRunner {
   }
 
   recordedEntry(name, specifier) {
+    const npmAlias = /^npm:(@[^@/]+\/[^@]+|[^@]+)@([0-9A-Za-z.-]+)$/.exec(specifier)
+    if (npmAlias !== null) {
+      const def = this.lookupDef(npmAlias[1], npmAlias[2])
+      if (def === undefined) throw new Error(`ERR_PNPM_NO_MATCHING_VERSION: ${name}@${specifier}`)
+      return { name, packageName: npmAlias[1], version: npmAlias[2], specifier, def }
+    }
     if (specifier.startsWith('link:') || specifier.startsWith('file:') || specifier.startsWith('git+') || /^git@/.test(specifier)) {
-      return this.resolveSpec(specifier.startsWith('link:') || specifier.startsWith('file:') ? specifier : specifier)
+      return this.resolveSpec(specifier)
     }
     const def = this.lookupDef(name, specifier)
     if (def === undefined) throw new Error(`ERR_PNPM_NO_MATCHING_VERSION: ${name}@${specifier}`)
@@ -146,6 +175,12 @@ export class FixtureRunner {
   }
 
   resolveSpec(spec) {
+    const alias = /^(@[^@/]+\/[^@]+|[^@]+)@npm:(@[^@/]+\/[^@]+|[^@]+)@([0-9A-Za-z.-]+)$/.exec(spec)
+    if (alias !== null) {
+      const def = this.lookupDef(alias[2], alias[3])
+      if (def === undefined || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(alias[3])) throw new Error(`ERR_PNPM_NO_MATCHING_VERSION: ${spec}`)
+      return { name: alias[1], packageName: alias[2], version: alias[3], specifier: spec, def }
+    }
     if (spec.startsWith('link:') || spec.startsWith('file:')) {
       const path = resolve(spec.slice(spec.indexOf(':') + 1))
       const local = this.localMappings.get(path)
@@ -201,13 +236,13 @@ export class FixtureRunner {
       await mkdir(target, { recursive: true })
       const installedVersion = this.installDrift?.[entry.name] ?? def.installVersion ?? entry.version
       const manifest = {
-        name: entry.name,
+        name: entry.packageName ?? entry.name,
         version: installedVersion,
         ...(def.bundle === false ? {} : { dsh: { bundle: { patch: 'cordis.patch.yml' } } }),
         ...(def.gitCommit === undefined ? {} : { gitHead: def.gitCommit }),
       }
       await writeFile(join(target, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-      await writeFile(join(target, 'index.js'), `export default ${JSON.stringify(entry.name)}\n`)
+      await writeFile(join(target, 'index.js'), `export default ${JSON.stringify(entry.packageName ?? entry.name)}\n`)
       if (def.bundle !== false) await writeFile(join(target, 'cordis.patch.yml'), '[]\n')
     }
   }
@@ -397,7 +432,7 @@ export async function makeFixture(options = {}) {
     const plugins = []
     for (const name of bundles) {
       if (fixture.builtins.includes(name)) {
-        plugins.push({ name, version: RELEASE.version, source: { kind: 'built-in' }, enabled: true, entryId: `builtin:${name}`, moduleName: name })
+        plugins.push({ name, slot: name, version: RELEASE.version, source: { kind: 'built-in' }, enabled: true, active: true, fiberPhase: 'active', entryId: `builtin:${name}`, moduleName: name })
         continue
       }
       let manifestJson
@@ -407,8 +442,8 @@ export async function makeFixture(options = {}) {
         : manifestJson?.gitHead === undefined ? { kind: 'registry', name, version: manifestJson?.version }
         : { kind: 'git', url: fixture.packages.get(name)?.url, commit: manifestJson.gitHead }
       plugins.push({
-        name, version: manifestJson?.version ?? null, source,
-        enabled: true, entryId: `entry:${name}`, moduleName: name,
+        name: manifestJson?.name ?? name, slot: name, version: manifestJson?.version ?? null, source,
+        enabled: true, active: true, fiberPhase: 'active', entryId: `entry:${name}`, moduleName: name,
         contentFingerprint: manifestJson === undefined
           ? undefined : await hashPackageTree(join(profileDir, 'node_modules', name)),
       })
@@ -418,18 +453,28 @@ export async function makeFixture(options = {}) {
       let manifestJson
       try { manifestJson = JSON.parse(await readFile(join(profileDir, 'node_modules', name, 'package.json'), 'utf8')) } catch { manifestJson = undefined }
       plugins.push({
-        name, version: manifestJson?.version ?? null, source: { kind: 'registry', name, version: manifestJson?.version },
-        enabled: false, entryId: `entry:${name}`, moduleName: name,
+        name: manifestJson?.name ?? name, slot: name, version: manifestJson?.version ?? null,
+        source: { kind: 'registry', name: manifestJson?.name ?? name, version: manifestJson?.version },
+        enabled: false, active: false, fiberPhase: 'pending', entryId: `entry:${name}`, moduleName: name,
+        contentFingerprint: manifestJson === undefined ? undefined : await hashPackageTree(join(profileDir, 'node_modules', name)),
       })
     }
     const patch = await fixture.file('cordis.patch.yml').catch(() => '')
     const rowIds = [...patch.matchAll(/^-\s+id:\s*(\S+)/gm)].map((match) => match[1])
+    const rows = rowIds.map((id) => ({
+      id, entryId: `entry:${id}`,
+      name: readRowName(patch, id) ?? id,
+      disabled: fixture.rowDisabled?.get?.(id) === true,
+      ...(readRowConfigValues(patch, { id }) === undefined ? {} : { config: readRowConfigValues(patch, { id }) }),
+      ...(readRowDisabled(patch, id) === undefined ? {} : { disabled: readRowDisabled(patch, id) }),
+    }))
+    const enabledRows = rows.filter((row) => row.disabled !== true).map((row) => row.id)
     return {
       dshVersion: overrides.dshVersion ?? RELEASE.version,
       plugins,
       bundleOrder: bundles,
-      rowOrder: overrides.rowOrder ?? rowIds,
-      rows: rowIds.map((id) => ({ id, entryId: `entry:${id}`, name: null })),
+      rowOrder: overrides.rowOrder ?? enabledRows,
+      rows,
     }
   }
   return fixture
@@ -444,6 +489,7 @@ export function makeLiveHost(fixture, options = {}) {
     dshVersion: options.dshVersion ?? RELEASE.version,
     hmr: options.hmr ?? true,
     failInstall: options.failInstall ?? false,
+    failInstallOnce: options.failInstallOnce ?? false,
     failVerify: options.failVerify ?? false,
     restartRequired: options.restartRequired ?? false,
     failRollback: options.failRollback ?? false,
@@ -462,6 +508,7 @@ export function makeLiveHost(fixture, options = {}) {
   const host = {
     calls,
     state,
+    bootId: 'boot-1',
     entries,
     async inventory() {
       const inventory = await fixture.inventory()
@@ -478,6 +525,10 @@ export function makeLiveHost(fixture, options = {}) {
       async installBundle(spec, installOptions = {}) {
         calls.push({ method: 'installBundle', spec, options: installOptions })
         if (state.failInstall) return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'operation-error' } }
+        if (state.failInstallOnce) {
+          state.failInstallOnce = false
+          return { changed: false, application: 'failed', stage: 'install', target: spec, error: { code: 'operation-error' } }
+        }
         const resolved = fixture.runner.resolveSpec(spec)
         const manifest = JSON.parse(await fixture.file('package.json'))
         manifest.dependencies[resolved.name] = resolved.version
@@ -505,11 +556,8 @@ export function makeLiveHost(fixture, options = {}) {
         await refresh()
         return { changed: true, application: 'applied', stage: 'remove', target: name }
       },
-      async setBundleEnabled(name, enabled) {
+      ...(options.bundleReorder !== true ? {} : { async setBundleEnabled(name, enabled) {
         calls.push({ method: 'setBundleEnabled', name, enabled })
-        if (options.bundleReorder !== true) {
-          return { changed: false, application: 'failed', stage: 'enable', target: name, enabled, error: { code: 'stop-profile' } }
-        }
         const manifest = JSON.parse(await fixture.file('package.json'))
         const bundles = manifest.dsh?.profile?.bundles ?? []
         manifest.dsh = manifest.dsh ?? {}
@@ -519,7 +567,7 @@ export function makeLiveHost(fixture, options = {}) {
           : bundles.filter((bundle) => bundle !== name)
         await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
         return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
-      },
+      } }),
       async setPluginEnabled(entryId, enabled) {
         calls.push({ method: 'setPluginEnabled', entryId, enabled })
         const entry = entries.find((candidate) => candidate.entryId === entryId)
@@ -579,7 +627,7 @@ export function requestWith({ packages = [], rows = [], applied = [], order = nu
     rows: {
       rows: rows.map((entry) => entry.row),
       changes: rows.map((entry) => entry.change),
-      applied,
+      applied: applied.length > 0 ? applied : deriveApplied(rows),
       refused: [],
       blocked: false,
     },
@@ -588,6 +636,22 @@ export function requestWith({ packages = [], rows = [], applied = [], order = nu
     files,
     target: target ?? { installed: [], localMappings: [] },
   })
+}
+
+function deriveApplied(rows) {
+  const entries = []
+  for (const { row, change } of rows) {
+    if (change?.changed === false || row?.config === undefined) continue
+    const walk = (value, path) => {
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        for (const [key, child] of Object.entries(value)) walk(child, path.length === 0 ? key : `${path}.${key}`)
+      } else {
+        entries.push({ rowId: row.id, field: path, value, changed: true })
+      }
+    }
+    walk(row.config, '')
+  }
+  return entries
 }
 
 export async function createTransaction(fixture, options = {}) {

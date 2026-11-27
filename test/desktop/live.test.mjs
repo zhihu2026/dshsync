@@ -110,11 +110,12 @@ test('a live change the Host reports as restart-required stays pending, and reco
   assert.equal(result.status, 'restart-pending')
   assert.equal(result.application.application, 'restart-required')
   assert.equal(result.application.restartReason, 'host-module')
+  host.bootId = 'boot-2'
   const recovered = await tx.recover()
   assert.equal(recovered.status, 'committed')
 })
 
-test('a live bundle-order change that the Host cannot reload is activation-deferred, not success', async () => {
+test('a live bundle-order change that the Host cannot reload is refused before mutation', async () => {
   const fixture = await makeFixture()
   const host = makeLiveHost(fixture)
   const tx = await createTransaction(fixture, { host })
@@ -125,10 +126,9 @@ test('a live bundle-order change that the Host cannot reload is activation-defer
     order: { bundles: ['dsh-new-bundle', 'dsh-old-bundle'], rows: [] },
   }))
   assert.equal(result.ok, false)
-  assert.equal(result.status, 'activation-deferred')
-  assert.equal(result.code, 'bundle-order-requires-restart')
-  const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
-  assert.equal(journal.state, 'restart-pending')
+  assert.equal(result.status, 'rejected')
+  assert.equal(result.code, 'unsupported-bundle-order-live')
+  await assert.rejects(readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
 })
 
 

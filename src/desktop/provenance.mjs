@@ -1,6 +1,7 @@
-// Exact package provenance: the four origins the mission distinguishes
+// Exact package provenance by slot: the four origins the mission distinguishes
 // (built-in, npm registry, commit-pinned Git, verified local mapping) plus a
-// content-verified tarball. Nothing here guesses from a manifest spec.
+// content-verified tarball. A slot is the dependency key the profile installs;
+// the package name it contains is validated separately.
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isPlainObject } from './util.mjs'
@@ -8,6 +9,7 @@ import { isPlainObject } from './util.mjs'
 const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
 const GIT_COMMIT = /^[0-9a-f]{40,64}$/i
 const HTTP_USER_INFO = /^(?:git\+)?https?:\/\/[^/]*@/i
+const SAFE_SUBDIRECTORY = /^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/
 
 export function isExactVersion(value) {
   return typeof value === 'string' && EXACT_VERSION.test(value)
@@ -22,28 +24,49 @@ export function sourceFamily(source) {
             : null
 }
 
-/** Normalize a projected source into an install spec, or a structured refusal. */
+function slotOf(action) {
+  return typeof action?.slot === 'string' && action.slot.length > 0
+    ? action.slot
+    : action?.name
+}
+
+/** Normalize a projected source into exact install/recorded specs, or a refusal. */
 export function normalizeSource(source, plugin) {
+  const slot = slotOf(plugin)
+  const name = plugin.name ?? slot
+  if (typeof slot !== 'string' || slot.length === 0 || typeof name !== 'string' || name.length === 0) {
+    return { ok: false, code: 'invalid-request', message: 'a package action needs a slot and a canonical name' }
+  }
   if (!isPlainObject(source)) {
     return { ok: false, code: 'unsupported-source', message: 'the plugin has no portable source descriptor' }
   }
   if (source.kind === 'built-in') {
-    return { ok: false, code: 'built-in-mismatch', message: `${plugin.name} is supplied by the installation and cannot be installed into the profile` }
+    return { ok: false, code: 'built-in-mismatch', message: `${name} is supplied by the installation and cannot be installed into the profile` }
   }
   if (source.kind === 'registry') {
     if (typeof source.name !== 'string' || source.name.length === 0) {
       return { ok: false, code: 'unsupported-source', message: 'a registry source must name its package' }
     }
+    if (source.name !== name) {
+      return { ok: false, code: 'unsupported-source', message: `registry source ${source.name} does not name the canonical package ${name}` }
+    }
     if (!isExactVersion(source.version)) {
       return { ok: false, code: 'unsupported-source', message: `registry version ${String(source.version)} is not an exact release` }
     }
     if (source.version !== plugin.version) {
-      return { ok: false, code: 'version-mismatch', message: `${plugin.name}@${plugin.version} does not match registry source ${source.name}@${source.version}` }
+      return { ok: false, code: 'version-mismatch', message: `${name}@${plugin.version} does not match registry source ${source.version}` }
     }
-    if (!(source.name === plugin.name || (typeof plugin.alias === 'string' && plugin.alias === source.name))) {
-      return { ok: false, code: 'unsupported-source', message: `registry source ${source.name} does not name ${plugin.name}` }
+    if (slot !== name && source.alias !== slot) {
+      return { ok: false, code: 'unsupported-source', message: `registry alias descriptor must name slot ${slot}` }
     }
-    return { ok: true, family: 'registry', spec: `${plugin.name}@${source.version}`, version: source.version, name: plugin.name }
+    const aliased = slot !== name
+    return {
+      ok: true, family: 'registry', slot, name, version: source.version,
+      installSpec: aliased ? `${slot}@npm:${name}@${source.version}` : `${name}@${source.version}`,
+      spec: aliased ? `${slot}@npm:${name}@${source.version}` : `${name}@${source.version}`,
+      recorded: aliased ? `npm:${name}@${source.version}` : source.version,
+      source: { kind: 'registry', name, version: source.version, ...(aliased ? { alias: slot } : {}) },
+    }
   }
   if (source.kind === 'git') {
     if (typeof source.url !== 'string' || source.url.length === 0) {
@@ -60,14 +83,24 @@ export function normalizeSource(source, plugin) {
       return { ok: false, code: 'unsupported-source', message: 'a Git source must be pinned to a full 40-64 character commit' }
     }
     const hash = withoutGit.indexOf('#')
-    if (hash !== -1) {
-      const fragment = withoutGit.slice(hash + 1)
-      if (fragment !== source.commit) {
-        return { ok: false, code: 'unsupported-source', message: 'the Git URL fragment must be the pinned commit' }
-      }
+    if (hash !== -1 && withoutGit.slice(hash + 1) !== source.commit) {
+      return { ok: false, code: 'unsupported-source', message: 'the Git URL fragment must be the pinned commit' }
     }
     const base = (hash === -1 ? withoutGit : withoutGit.slice(0, hash)).replace(/\/+$/, '')
-    return { ok: true, family: 'git', spec: `git+${base}#${source.commit.toLowerCase()}`, version: plugin.version, url: base, commit: source.commit.toLowerCase() }
+    let subdirectory
+    if (source.subdirectory !== undefined) {
+      if (typeof source.subdirectory !== 'string' || !SAFE_SUBDIRECTORY.test(source.subdirectory)) {
+        return { ok: false, code: 'unsupported-source', message: 'a Git subdirectory must be a safe relative path' }
+      }
+      subdirectory = source.subdirectory
+    }
+    const pinned = `git+${base}#${source.commit.toLowerCase()}${subdirectory === undefined ? '' : `&path:${subdirectory}`}`
+    const installSpec = slot === name ? pinned : `${slot}@${pinned}`
+    return {
+      ok: true, family: 'git', slot, name, version: plugin.version,
+      installSpec, spec: installSpec, recorded: pinned,
+      source: { kind: 'git', url: base, commit: source.commit.toLowerCase(), ...(subdirectory === undefined ? {} : { subdirectory }) },
+    }
   }
   if (source.kind === 'tarball') {
     if (source.requiresContentVerification !== true) {
@@ -82,69 +115,99 @@ export function normalizeSource(source, plugin) {
     if (source.url.includes('?') || source.url.includes('#')) {
       return { ok: false, code: 'unsupported-source', message: 'a tarball URL must not carry a query or fragment' }
     }
-    return { ok: true, family: 'tarball', spec: source.url, version: plugin.version, url: source.url }
+    return {
+      ok: true, family: 'tarball', slot, name, version: plugin.version,
+      installSpec: slot === name ? source.url : `${slot}@${source.url}`, spec: slot === name ? source.url : `${slot}@${source.url}`, recorded: source.url,
+      source: { kind: 'tarball', url: source.url, requiresContentVerification: true },
+    }
   }
   if (source.kind === 'local') {
-    return { ok: false, code: 'local-mapping-missing', message: `${plugin.name} has a local source without a verified target mapping` }
+    return { ok: false, code: 'local-mapping-missing', message: `${name} has a local source without a verified target mapping` }
   }
   return { ok: false, code: 'unsupported-source', message: `unsupported package source kind: ${String(source.kind)}` }
 }
 
-function findInstalled(inventory, name) {
-  return inventory.plugins?.find((plugin) => plugin.name === name)
+function findPlugin(inventory, slot, name) {
+  const plugins = inventory.plugins ?? []
+  return plugins.find((plugin) => (plugin.slot ?? plugin.name) === slot)
+    ?? plugins.find((plugin) => plugin.name === name)
 }
 
-function findMapping(target, name) {
-  return target?.localMappings?.find((mapping) => mapping.name === name)
+function findMapping(target, slot) {
+  return target?.localMappings?.find((mapping) => (mapping.slot ?? mapping.name) === slot)
+}
+
+function findTargetInstalled(target, slot, name) {
+  return target?.installed?.find((record) => (record.slot ?? record.name) === slot)
+    ?? target?.installed?.find((record) => record.name === name)
+}
+
+function previousRecord(action, slot, name, inventory, target) {
+  return findPlugin(inventory, slot, name) ?? findTargetInstalled(target, slot, name)
 }
 
 /**
- * Preflight one projected package action against trusted inventory and the
- * verified target mappings. Read-only; returns a refusal or the exact install plan.
+ * Preflight one projected package action against trusted inventory and verified
+ * target mappings. Read-only; fails closed when an exact identity is missing.
  */
 export function verifyPackageAction(action, { inventory, target, expectedVersion }) {
-  const name = action.name
-  if (typeof name !== 'string' || name.length === 0) {
-    return { ok: false, code: 'invalid-request', message: 'a package action must name its package' }
+  const slot = slotOf(action)
+  const name = action.name ?? slot
+  if (typeof slot !== 'string' || slot.length === 0 || typeof name !== 'string' || name.length === 0) {
+    return { ok: false, code: 'invalid-request', message: 'a package action must name its slot and package' }
   }
-  const installed = findInstalled(inventory, name)
+  const installed = findPlugin(inventory, slot, name)
+  const targetInstalled = findTargetInstalled(target, slot, name)
   const isBuiltIn = installed?.source?.kind === 'built-in'
-    || target?.installed?.some((record) => record.name === name && record.origin === 'built-in')
+    || targetInstalled?.origin === 'built-in'
 
   if (action.action === 'blocked') {
-    return { ok: false, code: 'projection-blocked', message: `${action.reason ?? 'the projection blocked'} ${name}` }
+    return { ok: false, code: 'projection-blocked', message: `${action.reason ?? 'the projection blocked'} ${slot}` }
   }
   if (action.action === 'keep-local') {
-    const mapping = findMapping(target, name)
+    const mapping = findMapping(target, slot)
     if (mapping === undefined) {
-      return { ok: false, code: 'local-mapping-missing', message: `${name} has no verified local mapping on this device` }
+      return { ok: false, code: 'local-mapping-missing', message: `${slot} has no verified local mapping on this device` }
     }
-    if (mapping.version !== action.version || mapping.contentFingerprint !== action.contentFingerprint) {
+    if (mapping.name !== name || mapping.version !== action.version || mapping.contentFingerprint !== action.contentFingerprint) {
       return {
         ok: false, code: 'local-mapping-mismatch',
-        message: `${name} local mapping ${String(mapping.version)} does not match the portable ${String(action.version)} content`,
+        message: `${slot} local mapping ${String(mapping.version)} does not match the portable ${String(action.version)} content`,
       }
     }
-    return { ok: true, action: 'keep-local', family: 'local', version: mapping.version, fingerprint: mapping.contentFingerprint, mapping }
+    const trustedInstalled = installed ?? targetInstalled
+    if (trustedInstalled === undefined) {
+      return { ok: false, code: 'plan-mismatch', message: `${slot} has no trusted installed record for its local mapping` }
+    }
+    if (trustedInstalled.contentFingerprint === undefined || trustedInstalled.contentFingerprint !== mapping.contentFingerprint) {
+      return { ok: false, code: 'local-mapping-mismatch', message: `${slot} installed content does not match the verified mapping` }
+    }
+    return { ok: true, action: 'keep-local', slot, name, family: 'local', version: mapping.version, fingerprint: mapping.contentFingerprint, mapping }
   }
   if (action.action === 'keep') {
     if (isBuiltIn) {
       if (installed?.version !== undefined && installed.version !== expectedVersion) {
         return { ok: false, code: 'built-in-mismatch', message: `${name} is built-in at ${installed.version}, not ${expectedVersion}` }
       }
-      return { ok: true, action: 'keep', family: 'built-in', version: installed?.version ?? expectedVersion }
+      return { ok: true, action: 'keep', slot, name, family: 'built-in', version: installed?.version ?? expectedVersion }
     }
-    if (installed === undefined || installed.version === null || installed.version === undefined) {
-      return { ok: false, code: 'plan-mismatch', message: `${name} is not installed but the projection asked to keep it` }
+    const record = installed ?? targetInstalled
+    if (record === undefined || record.version === null || record.version === undefined) {
+      return { ok: false, code: 'plan-mismatch', message: `${slot} is not installed but the projection asked to keep it` }
     }
-    if (installed.version !== action.version) {
-      return { ok: false, code: 'plan-mismatch', message: `${name} is installed at ${installed.version}, not the previewed ${action.version}` }
+    if (record.version !== action.version) {
+      return { ok: false, code: 'plan-mismatch', message: `${slot} is installed at ${record.version}, not the previewed ${action.version}` }
     }
-    if (action.contentFingerprint !== undefined && installed.contentFingerprint !== undefined
-      && action.contentFingerprint !== installed.contentFingerprint) {
-      return { ok: false, code: 'plan-mismatch', message: `${name} installed content moved since the preview` }
+    if (typeof action.contentFingerprint !== 'string' || record.contentFingerprint === undefined) {
+      return { ok: false, code: 'missing-content-fingerprint', message: `${slot} has no exact content fingerprint on both sides` }
     }
-    return { ok: true, action: 'keep', family: sourceFamily(installed.source) ?? 'registry', version: installed.version, fingerprint: installed.contentFingerprint }
+    if (action.contentFingerprint !== record.contentFingerprint) {
+      return { ok: false, code: 'plan-mismatch', message: `${slot} installed content moved since the preview` }
+    }
+    return {
+      ok: true, action: 'keep', slot, name, family: sourceFamily(record.source) ?? 'registry',
+      version: record.version, fingerprint: record.contentFingerprint,
+    }
   }
   if (action.action !== 'install') {
     return { ok: false, code: 'invalid-request', message: `unsupported package action: ${String(action.action)}` }
@@ -152,46 +215,54 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
   if (isBuiltIn) {
     return { ok: false, code: 'built-in-mismatch', message: `${name} is supplied by the installation and cannot be installed into the profile` }
   }
-  const normalized = normalizeSource(action.source, action)
+  const normalized = normalizeSource(action.source, { ...action, slot, name })
   if (normalized.ok === false) return normalized
-  const fingerprint = action.contentFingerprint
-  if (typeof fingerprint !== 'string' || !fingerprint.startsWith('sha256:')) {
-    return { ok: false, code: 'missing-content-fingerprint', message: `${name} install has no verified content fingerprint` }
+  if (typeof action.contentFingerprint !== 'string' || !action.contentFingerprint.startsWith('sha256:')) {
+    return { ok: false, code: 'missing-content-fingerprint', message: `${slot} install has no verified content fingerprint` }
   }
   if (action.version !== undefined && normalized.version !== action.version) {
-    return { ok: false, code: 'version-mismatch', message: `${name}@${String(action.version)} does not match ${String(normalized.version)}` }
+    return { ok: false, code: 'version-mismatch', message: `${slot}@${String(action.version)} does not match ${String(normalized.version)}` }
+  }
+  const previous = previousRecord(action, slot, name, inventory, target)
+  if (action.replacesVersion !== undefined && previous?.version !== action.replacesVersion) {
+    return { ok: false, code: 'plan-mismatch', message: `${slot} was previewed replacing ${action.replacesVersion}, target is ${String(previous?.version)}` }
+  }
+  if (action.replacesFingerprint !== undefined && previous?.contentFingerprint !== action.replacesFingerprint) {
+    return { ok: false, code: 'plan-mismatch', message: `${slot} target content moved since the preview` }
   }
   return {
-    ok: true, action: 'install', family: normalized.family, spec: normalized.spec,
-    version: normalized.version, name, fingerprint, source: normalized,
-    previous: installed === undefined ? undefined : { version: installed.version, source: installed.source },
+    ...normalized, ok: true, action: 'install', fingerprint: action.contentFingerprint,
+    previous: previous === undefined ? undefined : {
+      slot: previous.slot ?? slot, name: previous.name,
+      version: previous.version, source: previous.source, contentFingerprint: previous.contentFingerprint,
+    },
   }
 }
 
-/** Validate the staged package tree against the exact version, bundle declaration and verified fingerprint. */
+/** Validate the staged package against its slot, canonical name, exact version, bundle and fingerprint. */
 export async function verifyStagedPackage(actionPlan, stagedDirectory, fingerprintPackage) {
   let manifest
   try {
     manifest = JSON.parse(await readFile(join(stagedDirectory, 'package.json'), 'utf8'))
   } catch (error) {
-    return { ok: false, code: 'not-bundle', message: `${actionPlan.name} staged no readable package manifest: ${String(error.message ?? error)}` }
+    return { ok: false, code: 'not-bundle', message: `${actionPlan.slot} staged no readable package manifest: ${String(error.message ?? error)}` }
   }
-  if (manifest?.name !== actionPlan.name && actionPlan.source?.name !== manifest?.name) {
+  if (manifest?.name !== actionPlan.name) {
     return { ok: false, code: 'install-failed', message: `staged package is ${String(manifest?.name)}, not ${actionPlan.name}` }
   }
   if (manifest.version !== actionPlan.version) {
-    return { ok: false, code: 'verify-failed', message: `${actionPlan.name} staged ${String(manifest.version)}, not ${actionPlan.version}` }
+    return { ok: false, code: 'verify-failed', message: `${actionPlan.slot} staged ${String(manifest.version)}, not ${actionPlan.version}` }
   }
   if (manifest.dsh?.bundle === undefined) {
-    return { ok: false, code: 'not-bundle', message: `${actionPlan.name} declares no bundle and cannot be activated` }
+    return { ok: false, code: 'not-bundle', message: `${actionPlan.slot} declares no bundle and cannot be activated` }
   }
   if (actionPlan.family === 'git' && typeof manifest.gitHead === 'string'
     && manifest.gitHead.toLowerCase() !== actionPlan.source.commit.toLowerCase()) {
-    return { ok: false, code: 'verify-failed', message: `${actionPlan.name} was installed from ${manifest.gitHead}, not ${actionPlan.source.commit}` }
+    return { ok: false, code: 'verify-failed', message: `${actionPlan.slot} was installed from ${manifest.gitHead}, not ${actionPlan.source.commit}` }
   }
   const fingerprint = await fingerprintPackage(stagedDirectory)
   if (fingerprint !== actionPlan.fingerprint) {
-    return { ok: false, code: 'staged-content-mismatch', message: `${actionPlan.name} staged content ${fingerprint} does not match the portable ${actionPlan.fingerprint}` }
+    return { ok: false, code: 'staged-content-mismatch', message: `${actionPlan.slot} staged content ${fingerprint} does not match the portable ${actionPlan.fingerprint}` }
   }
   return { ok: true, version: manifest.version, fingerprint }
 }

@@ -123,7 +123,16 @@ export function parsePatchDocument(text) {
     row.configEntry = configEntry
     if (idEntry !== undefined) row.id = decodeScalar(idEntry.valueText)
     if (nameEntry !== undefined) row.name = decodeScalar(nameEntry.valueText)
-    if (disabledEntry !== undefined) row.disabled = decodeScalar(disabledEntry.valueText)
+    if (disabledEntry !== undefined) {
+      const raw = disabledEntry.valueText.trim()
+      if (raw === 'true' || raw === 'false') row.disabled = raw === 'true'
+      else if (raw === '') row.disabled = false
+      else {
+        row.disabledRaw = raw.startsWith('!!js') || raw.startsWith('!') || raw.startsWith('$')
+          ? { kind: 'expression', source: raw }
+          : { kind: 'unrecognized', source: raw }
+      }
+    }
     if (idEntry !== undefined && typeof row.id !== 'string') row.errors.push('row id is not a string')
     if (configEntry !== undefined) {
       const valueText = configEntry.valueText
@@ -385,9 +394,21 @@ export function applyConfigRow(text, matcher, config, { disabled, patch = 'updat
     }
   }
   if (disabled !== undefined) {
+    // Re-read the document after the config edit: the old row offsets are stale
+    // once fields were inserted or replaced above `disabled`.
+    const interimText = joinLines(lines)
+    const interim = parsePatchDocument(interimText)
+    const interimRows = interim.rows.filter((candidate) => candidate.id === matcher.id
+      || (matcher.id === undefined && candidate.name === matcher.name))
+    if (interimRows.length !== 1) return { ok: false, code: 'patch-ambiguous', message: 'the edited row could not be addressed for enablement' }
+    const target = interimRows[0]
+    if (target.disabledRaw !== undefined) {
+      return { ok: false, code: 'row-conditional', message: `row ${String(matcher.id)} has a raw Cordis disabled condition; projected writes must not flatten it` }
+    }
+    if (target.errors.length > 0) return { ok: false, code: 'patch-ambiguous', message: target.errors[0] }
     let entry
     let duplicates = 0
-    for (let index = row.start + 1; index < row.end; index++) {
+    for (let index = target.start + 1; index < target.end; index++) {
       const line = lines[index]
       if (isSkippable(line) || leadingSpaces(line) !== 2) continue
       const parsed = parseKeyLine(line, 2)
@@ -398,8 +419,8 @@ export function applyConfigRow(text, matcher, config, { disabled, patch = 'updat
     if (duplicates > 1) return { ok: false, code: 'patch-ambiguous', message: 'duplicate disabled key' }
     const lineText = `  disabled: ${disabled === true ? 'true' : 'false'}`
     if (entry === undefined) {
-      let insertion = row.end
-      while (insertion > row.start + 1 && isSkippable(lines[insertion - 1])) insertion--
+      let insertion = target.end
+      while (insertion > target.start + 1 && isSkippable(lines[insertion - 1])) insertion--
       lines = [...lines.slice(0, insertion), lineText, ...lines.slice(insertion)]
     } else {
       lines = [...lines.slice(0, entry), lineText, ...lines.slice(entry + 1)]
@@ -448,8 +469,16 @@ export function restoreConfigRow(text, record) {
   return { ok: true, text: joinLines(next.lines) }
 }
 
-/** Add exact pnpm build approvals under `allowBuilds`, preserving everything else. */
-export function applyBuildApprovals(text, keys) {
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function yamlKey(key) {
+  return /^[A-Za-z0-9_.@/-]+$/.test(key) ? key : JSON.stringify(key)
+}
+
+/** Add exact pnpm build approvals under `allowBuilds`, preserving policy and denials. */
+export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
   if (keys.length === 0) return { ok: true, text, added: [] }
   const { lines, trailing } = splitLines(text)
   let buildLine = -1
@@ -457,7 +486,6 @@ export function applyBuildApprovals(text, keys) {
   for (let index = 0; index < lines.length; index++) {
     if (/^allowBuilds:\s*$/.test(lines[index])) {
       buildLine = index
-      blockEnd = lines.length
       for (let look = index + 1; look < lines.length; look++) {
         if (isSkippable(lines[look])) continue
         if (leadingSpaces(lines[look]) <= 0) { blockEnd = look; break }
@@ -468,34 +496,34 @@ export function applyBuildApprovals(text, keys) {
   const added = []
   let working = lines
   if (buildLine === -1) {
+    if (!allowAdd) return { ok: false, code: 'stale-approval', message: 'no pending build approvals exist in this profile' }
     while (working.length > 0 && working[working.length - 1] === '') working = working.slice(0, -1)
-    working = [...working, 'allowBuilds:', ...keys.map((key) => `  ${key}: true`), '']
+    working = [...working, 'allowBuilds:', ...keys.map((key) => `  ${yamlKey(key)}: true`), '']
     added.push(...keys)
   } else {
-    let current = blockEnd
     for (const key of keys) {
+      const escaped = escapeRegExp(key)
       const existing = working.findIndex((line, index) => index > buildLine && index < blockEnd
-        && new RegExp(`^  ${escapeRegExp(key)}:\\s*(.*)$`).test(line))
+        && new RegExp(`^  (?:${escaped}|${escapeRegExp(JSON.stringify(key))}):\\s*(.*)$`).test(line))
       if (existing !== -1) {
         const value = working[existing].slice(working[existing].indexOf(':') + 1).trim()
         if (value === 'true') continue
-        working = [...working.slice(0, existing), `  ${key}: true`, ...working.slice(existing + 1)]
+        if (value === 'false' || value === 'null') {
+          return { ok: false, code: 'build-approval-denied', message: `build approval ${key} is explicitly denied in this profile` }
+        }
+        working = [...working.slice(0, existing), `  ${yamlKey(key)}: true`, ...working.slice(existing + 1)]
         added.push(key)
         continue
       }
-      let insertion = current
+      if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
+      let insertion = blockEnd
       while (insertion > buildLine + 1 && working[insertion - 1] === '') insertion--
-      working = [...working.slice(0, insertion), `  ${key}: true`, ...working.slice(insertion)]
+      working = [...working.slice(0, insertion), `  ${yamlKey(key)}: true`, ...working.slice(insertion)]
       added.push(key)
-      current += 1
       blockEnd += 1
     }
   }
   return { ok: true, text: joinLines(working, trailing), added }
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 export function removeBuildApprovals(text, keys) {
@@ -583,4 +611,32 @@ export function normalizeOrder(order) {
 
 function normalizeName(value) {
   return String(value).startsWith('plugin:') ? String(value).slice('plugin:'.length) : String(value)
+}
+
+
+/** Read a row's config mapping for verification fixtures (scalars and nested maps). */
+export function readRowConfigValues(text, matcher) {
+  const document = parsePatchDocument(text)
+  const rows = document.rows.filter((row) => row.id === matcher.id || (matcher.id === undefined && row.name === matcher.name))
+  if (rows.length !== 1 || rows[0].config === undefined) return undefined
+  const readMap = (lines, indent) => {
+    const parsed = parseMapBlock(lines, indent)
+    if (parsed.error !== undefined || parsed.sequence === true) return undefined
+    const value = {}
+    for (const entry of parsed.entries) {
+      const content = lines.slice(entry.start + 1, entry.end)
+      const first = content.find((line) => !isSkippable(line))
+      if (first !== undefined && leadingSpaces(first) > indent && !first.trimStart().startsWith('- ')) {
+        const nested = readMap(content, leadingSpaces(first))
+        if (nested === undefined) return undefined
+        value[entry.key] = nested
+      } else if (entry.valueText === '') {
+        value[entry.key] = {}
+      } else {
+        value[entry.key] = decodeScalar(entry.valueText)
+      }
+    }
+    return value
+  }
+  return readMap(document.lines.slice(rows[0].config.start, rows[0].config.end), rows[0].config.indent)
 }

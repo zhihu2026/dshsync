@@ -187,7 +187,10 @@ test('preflight refuses an order that cannot be expressed by bundle order', asyn
   const fixture = await makeFixture()
   const tx = await createTransaction(fixture)
   const result = await tx.preflight(requestWith({
-    packages: [{ name: 'dsh-old-bundle', action: 'keep', version: '1.0.0' }],
+    packages: [{
+      slot: 'dsh-old-bundle', name: 'dsh-old-bundle', action: 'keep', version: '1.0.0',
+      contentFingerprint: await fixture.inventory().then((inventory) => inventory.plugins.find((plugin) => plugin.slot === 'dsh-old-bundle').contentFingerprint),
+    }],
     rows: [
       { row: { id: 'old-plugin', name: 'dsh-old-bundle', config: {} }, change: { id: 'old-plugin', changed: false, patch: 'keep' } },
       { row: { id: 'old-plugin-2', name: 'dsh-old-bundle', config: {} }, change: { id: 'old-plugin-2', changed: false, patch: 'keep' } },
@@ -234,8 +237,11 @@ test('preflight accepts a local mapping that matches the verified target', async
   const fixture = await makeFixture()
   const tx = await createTransaction(fixture)
   const result = await tx.preflight(requestWith({
-    target: { installed: [], localMappings: [{ name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }] },
-    packages: [{ name: 'dsh-local-bundle', action: 'keep-local', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
+    target: {
+      installed: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
+      localMappings: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
+    },
+    packages: [{ slot: 'dsh-local-bundle', name: 'dsh-local-bundle', action: 'keep-local', version: '1.0.0', contentFingerprint: `sha256:${'b'.repeat(64)}` }],
   }))
   assert.equal(result.ok, true, JSON.stringify(result.refusals))
 })

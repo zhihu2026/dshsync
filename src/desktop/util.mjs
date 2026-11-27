@@ -60,6 +60,16 @@ function requireBasename(path) {
   return parts[parts.length - 1] || 'file'
 }
 
+export async function writeFileAtomicBytes(path, bytes, options = {}) {
+  const mode = options.mode ?? 0o600
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temporary = join(dirname(path), `.${requireBasename(path)}.tmp-${String(process.pid)}-${randomUUID()}`)
+  const handle = await open(temporary, 'wx', mode)
+  try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
+  try { await rename(temporary, path) } catch (error) { await rm(temporary, { force: true }); throw error }
+  return path
+}
+
 export async function removeFile(path) {
   await rm(path, { force: true })
 }

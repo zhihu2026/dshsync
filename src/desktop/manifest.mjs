@@ -19,9 +19,7 @@ export function serializeManifest(manifest) {
 }
 
 function recordedSpec(plan) {
-  if (plan.family === 'registry') return plan.version
-  if (plan.family === 'git') return plan.spec
-  if (plan.family === 'tarball') return plan.spec
+  if (typeof plan.recorded === 'string' && plan.recorded.length > 0) return plan.recorded
   throw new Error(`cannot record ${plan.family} install in the profile manifest`)
 }
 
@@ -60,10 +58,11 @@ export function applyManifestText(text, { installPlans, managedNames, requestedO
   const manifest = cloneJson(parsed.manifest)
   const dependencyEffects = []
   for (const plan of installPlans) {
-    const previous = before.dependencies[plan.name]
-    manifest.dependencies[plan.name] = recordedSpec(plan)
-    if (previous !== manifest.dependencies[plan.name]) {
-      dependencyEffects.push({ name: plan.name, before: previous, after: manifest.dependencies[plan.name] })
+    const slot = plan.slot ?? plan.name
+    const previous = before.dependencies[slot]
+    manifest.dependencies[slot] = recordedSpec(plan)
+    if (previous !== manifest.dependencies[slot]) {
+      dependencyEffects.push({ slot, name: plan.name, before: previous, after: manifest.dependencies[slot] })
     }
   }
   const beforeBundles = Array.isArray(before.dsh?.profile?.bundles) ? before.dsh.profile.bundles : []
@@ -90,9 +89,10 @@ export function undoManifestText(currentText, record) {
   if (parsed.ok === false) return parsed
   const manifest = cloneJson(parsed.manifest)
   for (const effect of record.dependencies) {
-    const current = manifest.dependencies[effect.name]
-    if (effect.before === undefined) delete manifest.dependencies[effect.name]
-    else manifest.dependencies[effect.name] = effect.before
+    const slot = effect.slot ?? effect.name
+    const current = manifest.dependencies[slot]
+    if (effect.before === undefined) delete manifest.dependencies[slot]
+    else manifest.dependencies[slot] = effect.before
     if (current === undefined && effect.before === undefined) continue
   }
   const beforeBundles = Array.isArray(record.bundles.before) ? record.bundles.before : []

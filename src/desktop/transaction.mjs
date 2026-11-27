@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
-import { applyPortableWrites, planPortableWrites, portableWriteUnchanged, restorePortableWrites } from './files.mjs'
+import { applyPortableWrites, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
 import { verifyPackageAction } from './provenance.mjs'
@@ -16,7 +16,7 @@ import {
   mergeLiveConfig, normalizeOrder, validatePortableConfig,
 } from './yaml.mjs'
 import {
-  deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal, writeRecord,
+  beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal, writeRecord,
 } from './journal.mjs'
 import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, writeFileAtomic } from './util.mjs'
 
@@ -89,6 +89,7 @@ function normalizeRequest(input) {
   if (!Array.isArray(request.approvals.builds)) return { ok: false, message: 'approvals.builds must be an array' }
   for (const key of request.approvals.builds) {
     if (typeof key !== 'string' || key.length === 0) return { ok: false, message: 'each build approval must be a non-empty key' }
+    if (/[*?]/.test(key)) return { ok: false, message: 'build approvals must name exact packages, not wildcard patterns' }
     if (/https?:\/\/[^/]*@/.test(key)) return { ok: false, message: 'a build approval must not carry credentials' }
   }
   if (request.files !== undefined && request.files !== null && !Array.isArray(request.files.writes)) {
@@ -98,11 +99,28 @@ function normalizeRequest(input) {
   return { ok: true, request }
 }
 
-function setLeaf(target, path, value) {
-  const segments = String(path).split('.')
-  if (segments.some((segment) => segment === '' || segment === '__proto__' || segment === 'prototype' || segment === 'constructor')) {
-    return false
+function decodeConfigFieldPath(path) {
+  if (typeof path !== 'string' || path.length === 0) return undefined
+  const segments = []
+  for (const raw of path.split('.')) {
+    let output = ''
+    for (let index = 0; index < raw.length; index++) {
+      const char = raw[index]
+      if (char !== '%') { output += char; continue }
+      const hex = raw.slice(index + 1, index + 3).toUpperCase()
+      if (hex === '2E') { output += '.'; index += 2 }
+      else if (hex === '25') { output += '%'; index += 2 }
+      else return undefined
+    }
+    if (output.length === 0 || output === '__proto__' || output === 'constructor' || output === 'prototype') return undefined
+    segments.push(output)
   }
+  return segments.length === 0 ? undefined : segments
+}
+
+function setLeaf(target, path, value) {
+  const segments = decodeConfigFieldPath(path)
+  if (segments === undefined) return false
   let current = target
   for (const segment of segments.slice(0, -1)) {
     if (!isPlainObject(current[segment])) current[segment] = {}
@@ -146,8 +164,15 @@ function changedRows(request) {
       changes.push({ id, name: change.name, config: {}, disabled: undefined, patch: change.patch })
       continue
     }
-    let config = isPlainObject(row.config) ? row.config : {}
+    let config = {}
+    const hasProjectedConfig = isPlainObject(row.config) && Object.keys(row.config).length > 0
     if (appliedByRow.has(id)) config = appliedByRow.get(id)
+    else if (hasProjectedConfig) {
+      const onlyEnablement = typeof row.disabled === 'boolean'
+      if (!onlyEnablement) {
+        return { error: `row ${id} carries projected config without M4 applied leaf fields; refusing to guess portable fields` }
+      }
+    }
     changes.push({
       id,
       name: row.name,
@@ -172,7 +197,9 @@ function checkRowOrder(order, request, inventory) {
   if (order.rows.length === 0) return undefined
   const names = new Map()
   for (const row of request.rows.rows) names.set(row.id, row.name)
-  for (const row of inventory.rows ?? []) if (row.name !== null && row.name !== undefined) names.set(row.id, row.name)
+  for (const row of inventory.rows ?? []) {
+    if (row.name !== null && row.name !== undefined && !names.has(row.id)) names.set(row.id, row.name)
+  }
   const sequence = order.rows.map((id) => names.get(id) ?? id)
   const seen = new Map()
   for (const [index, name] of sequence.entries()) {
@@ -213,7 +240,7 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
   if (orderError !== undefined) refusals.push(orderError)
   if (refusals.length > 0) return { ok: false, refusals }
 
-  const managedNames = new Set(actionPlans.filter((plan) => plan.family !== 'built-in').map((plan) => plan.name))
+  const managedNames = new Set(actionPlans.filter((plan) => plan.family !== 'built-in').map((plan) => plan.slot ?? plan.name))
   for (const name of request.order.bundles ?? []) managedNames.add(name)
 
   const control = await readStateFiles(profileDir)
@@ -241,7 +268,7 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
     })
   }
 
-  const workspace = applyBuildApprovals(control.files['pnpm-workspace.yaml'] ?? 'packages:\n  - .\n', request.approvals.builds)
+  const workspace = { ok: true, text: control.files['pnpm-workspace.yaml'] ?? 'packages:\n  - .\n', added: [] }
   const filePlan = await planPortableWrites({
     roots,
     writes: request.files?.writes ?? [],
@@ -309,12 +336,11 @@ async function runProfilePnpm({ runner, pnpmPath, profileDir, frozen, timeoutMs 
 
 async function repairInstall({ journal, profileDir, runner, pnpmPath, timeoutMs }) {
   const hadLockfile = journal.before.files['pnpm-lock.yaml'] !== undefined
+  // Only the exact restored lockfile (or a lockfile-free manifest) may rebuild
+  // the previous tree; an unfrozen fallback would silently resolve new bytes.
   const run = await runProfilePnpm({ runner, pnpmPath, profileDir, frozen: hadLockfile, timeoutMs })
   if (run.exitCode === 0) return { ok: true }
-  const fallback = await runProfilePnpm({ runner, pnpmPath, profileDir, frozen: false, timeoutMs })
-  return fallback.exitCode === 0
-    ? { ok: true, fallback: true }
-    : { ok: false, message: (fallback.stderr ?? fallback.stdout ?? '').trim().split('\n').slice(-3).join(' | ') }
+  return { ok: false, message: (run.stderr ?? run.stdout ?? '').trim().split('\n').slice(-3).join(' | ') }
 }
 
 async function writeProfileFiles(profileDir, files, modes = {}) {
@@ -329,13 +355,23 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
   await writeJournal(profileDir, { ...journal, state: 'rolling-back', rollbackReason: reason })
   try {
     await writeProfileFiles(profileDir, journal.before.files, journal.before.modes)
-    await restorePortableWrites(hydrateFileEffects(journal.effects.files ?? []))
+    const fileEffects = hydrateFileEffects(journal.effects.files ?? [])
+    if (journal.direction === 'undo') {
+      await restorePortableWritesAfter(fileEffects)
+    } else {
+      await restorePortableWrites(fileEffects)
+    }
+    const filesRestored = journal.direction === 'undo'
+      ? await portableWritesApplied(fileEffects)
+      : await portableWritesRestored(fileEffects)
     const repair = await repairInstall({ journal, profileDir, runner, pnpmPath, timeoutMs })
-    if (repair.ok === false) {
+    if (repair.ok === false || !filesRestored) {
       await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackReason: reason })
       return {
         ok: false, status: 'rollback-failed', code: 'rollback-failed',
-        message: `the profile files were restored but the previous package tree could not be reinstalled: ${repair.message}`,
+        message: repair.ok === false
+          ? `the profile files were restored but the previous package tree could not be reinstalled: ${repair.message}`
+          : 'the portable files did not return to their prior state',
         previousUsable: false,
       }
     }
@@ -358,6 +394,7 @@ export function createDesktopTransaction(options = {}) {
   const {
     profileDir, roots, release, stageRoot, runner, readInventory, fingerprintPackage, host,
     now = () => new Date(), newId = newTransactionId, isProcessAlive = defaultIsProcessAlive,
+    isProcessGroupAlive = defaultIsProcessGroupAlive, scanProcesses = defaultScanProcesses, bootId,
     timeoutMs, lockWaitMs = DEFAULT_MANAGED_LOCK_WAIT_MS, testHooks = {},
   } = options
   if (typeof profileDir !== 'string' || profileDir.length === 0) throw new TypeError('profileDir is required')
@@ -374,7 +411,7 @@ export function createDesktopTransaction(options = {}) {
     throw new TypeError(`the transaction is release-pinned to ${PINNED_RELEASE.version} (${PINNED_RELEASE.commit})`)
   }
   const product = { clock: now }
-  const ctx = { profileDir, roots, release, stageRoot, runner, readInventory, fingerprintPackage, host, now, newId, isProcessAlive, timeoutMs, lockWaitMs }
+  const ctx = { profileDir, roots, release, stageRoot, runner, readInventory, fingerprintPackage, host, now, newId, isProcessAlive, isProcessGroupAlive, scanProcesses, bootId, timeoutMs, lockWaitMs }
 
   async function inventoryNow() {
     return host !== undefined ? await host.inventory() : await readInventory()
@@ -383,6 +420,19 @@ export function createDesktopTransaction(options = {}) {
   async function localDigest() {
     return (await readStateFiles(profileDir)).digest
   }
+
+  async function pendingJournalRefusal() {
+    const { journal, invalid } = await readJournal(profileDir)
+    if (journal === null && !invalid) return undefined
+    return refusal('transaction-pending',
+      invalid ? 'an unreadable transaction journal must be recovered before another apply'
+        : `the pending ${journal.direction} transaction ${String(journal.id)} must be completed or recovered first`)
+  }
+
+  function currentBootId() {
+    return host?.bootId ?? bootId
+  }
+
 
   async function preflight(input) {
     const normalized = normalizeRequest(input)
@@ -411,7 +461,7 @@ export function createDesktopTransaction(options = {}) {
         return { ok: false, code: toolchain.code, refusals: [refusal(toolchain.code, toolchain.message, { expected: toolchain.expected, actual: toolchain.actual })], evidence }
       }
       evidence.toolchain = toolchain.evidence
-      const idle = await inspectTarget(profileDir, { isProcessAlive })
+      const idle = await inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths: [profileDir, roots['dsh-home']] })
       if (idle.ok === false) {
         return { ok: false, code: idle.code, refusals: [refusal(idle.code, idle.message)], evidence }
       }
@@ -425,12 +475,53 @@ export function createDesktopTransaction(options = {}) {
       }
       evidence.host = { dshVersion: inventory.dshVersion, services, hmr: host.hmr === true }
       const projected = changedRows(request)
+      if (projected.error !== undefined) {
+        return { ok: false, code: 'invalid-config', refusals: [refusal('invalid-config', projected.error)], evidence }
+      }
       const needsRecomposition = (projected.changes ?? []).length > 0 || request.order.rows.length > 0
       if (needsRecomposition && host.hmr !== true) {
         return {
           ok: false, code: 'live-hmr-required',
           refusals: [refusal('live-hmr-required', 'this Host profile has no HMR; configuration and row enablement changes would need a restart')],
           evidence,
+        }
+      }
+      if ((projected.changes ?? []).length > 0) {
+        const addressable = typeof host.configEditor.entries === 'function' ? host.configEditor.entries() : []
+        const ids = new Set(addressable.map((entry) => entry?.options?.id))
+        const conditional = (projected.changes ?? []).filter((change) => {
+          if (typeof change.disabled !== 'boolean') return false
+          const row = (inventory.rows ?? []).find((candidate) => candidate.id === change.id)
+          return row !== undefined && (row.disabledRaw !== undefined || row.rawDisabled !== undefined
+            || row.disabledExpression !== undefined || row.condition !== undefined
+            || (row.disabled !== undefined && typeof row.disabled !== 'boolean'))
+        })
+        if (conditional.length > 0) {
+          return {
+            ok: false, code: 'row-conditional',
+            refusals: conditional.map((change) => refusal('row-conditional', `row ${change.id} has a raw Cordis disabled condition; projected writes must not flatten it`)),
+            evidence,
+          }
+        }
+        const missing = (projected.changes ?? []).filter((change) => !ids.has(change.id))
+        if (missing.length > 0) {
+          return {
+            ok: false, code: 'live-row-unavailable',
+            refusals: missing.map((change) => refusal('live-row-unavailable', `row ${change.id} is not addressable in the running Host; quit and reopen to apply it`)),
+            evidence,
+          }
+        }
+      }
+      if (request.order.bundles !== null) {
+        const managed = new Set([...request.order.bundles, ...(projected.changes ?? []).map((change) => change.slot).filter(Boolean)])
+        const currentOrder = (inventory.bundleOrder ?? []).filter((name) => managed.has(name))
+        if (JSON.stringify(currentOrder) !== JSON.stringify(request.order.bundles)
+          && typeof host.pluginManager.setBundleEnabled !== 'function') {
+          return {
+            ok: false, code: 'unsupported-bundle-order-live',
+            refusals: [refusal('unsupported-bundle-order-live', 'this Host cannot reorder managed bundle layers live; apply while fully quit instead')],
+            evidence,
+          }
         }
       }
     }
@@ -475,6 +566,10 @@ export function createDesktopTransaction(options = {}) {
   }
 
   async function apply(input) {
+    const pending = await pendingJournalRefusal()
+    if (pending !== undefined) {
+      return { ok: false, status: 'rejected', code: pending.code, refusals: [pending], targetUntouched: true }
+    }
     const pre = await preflight(input)
     if (pre.ok === false) {
       return { ok: false, status: 'rejected', code: pre.code, refusals: pre.refusals, targetUntouched: true, evidence: pre.evidence }
@@ -487,7 +582,7 @@ export function createDesktopTransaction(options = {}) {
   async function offlineApply(request, inventory, evidence) {
     const transactionId = newId()
     return await withProfileLock(profileDir, { isProcessAlive, waitMs: lockWaitMs }, async () => {
-      const idle = await inspectTarget(profileDir, { isProcessAlive })
+      const idle = await inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths: [profileDir, roots['dsh-home']] })
       if (idle.ok === false) {
         return { ok: false, status: 'rejected', code: idle.code, refusals: [refusal(idle.code, idle.message)], targetUntouched: true }
       }
@@ -496,9 +591,13 @@ export function createDesktopTransaction(options = {}) {
       if (typeof request.localDigest === 'string' && request.localDigest !== (await localDigest())) {
         return { ok: false, status: 'rejected', code: 'plan-mismatch', refusals: [refusal('plan-mismatch', 'the local profile changed after the preview')], targetUntouched: true }
       }
-      const plan = await buildPlan({ request, inventory, profileDir, transactionId, roots })
+      const freshInventory = await inventoryNow()
+      const plan = await buildPlan({ request, inventory: freshInventory, profileDir, transactionId, roots })
       if (plan.ok === false) {
         return { ok: false, status: 'rejected', code: plan.refusals[0].code, refusals: plan.refusals, targetUntouched: true }
+      }
+      if (typeof request.localDigest === 'string' && request.localDigest !== (await localDigest())) {
+        return { ok: false, status: 'rejected', code: 'plan-mismatch', refusals: [refusal('plan-mismatch', 'the local profile changed after the preview')], targetUntouched: true }
       }
       const staging = await stageInstall({
         profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
@@ -513,7 +612,16 @@ export function createDesktopTransaction(options = {}) {
           targetUntouched: true, evidence,
         }
       }
-      const afterFiles = { ...plan.afterFiles }
+      const workspaceWithApprovals = applyBuildApprovals(
+        plan.control.files['pnpm-workspace.yaml'] ?? 'packages:\n  - .\n',
+        staging.approvals ?? [],
+        { allowAdd: true },
+      )
+      if (workspaceWithApprovals.ok === false) {
+        return { ok: false, status: 'failed', code: workspaceWithApprovals.code, message: workspaceWithApprovals.message, targetUntouched: true, evidence }
+      }
+      plan.workspace = { text: workspaceWithApprovals.text, added: workspaceWithApprovals.added }
+      const afterFiles = { ...plan.afterFiles, 'pnpm-workspace.yaml': workspaceWithApprovals.text }
       if (staging.ok === true && staging.lockfileText !== undefined) afterFiles['pnpm-lock.yaml'] = staging.lockfileText
       const targetState = {
         files: afterFiles,
@@ -535,12 +643,22 @@ export function createDesktopTransaction(options = {}) {
         rowId: row.rowId, name: row.name, created: row.created,
         beforeRow: row.beforeRow, afterRow: row.afterRow,
       }))
-      await writeJournal(profileDir, journal)
+      try {
+        await beginJournal(profileDir, journal)
+      } catch (error) {
+        if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
+        throw error
+      }
 
       try {
         await writeProfileFiles(profileDir, afterFiles)
-        const appliedFiles = await applyPortableWrites(plan.fileEffects)
-        journal.effects.files = serializeFileEffects(appliedFiles.applied)
+        const appliedFiles = []
+        for (const effect of plan.fileEffects) {
+          const applied = await applyPortableWrites([effect])
+          appliedFiles.push(...applied.applied)
+          journal.effects.files = serializeFileEffects(appliedFiles)
+          await writeJournal(profileDir, { ...journal, state: 'applying' })
+        }
       } catch (error) {
         const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, reason: 'write-failed' })
         return { ok: false, status: 'failed', code: 'write-failed', message: String(error.message ?? error), rollback: rolled, evidence }
@@ -550,6 +668,12 @@ export function createDesktopTransaction(options = {}) {
       }
       await writeJournal(profileDir, { ...journal, state: 'applied' })
 
+      // A frozen install alone may keep an already-linked same-version copy.
+      // Remove the staged slots so pnpm relinks exactly the verified lockfile
+      // entry; a failure still rolls back through the recorded inverse.
+      for (const planAction of plan.actionPlans.filter((action) => action.action === 'install')) {
+        await rm(join(profileDir, 'node_modules', planAction.slot ?? planAction.name), { recursive: true, force: true })
+      }
       const install = await runProfilePnpm({ runner, pnpmPath: release.pnpmPath, profileDir, frozen: true, timeoutMs })
       if (install.exitCode !== 0) {
         const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, reason: 'install-failed' })
@@ -566,6 +690,9 @@ export function createDesktopTransaction(options = {}) {
       if (typeof options.verifyNow === 'function') {
         const inventoryNowValue = await options.verifyNow()
         const verification = verifyInventoryProof(plan.expectedProof, inventoryNowValue)
+        const filesOk = filesDigest((await readStateFiles(profileDir)).files) === filesDigest(afterFiles)
+        verification.filesOk = filesOk
+        if (!filesOk) { verification.ok = false; verification.mismatches.push({ code: 'control-files-mismatch' }) }
         if (verification.ok === false) {
           const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, reason: 'verify-failed' })
           return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, evidence }
@@ -615,72 +742,86 @@ export function createDesktopTransaction(options = {}) {
     }
     journal.effects = planJournalEffects(plan)
     journal.effects.rows = []
-    await writeJournal(profileDir, journal)
+    journal.effects.enablement = []
+    journal.effects.order = null
+    journal.bootId = currentBootId()
+    try {
+      await beginJournal(profileDir, journal)
+    } catch (error) {
+      if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
+      throw error
+    }
+    if (typeof request.localDigest === 'string' && request.localDigest !== (await localDigest())) {
+      await deleteJournal(profileDir)
+      return { ok: false, status: 'rejected', code: 'plan-mismatch', refusals: [refusal('plan-mismatch', 'the local profile changed before the Host write')], targetUntouched: true }
+    }
     const restarted = []
     let touched = false
     try {
       for (const planAction of plan.actionPlans.filter((action) => action.action === 'install')) {
-        const existing = beforeInventory.plugins?.find((plugin) => plugin.name === planAction.name)
-        const beforeSpec = existing === undefined ? undefined : specOfInventoryRecord(existing, request.target)
-        let result
-        if (existing !== undefined && existing.version !== null && existing.version !== planAction.version) {
-          result = await host.pluginManager.updateBundle(planAction.name, planAction.version, { registry: undefined })
-        } else if (existing !== undefined && existing.version !== null && existing.version === planAction.version) {
-          // Exact reinstall at the same version: rc.5 refuses installBundle for an
-          // already-installed package, so the copy is removed first.
-          const removal = await host.pluginManager.removeBundle(planAction.name)
-          if (removal?.application === 'failed' || removal?.application === 'cancelled') {
-            if (!touched) {
-              await deleteJournal(profileDir)
-              return { ok: false, status: 'failed', code: 'install-failed', message: String(removal?.error?.diagnostic ?? removal?.error?.code ?? 'the Host refused to replace the package'), targetUntouched: true, evidence }
-            }
-            const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'install-failed' })
-            return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, evidence }
-          }
-          touched = true
-          result = await host.pluginManager.installBundle(planAction.spec, {
-            saveExact: true, expected: { name: planAction.name, version: planAction.version },
-            ...(request.approvals.builds.length === 0 ? {} : { approvedBuilds: request.approvals.builds }),
-          })
-        } else {
-          result = await host.pluginManager.installBundle(planAction.spec, {
-            saveExact: true, expected: { name: planAction.name, version: planAction.version },
-            ...(request.approvals.builds.length === 0 ? {} : { approvedBuilds: request.approvals.builds }),
-          })
+        const slot = planAction.slot ?? planAction.name
+        const existing = beforeInventory.plugins?.find((plugin) => (plugin.slot ?? plugin.name) === slot)
+        const restore = existing === undefined ? undefined : restoreSpecOfInventoryRecord(existing, request.target)
+        if (existing !== undefined && restore === undefined) {
+          await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: `no exact restoration spec for ${slot}` })
+          return { ok: false, status: 'failed', code: 'rollback-failed', targetUntouched: false, evidence }
         }
-        if (result?.application === 'failed' || result?.application === 'cancelled') {
-          if (!touched) {
-            await deleteJournal(profileDir)
-            return { ok: false, status: 'failed', code: 'install-failed', message: String(result?.error?.diagnostic ?? result?.error?.code ?? 'the Host refused the install'), targetUntouched: true, evidence }
-          }
-          const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'install-failed' })
-          return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, evidence }
-        }
-        touched = true
-        journal.effects.dependencies.push({
-          name: planAction.name,
+        // Write the complete inverse before any destructive call.
+        const effect = {
+          slot, name: planAction.name,
           before: existing?.version ?? undefined,
-          beforeSpec,
-          after: planAction.version,
-          afterSpec: planAction.spec,
-        })
+          beforeSpec: restore?.installSpec, beforeRecorded: restore?.recorded,
+          after: planAction.version, afterSpec: planAction.installSpec, afterRecorded: planAction.recorded,
+          removed: existing !== undefined,
+        }
+        journal.effects.dependencies.push(effect)
         await writeJournal(profileDir, { ...journal, state: 'applying' })
-        if (result?.application === 'restart-required') restarted.push({ name: planAction.name, reason: result.restartReason ?? 'host-module' })
+        touched = true
+        if (existing !== undefined) {
+          const removal = await host.pluginManager.removeBundle(slot)
+          if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
+            const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'replace-remove-failed' })
+            return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
+          }
+          if (removal?.application === 'restart-required') restarted.push({ slot, reason: removal.restartReason ?? 'host-module' })
+        }
+        const result = await host.pluginManager.installBundle(planAction.installSpec, {
+          saveExact: true, expected: { name: slot, version: planAction.version },
+          ...(request.approvals.builds.length === 0 ? {} : { approvedBuilds: request.approvals.builds }),
+        })
+        effect.result = result?.application ?? 'unknown'
+        await writeJournal(profileDir, { ...journal, state: 'applying' })
+        if (result?.application === 'failed' || result?.application === 'cancelled' || result?.application === 'overridden') {
+          const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'install-failed' })
+          return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
+        }
+        if (result?.application === 'restart-required') restarted.push({ slot, reason: result.restartReason ?? 'host-module' })
       }
       for (const change of plan.changes) {
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === change.id)
         if (entry === undefined) {
-          await writeJournal(profileDir, { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'live-row-unavailable' })
-          return {
-            ok: false, status: 'activation-deferred', code: 'live-row-unavailable', transactionId,
-            message: `row ${change.id} is not addressable in the running Host; quit and reopen to finish`,
-          }
+          const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'live-row-unavailable' })
+          return { ok: false, status: 'failed', code: 'live-row-unavailable', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
         }
         const beforeConfig = cloneJson(entry.options.config ?? {})
         await host.configEditor.edit(entry, (current) => mergeLiveConfig(current, change.config))
+        const effectiveAfter = typeof host.configEditor.configuration === 'function'
+          ? host.configEditor.configuration().find((candidate) => candidate.entry === entry)
+          : undefined
+        if (effectiveAfter !== undefined) {
+          const merged = { ...cloneJson(effectiveAfter.inherited ?? {}), ...cloneJson(effectiveAfter.override ?? {}) }
+          for (const [key, value] of Object.entries(change.config)) {
+            if (JSON.stringify(merged[key]) !== JSON.stringify(mergeLiveConfig(merged, { [key]: value })[key])) {
+              const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'config-verify-failed' })
+              return { ok: false, status: 'failed', code: 'verify-failed', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+            }
+          }
+        }
+        const currentEntry = host.configEditor.entries().find((candidate) => candidate.options?.id === change.id)
         journal.effects.rows.push({
           rowId: change.id, name: change.name, created: false,
-          liveBeforeConfig: beforeConfig, portableConfig: cloneJson(change.config),
+          liveBeforeConfig: beforeConfig, liveAfterConfig: cloneJson(currentEntry?.options?.config ?? beforeConfig),
+          portableConfig: cloneJson(change.config),
         })
         await writeJournal(profileDir, { ...journal, state: 'applying' })
         touched = true
@@ -690,22 +831,41 @@ export function createDesktopTransaction(options = {}) {
         const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.patchId === change.id
           || candidate.entryId === change.id)
         if (plugin !== undefined && plugin.enabled !== !change.disabled) {
-          await host.pluginManager.setPluginEnabled(plugin.entryId, !change.disabled)
+          journal.effects.enablement.push({ entryId: plugin.entryId, patchId: plugin.patchId ?? change.id, before: plugin.enabled, after: !change.disabled })
+          await writeJournal(profileDir, { ...journal, state: 'applying' })
+          const enabledResult = await host.pluginManager.setPluginEnabled(plugin.entryId, !change.disabled)
+          if (enabledResult?.application === 'failed' || enabledResult?.application === 'cancelled') {
+            const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'enable-failed' })
+            return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+          }
           touched = true
         }
+      }
+      if (request.order.bundles !== null) {
+        journal.effects.order = { before: [...(beforeInventory.bundleOrder ?? [])], after: [...request.order.bundles] }
+        await writeJournal(profileDir, { ...journal, state: 'applying' })
       }
       if (request.order.rows.length > 0) {
         for (const rowId of request.order.rows) {
           const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.patchId === rowId)
           if (plugin !== undefined && plugin.enabled === false) {
-            await host.pluginManager.setPluginEnabled(plugin.entryId, true)
+            const enabledResult = await host.pluginManager.setPluginEnabled(plugin.entryId, true)
+            if (enabledResult?.application === 'failed' || enabledResult?.application === 'cancelled' || enabledResult?.application === 'overridden') {
+              const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'enable-failed' })
+              return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+            }
             touched = true
           }
         }
       }
       if (plan.fileEffects.length > 0) {
-        const appliedFiles = await applyPortableWrites(plan.fileEffects)
-        journal.effects.files = serializeFileEffects(appliedFiles.applied)
+        const appliedFiles = []
+        for (const effect of plan.fileEffects) {
+          const applied = await applyPortableWrites([effect])
+          appliedFiles.push(...applied.applied)
+          journal.effects.files = serializeFileEffects(appliedFiles)
+          await writeJournal(profileDir, { ...journal, state: 'applying' })
+        }
         touched = true
       }
     } catch (error) {
@@ -730,13 +890,8 @@ export function createDesktopTransaction(options = {}) {
             return { ok: true, status: 'committed', transactionId, verification: reorderedVerification, application: { application: 'applied' }, evidence }
           }
         }
-        await writeJournal(profileDir, {
-          ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'bundle-order-requires-restart', verification,
-        })
-        return {
-          ok: false, status: 'activation-deferred', code: 'bundle-order-requires-restart', transactionId, verification,
-          message: 'the installed packages are exact, but bundle-layer order needs a quit and relaunch or an explicit managed reorder',
-        }
+        const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'bundle-order-requires-restart' })
+        return { ok: false, status: 'failed', code: 'unsupported-bundle-order-live', rollback: rolled, targetUntouched: rolled.ok === true, verification, evidence }
       }
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'verify-failed' })
       return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, evidence }
@@ -764,15 +919,24 @@ export function createDesktopTransaction(options = {}) {
     await writeJournal(profileDir, rollbackJournal)
     try {
       for (const effect of [...(journal.effects.dependencies ?? [])].reverse()) {
+        const slot = effect.slot ?? effect.name
         if (effect.before === undefined) {
-          await host.pluginManager.removeBundle(effect.name)
+          const removal = await host.pluginManager.removeBundle(slot)
+          if (removal?.application === 'failed' || removal?.application === 'cancelled') {
+            throw new Error(`the previous ${slot} could not be removed`)
+          }
           continue
         }
-        if (effect.beforeSpec === undefined) continue
-        await host.pluginManager.removeBundle(effect.name).catch(() => undefined)
-        const restored = await host.pluginManager.installBundle(effect.beforeSpec, { saveExact: true })
+        if (effect.beforeSpec === undefined) throw new Error(`no exact restoration spec for ${slot}`)
+        const removal = await host.pluginManager.removeBundle(slot)
+        if (removal?.application === 'failed' || removal?.application === 'cancelled') {
+          throw new Error(`the previous ${slot} could not be removed before reinstalling`)
+        }
+        const restored = await host.pluginManager.installBundle(effect.beforeSpec, {
+          saveExact: true, expected: { name: slot, version: effect.before },
+        })
         if (restored?.application === 'failed' || restored?.application === 'cancelled') {
-          throw new Error(`the previous ${effect.name} could not be reinstalled`)
+          throw new Error(`the previous ${slot} could not be reinstalled`)
         }
       }
       for (const row of [...(journal.effects.rows ?? [])].reverse()) {
@@ -781,10 +945,18 @@ export function createDesktopTransaction(options = {}) {
         if (entry === undefined) continue
         await host.configEditor.edit(entry, () => cloneJson(row.liveBeforeConfig))
       }
-      for (const change of [...(plan.changes ?? [])].reverse()) {
-        if (typeof change.disabled !== 'boolean') continue
-        const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.patchId === change.id)
-        if (plugin !== undefined) await host.pluginManager.setPluginEnabled(plugin.entryId, change.disabled)
+      for (const effect of [...(journal.effects.enablement ?? [])].reverse()) {
+        const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
+        if (plugin !== undefined) {
+          const result = await host.pluginManager.setPluginEnabled(effect.entryId, effect.before)
+          if (result?.application === 'failed' || result?.application === 'cancelled') {
+            throw new Error(`enablement of ${effect.patchId} could not be restored`)
+          }
+        }
+      }
+      if (journal.effects.order !== null && journal.effects.order !== undefined) {
+        const restored = await tryLiveBundleOrder({ request: { order: { rows: [] } }, expectedOrder: journal.effects.order.before })
+        if (restored.ok !== true) throw new Error('the managed bundle order could not be restored')
       }
       if ((journal.effects.files ?? []).length > 0) await restorePortableWrites(hydrateFileEffects(journal.effects.files))
       const inventory = await host.inventory()
@@ -809,6 +981,33 @@ export function createDesktopTransaction(options = {}) {
     if (journal.state === 'rollback-failed') {
       return { ok: false, status: 'needs-attention', code: 'rollback-failed', transaction: { state: journal.state } }
     }
+    if (journal.mode === 'offline') {
+      try {
+        return await withProfileLock(profileDir, { isProcessAlive, isProcessGroupAlive, waitMs: lockWaitMs }, async () => {
+          const idle = await inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths: [profileDir, roots['dsh-home']] })
+          if (idle.ok === false) {
+            return { ok: false, status: 'needs-attention', code: idle.code, message: idle.message, transaction: { state: journal.state } }
+          }
+          return await recoverJournal(journal)
+        })
+      } catch (error) {
+        return { ok: false, status: 'needs-attention', code: 'lock-timeout', message: String(error.message ?? error), transaction: { state: journal.state } }
+      }
+    }
+    return await recoverJournal(journal)
+  }
+
+  async function recoverJournal(journal) {
+    if (journal.state === 'restart-pending' && typeof journal.bootId === 'string') {
+      const current = currentBootId()
+      if (typeof current === 'string' && current === journal.bootId) {
+        return {
+          ok: true, status: 'restart-pending', code: 'restart-not-observed',
+          message: 'the Host has not restarted since this transaction was written; verification waits for a new boot',
+          transaction: { state: journal.state },
+        }
+      }
+    }
     let inventory
     try { inventory = await inventoryNow() } catch (error) {
       return { ok: false, status: 'unknown', code: 'inventory-unavailable', message: String(error.message ?? error), transaction: { state: journal.state } }
@@ -817,7 +1016,10 @@ export function createDesktopTransaction(options = {}) {
     const targetFiles = journal.after.files !== null && journal.after.files !== undefined
       ? filesDigest(journal.after.files) === (await localDigest())
       : true
-    if (journal.state !== 'applying' && targetInventory.ok && targetFiles) {
+    const portableOk = journal.direction === 'apply'
+      ? await portableWritesApplied(hydrateFileEffects(journal.effects.files ?? []))
+      : await portableWritesRestored(hydrateFileEffects(journal.effects.files ?? []))
+    if (journal.state !== 'applying' && targetInventory.ok && targetFiles && portableOk) {
       if (journal.direction === 'apply') {
         const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory }
         await writeRecord(profileDir, 'committed', committed)
@@ -830,7 +1032,6 @@ export function createDesktopTransaction(options = {}) {
       await removeRecord(profileDir, 'committed')
       return { ok: true, status: 'committed', verification: targetInventory }
     }
-    // The target did not become usable: return to the state before this transaction.
     if (journal.mode === 'offline' && host !== undefined) {
       return {
         ok: false, status: 'needs-attention', code: 'target-busy',
@@ -865,7 +1066,7 @@ export function createDesktopTransaction(options = {}) {
     if (host !== undefined) return await liveUndo(record)
     const transactionId = newId()
     return await withProfileLock(profileDir, { isProcessAlive, waitMs: lockWaitMs }, async () => {
-      const idle = await inspectTarget(profileDir, { isProcessAlive })
+      const idle = await inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths: [profileDir, roots['dsh-home']] })
       if (idle.ok === false) return { ok: false, status: 'blocked', code: idle.code, message: idle.message, targetUntouched: true }
       const recheck = await affectedStateChanged(record)
       if (recheck !== undefined) return { ok: false, status: 'blocked', code: 'newer-local-edits', message: recheck, targetUntouched: true }
@@ -936,12 +1137,35 @@ export function createDesktopTransaction(options = {}) {
   }
 
   async function liveUndo(record) {
+    const transactionId = newId()
+    const { journal } = await readJournal(profileDir)
+    if (journal !== null) return { ok: false, status: 'blocked', code: 'transaction-pending', message: 'recover the pending transaction before undo' }
+    const undoJournal = {
+      schema: TRANSACTION_SCHEMA, id: transactionId, direction: 'undo', state: 'applying',
+      createdAt: nowStamp(now), mode: 'live', planRevision: record.planRevision, dshVersion: record.dshVersion,
+      release: record.release, bootId: currentBootId(),
+      before: { files: null, digest: null, inventory: record.after.inventory },
+      after: { files: null, digest: null, inventory: record.before.inventory },
+      effects: record.effects, requestSummary: { undoOf: record.id },
+    }
+    try { await beginJournal(profileDir, undoJournal) } catch (error) {
+      if (error.code === 'EEXIST') return { ok: false, status: 'blocked', code: 'transaction-pending', message: 'another transaction journal exists' }
+      throw error
+    }
     try {
       for (const effect of [...record.effects.dependencies].reverse()) {
-        const before = record.before.inventory.plugins.find((plugin) => plugin.name === effect.name)
-        if (effect.before === undefined) await host.pluginManager.removeBundle(effect.name)
-        else if (before !== undefined && before.version !== null && before.version !== undefined) {
-          await host.pluginManager.updateBundle(effect.name, before.version)
+        const slot = effect.slot ?? effect.name
+        const removal = await host.pluginManager.removeBundle(slot)
+        if (removal?.application === 'failed' || removal?.application === 'cancelled') {
+          return await rollbackLiveUndo(record, `undo could not remove ${slot}`)
+        }
+        if (effect.beforeSpec !== undefined) {
+          const restored = await host.pluginManager.installBundle(effect.beforeSpec, {
+            saveExact: true, expected: { name: slot, version: effect.before },
+          })
+          if (restored?.application === 'failed' || restored?.application === 'cancelled') {
+            return await rollbackLiveUndo(record, `undo could not restore ${slot}`)
+          }
         }
       }
       for (const row of [...record.effects.rows].reverse()) {
@@ -949,30 +1173,110 @@ export function createDesktopTransaction(options = {}) {
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
         if (entry !== undefined) await host.configEditor.edit(entry, () => cloneJson(row.liveBeforeConfig))
       }
+      for (const effect of [...(record.effects.enablement ?? [])].reverse()) {
+        const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
+        if (plugin !== undefined) {
+          const result = await host.pluginManager.setPluginEnabled(effect.entryId, effect.before)
+          if (result?.application === 'failed' || result?.application === 'cancelled') return await rollbackLiveUndo(record, 'undo could not restore row enablement')
+        }
+      }
+      if (record.effects.order !== null && record.effects.order !== undefined) {
+        const restored = await tryLiveBundleOrder({ request: { order: { rows: [] } }, expectedOrder: record.effects.order.before })
+        if (restored.ok !== true) return await rollbackLiveUndo(record, 'undo could not restore bundle order')
+      }
       await restorePortableWrites(hydrateFileEffects(record.effects.files ?? []))
       const inventory = await host.inventory()
       const verification = verifyInventoryProof(record.before.inventory, inventory)
-      if (verification.ok === false) {
-        return { ok: false, status: 'blocked', code: 'verify-failed', verification }
-      }
-      await writeRecord(profileDir, 'undo', { ...record, state: 'committed', committedAt: nowStamp(now), verification })
+      if (verification.ok === false) return await rollbackLiveUndo(record, 'undo verification failed')
+      await writeRecord(profileDir, 'undo', { ...undoJournal, state: 'committed', committedAt: nowStamp(now), verification })
+      await deleteJournal(profileDir)
       await removeRecord(profileDir, 'committed')
       return { ok: true, status: 'undo-committed', verification }
     } catch (error) {
-      return { ok: false, status: 'blocked', code: 'undo-failed', message: String(error.message ?? error) }
+      return await rollbackLiveUndo(record, String(error.message ?? error))
+    }
+  }
+
+  async function rollbackLiveUndo(record, reason) {
+    try {
+      for (const effect of [...record.effects.dependencies].reverse()) {
+        const slot = effect.slot ?? effect.name
+        await host.pluginManager.removeBundle(slot).catch(() => undefined)
+        if (effect.afterSpec !== undefined) {
+          const restored = await host.pluginManager.installBundle(effect.afterSpec, {
+            saveExact: true, expected: { name: slot, version: effect.after },
+          })
+          if (restored?.application === 'failed' || restored?.application === 'cancelled') throw new Error(`could not restore ${slot}`)
+        }
+      }
+      for (const row of [...record.effects.rows].reverse()) {
+        if (row.liveAfterConfig === undefined) continue
+        const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
+        if (entry !== undefined) await host.configEditor.edit(entry, () => cloneJson(row.liveAfterConfig))
+      }
+      for (const effect of [...(record.effects.enablement ?? [])].reverse()) {
+        const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
+        if (plugin !== undefined) await host.pluginManager.setPluginEnabled(effect.entryId, effect.after)
+      }
+      if (record.effects.order !== null && record.effects.order !== undefined) {
+        await tryLiveBundleOrder({ request: { order: { rows: [] } }, expectedOrder: record.effects.order.after })
+      }
+      await restorePortableWritesAfter(hydrateFileEffects(record.effects.files ?? []))
+      const inventory = await host.inventory()
+      const verification = verifyInventoryProof(record.after.inventory, inventory)
+      if (verification.ok === false) throw new Error('the committed state did not verify after the undo rollback')
+      await deleteJournal(profileDir)
+      return { ok: false, status: 'blocked', code: 'undo-failed', message: reason, rollback: { ok: true, status: 'rolled-back', previousUsable: true, verification } }
+    } catch (error) {
+      await writeJournal(profileDir, { ...(await readJournal(profileDir)).journal, state: 'rollback-failed', rollbackError: String(error.message ?? error) }).catch(() => undefined)
+      return { ok: false, status: 'blocked', code: 'undo-rollback-failed', message: `${reason}; ${String(error.message ?? error)}` }
     }
   }
 
   async function affectedStateChanged(record) {
+    if (record.mode === 'live') {
+      const inventory = await host.inventory()
+      for (const effect of record.effects.dependencies ?? []) {
+        const plugin = (inventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === effect.slot)
+        if (effect.after === undefined) {
+          if (plugin !== undefined) return `${effect.slot} was installed after the transaction`
+        } else if (plugin === undefined || plugin.version !== effect.after) {
+          return `${effect.slot} changed after the transaction`
+        }
+      }
+      const entries = host.configEditor.entries()
+      const currentConfig = (id) => cloneJson(entries.find((entry) => entry.options?.id === id)?.options?.config ?? {})
+      for (const row of record.effects.rows ?? []) {
+        const current = currentConfig(row.rowId)
+        if (row.liveAfterConfig !== undefined) {
+          for (const [key, value] of Object.entries(row.portableConfig ?? {})) {
+            if (JSON.stringify(current[key]) !== JSON.stringify(value)) return `row ${row.rowId} was edited locally after the transaction`
+          }
+        }
+      }
+      for (const effect of record.effects.enablement ?? []) {
+        const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
+        if (plugin !== undefined && plugin.enabled !== effect.after) return `row ${effect.patchId} enablement changed after the transaction`
+      }
+      if (record.effects.order !== null && record.effects.order !== undefined) {
+        const actual = (inventory.bundleOrder ?? []).filter((name) => (record.effects.order.after ?? []).includes(name))
+        if (JSON.stringify(actual) !== JSON.stringify(record.effects.order.after)) return 'the managed bundle order changed after the transaction'
+      }
+      for (const effect of record.effects.files ?? []) {
+        if (!(await portableWriteUnchanged(hydrateFileEffects([effect])[0]))) return `${effect.rel} changed after the transaction`
+      }
+      return undefined
+    }
     const manifestText = await optionalText(join(profileDir, 'package.json'))
     if (manifestText === undefined) return 'the profile manifest disappeared'
     let manifest
     try { manifest = parseManifest(manifestText) } catch { return 'the profile manifest is unreadable' }
     if (manifest.ok === false) return manifest.message
     for (const effect of record.effects.dependencies) {
-      const current = manifest.manifest.dependencies[effect.name]
+      const slot = effect.slot ?? effect.name
+      const current = manifest.manifest.dependencies[slot]
       const expected = effect.after
-      if ((current ?? undefined) !== (expected ?? undefined)) return `${effect.name} changed after the transaction`
+      if ((current ?? undefined) !== (expected ?? undefined)) return `${slot} changed after the transaction`
     }
     const currentBundles = Array.isArray(manifest.manifest.dsh?.profile?.bundles) ? manifest.manifest.dsh.profile.bundles : []
     const expectedBundles = record.effects.bundles.after
@@ -1047,16 +1351,45 @@ export function createDesktopTransaction(options = {}) {
   return { preflight, apply, recover, undo, status, localDigest }
 }
 
-function specOfInventoryRecord(plugin, target) {
+function restoreSpecOfInventoryRecord(plugin, target) {
+  const slot = plugin.slot ?? plugin.name
   const source = plugin.source
-  if (source?.kind === 'registry' && plugin.version !== null && plugin.version !== undefined) return `${plugin.name}@${plugin.version}`
-  if (source?.kind === 'git' && typeof source.url === 'string' && typeof source.commit === 'string') return `git+${source.url}#${source.commit}`
-  if (source?.kind === 'tarball' && typeof source.url === 'string') return source.url
+  if (source?.kind === 'registry' && plugin.version !== null && plugin.version !== undefined) {
+    const alias = source.alias ?? (slot === plugin.name ? undefined : slot)
+    return {
+      installSpec: alias === undefined ? `${plugin.name}@${plugin.version}` : `${slot}@npm:${plugin.name}@${plugin.version}`,
+      recorded: alias === undefined ? plugin.version : `npm:${plugin.name}@${plugin.version}`,
+    }
+  }
+  if (source?.kind === 'git' && typeof source.url === 'string' && typeof source.commit === 'string') {
+    const sub = source.subdirectory === undefined ? '' : `&path:${source.subdirectory}`
+    const pinned = `git+${source.url}#${source.commit}${sub}`
+    return { installSpec: slot === plugin.name ? pinned : `${slot}@${pinned}`, recorded: pinned }
+  }
+  if (source?.kind === 'tarball' && typeof source.url === 'string') {
+    return { installSpec: slot === plugin.name ? source.url : `${slot}@${source.url}`, recorded: source.url }
+  }
   if (source?.kind === 'local') {
-    const mapping = target?.localMappings?.find((entry) => entry.name === plugin.name)
-    return mapping?.spec
+    const mapping = target?.localMappings?.find((entry) => (entry.slot ?? entry.name) === slot)
+    return mapping === undefined ? undefined : { installSpec: mapping.spec, recorded: mapping.spec }
   }
   return undefined
+}
+
+function defaultIsProcessGroupAlive(pid) {
+  try { process.kill(-pid, 0); return true } catch (error) { return error.code !== 'ESRCH' }
+}
+
+async function defaultScanProcesses() {
+  try {
+    const { execFile } = await import('node:child_process')
+    const { promisify } = await import('node:util')
+    const result = await promisify(execFile)('/bin/ps', ['-axww', '-o', 'pid=,command='], { timeout: 10_000, maxBuffer: 8 * 1024 * 1024 })
+    return result.stdout.split('\n').flatMap((line) => {
+      const match = /^\s*([0-9]+)\s+(.*)$/.exec(line)
+      return match === null ? [] : [{ pid: Number(match[1]), command: match[2] }]
+    })
+  } catch { return [] }
 }
 
 function defaultIsProcessAlive(pid) {

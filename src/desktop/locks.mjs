@@ -36,7 +36,7 @@ export async function clearStaleDesktopLock(profileDir) {
 }
 
 /** A recorded pnpm run whose process ended can still own a live child tree. */
-export async function inspectRunRecord(profileDir, { isProcessAlive }) {
+export async function inspectRunRecord(profileDir, { isProcessAlive, isProcessGroupAlive }) {
   const path = join(profileDir, '.plugin-manager', 'run.json')
   const info = await optionalLstat(path)
   if (info === undefined) return { state: 'absent' }
@@ -48,21 +48,35 @@ export async function inspectRunRecord(profileDir, { isProcessAlive }) {
     }
   }
   const pid = parsed?.pid
-  if (!Number.isSafeInteger(pid) || pid <= 0 || typeof parsed?.grouped !== 'boolean') {
+  const grouped = parsed?.grouped
+  if (!Number.isSafeInteger(pid) || pid <= 0 || typeof grouped !== 'boolean') {
     return { state: 'busy', code: 'operation-record-invalid', message: `${path} does not name a package run` }
   }
   if (await alive(pid, isProcessAlive)) {
-    return { state: 'busy', code: 'operation-active', message: `package run ${pid} started by an earlier operation is still active`, pid }
+    return { state: 'busy', code: 'operation-active', message: `package run ${pid} started by an earlier operation is still active`, pid, grouped }
+  }
+  if (grouped === true && typeof isProcessGroupAlive === 'function' && await isProcessGroupAlive(pid)) {
+    return { state: 'busy', code: 'operation-active', message: `package run group ${pid} started by an earlier operation is still active`, pid, grouped }
   }
   return { state: 'stale', pid }
 }
 
 /** All target-side preconditions that make a profile write unsafe. */
-export async function inspectTarget(profileDir, { isProcessAlive }) {
+export async function inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths = [profileDir] }) {
   const boot = await inspectDesktopBootLock(profileDir, { isProcessAlive })
   if (boot.state === 'busy') return { ok: false, code: boot.code, message: boot.message, pid: boot.pid }
-  const run = await inspectRunRecord(profileDir, { isProcessAlive })
-  if (run.state === 'busy') return { ok: false, code: run.code, message: run.message, pid: run.pid }
+  const run = await inspectRunRecord(profileDir, { isProcessAlive, isProcessGroupAlive })
+  if (run.state === 'busy') return { ok: false, code: run.code, message: run.message, pid: run.pid, grouped: run.grouped }
+  // The boot lock is only held while the profile is prepared; a running Host
+  // normally has no lock file. A matching Host process keeps offline writes out.
+  if (typeof scanProcesses === 'function') {
+    const processes = await scanProcesses()
+    const host = (processes ?? []).find((entry) => typeof entry === 'object' && typeof entry.command === 'string'
+      && hostPaths.some((path) => typeof path === 'string' && path.length > 0 && entry.command.includes(path)))
+    if (host !== undefined) {
+      return { ok: false, code: 'target-busy', message: `a DeepSeek Harness Host process is still running (pid ${String(host.pid)})`, pid: host.pid }
+    }
+  }
   return { ok: true, staleBootLock: boot.state === 'stale', staleRunRecord: run.state === 'stale' }
 }
 

@@ -98,7 +98,7 @@ function escapeRegExp(value) {
 }
 
 export function createDesktopHostAdapter(options = {}) {
-  const { services, profileContext, roots, dshVersion, hostProtocolVersion, hmr } = options
+  const { services, profileContext, roots, dshVersion, hostProtocolVersion, hmr, bootId } = options
   const fingerprintPackage = options.fingerprintPackage ?? stagedPackageFingerprint
   if (!isPlainObject(services)) throw new HostAdapterError('invalid-facts', 'services must be an object')
   if (!isPlainObject(profileContext) || typeof profileContext.dir !== 'string') {
@@ -111,6 +111,9 @@ export function createDesktopHostAdapter(options = {}) {
     throw new HostAdapterError('invalid-facts', `hostProtocolVersion must be the validated ${String(PINNED_RELEASE.hostProtocolVersion)}`)
   }
   if (typeof hmr !== 'boolean') throw new HostAdapterError('invalid-facts', 'hmr availability must be a validated boolean fact')
+  if (bootId !== undefined && (typeof bootId !== 'string' || bootId.length === 0)) {
+    throw new HostAdapterError('invalid-facts', 'bootId must be a non-empty string when supplied')
+  }
   if (!isPlainObject(roots) || typeof roots['dsh-home'] !== 'string' || typeof roots['agents-home'] !== 'string') {
     throw new HostAdapterError('invalid-facts', 'roots must supply the Desktop dsh-home and agents-home paths')
   }
@@ -132,6 +135,13 @@ export function createDesktopHostAdapter(options = {}) {
     const entries = Array.isArray(snapshot) ? snapshot : snapshot?.entries
     if (!Array.isArray(entries)) throw new HostAdapterError('inventory-invalid', 'pluginInventory returned no entries array')
     return entries
+  }
+
+  async function canonicalName(slot) {
+    try {
+      const manifest = JSON.parse(await readFile(join(profileContext.dir, 'node_modules', slot, 'package.json'), 'utf8'))
+      return typeof manifest.name === 'string' && manifest.name.length > 0 ? manifest.name : slot
+    } catch { return slot }
   }
 
   async function readInventory() {
@@ -168,51 +178,87 @@ export function createDesktopHostAdapter(options = {}) {
     for (const bundle of bundles ?? []) {
       if (bundle?.availability === 'installation') builtInNames.add(bundle.name)
     }
+    // Correlate bundle contributions through BundleInfo.rows[].entryId and the
+    // actual Loader fiber; a bundle whose layer failed never reads as loaded.
+    const entryById = new Map()
+    for (const entry of entries) if (typeof entry?.entryId === 'string') entryById.set(entry.entryId, entry)
+    const bundleByEntry = new Map()
+    for (const [slot, record] of bundleByName) {
+      for (const row of record.rows ?? []) {
+        if (typeof row?.entryId === 'string') bundleByEntry.set(row.entryId, { slot, row })
+      }
+    }
     const plugins = []
-    for (const [name, record] of bundleByName) {
-      if (excluded(name)) continue
+    for (const [slot, record] of bundleByName) {
+      if (excluded(slot)) continue
       if (record.installed !== true && record.availability !== 'installation') continue
-      const builtIn = builtInNames.has(name)
-      const version = record.version ?? await installedVersion(profileContext.dir, name)
+      const builtIn = builtInNames.has(slot)
+      const name = builtIn ? slot : await canonicalName(slot)
+      const version = record.version ?? await installedVersion(profileContext.dir, slot)
       let contentFingerprint
       if (!builtIn) {
-        try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', name))) } catch { contentFingerprint = undefined }
+        try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', slot))) } catch { contentFingerprint = undefined }
       }
+      const entriesForBundle = (record.rows ?? []).map((row) => entryById.get(row.entryId)).filter((entry) => entry !== undefined)
+      const active = entriesForBundle.some((entry) => entry.fiberPhase === 'active')
+      const enabled = record.enabled === true && active
+      const rowInfo = [...rowByEntry.values()].find((row) => record.rows?.some((declared) => declared.entryId === row.entryId))
       plugins.push({
-        name, version: version ?? null,
-        source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, name),
-        enabled: record.enabled === true,
-        entryId: [...rowByEntry.values()].find((row) => packageName(row.moduleName) === name)?.entryId,
-        patchId: [...rowByEntry.values()].find((row) => packageName(row.moduleName) === name)?.patchId,
+        slot, name, version: version ?? null,
+        source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, slot),
+        enabled, active, fiberPhase: active ? 'active' : entriesForBundle.find((entry) => entry?.fiberPhase)?.fiberPhase ?? null,
+        ...(record.error === undefined ? {} : { error: record.error?.code ?? 'bundle-error' }),
+        entryId: entriesForBundle[0]?.entryId,
+        patchId: rowInfo?.patchId,
         contentFingerprint,
       })
     }
-    for (const [name, spec] of Object.entries(dependencies)) {
-      if (excluded(name) || plugins.some((plugin) => plugin.name === name) || builtInNames.has(name)) continue
+    for (const [slot, spec] of Object.entries(dependencies)) {
+      if (excluded(slot) || plugins.some((plugin) => plugin.slot === slot) || builtInNames.has(slot)) continue
+      let installed
+      try { installed = JSON.parse(await readFile(join(profileContext.dir, 'node_modules', slot, 'package.json'), 'utf8')) } catch { installed = undefined }
       plugins.push({
-        name, version: await installedVersion(profileContext.dir, name) ?? null,
-        source: null,
-        enabled: bundleOrder.includes(name),
-        entryId: undefined, patchId: undefined,
-        contentFingerprint: undefined,
+        slot, name: installed?.name ?? slot, version: installed?.version ?? null,
+        source: null, enabled: false, active: false, fiberPhase: null,
+        entryId: undefined, patchId: undefined, contentFingerprint: undefined,
       })
+    }
+    const rawDisabledByPatchId = new Map()
+    const rawDisabledByEntryId = new Map()
+    const loaderEntries = typeof services.loader?.entries === 'function' ? services.loader.entries() : []
+    for (const entry of loaderEntries) {
+      if (typeof entry?.id !== 'string' || entry.options?.disabled === undefined) continue
+      if (typeof entry.options.disabled !== 'boolean') rawDisabledByEntryId.set(entry.id, entry.options.disabled)
+    }
+    for (const entry of (typeof services.configEditor.entries === 'function' ? services.configEditor.entries() : [])) {
+      const id = entry?.options?.id
+      if (typeof id === 'string' && entry.options?.disabled !== undefined && typeof entry.options.disabled !== 'boolean') {
+        rawDisabledByPatchId.set(id, entry.options.disabled)
+      }
     }
     const rowIds = []
     const rows = []
     const rowOmissions = []
     for (const entry of entries) {
       if (typeof entry?.entryId !== 'string') continue
-      const name = resolveDependency(entry.moduleName)
-      if (name === undefined || excluded(name) || builtInNames.has(name)) continue
+      const contribution = bundleByEntry.get(entry.entryId)
+      const slot = contribution?.slot
+      if (slot === undefined || excluded(slot) || builtInNames.has(slot)) continue
+      const name = await canonicalName(slot)
       const row = rowByEntry.get(entry.entryId)
       if (row?.patchId === undefined) {
-        rowOmissions.push({ entryId: entry.entryId, name, reason: 'row-id-unresolved' })
+        rowOmissions.push({ entryId: entry.entryId, slot, name, reason: 'row-id-unresolved' })
         continue
       }
-      // Managed rows include disabled ones; only `rowOrder` is enabled-only, so a
-      // target device can turn an enabled row off and capture still sees the row.
-      rows.push({ id: row.patchId, entryId: entry.entryId, name, disabled: entry.enabled !== true })
-      if (entry.enabled === true) rowIds.push(row.patchId)
+      const bundleEnabled = bundleByName.get(slot)?.enabled === true
+      const disabled = !(entry.enabled === true && bundleEnabled && entry.fiberPhase === 'active')
+      const rawDisabled = rawDisabledByPatchId.get(row.patchId) ?? rawDisabledByEntryId.get(entry.entryId)
+      rows.push({
+        id: row.patchId, entryId: entry.entryId, slot, name, managed: true,
+        disabled,
+        ...(rawDisabled === undefined ? {} : { disabledRaw: rawDisabled }),
+      })
+      if (entry.enabled === true && bundleEnabled && entry.fiberPhase === 'active') rowIds.push(row.patchId)
     }
     return {
       dshVersion,
@@ -228,19 +274,27 @@ export function createDesktopHostAdapter(options = {}) {
     const entries = services.configEditor.entries()
     const manifest = await readManifest(profileContext.dir)
     const dependencies = isPlainObject(manifest?.dependencies) ? Object.keys(manifest.dependencies) : []
+    const effective = typeof services.configEditor.configuration === 'function'
+      ? new Map(services.configEditor.configuration().map((entry) => [entry.entry, entry]))
+      : undefined
     const configs = []
     for (const entry of entries) {
       const id = entry?.options?.id
       const moduleName = packageName(entry?.options?.name)
       if (typeof id !== 'string' || moduleName === undefined) continue
-      const name = dependencies.find((dependency) => dependency === moduleName)
+      const slot = dependencies.find((dependency) => dependency === moduleName)
         ?? dependencies.find((dependency) => new RegExp(`^npm:${escapeRegExp(moduleName)}@`).test(manifest.dependencies[dependency]))
         ?? moduleName
-      if (excluded(name)) continue
+      if (excluded(slot)) continue
+      const name = await canonicalName(slot)
+      const current = effective?.get(entry)
+      const config = isPlainObject(current?.override)
+        ? { ...(isPlainObject(current?.inherited) ? clone(current.inherited) : {}), ...clone(current.override) }
+        : isPlainObject(entry.options.config) ? clone(entry.options.config) : {}
       configs.push({
-        id, name,
-        config: isPlainObject(entry.options.config) ? clone(entry.options.config) : {},
-        ...(typeof entry.options.disabled === 'boolean' ? { disabled: entry.options.disabled } : {}),
+        id, slot, name, config,
+        ...(entry.options.disabled === undefined ? {} : { disabled: entry.options.disabled }),
+        ...(typeof entry.options.disabled === 'boolean' ? {} : { disabledRaw: entry.options.disabled }),
       })
     }
     return configs
@@ -249,12 +303,14 @@ export function createDesktopHostAdapter(options = {}) {
   const host = {
     inventory: readInventory,
     hmr,
+    ...(bootId === undefined ? {} : { bootId }),
     pluginManager: services.pluginManager,
     configEditor: services.configEditor,
   }
 
   const facts = {
     dshVersion, hostProtocolVersion, hmr,
+    ...(bootId === undefined ? {} : { bootId }),
     profileDir: profileContext.dir,
     roots: { 'dsh-home': roots['dsh-home'], 'agents-home': roots['agents-home'] },
   }
@@ -278,6 +334,7 @@ export function createDesktopHostAdapter(options = {}) {
         descriptorPath: '',
       },
       stageRoot, timeoutMs,
+      ...(bootId === undefined ? {} : { bootId }),
       runner: runner ?? createProfileRunner(packageManager),
       readInventory, host,
       fingerprintPackage,
@@ -298,7 +355,7 @@ export function createDesktopHostAdapter(options = {}) {
 }
 
 /** Assemble from a live Cordis context; facts must come from validated bootstrap values. */
-export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, roots, agentsHome, hmr, ...rest }) {
+export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, roots, agentsHome, hmr, bootId, ...rest }) {
   if (!isPlainObject(ctx)) throw new HostAdapterError('invalid-facts', 'ctx is required')
   const get = (key) => (typeof ctx.get === 'function' ? ctx.get(key) : ctx[key])
   return createDesktopHostAdapter({
@@ -308,7 +365,7 @@ export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, r
     },
     profileContext: get('profileContext'),
     roots: roots ?? { 'dsh-home': get('profileContext')?.home, 'agents-home': agentsHome },
-    dshVersion, hostProtocolVersion, hmr,
+    dshVersion, hostProtocolVersion, hmr, bootId,
   })
 }
 

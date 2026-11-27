@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, open, readFile, readlink, rename, rm, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { CREDENTIAL_PATH_NAMES } from './constants.mjs'
-import { optionalLstat, sha256, within, writeFileAtomic } from './util.mjs'
+import { optionalLstat, sha256, within, writeFileAtomic, writeFileAtomicBytes } from './util.mjs'
 
 const MODES = new Set([0o644, 0o755])
 const DIGEST = /^sha256:[0-9a-f]{64}$/
@@ -96,8 +96,22 @@ export async function planPortableWrites({ roots, writes, blobs, transactionId }
     }
     const normalized = normalizeRelative(write.path)
     if (normalized === undefined) return { ok: false, code: 'invalid-path', message: `invalid portable path: ${String(write.path)}` }
-    if (CREDENTIAL_PATH_NAMES.has(basename(normalized).toLowerCase())) {
-      return { ok: false, code: 'credential-path', message: `credential files stay device-local: ${normalized}` }
+    const components = normalized.split('/')
+    if (components.some((component) => CREDENTIAL_PATH_NAMES.has(component.toLowerCase()) || component === '.dshsync')) {
+      return { ok: false, code: 'credential-path', message: `credential/excluded path components stay device-local: ${normalized}` }
+    }
+    if (write.category === 'instruction' && normalized !== 'AGENTS.md') {
+      return { ok: false, code: 'invalid-path', message: `instruction files may only be AGENTS.md: ${normalized}` }
+    }
+    if (write.category === 'skill') {
+      const parts = normalized.split('/')
+      const valid = parts.length === 1
+        ? /^[^/]+\.md$/.test(parts[0])
+        : parts.length >= 2 && parts[0].length > 0 && /^SKILL\.md$/.test(parts[parts.length - 1])
+      if (!valid) return { ok: false, code: 'invalid-path', message: `skill files must be <name>.md or <dir>/.../SKILL.md: ${normalized}` }
+    }
+    if (typeof write.contentDigest !== 'string' || !DIGEST.test(write.contentDigest)) {
+      return { ok: false, code: 'invalid-request', message: `portable write must carry a verified content digest: ${normalized}` }
     }
     const mode = write.mode ?? 0o644
     if (!MODES.has(mode)) return { ok: false, code: 'invalid-path', message: `portable file mode must be 644 or 755: ${normalized}` }
@@ -125,10 +139,8 @@ export async function planPortableWrites({ roots, writes, blobs, transactionId }
     }
     const bytes = writeData(write, blobs)
     if (bytes === undefined) return { ok: false, code: 'invalid-request', message: `portable write has no verified content: ${normalized}` }
-    if (typeof write.contentDigest === 'string' && DIGEST.test(write.contentDigest)) {
-      if (sha256(bytes) !== write.contentDigest) {
-        return { ok: false, code: 'invalid-request', message: `portable write content does not match its digest: ${normalized}` }
-      }
+    if (sha256(bytes) !== write.contentDigest) {
+      return { ok: false, code: 'invalid-request', message: `portable write content does not match its digest: ${normalized}` }
     }
     // A destination under a linked ancestor is unreachable inside the controlled
     // tree: the link is backed up, a real directory materialized, and the logical
@@ -157,7 +169,7 @@ export async function planPortableWrites({ roots, writes, blobs, transactionId }
         backupRelative: relative(rootAbs, backupPath),
       }
     } else if (destination.isFile()) {
-      prior = { kind: 'file', text: await readFile(abs, 'utf8'), mode: destination.mode & 0o777 }
+      prior = { kind: 'file', base64: (await readFile(abs)).toString('base64'), mode: destination.mode & 0o777 }
     } else {
       return { ok: false, code: 'path-collision', message: `destination is not a regular file or symlink: ${normalized}` }
     }
@@ -176,9 +188,39 @@ function digestOf(bytes) {
 }
 
 /** Apply the planned effects; the caller holds whatever writer lock the mode requires. */
+async function revalidateAnchors(effect, plannedAncestors) {
+  const chain = await inspectPathChain(effect.rootAbs, effect.abs)
+  if (chain.error !== undefined) throw new Error(`portable ancestor changed: ${chain.error}`)
+  const linkedNow = chain.linkedAncestors
+  const planned = new Set((plannedAncestors ?? []).map((ancestor) => ancestor.abs))
+  for (const ancestor of linkedNow) {
+    if (!planned.has(ancestor.abs)) {
+      throw new Error(`an unplanned symlink ancestor appeared at ${ancestor.rel}`)
+    }
+    const expected = (plannedAncestors ?? []).find((entry) => entry.abs === ancestor.abs)
+    if (expected !== undefined && expected.prior?.target !== ancestor.target) {
+      throw new Error(`the symlink target at ${ancestor.rel} changed after planning`)
+    }
+  }
+}
+
 export async function applyPortableWrites(effects) {
   const applied = []
   for (const effect of effects) {
+    await revalidateAnchors(effect, effect.materialized ?? [])
+    const currentDestination = await optionalLstat(effect.abs)
+    if (effect.materialized.length === 0) {
+      const plannedKind = effect.prior.kind
+      if (plannedKind === 'absent' && currentDestination !== undefined) {
+        throw new Error(`the portable destination appeared after planning: ${effect.rel}`)
+      }
+      if (plannedKind === 'file' && (currentDestination === undefined || !currentDestination.isFile())) {
+        throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+      }
+      if (plannedKind === 'symlink' && (currentDestination === undefined || !currentDestination.isSymbolicLink())) {
+        throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+      }
+    }
     for (const ancestor of effect.materialized ?? []) {
       const info = await optionalLstat(ancestor.abs)
       if (info === undefined) {
@@ -237,7 +279,7 @@ export async function restorePortableWrites(effects) {
         await symlink(effect.prior.target, effect.abs)
       }
     } else if (effect.prior.kind === 'file') {
-      await writeFileAtomic(effect.abs, effect.prior.text, { mode: effect.prior.mode })
+      await writeFileAtomicBytes(effect.abs, Buffer.from(effect.prior.base64 ?? '', 'base64'), { mode: effect.prior.mode })
     } else {
       if (info !== undefined) await rm(effect.abs, { force: true })
     }
@@ -262,19 +304,36 @@ export async function restorePortableWrites(effects) {
   }
 }
 
+/** Whether every applied file effect still holds its written bytes and mode. */
+export async function portableWritesApplied(effects) {
+  for (const effect of effects) {
+    const info = await optionalLstat(effect.abs)
+    if (effect.after === undefined) return false
+    if (info === undefined || !info.isFile()) return false
+    if ((info.mode & 0o777) !== effect.after.mode) return false
+    if (sha256(await readFile(effect.abs)) !== effect.after.digest) return false
+  }
+  return true
+}
+
 /** Whether every planned file effect is back in its prior state after rollback. */
 export async function portableWritesRestored(effects) {
   for (const effect of effects) {
-    const info = await optionalLstat(effect.abs)
-    if (effect.prior.kind === 'absent') {
-      if (info !== undefined) return false
-    } else if (effect.prior.kind === 'symlink') {
+    const materialized = effect.materialized ?? []
+    // A restored linked ancestor makes the logical destination unreachable
+    // inside the controlled root; only the link itself is checked.
+    if (materialized.length === 0) {
+      const info = await optionalLstat(effect.abs)
+      if (effect.prior.kind === 'absent') {
+        if (info !== undefined) return false
+      } else if (effect.prior.kind === 'symlink') {
       if (info === undefined || !info.isSymbolicLink() || (await readlink(effect.abs)) !== effect.prior.target) return false
-    } else {
-      if (info === undefined || !info.isFile()) return false
-      if (sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.text))) return false
+      } else {
+        if (info === undefined || !info.isFile()) return false
+        if (sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))) return false
+      }
     }
-    for (const ancestor of effect.materialized ?? []) {
+    for (const ancestor of materialized) {
       const ancestorInfo = await optionalLstat(ancestor.abs)
       if (ancestorInfo === undefined || !ancestorInfo.isSymbolicLink()) return false
       if ((await readlink(ancestor.abs)) !== ancestor.prior.target) return false
@@ -290,4 +349,24 @@ export async function portableWriteUnchanged(effect) {
   if ((info.mode & 0o777) !== effect.after.mode) return false
   const digest = sha256(await readFile(effect.abs))
   return digest === effect.after.digest
+}
+
+
+/** Re-create the applied file state (used when an undo transaction must roll back). */
+export async function restorePortableWritesAfter(effects) {
+  for (const effect of effects) {
+    if (effect.after === undefined) continue
+    for (const ancestor of effect.materialized ?? []) {
+      const info = await optionalLstat(ancestor.abs)
+      if (info?.isSymbolicLink() === true) {
+        const backupPath = join(effect.rootAbs, '.dshsync-backups', 'undo', ancestor.rel)
+        await mkdir(dirname(backupPath), { recursive: true, mode: 0o700 })
+        await rename(ancestor.abs, backupPath)
+      }
+      await mkdir(ancestor.abs, { recursive: true, mode: 0o755 })
+    }
+    const current = await optionalLstat(effect.abs)
+    if (current !== undefined) await rm(effect.abs, { recursive: true, force: true })
+    await writeFileAtomicBytes(effect.abs, effect.bytes, { mode: effect.after.mode })
+  }
 }
