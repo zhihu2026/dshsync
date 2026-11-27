@@ -1,0 +1,56 @@
+# Focused test-only assembly (preliminary, not acceptance)
+
+Assembled on 2026-11-28 from exact `git archive` objects (read-only; no branch mutation).
+
+| Part | Pin | Paths |
+| --- | --- | --- |
+| M7 desktop package | `83ad298` | `package.json`, `cordis.patch.yml`, `README.md`, `src/plugin`, `src/client` |
+| M4 snapshot | `0e1b579` | `src/snapshot` |
+| M5 desktop transaction | `a663df6` (open review blockers; author still working) | `src/desktop` |
+| M6 sync coordinator | `e9c58b8` | `src/sync` |
+| M10 vault | `1e5532c` | `src/vault` |
+| main plan | `ff10882` | `src/plan` |
+
+Assembly directory: `/tmp/dshsync-acc-focus.1795817743` (disposable).
+Tarball: `/tmp/dshsync-focus-pkg/dshsync-0.1.0-rc.1.tgz`, 68 files,
+SHA-256 `4ad9eb3b8028ee68a5e972a73c6af90146206b7cdb5ebf6e18f196529c3000de`.
+
+Command (isolated Desktop + real WsgiDAV only; automatic mode off in the effect step):
+
+```
+run-acceptance --layers=dav,desktop,product --tarball=<assembly.tgz> \
+  --drivers=F0,F1,F2,P2 --abort-on-fail --keep \
+  --disclosure='test-only assembly pins; M5 a663df6 has open review blockers; not release acceptance'
+```
+
+## Result (preliminary; these pins have outstanding review blockers)
+
+PASS: S2 (real WsgiDAV validators), S1 (two isolated rc.5 instances), S8 (web boot),
+S4 (owner transport), S6 (assembly installed into both isolated profiles),
+S9 (client bundle shipped), S7 (read-only surface probe), S5 (user runtime untouched).
+
+FAIL: F0 first connection/paired gate — `connect({pairWith})` returned
+`dshsync/not-configured` with message `尚未配置同步目录标识。` (HTTP 200 envelope,
+`result.ok:false`). The preceding `saveConnection`/`savePassphrase` calls were
+accepted and status reported the secrets configured, but the stored WebDAV
+record has no `vaultId`.
+
+Integration evidence:
+- M6 `e9c58b8` `src/sync/index.mjs:113-137` `validateWebdav` requires
+  `webdav.vaultId` (string) and throws exactly this message at line 121-123.
+- M7 `83ad298` `saveConnection` stores only `{baseUrl, username, password}`
+  (`src/plugin/secrets.mjs`), and the coordinator input passes
+  `webdav: () => secrets.readWebDav()`; no `vaultId` is produced.
+- F1 (seed/adopt), F2 (local instruction effect) and P2 (read-only preview)
+  were recorded blocked by `--abort-on-fail`; no further mutations were
+  attempted after the failed gate. No snapshot or remote writes occurred.
+
+## Routing
+
+Real integration blocker between M7 connection storage and M6 coordinator
+contract: either M7 must persist/generate a `vaultId` in the WebDAV record (or a
+device-local vault ID setting the coordinator can read), or M6 must derive one
+before requiring it. All P1–P21 remain blocked until the exact merged tarball.
+
+Cleanup: both isolated instances stopped, run root removed, only the assembly/tarball
+temp paths and shared crash logs (if any) remain; no user DSH/NAS/credentials touched.

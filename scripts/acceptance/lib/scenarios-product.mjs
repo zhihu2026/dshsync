@@ -92,7 +92,12 @@ export function createProductRpc({ client, contract }) {
     }
     return result.value
   }
+  const KNOWN_ENDPOINTS = new Set(['status', 'connect', 'preview', 'apply', 'follow', 'undo', 'restore', 'restoreUndo',
+    'repairRemote', 'resumeFollow', 'devices', 'savePassphrase', 'forgetPassphrase', 'forgetWebDav', 'updateSettings', 'clearLastResult'])
+  // The connection-save endpoint may be shipped under a generated name; fall back
+  // to the single non-known, non-forget endpoint (the M7 contract has exactly one).
   const connectionSave = endpointMatching(contract.endpoints, /connection|webdav/i, /forget/i)
+    ?? contract.endpoints.find(endpoint => !KNOWN_ENDPOINTS.has(endpoint) && !/forget/i.test(endpoint)) ?? null
   const connectionForget = endpointMatching(contract.endpoints, /forget/i, /passphrase/i)
   return {
     contract,
@@ -101,6 +106,7 @@ export function createProductRpc({ client, contract }) {
     connectionForget,
     status: () => call('status'),
     devices: () => call('devices'),
+    connect: options => call('connect', options ?? {}),
     preview: options => call('preview', options),
     apply: options => call('apply', options),
     follow: options => call('follow', options),
@@ -190,13 +196,13 @@ export function createProductSession({
     return { status, deviceId: status?.sync?.deviceId ?? status?.deviceId ?? null, vaultId: status?.sync?.vaultId ?? status?.vaultId ?? null }
   }
   const configure = async (rpc, { withPassword = true } = {}) => {
-    const result = await rpc.saveConnection({
+    const savedConnection = await rpc.saveConnection({
       baseUrl: connection.baseUrl,
       username: connection.username,
       ...(withPassword ? { password: connection.password } : {}),
     })
-    await rpc.savePassphrase(passphrase)
-    return result
+    const savedPassphrase = await rpc.savePassphrase(passphrase)
+    return { savedConnection, savedPassphrase }
   }
   return {
     a, b,
@@ -235,12 +241,109 @@ async function bothConfigured(session) {
 /** Scenario catalogue with executable drivers; a missing prerequisite is `blocked`, not a pass. */
 export const PRODUCT_SCENARIO_DRIVERS = [
   {
+    id: 'F0',
+    title: 'First connection and paired authenticated gate',
+    requires: ['status', 'devices', 'connect', 'savePassphrase'],
+    async run(session) {
+      const configuredA = await session.configure(session.rpcA)
+      const configuredB = await session.configure(session.rpcB)
+      const statusA = await session.rpcA.status()
+      const statusB = await session.rpcB.status()
+      const secretsA = statusA?.secrets ?? statusA?.sync?.secrets ?? null
+      assert(secretsA === null || secretsA?.passphrase?.configured === true || secretsA?.passphraseConfigured === true,
+        `publisher passphrase not configured in status: ${JSON.stringify(secretsA)}`)
+      const deviceA = statusA?.sync?.deviceId ?? statusA?.deviceId
+      const deviceB = statusB?.sync?.deviceId ?? statusB?.deviceId
+      if (typeof deviceA !== 'string' || typeof deviceB !== 'string') throw new Error('status did not expose device IDs for pairing')
+      const pairing = await session.rpcA.connect({ pairWith: [deviceA, deviceB] })
+      const pairingB = await session.rpcB.connect({ pairWith: [deviceA, deviceB] })
+      assert(pairing?.paired === true, `publisher pairing not confirmed (${JSON.stringify(pairing)}); status=${JSON.stringify(statusA?.sync ?? null)}; saved=${JSON.stringify(configuredA)}`)
+      assert(pairingB?.paired === true, `follower pairing not confirmed (${JSON.stringify(pairingB)}); status=${JSON.stringify(statusB?.sync ?? null)}; saved=${JSON.stringify(configuredB)}`)
+      assert(deviceA !== deviceB, 'devices share one device ID')
+      const gate = await session.rpcA.status()
+      return {
+        evidence: [
+          { source: 'observed', detail: `device IDs ${deviceA}/${deviceB}; pairWith(local+peer) accepted on both (paired:true)` },
+          { source: 'observed', detail: `status connected=${String(gate?.sync?.connected ?? gate?.connected)} mode=${String(gate?.sync?.mode ?? gate?.mode)}` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'F1',
+    title: 'First seed then follower adopt with explicit confirmation',
+    requires: ['status', 'preview', 'apply'],
+    async run(session) {
+      const seed = await session.rpcA.preview({})
+      if (seed?.confirmation?.seedRequired !== true && seed?.plan?.status !== 'ready') {
+        throw new Error(`seed preview not ready (${String(seed?.status ?? seed?.plan?.status)})`)
+      }
+      const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: seed?.confirmation?.seedRequired === true })
+      assert(['applied', 'pending'].includes(applied?.status), `seed apply ${String(applied?.status)}`)
+      const vault = (await session.deviceIdOf(session.rpcA)).vaultId
+      const remote = await session.remoteOf(vault)
+      assert(remote.revisionBytes !== null, 'seed did not produce a sealed revision')
+      const adopt = await session.rpcB.preview({})
+      if (adopt?.plan?.revision === undefined) return { status: 'blocked', reason: `follower preview ${String(adopt?.status ?? adopt?.plan?.status)}` }
+      const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
+      assert(['applied', 'pending', 'noop'].includes(pulled?.status), `follower adopt ${String(pulled?.status)}`)
+      return {
+        evidence: [
+          { source: 'observed', detail: `publisher seed ${String(applied.status)}; remote revision ${String(remote.head?.revision).slice(0, 12)}` },
+          { source: 'observed', detail: `follower adopt ${String(pulled.status)} with confirmFirstPull` },
+        ],
+      }
+    },
+  },
+  {
+    id: 'F2',
+    title: 'Small local instruction effect with automatic mode off',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
+    async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional', follow: false, autoIntervalMinutes: 0 })
+      await session.rpcB.updateSettings({ mode: 'bidirectional', follow: false, autoIntervalMinutes: 0 })
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      const marker = `focused-instruction ${String(Date.now())}`
+      process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\n${marker}\n`)
+      try {
+        const preview = await session.rpcA.preview({})
+        if (preview?.plan?.status !== 'ready') return { status: 'blocked', reason: `publisher preview ${String(preview?.plan?.status)}` }
+        const applied = await session.rpcA.apply({ revision: preview.plan.revision })
+        assert(['applied', 'pending'].includes(applied?.status), `publisher effect ${String(applied?.status)}`)
+        const vault = (await session.deviceIdOf(session.rpcA)).vaultId
+        const remoteAfterPublish = session.remoteFingerprint(await session.remoteOf(vault))
+        const adopt = await session.rpcB.preview({})
+        assert(adopt?.plan?.revision !== undefined, 'follower preview produced no plan for the instruction effect')
+        const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
+        assert(['applied', 'pending', 'noop'].includes(pulled?.status), `follower effect ${String(pulled?.status)}`)
+        assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not receive the instruction bytes')
+        assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteAfterPublish,
+          'follower published while adopting a pulled instruction')
+        return {
+          evidence: [
+            { source: 'observed', detail: `local instruction marker published (${String(applied.status)}) with automatic mode off (follow:false, interval 0)` },
+            { source: 'observed', detail: `follower adopted the exact bytes (${String(pulled.status)}) with zero remote publish` },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB)
+      }
+    },
+  },
+  {
     id: 'P1',
     title: 'Owner-only status and device identity',
     requires: ['status', 'devices'],
     async run(session) {
       const statusA = await session.rpcA.status()
       const statusB = await session.rpcB.status()
+      const secretsA = statusA?.secrets ?? statusA?.sync?.secrets ?? null
+      assert(secretsA === null || secretsA?.passphrase?.configured === true || secretsA?.passphraseConfigured === true,
+        `publisher passphrase not configured in status: ${JSON.stringify(secretsA)}`)
       assert(statusA.desktop?.version === session.a.appVersion, `status reports ${String(statusA.desktop?.version)}, bundle is ${String(session.a.appVersion)}`)
       assert(statusA.desktop?.hostProtocolVersion === 4, 'host protocol is not 4')
       assert(statusA.desktop?.supported === true, 'Desktop profile is not supported')
@@ -1162,7 +1265,7 @@ export async function runProductDrivers({ session, scenarios = PRODUCT_SCENARIO_
         outcomes.push({ id: scenario.id, title: scenario.title, status: 'pass', evidence: result?.evidence ?? [] })
       }
     } catch (error) {
-      outcomes.push({ id: scenario.id, title: scenario.title, status: 'fail', error, code: error?.code ?? null })
+      outcomes.push({ id: scenario.id, title: scenario.title, status: 'fail', error, code: error?.code ?? null, message: error?.message ?? null })
     }
   }
   return outcomes

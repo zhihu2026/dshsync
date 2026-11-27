@@ -38,13 +38,17 @@ const PRODUCT_PACKAGE = 'dshsync'
 const DRIVER_ORDER = ['P1', 'P2', 'P14', 'P6', 'P3', 'P4', 'P5', 'P12', 'P13', 'P7', 'P8', 'P15', 'P11', 'P9', 'P10', 'P16']
 
 function parseArguments(argv) {
-  const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null, followWaitMs: 190_000 }
+  const options = { layers: ['dav', 'desktop'], keep: false, tarball: null, lowerApp: null, followWaitMs: 190_000,
+    drivers: null, abortOnFail: false, disclosure: null }
   for (const argument of argv) {
     if (argument.startsWith('--layers=')) options.layers = argument.slice('--layers='.length).split(',').filter(Boolean)
     else if (argument === '--keep') options.keep = true
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
     else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
+    else if (argument.startsWith('--drivers=')) options.drivers = argument.slice('--drivers='.length).split(',').filter(Boolean)
+    else if (argument === '--abort-on-fail') options.abortOnFail = true
+    else if (argument.startsWith('--disclosure=')) options.disclosure = argument.slice('--disclosure='.length)
     else throw new Error(`unknown argument ${argument}`)
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
@@ -228,7 +232,7 @@ function davTargets({ run, dav, apache }) {
   return targets
 }
 
-async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs }) {
+async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false }) {
   if (tarball === null) {
     for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
       recordScenario(report, {
@@ -393,21 +397,48 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     await waitReady(instance)
   }
   managedLeaf = {
-    pluginName: wrapper.realName,
-    field: wrapper.field,
-    patchId: wrapper.rowId,
-    runtimeConfig: { [wrapper.field]: wrapper.value },
+    pluginName: wrapperV1.realName,
+    field: wrapperV1.field,
+    patchId: wrapperV1.rowId,
+    runtimeConfig: { [wrapperV1.field]: wrapperV1.value },
     values: { server: 8_000_000, local: 2_000_000 },
     policyVerified: true,
     managed: true,
   }
   portableSourceVerified = managedEvidence.every(evidence => evidence.bundle && evidence.managedRow
     && evidence.sourceKind === 'tarball' && evidence.requiresContentVerification
-    && evidence.installedRealVersion === wrapper.realVersion)
+    && evidence.installedRealVersion === wrapperV1.realVersion)
   rpcs = instances.map((instance, index) => createProductRpc({
     client: createOwnerClient({ instance }),
     contract: contracts[index],
   }))
+  const snapshotModule = await loadSnapshotModule(snapshotModulePath)
+  const fingerprintV1 = await snapshotModule.stagedPackageFingerprint(
+    join(instances[0].profilePath, 'node_modules', wrapperV1.name))
+  const extractedV2 = join(run.root, 'managed-wrapper-v2-extracted')
+  execFileSync('mkdir', ['-p', extractedV2])
+  execFileSync('tar', ['-xzf', managedOrigin.tarballs.get('/acceptance-managed-v2.tgz'), '-C', extractedV2])
+  const fingerprintV2 = await snapshotModule.stagedPackageFingerprint(join(extractedV2, 'package'))
+  const installManaged = async (instance, url) => {
+    await stopIsolatedDesktops([instance])
+    clearSingletonResidue(instance)
+    await installExactTarball({
+      instance, tarball: url, packageName: wrapperV1.name, timeoutMs: 400_000,
+      envExtra: { NODE_EXTRA_CA_CERTS: managedOrigin.certPath },
+    })
+    launchInstance(instance)
+    await waitReady(instance)
+    return snapshotModule.stagedPackageFingerprint(join(instance.profilePath, 'node_modules', wrapperV1.name))
+  }
+  const managedSource = {
+    name: wrapperV1.name,
+    rowId: wrapperV1.rowId,
+    realName: wrapperV1.realName,
+    realVersion: wrapperV1.realVersion,
+    v1: { url: managedOrigin.urlFor('/acceptance-managed-v1.tgz'), version: wrapperV1.version, fingerprint: fingerprintV1 },
+    v2: { url: managedOrigin.urlFor('/acceptance-managed-v2.tgz'), version: wrapperV2.version, fingerprint: fingerprintV2 },
+    verified: portableSourceVerified,
+  }
   const hostFixture = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE ?? '/tmp/m5-committed-fixture/m5hostsmoke-1.0.0-rc.1.tgz'
   const hostRollbackAction = existsSyncFs(hostFixture) ? async () => {
     const instance = instances[0]
@@ -445,8 +476,12 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     }],
   })
 
-  const runnable = PRODUCT_SCENARIO_DRIVERS.filter(scenario => DRIVER_ORDER.includes(scenario.id))
-    .sort((left, right) => DRIVER_ORDER.indexOf(left.id) - DRIVER_ORDER.indexOf(right.id))
+  const requested = drivers
+  const orderFor = id => (requested === null ? DRIVER_ORDER.indexOf(id) : requested.indexOf(id))
+  const runnable = PRODUCT_SCENARIO_DRIVERS.filter(scenario => (requested === null
+    ? DRIVER_ORDER.includes(scenario.id)
+    : requested.includes(scenario.id)))
+    .sort((left, right) => orderFor(left.id) - orderFor(right.id))
   for (const target of davTargets({ run, dav, apache })) {
     const request = target.mode === 'strong' ? dav.request : apache.request
     await mkcolIfNeeded(request, `/${target.namespace}`)
@@ -486,7 +521,14 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     await session.rpcB.saveConnection(session.connection)
     await session.rpcB.savePassphrase(passphrase)
     const outcomes = await runProductDrivers({ session, scenarios: runnable })
+    let abortNext = false
     for (const outcome of outcomes) {
+      if (abortNext) {
+        recordScenario(report, { id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'blocked',
+          reason: 'aborted after a failed/unknown focused step; no further mutations attempted' })
+        continue
+      }
+      if (abortOnFail && outcome.status !== 'pass') abortNext = true
       if (outcome.status === 'pass') {
         recordScenario(report, { id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'pass', evidence: outcome.evidence })
       } else if (outcome.status === 'blocked') {
@@ -498,7 +540,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
         const classification = outcome.code?.startsWith('DSHSYNC_COORDINATOR_UNAVAILABLE') ? 'package-failure' : outcome.code?.startsWith('DSHSYNC_') ? 'product-failure' : 'harness-defect'
         recordScenario(report, {
           id: `${outcome.id}/${target.mode}`, title: outcome.title, status: 'fail',
-          reason: `${classification}: ${String(outcome.code ?? outcome.error?.message ?? 'unknown')}`,
+          reason: `${classification}: ${String(outcome.code ?? outcome.error?.message ?? 'unknown')} ${String(outcome.message ?? '')}`.trim(),
         })
       }
     }
@@ -515,6 +557,7 @@ async function main() {
   const run = createRunRoot({})
   const report = createReport({ runId: run.namespace, startedAt: Date.now() })
   report.notes.push(`run root ${run.root} (disposable; nothing under ~/.dsh or the user workspace is used)`)
+  if (options.disclosure !== null) report.notes.push(`disclosure: ${options.disclosure}`)
   let exitCode = 0
   let dav
   let apache
@@ -554,7 +597,7 @@ async function main() {
       ],
     })
     report.notes.push('Limitation: shared macOS bookkeeping may be touched (~/Library/Preferences/com.deepseek.dsh.plist metadata, a 0-byte crash log, one update check); no user values are read or replaced, no log is deleted, and no user process is stopped.')
-    if (options.layers.includes('product')) {
+    if (options.layers.includes('product') && options.drivers === null) {
       const recorded = new Set(report.scenarios.map(scenario => scenario.id.split('/')[0]))
       const omitted = PLANNED_SCENARIO_IDS.filter(id => !recorded.has(id))
       recordScenario(report, {
