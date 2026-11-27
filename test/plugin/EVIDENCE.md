@@ -519,7 +519,7 @@ linked global skills. M7 now has a device-local `approvedSourceRoots` setting:
 
 Assertion RED→GREEN: sources tests (2), settings approved-roots default/persist,
 ports capture mapping, service canonicalization/protected refusal, UI add/remove.
-Final suite **90/90**; pack **15 files, 39,602 bytes**. A real linked-skill
+Final suite **90/90**; pack **15 files, 39,710 bytes**. A real linked-skill
 library + M4 capture/omission case remains in M8's merged real-content acceptance,
 and M4 review-f's Profile-canary fix must land before that run.
 
@@ -574,5 +574,41 @@ Assertion RED→GREEN:
   namespace PROPFIND 207. M6 owns the namespace-before-verify fix and connection
   identity isolation; routed.
 
-Final suite **90/90**, pack **15 files, 39,602 bytes**. No user DAV/profile; disposable
+Final suite **90/90**, pack **15 files, 39,710 bytes**. No user DAV/profile; disposable
 loopback server and isolated app only.
+
+## 16. Trusted Host cwd/home capture facts + preview fault projection
+
+M4 `4377cbf` requires trusted `hostCwd`/`hostHome` for credentials-local path
+resolution. M7 `index.mjs` supplies `process.cwd()` and `homedir()` (the real
+Host process facts, never profile text/UI/guess) to M5's direct adapter and M6
+`createDesktopPort` (`hostCwd`/`hostHome`) and includes them in the per-capture
+`capture` callback together with `approvedSourceRoots`. They are not in status,
+preview DTOs, errors or settings.
+
+M4-direct RED→GREEN fixture (isolated synthetic profile + credential provider):
+```text
+no hostCwd/hostHome, provider dshHome:'':
+  omissions [private-boundary-unavailable,row-not-managed] — no ordinary skill bytes
+with trusted facts, dshHome:'':
+  ordinary skills SKILL.md+notes captured; credential symlink omission private-profile;
+  canary absent from items/blobs
+with trusted facts, path:'./relative-secret.yaml':
+  same ordinary skill capture; private-profile omission; canary absent
+```
+The real app capture attempt was not completed because the harness launcher did
+not write a browser-session credential in that disposable run; M4-direct proves
+the Host-fact semantics while M8's real clean-namespace F0 passed on M7
+`028d628`+M6 `a9ef741`. M8 should rerun the real capture fixture after this pin.
+
+M8 F1 blocker fixed: `projectPreview` now preserves `status`, `operation`, `code`,
+`message`, `guidance` alongside safe `plan/observation/confirmation/localOnly`.
+Regression uses the actual Remote preview wrapper for blocked and ready shapes;
+host paths/credentials are absent. `message`/`guidance` are redacted by the shared
+projector.
+
+M5 `f6dc728` requires non-empty `bootId` and `services.pluginPackages.packageOf`;
+M7 passes both (plus absolute hostCwd/hostHome) to the direct adapter. Build
+approvals remain a single flat list owned by M5/M6; M7 forwards refusals unchanged.
+
+Final suite **92/92**, pack **15 files, 39,710 bytes**.

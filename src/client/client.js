@@ -1100,7 +1100,10 @@ window.__ModuleLoader__.load({
             ? h('p', { className: 'dshsync-hint' }, t('previewEmpty'))
             : plan === undefined
               ? h('div', { className: 'dshsync-section' },
-                h(Tag, { tone: statusTone }, statusLabel))
+                h(Tag, { tone: statusTone }, statusLabel),
+                preview.code !== undefined ? h('p', { className: 'dshsync-hint dshsync-mono' }, `${preview.operation ?? 'preview'} · ${preview.code}`) : null,
+                preview.message !== undefined ? h('p', { className: 'dshsync-hint' }, preview.message) : null,
+                preview.guidance?.message !== undefined ? h('p', { className: 'dshsync-hint' }, preview.guidance.message) : null)
               : renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller))
       }
 

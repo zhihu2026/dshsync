@@ -28,7 +28,7 @@ const SYNC_MODULE = new URL('../sync/index.mjs', import.meta.url).href
  * }} input - live facts.
  * @returns {Promise<{ available: boolean, reason: string | null, port?: object, hostAdapter?: object }>}
  */
-export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approvedSourceRoots = [], capture, importModule = url => import(url) }) {
+export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approvedSourceRoots = [], hostCwd, hostHome, capture, importModule = url => import(url) }) {
   const roots = {
     'dsh-home': profile?.home,
     'agents-home': process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents'),
@@ -90,6 +90,8 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approve
       hmr: ctx.get('hmr') !== undefined,
       roots,
       bootId: hostBootId(),
+      hostCwd: typeof hostCwd === 'string' ? hostCwd : undefined,
+      hostHome: typeof hostHome === 'string' ? hostHome : undefined,
       excludePackages: [/dshsync/i],
     }
     const hostAdapter = typeof desktopModule.createDesktopHostAdapter === 'function'
@@ -100,7 +102,9 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approve
       captureSnapshot: snapshotModule.captureSnapshot,
       projectSnapshot: snapshotModule.projectSnapshot,
       createDesktopTransaction: desktopModule.createDesktopTransaction,
-      capture: typeof capture === 'function' ? capture : () => ({ approvedSourceRoots: [...approvedSourceRoots] }),
+      hostCwd: typeof hostCwd === 'string' ? hostCwd : undefined,
+      hostHome: typeof hostHome === 'string' ? hostHome : undefined,
+      capture: typeof capture === 'function' ? capture : () => ({ approvedSourceRoots: [...approvedSourceRoots], ...(typeof hostCwd === 'string' ? { hostCwd } : {}), ...(typeof hostHome === 'string' ? { hostHome } : {}) }),
       roots,
       stageRoot: join(stateDir, 'stage'),
       profileDir: profile.dir,

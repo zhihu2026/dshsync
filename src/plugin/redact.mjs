@@ -12,7 +12,7 @@ const REDACTED = '[redacted]'
 
 const STATUS_KEYS = ['schemaVersion', 'desktop', 'mode', 'settings', 'secrets', 'coordinator', 'sync', 'lastResult', 'lastRestore', 'undoRevision', 'undoAvailable', 'restoreAvailable', 'transaction', 'writeStrategy', 'capabilities', 'limits', 'localOverrides']
 const SYNC_KEYS = ['schemaVersion', 'vaultId', 'deviceId', 'connected', 'paired', 'mode', 'devices', 'upgradeFirst', 'version', 'remote', 'transaction', 'lastResult', 'undoAvailable', 'undoRevision', 'restoreAvailable', 'restoreRevision', 'follow', 'localOverrides', 'writeStrategy', 'capabilities', 'limits', 'code', 'confirmation']
-const PREVIEW_KEYS = ['schemaVersion', 'plan', 'observation', 'confirmation', 'localOnly', 'settings']
+const PREVIEW_KEYS = ['schemaVersion', 'status', 'operation', 'code', 'message', 'guidance', 'plan', 'observation', 'confirmation', 'localOnly', 'settings']
 const PLAN_KEYS = ['mode', 'status', 'firstJoin', 'firstJoinAuthority', 'categories', 'version', 'guidance', 'digests', 'summary', 'items', 'sides', 'conflicts', 'resolved', 'excluded', 'revision', 'confirmation']
 const ITEM_KEYS = ['key', 'kind', 'category', 'action', 'item', 'previousLocal', 'previousRemote', 'overwritesLocal', 'overwritesRemote', 'resolution', 'fingerprint']
 const CONFLICT_KEYS = ['key', 'kind', 'category', 'reason', 'base', 'local', 'remote', 'choices', 'fingerprint']
@@ -165,6 +165,7 @@ export function projectPreview(preview, secrets = []) {
   if (!isPlainObject(preview)) return sanitizeValue(preview, secrets)
   const out = pickKeys(preview, PREVIEW_KEYS, secrets)
   if (isPlainObject(preview.plan)) out.plan = projectPlan(preview.plan, secrets)
+  if (isPlainObject(preview.guidance)) out.guidance = pickKeys(preview.guidance, ['code', 'device', 'message'], secrets, 2)
   if (isPlainObject(preview.observation)) out.observation = pickKeys(preview.observation, ['planRevision', 'headGeneration', 'confirmationTag', 'categories', 'mode', 'firstJoin', 'observedAt', 'schemaVersion'], secrets, 2)
   if (isPlainObject(preview.confirmation)) out.confirmation = pickKeys(preview.confirmation, ['required', 'reasons', 'kind', 'firstJoin', 'needsInitialPublication', 'seedRequired', 'headGeneration', 'tag', 'confirmationTag'], secrets, 2)
   if (Array.isArray(preview.localOnly)) out.localOnly = preview.localOnly.map(entry => pickKeys(entry, LOCAL_ONLY_KEYS, secrets, 2))

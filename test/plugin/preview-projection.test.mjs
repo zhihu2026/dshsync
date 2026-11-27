@@ -1,0 +1,52 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { DshSyncService } from '../../src/plugin/service.mjs'
+import { createLocalSettings } from '../../src/plugin/settings.mjs'
+import { createSecretStore } from '../../src/plugin/secrets.mjs'
+import { createDesktopFacts, createFakeCoordinator, createMemoryCredentials, tempDir } from './helpers.mjs'
+
+async function serviceWith(preview) {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') }); await settings.load()
+  const coordinator = createFakeCoordinator({ async preview(input) { this.calls.push(['preview', input]); return preview } })
+  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets: createSecretStore({ credentials: createMemoryCredentials() }), desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator }, hostCwd: '/Users/private/host-cwd', hostHome: '/Users/private/home',
+  })
+  return service
+}
+
+test('the Remote preview wrapper preserves a blocked/fault envelope and its actionable code', async () => {
+  const blocked = {
+    schemaVersion: 1,
+    status: 'blocked',
+    operation: 'preview',
+    code: 'desktop-unavailable',
+    message: 'Desktop port is unavailable',
+    guidance: { code: 'install-desktop', message: 'Install the Desktop adapter' },
+  }
+  const value = await (await serviceWith(blocked)).preview({ silent: true })
+  assert.equal(value.status, 'blocked')
+  assert.equal(value.operation, 'preview')
+  assert.equal(value.code, 'desktop-unavailable')
+  assert.equal(value.message, 'Desktop port is unavailable')
+  assert.deepEqual(value.guidance, { code: 'install-desktop', message: 'Install the Desktop adapter' })
+  assert.equal(JSON.stringify(value).includes('/Users/private'), false)
+})
+
+test('the Remote preview wrapper preserves a ready plan/observation/localOnly', async () => {
+  const ready = {
+    schemaVersion: 1,
+    plan: { status: 'ready', revision: 'rev-1', mode: 'follow-server', items: [{ key: 'file:skill/x', kind: 'file', action: 'pull' }], conflicts: [], sides: { local: [], remote: [] }, summary: { total: 1 }, digests: { base: null, local: 'l', remote: 'r' } },
+    observation: { planRevision: 'rev-1', headGeneration: 'hg-1', confirmationTag: 'tag-1' },
+    confirmation: { required: [], seedRequired: false, kind: 'first-join-server-authority' },
+    localOnly: [{ key: 'plugin-config:x#token', reason: 'device-local-field' }],
+  }
+  const value = await (await serviceWith(ready)).preview({ silent: false })
+  assert.equal(value.plan.status, 'ready')
+  assert.equal(value.plan.revision, 'rev-1')
+  assert.equal(value.plan.items[0].key, 'file:skill/x')
+  assert.equal(value.observation.headGeneration, 'hg-1')
+  assert.equal(value.localOnly[0].reason, 'device-local-field')
+})

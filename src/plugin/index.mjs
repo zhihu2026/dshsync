@@ -89,7 +89,9 @@ export async function apply(ctx, config = {}) {
     desktop,
     stateDir,
     approvedSourceRoots: settings.get().approvedSourceRoots,
-    capture: () => ({ approvedSourceRoots: settings.get().approvedSourceRoots }),
+    hostCwd: process.cwd(),
+    hostHome: homedir(),
+    capture: () => ({ approvedSourceRoots: settings.get().approvedSourceRoots, hostCwd: process.cwd(), hostHome: homedir() }),
   })
   desktop.hostAdapterAvailable = ports.available
   desktop.hostAdapterReason = ports.reason
