@@ -288,11 +288,12 @@ export function createSyncEngine(ports = {}) {
     return null;
   }
 
-  function affectedSet(actions) {
+  function affectedSet(actions, local = null) {
+    const currentMap = new Map((local?.items ?? []).map((item) => [item.key, item]));
     return (actions ?? []).map((action) => ({
       key: action.key,
       kind: action.kind,
-      beforeFingerprint: action.previousLocal?.fingerprint ?? null,
+      beforeFingerprint: currentMap.get(action.key)?.fingerprint ?? action.previousLocal?.fingerprint ?? null,
       afterFingerprint: action.item?.fingerprint ?? null,
       action: action.action,
     }));
@@ -318,7 +319,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function readRemote(passphrase) {
-    const headRead = await store.readHead();
+    const headRead = await store.readHead({ allowMissingEtag: true });
     if (headRead.invalid) {
       return { headRead, invalid: headRead.invalid, head: null, items: null, entries: null, snapshot: null, validator: null };
     }
@@ -1404,7 +1405,7 @@ export function createSyncEngine(ports = {}) {
 
       let headNow;
       try {
-        headNow = await store.readHead();
+        headNow = await store.readHead({ allowMissingEtag: true });
       } catch (error) {
         state.operation = null;
         await writeState(state);
@@ -1526,7 +1527,7 @@ export function createSyncEngine(ports = {}) {
     if (remoteCommit) {
       let headAfter;
       try {
-        headAfter = await store.readHead();
+        headAfter = await store.readHead({ allowMissingEtag: true });
       } catch (error) {
         op.reason = 'post-commit-read-failed';
         state.operation = op;
@@ -1587,7 +1588,7 @@ export function createSyncEngine(ports = {}) {
           approvedLocalDigest,
           dshVersion: context.local.dshVersion,
           actions: localActions.map(({ previousLocal, ...action }) => action),
-          affected: affectedSet(localActions),
+          affected: affectedSet(localActions, context.local),
           retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
           blobs: context.remote.snapshot?.blobs ?? null,
         });
@@ -1759,7 +1760,7 @@ export function createSyncEngine(ports = {}) {
       let validator = published.etag ?? (published.head ? undefined : null);
       if (!head) {
         try {
-          const current = await store.readHead();
+          const current = await store.readHead({ allowMissingEtag: true });
           if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
           head = current.head;
           validator = current.validator !== undefined ? current.validator : current.etag;
@@ -1783,7 +1784,7 @@ export function createSyncEngine(ports = {}) {
 
     let current;
     try {
-      current = await store.readHead();
+      current = await store.readHead({ allowMissingEtag: true });
     } catch (error) {
       return { status: 'unknown', reason: 'reconcile-read-failed' };
     }
@@ -2102,7 +2103,7 @@ export function createSyncEngine(ports = {}) {
             approvedLocalDigest: approvedSemanticDigest,
             dshVersion: local.dshVersion,
             actions: undoResult.actions,
-            affected: affectedSet(undoResult.actions.map((action) => ({ ...action, previousLocal: null }))),
+            affected: affectedSet(undoResult.actions, local),
             retain: [],
             blobs: blobMapFromRecord(record),
           });
@@ -2245,7 +2246,7 @@ export function createSyncEngine(ports = {}) {
             approvedLocalDigest: approvedSemanticDigest,
             dshVersion: recheck.local.dshVersion,
             actions: localActions.map(({ previousLocal, ...action }) => action),
-            affected: affectedSet(localActions),
+            affected: affectedSet(localActions, recheck.local),
             retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
             blobs: recheck.remote.snapshot?.blobs ?? null,
           });
@@ -2399,7 +2400,7 @@ export function createSyncEngine(ports = {}) {
             approvedLocalDigest: approvedSemanticDigest,
             dshVersion: local.dshVersion,
             actions: undoResult.actions,
-            affected: affectedSet(undoResult.actions.map((action) => ({ ...action, previousLocal: null }))),
+            affected: affectedSet(undoResult.actions, local),
             retain: [],
             blobs: blobMapFromRecord(entry),
           });
@@ -2443,7 +2444,7 @@ export function createSyncEngine(ports = {}) {
       const pendingOperation = activeOperation(state);
       if (pendingOperation) return operationFence(pendingOperation, 'repairRemote');
       try {
-        const headRead = await store.readHead();
+        const headRead = await store.readHead({ allowMissingEtag: true });
         if (!headRead.invalid) {
           return { status: 'blocked', operation: 'repairRemote', code: 'head-valid', message: '服务器同步指针正常，不允许执行上传修复。' };
         }
@@ -2599,7 +2600,7 @@ export function createSyncEngine(ports = {}) {
         if (op.phase === 'prepared' || op.phase === 'remote-pending' || op.phase === 'remote-unknown') {
           let headRead;
           try {
-            headRead = await store.readHead();
+            headRead = await store.readHead({ allowMissingEtag: true });
           } catch (error) {
             return { status: 'unknown', operation: 'recover', code: 'head-read-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'head-read-failed', restartRequired: false } };
           }
@@ -2766,7 +2767,7 @@ export function createSyncEngine(ports = {}) {
     }
 
     try {
-      const headRead = await store.readHead();
+      const headRead = await store.readHead({ allowMissingEtag: true });
       if (headRead.invalid) {
         result.remote = {
           valid: false,
