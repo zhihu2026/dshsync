@@ -55,7 +55,7 @@ function requireHash(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function snapshotDigest(items, blobs) {
+function snapshotDigest(items, blobs, coverage = null) {
   const sortedItems = [...items].sort((left, right) => left.key.localeCompare(right.key));
   const digests = new Set();
   for (const item of sortedItems) {
@@ -65,7 +65,7 @@ function snapshotDigest(items, blobs) {
     const bytes = blobs instanceof Map ? blobs.get(digest) : undefined;
     return [digest, bytes === undefined ? null : requireHash(Buffer.from(bytes))];
   });
-  return `sha256:${requireHash(stableStringify({ items: sortedItems, blobs: rows }))}`;
+  return `sha256:${requireHash(stableStringify({ items: sortedItems, blobs: rows, coverage: coverage ?? null }))}`;
 }
 
 function fileWriteDescriptor(item) {
@@ -153,6 +153,7 @@ export function buildDesktopPort(options = {}) {
       source: snapshot.source,
       snapshot,
       blobs: snapshot.blobs instanceof Map ? snapshot.blobs : new Map(),
+      coverage: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? extraCapture.coverage ?? null,
     };
   }
 
@@ -166,7 +167,7 @@ export function buildDesktopPort(options = {}) {
   async function apply(request = {}) {
     const current = await captureLocal();
     if (typeof request.approvedSnapshotDigest === 'string'
-      && snapshotDigest(current.items, current.blobs) !== request.approvedSnapshotDigest) {
+      && snapshotDigest(current.items, current.blobs, current.coverage) !== request.approvedSnapshotDigest) {
       return { status: 'rejected', code: 'local-changed-after-approval', reason: 'the local snapshot changed after preview' };
     }
     const blobs = new Map(current.blobs);

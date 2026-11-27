@@ -277,12 +277,12 @@ export function createSyncEngine(ports = {}) {
       return { status: 'unknown', code: 'desktop-recovery-failed', message: 'Desktop 事务恢复失败。', transaction: { state: 'unknown', reason: 'desktop-recovery-failed', restartRequired: false } };
     }
     const status = recovered?.status;
-    if (['pending', 'unknown', 'needs-attention', 'invalid-journal', 'transaction-pending'].includes(status)) {
+    if (['pending', 'unknown', 'needs-attention', 'invalid-journal', 'transaction-pending', 'restart-pending'].includes(status)) {
       return {
         status: status === 'unknown' || status === 'needs-attention' || status === 'invalid-journal' ? 'unknown' : 'pending',
         code: 'desktop-transaction-pending',
         message: 'Desktop 事务日志尚未核对完成，已阻止新的写入。',
-        transaction: { state: status === 'transaction-pending' ? 'pending' : status, reason: status, restartRequired: false },
+        transaction: { state: 'pending', reason: status, restartRequired: status === 'restart-pending' },
       };
     }
     return null;
@@ -339,6 +339,7 @@ export function createSyncEngine(ports = {}) {
       source: capture.source ?? capture.snapshot?.source ?? null,
       snapshot: capture.snapshot ?? null,
       blobs: capture.blobs instanceof Map ? capture.blobs : null,
+      coverage: capture.coverage ?? capture.approvedSourceRoots ?? capture.rootApprovals ?? null,
     };
   }
 
@@ -544,7 +545,7 @@ export function createSyncEngine(ports = {}) {
     return JSON.stringify(value);
   }
 
-  function snapshotProof(items, blobs) {
+  function snapshotProof(items, blobs, coverage = null) {
     const digests = new Set();
     for (const item of items) {
       if (item?.kind === 'file' && typeof item.value?.contentDigest === 'string') digests.add(item.value.contentDigest);
@@ -554,11 +555,11 @@ export function createSyncEngine(ports = {}) {
       const bytes = blobs instanceof Map ? blobs.get(digest) : undefined;
       rows.push([digest, bytes === undefined ? null : sha256Hex(Buffer.from(bytes))]);
     }
-    return `sha256:${sha256Hex(stableStringify({ items, blobs: rows }))}`;
+    return `sha256:${sha256Hex(stableStringify({ items, blobs: rows, coverage: coverage ?? null }))}`;
   }
 
   function fullSnapshotDigest(local) {
-    return snapshotProof(local.items, local.blobs);
+    return snapshotProof(local.items, local.blobs, local.coverage ?? null);
   }
 
   function fullSnapshotAfter(planObject, local, remoteBlobs = null) {
@@ -572,7 +573,7 @@ export function createSyncEngine(ports = {}) {
     if (remoteBlobs instanceof Map) {
       for (const [digest, bytes] of remoteBlobs) blobs.set(digest, Buffer.from(bytes));
     }
-    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs);
+    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs, local.coverage ?? null);
   }
 
   function retainedFileBlobs(local, actions) {
@@ -609,7 +610,7 @@ export function createSyncEngine(ports = {}) {
     if (extraBlobs instanceof Map) {
       for (const [digest, bytes] of extraBlobs) blobs.set(digest, Buffer.from(bytes));
     }
-    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs);
+    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs, local.coverage ?? null);
   }
 
   function sanitizePending(operation) {
@@ -1013,6 +1014,7 @@ export function createSyncEngine(ports = {}) {
       observedAt: nowIso(now),
       firstJoin: planObject.firstJoin,
       overrides: (context.overrides ?? []).map((entry) => entry.key),
+      coverage: context.local.coverage ?? null,
       migration: context.migration ?? null,
       rejoinCategories: planObject.rejoinCategories ?? [],
       releasedKeys: planObject.releasedKeys ?? [],
@@ -1035,6 +1037,7 @@ export function createSyncEngine(ports = {}) {
     if (JSON.stringify(saved.migration ?? null) !== JSON.stringify(context.migration ?? null)) return { ok: false, code: 'migration-changed' };
     if (JSON.stringify(saved.rejoinCategories ?? []) !== JSON.stringify(planObject.rejoinCategories ?? [])) return { ok: false, code: 'rejoin-changed' };
     if (JSON.stringify(saved.releasedKeys ?? []) !== JSON.stringify(planObject.releasedKeys ?? [])) return { ok: false, code: 'release-changed' };
+    if (JSON.stringify(saved.coverage ?? null) !== JSON.stringify(context.local.coverage ?? null)) return { ok: false, code: 'coverage-changed' };
     if (checkPlan && saved.planRevision !== planObject.revision) return { ok: false, code: 'plan-changed' };
     return { ok: true };
   }
@@ -1389,6 +1392,8 @@ export function createSyncEngine(ports = {}) {
     const op = {
       id: `op-${randomUUID()}`,
       kind: operation,
+      vaultId,
+      deviceId,
       phase: 'prepared',
       planRevision: planObject.revision,
       mode,
@@ -2194,6 +2199,8 @@ export function createSyncEngine(ports = {}) {
         const operation = {
           id: `op-${randomUUID()}`,
           kind: 'undo',
+          vaultId,
+          deviceId,
           phase: 'local-pending',
           planRevision: record.planRevision,
           approvedSnapshotDigest,
@@ -2380,6 +2387,8 @@ export function createSyncEngine(ports = {}) {
         const operation = {
           id: `op-${randomUUID()}`,
           kind: 'restore',
+          vaultId,
+          deviceId,
           phase: 'local-pending',
           planRevision: planObject.revision,
           approvedSnapshotDigest,
@@ -2556,7 +2565,7 @@ export function createSyncEngine(ports = {}) {
         if (headRead.invalid) return { status: 'blocked', operation: 'restoreUndo', code: 'head-invalid', message: '服务器指针无效，拒绝本机撤销恢复。' };
         const peerNow = await readPeers(state, headRead.head);
         const operation = {
-          id: `op-${randomUUID()}`, kind: 'restoreUndo', phase: 'local-pending', planRevision: entry.planRevision,
+          id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
           expectedAfterDigest, expectedAfterSnapshotDigest,
           remoteBefore: { generation: headRead.head?.generation ?? null, revision: headRead.head?.revision ?? null, validator: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null, peerFingerprint: peerNow.fingerprint },
@@ -2703,6 +2712,8 @@ export function createSyncEngine(ports = {}) {
             state.operation = {
               id: `op-${randomUUID()}`,
               kind: 'repairRemote',
+              vaultId,
+              deviceId,
               phase: 'remote-pending',
               planRevision: null,
               mode: null,
@@ -2753,6 +2764,9 @@ export function createSyncEngine(ports = {}) {
         let op = activeOperation(state);
         if (!op) {
           return { status: 'noop', operation: 'recover', code: 'nothing-to-recover', transaction: { state: 'confirmed', reason: null, restartRequired: false } };
+        }
+        if ((op.vaultId && op.vaultId !== vaultId) || (op.deviceId && op.deviceId !== deviceId)) {
+          return { status: 'blocked', operation: 'recover', code: 'operation-identity-mismatch', message: '持久化操作属于其他 vault/设备，拒绝恢复。', pending: sanitizePending(op) };
         }
         let recoveryHead;
         let recoveryPeer;

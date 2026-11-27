@@ -41,6 +41,7 @@ export function confirmationTagOf(observation) {
     migration: observation.migration ?? null,
     rejoinCategories: observation.rejoinCategories ?? [],
     releasedKeys: observation.releasedKeys ?? [],
+    coverage: observation.coverage ?? null,
     peers: observation.peers,
   }).slice('sha256:'.length)}`;
 }

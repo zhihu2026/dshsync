@@ -165,7 +165,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 ### 捕获 omissions 与安全删除
 
 - 任何 capture omission 若可能覆盖 base/remote 中已有键（按 category/scope/path），整次同步 `blocked local-capture-incomplete`，绝不把未观察项当作缺席删除；undo 仅对确认缺席的受影响键生成 `absentKeys`，覆盖到 omission 的键拒绝撤销。
-- 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 c71d8fb 已提供 `planPortableDeletes`。
+- 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 5ae7e07 已提供 `planPortableDeletes`。
 
 ### M5 / M10 契约
 

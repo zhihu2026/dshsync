@@ -28,6 +28,7 @@ export function createFakeDesktop(options = {}) {
   let applyCount = 0;
   let lastCaptureDigest = null;
   let failNext = null;
+  let coverage = options.coverage ?? null;
 
   function ensureItem(item) {
     if (item && item.kind === 'file') {
@@ -57,6 +58,7 @@ export function createFakeDesktop(options = {}) {
       dshVersion,
       omissions: clone(omissions),
       absentKeys: absentKeys === null ? null : [...absentKeys],
+      coverage,
       source: {
         kind: 'dsh-desktop',
         dshVersion,
@@ -146,6 +148,9 @@ export function createFakeDesktop(options = {}) {
     },
     setAbsentKeys(next) {
       absentKeys = next;
+    },
+    setCoverage(next) {
+      coverage = next;
     },
     failNextApply(failure) {
       failNext = failure;

@@ -565,3 +565,15 @@ test('an unknown undo reply is recovered once and consumes the undo record', { s
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'blue');
   assert.equal((await world.stateOf(DEVICE_B)).undo, null);
 });
+
+test('an approval source-root change invalidates the preview proof even when bytes match', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_B].setCoverage('roots-a');
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(['ready', 'noop'].includes(preview.status), true, JSON.stringify(preview));
+  world.desktops[DEVICE_B].setCoverage('roots-b');
+  const stale = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(stale.status, 'stale-preview', JSON.stringify(stale));
+  assert.equal(stale.code, 'coverage-changed');
+});

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `dc69e177`（review tip） |
+| M4 snapshot | wt-4 工作树 | `6894cf7c`（review tip） |
 | M5 desktop transaction | wt-5 工作树 | `a663df6` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -23,8 +23,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 58
-# pass 58
+# tests 59
+# pass 59
 # fail 0
 # skipped 0
 # duration_ms ~17s
@@ -34,12 +34,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 58, pass 8, fail 0, skipped 50
+# tests 59, pass 8, fail 0, skipped 51
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 58/58 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 59/59 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -74,7 +74,7 @@ node --test test/sync/*.test.mjs
 | 23 | 缺失/伪造 peer 记录 | blocked | noop |
 | 27 | M7 门面/撤销持久化 | follow-server / applied | bidirectional / 其他 |
 
-## GREEN 覆盖（58 项）
+## GREEN 覆盖（59 项）
 
 `test/sync/coordination.test.mjs`（13）：
 
@@ -193,7 +193,7 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 ### 对照基线（同一新测试，旧实现 2824e0d）
 
 ```bash
-# /tmp/m6-r2-red: git archive 2824e0d src/sync + 当前 tests + M4 dc69e177 + M5 a663df6
+# /tmp/m6-r2-red: git archive 2824e0d src/sync + 当前 tests + M4 6894cf7c + M5 5ae7e07
 node --test test/sync/review-r1.test.mjs test/sync/desktop-port.test.mjs test/sync/state.test.mjs
 # tests 32, pass 19, fail 13
 ```
@@ -204,13 +204,13 @@ node --test test/sync/review-r1.test.mjs test/sync/desktop-port.test.mjs test/sy
 
 ```bash
 HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
-# tests 58, pass 58, fail 0
+# tests 59, pass 59, fail 0
 ```
 
 真实依赖 pin（脚本会校验并在缺失/不匹配时 `exit 2`）：
 
-- M4 `dc69e177d88caceacdaaa0d1da76def468bebb29`
-- M5 `a663df64141655df79c6ee605fa0be171c3e376c`
+- M4 `6894cf7c718d48f7bc177837777c261dfb2c9aeb`
+- M5 `5ae7e0704e2025a2ba5d83e33f41db09a3ae138b`
 
 ### R2 覆盖映射
 

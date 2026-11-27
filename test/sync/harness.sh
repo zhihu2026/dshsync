@@ -8,6 +8,12 @@ mkdir -p "$ROOT_TARGET"
 HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 
 mkdir -p "$HARNESS/src" "$HARNESS/test"
+M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
+M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
+M4_SHA_EXPECTED="${M4_SHA:-6894cf7c718d48f7bc177837777c261dfb2c9aeb}"
+M5_SHA_EXPECTED="${M5_SHA:-5ae7e07}"
+if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
+if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
 trap 'rm -rf "$HARNESS"' EXIT
 cp -R "$ROOT/src/sync" "$HARNESS/src/sync"
 cp -R "$ROOT/test/sync" "$HARNESS/test/sync"
@@ -22,25 +28,11 @@ if [ -d "$ROOT/src/vault" ]; then
 else
   cp -R "${M2_WORKTREE:-$SIBLINGS/wt-2}/src/vault" "$HARNESS/src/vault"
 fi
-if [ -d "$ROOT/src/desktop" ]; then
-  cp -R "$ROOT/src/desktop" "$HARNESS/src/desktop"
-elif [ -d "$SIBLINGS/wt-5/src/desktop" ]; then
-  cp -R "${M5_WORKTREE:-$SIBLINGS/wt-5}/src/desktop" "$HARNESS/src/desktop"
-fi
-if [ -d "$ROOT/src/snapshot" ]; then
-  cp -R "$ROOT/src/snapshot" "$HARNESS/src/snapshot"
-else
-  cp -R "${M4_WORKTREE:-$SIBLINGS/wt-4}/src/snapshot" "$HARNESS/src/snapshot"
-fi
+M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
+M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
+git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
+git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop | tar -x -C "$HARNESS"
 
-
-M4_SHA_EXPECTED="${M4_SHA:-dc69e177d88caceacdaaa0d1da76def468bebb29}"
-M5_SHA_EXPECTED="${M5_SHA:-a663df64141655df79c6ee605fa0be171c3e376c}"
-actual_m4="$(git -C "${M4_WORKTREE:-$SIBLINGS/wt-4}" rev-parse HEAD)"
-actual_m5="$(git -C "${M5_WORKTREE:-$SIBLINGS/wt-5}" rev-parse HEAD)"
-if [ "$actual_m4" != "$M4_SHA_EXPECTED" ]; then echo "M4 pin mismatch: expected $M4_SHA_EXPECTED got $actual_m4" >&2; exit 2; fi
-if [ "$actual_m5" != "$M5_SHA_EXPECTED" ]; then echo "M5 pin mismatch: expected $M5_SHA_EXPECTED got $actual_m5" >&2; exit 2; fi
-if [ ! -d "$HARNESS/src/snapshot" ] || [ ! -d "$HARNESS/src/desktop" ]; then echo "required M4/M5 modules missing" >&2; exit 2; fi
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
