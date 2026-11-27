@@ -1,0 +1,363 @@
+import { SnapshotError } from './canonical.mjs';
+import {
+  createPortablePolicy,
+  isDynamicValue,
+  classifyField,
+  FIELD_PORTABILITY,
+} from './policy.mjs';
+import { planSnapshotFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
+
+const PROTECTED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const INDEX_PATTERN = /^(0|[1-9][0-9]*)$/;
+
+function cloneJson(value) {
+  return structuredClone(value);
+}
+
+function parsePluginKey(key) {
+  const configPrefix = 'plugin-config:';
+  const rowPrefix = 'plugin-row:';
+  if (typeof key !== 'string') return undefined;
+  const decodeId = (value) => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return undefined;
+    }
+  };
+  if (key.startsWith(configPrefix)) {
+    const rest = key.slice(configPrefix.length);
+    const first = rest.indexOf('#');
+    const second = rest.indexOf('#', first + 1);
+    if (first <= 0 || second <= first + 1 || second === rest.length - 1) return undefined;
+    const id = decodeId(rest.slice(0, first));
+    const plugin = rest.slice(first + 1, second);
+    const field = rest.slice(second + 1);
+    if (id === undefined || plugin.length === 0 || field.length === 0) return undefined;
+    return { kind: 'config', id, plugin, field };
+  }
+  if (key.startsWith(rowPrefix)) {
+    const rest = key.slice(rowPrefix.length);
+    const separator = rest.indexOf('#');
+    if (separator <= 0 || separator === rest.length - 1) return undefined;
+    const id = decodeId(rest.slice(0, separator));
+    const plugin = rest.slice(separator + 1);
+    if (id === undefined || plugin.length === 0) return undefined;
+    return { kind: 'row', id, plugin };
+  }
+  return undefined;
+}
+
+function parseFieldPath(field) {
+  const segments = field.split('.');
+  if (segments.length === 0) return undefined;
+  for (const segment of segments) {
+    if (segment.length === 0 || PROTECTED_KEYS.has(segment)) return undefined;
+  }
+  return segments;
+}
+
+function ensureContainer(node, segment, nextSegment) {
+  if (Array.isArray(node)) {
+    if (!INDEX_PATTERN.test(segment)) return { error: 'path-conflict' };
+    const index = Number(segment);
+    if (node[index] === undefined) node[index] = INDEX_PATTERN.test(nextSegment ?? '') ? [] : {};
+    if (node[index] === null || typeof node[index] !== 'object') return { error: 'path-conflict' };
+    return { container: node[index] };
+  }
+  if (node === null || typeof node !== 'object') return { error: 'path-conflict' };
+  if (node[segment] === undefined) node[segment] = INDEX_PATTERN.test(nextSegment ?? '') ? [] : {};
+  if (node[segment] === null || typeof node[segment] !== 'object') return { error: 'path-conflict' };
+  return { container: node[segment] };
+}
+
+function setField(config, segments, value) {
+  let node = config;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const result = ensureContainer(node, segments[index], segments[index + 1]);
+    if (result.error !== undefined) return { error: result.error };
+    node = result.container;
+  }
+  const last = segments.at(-1);
+  let previous;
+  if (Array.isArray(node)) {
+    if (!INDEX_PATTERN.test(last)) return { error: 'path-conflict' };
+    const index = Number(last);
+    previous = node[index];
+    node[index] = cloneJson(value);
+  } else {
+    previous = node[last];
+    node[last] = cloneJson(value);
+  }
+  return { previous };
+}
+
+function targetRows(target) {
+  if (Array.isArray(target?.rows)) return target.rows;
+  if (target?.rows !== undefined) throw new SnapshotError('INVALID_TARGET', 'target.rows must be an array');
+  return [];
+}
+
+/**
+ * Merge portable per-row configuration and enablement into caller-resolved
+ * effective target rows. Rows are identified by their stable row id, so two
+ * instances of one plugin stay independent; every unrelated row, private row
+ * field and unrelated config field is retained exactly as supplied.
+ */
+export function projectPluginRows({ items, policy, target } = {}) {
+  if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
+  const effectivePolicy = policy ?? createPortablePolicy();
+  const inputRows = targetRows(target);
+
+  const rows = [];
+  const byId = new Map();
+  const changes = new Map();
+  for (const row of inputRows) {
+    if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0
+      || typeof row.name !== 'string' || row.name.length === 0) {
+      throw new SnapshotError('INVALID_TARGET', 'each target row needs a stable id and plugin name');
+    }
+    if (byId.has(row.id)) throw new SnapshotError('INVALID_TARGET', `duplicate target row id: ${row.id}`);
+    const copy = cloneJson(row);
+    if (copy.config === undefined) copy.config = {};
+    if (copy.config === null || typeof copy.config !== 'object' || Array.isArray(copy.config)) {
+      throw new SnapshotError('INVALID_TARGET', `target config for row ${row.id} must be an object`);
+    }
+    byId.set(row.id, copy);
+    rows.push(copy);
+    changes.set(row.id, { id: row.id, changed: false, patch: 'keep' });
+  }
+
+  const applied = [];
+  const refused = [];
+  const rowFor = (id, plugin) => {
+    let row = byId.get(id);
+    if (row === undefined) {
+      row = { id, name: plugin, config: {} };
+      byId.set(id, row);
+      rows.push(row);
+      changes.set(id, { id, changed: true, patch: 'create' });
+    }
+    return row;
+  };
+  const markChanged = (id) => {
+    const change = changes.get(id);
+    change.changed = true;
+    if (change.patch !== 'create') change.patch = 'update';
+  };
+
+  for (const item of items) {
+    if (item?.category !== SNAPSHOT_CATEGORIES.PLUGIN) continue;
+    if (item.kind !== 'setting') continue;
+    const parsed = parsePluginKey(item.key);
+    if (parsed === undefined) {
+      refused.push({ key: item.key, reason: 'invalid-key' });
+      continue;
+    }
+    const row = rowFor(parsed.id, parsed.plugin);
+    if (row.name !== parsed.plugin) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
+      continue;
+    }
+    if (parsed.kind === 'row') {
+      const disabled = typeof item.value === 'boolean'
+        ? item.value
+        : item.value !== null && typeof item.value === 'object' && typeof item.value.disabled === 'boolean'
+          ? item.value.disabled
+          : undefined;
+      if (disabled === undefined) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'invalid-enablement' });
+        continue;
+      }
+      if (item.value !== null && typeof item.value === 'object'
+        && typeof item.value.name === 'string' && item.value.name !== parsed.plugin) {
+        refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, reason: 'row-name-mismatch' });
+        continue;
+      }
+      const previous = row.disabled;
+      const changed = previous !== disabled;
+      if (changed) {
+        row.disabled = disabled;
+        markChanged(parsed.id);
+      }
+      applied.push({
+        rowId: parsed.id,
+        plugin: parsed.plugin,
+        field: 'disabled',
+        previous,
+        value: disabled,
+        changed,
+      });
+      continue;
+    }
+
+    const segments = parseFieldPath(parsed.field);
+    if (segments === undefined) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'invalid-path' });
+      continue;
+    }
+    if (isDynamicValue(item.value)) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'dynamic-value' });
+      continue;
+    }
+    const portability = classifyField(effectivePolicy, parsed.plugin, parsed.field);
+    if (portability !== FIELD_PORTABILITY.PORTABLE) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: 'nonportable-field' });
+      continue;
+    }
+    const result = setField(row.config, segments, item.value);
+    if (result.error !== undefined) {
+      refused.push({ key: item.key, rowId: parsed.id, plugin: parsed.plugin, field: parsed.field, reason: result.error });
+      continue;
+    }
+    const changed = JSON.stringify(result.previous) !== JSON.stringify(item.value);
+    if (changed) markChanged(parsed.id);
+    applied.push({
+      rowId: parsed.id,
+      plugin: parsed.plugin,
+      field: parsed.field,
+      previous: result.previous,
+      value: cloneJson(item.value),
+      changed,
+    });
+  }
+
+  return {
+    rows,
+    changes: [...changes.values()],
+    applied,
+    refused,
+    blocked: refused.length > 0,
+  };
+}
+
+/** Backwards-compatible name for the row-aware projection. */
+export const projectPluginConfigs = projectPluginRows;
+
+function indexByName(records) {
+  const map = new Map();
+  if (!Array.isArray(records)) return map;
+  for (const record of records) {
+    if (record !== null && typeof record === 'object' && typeof record.name === 'string') {
+      map.set(record.name, record);
+    }
+  }
+  return map;
+}
+
+function portableSource(source) {
+  if (source === null || typeof source !== 'object') return false;
+  if (source.kind === 'registry') {
+    return typeof source.name === 'string' && source.name.length > 0
+      && typeof source.version === 'string' && source.version.length > 0;
+  }
+  if (source.kind === 'git') {
+    return typeof source.url === 'string' && source.url.length > 0
+      && typeof source.commit === 'string' && /^[0-9a-f]{40,64}$/i.test(source.commit);
+  }
+  if (source.kind === 'tarball') {
+    return typeof source.url === 'string' && source.url.length > 0
+      && source.requiresContentVerification === true;
+  }
+  return false;
+}
+
+/**
+ * Decide how each portable plugin descriptor reaches the target. A target
+ * local mapping with the same full content hash is kept, never replaced; a
+ * mapping with a different hash blocks instead of overwriting device state.
+ */
+export function projectPluginPackages({ items, target } = {}) {
+  if (!Array.isArray(items)) throw new SnapshotError('INVALID_ITEMS', 'items must be an array');
+  const installed = indexByName(target?.installed);
+  const localMappings = indexByName(target?.localMappings);
+  const actions = [];
+
+  for (const item of items) {
+    if (item?.kind !== 'plugin') continue;
+    const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.key;
+    const value = item.value;
+    if (value === null || typeof value !== 'object' || typeof value.version !== 'string') {
+      actions.push({ name, action: 'blocked', reason: 'invalid-plugin-item' });
+      continue;
+    }
+    if (typeof value.contentFingerprint !== 'string' || !value.contentFingerprint.startsWith('sha256:')) {
+      actions.push({ name, action: 'blocked', reason: 'missing-fingerprint', version: value.version });
+      continue;
+    }
+    const local = localMappings.get(name);
+    if (local !== undefined) {
+      if (local.version === value.version && local.contentFingerprint === value.contentFingerprint) {
+        actions.push({
+          name,
+          action: 'keep-local',
+          version: value.version,
+          reason: 'local-mapping-match',
+          contentFingerprint: value.contentFingerprint,
+        });
+      } else {
+        actions.push({ name, action: 'blocked', reason: 'local-mapping-mismatch', version: value.version });
+      }
+      continue;
+    }
+    const current = installed.get(name);
+    if (current !== undefined
+      && current.version === value.version
+      && current.contentFingerprint === value.contentFingerprint) {
+      actions.push({
+        name,
+        action: 'keep',
+        version: value.version,
+        reason: 'installed-content-match',
+        contentFingerprint: value.contentFingerprint,
+      });
+      continue;
+    }
+    if (value.source === null || value.source === undefined) {
+      actions.push({ name, action: 'blocked', reason: 'nonportable-source', version: value.version });
+      continue;
+    }
+    if (value.source.kind === 'local') {
+      actions.push({ name, action: 'blocked', reason: 'local-mapping-missing', version: value.version });
+      continue;
+    }
+    if (!portableSource(value.source)) {
+      actions.push({ name, action: 'blocked', reason: 'nonportable-source', version: value.version });
+      continue;
+    }
+    actions.push({
+      name,
+      action: 'install',
+      version: value.version,
+      source: cloneJson(value.source),
+      contentFingerprint: value.contentFingerprint,
+      verifyStagedContent: true,
+      ...(current === undefined ? {} : {
+        replacesVersion: current.version,
+        ...(typeof current.contentFingerprint === 'string'
+          ? { replacesFingerprint: current.contentFingerprint }
+          : {}),
+      }),
+    });
+  }
+
+  actions.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+  return { actions, blocked: actions.some((action) => action.action === 'blocked') };
+}
+
+/** Combined read-only projection: files, plugin packages and plugin config. */
+export function projectSnapshot({ snapshot, target = {}, policy } = {}) {
+  if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.items)) {
+    throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot.items must be an array');
+  }
+  const effectivePolicy = policy ?? createPortablePolicy();
+  const files = planSnapshotFiles({ snapshot, roots: target.roots ?? {} });
+  const plugins = projectPluginPackages({ items: snapshot.items, target });
+  const configs = projectPluginConfigs({ items: snapshot.items, policy: effectivePolicy, target });
+  return {
+    files,
+    plugins,
+    configs,
+    blocked: plugins.blocked || configs.blocked,
+  };
+}
