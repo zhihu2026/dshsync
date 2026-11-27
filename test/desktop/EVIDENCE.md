@@ -348,10 +348,9 @@ node test/desktop/host-fixture/build.mjs /tmp/m5-host-smoke
 ```
 
 Build output used for the R3 proof: tarball SHA-256
-`d9f69916c0ab54707892240ba0d0ebf95c6bc0db7f37ceecf354eab028ebf1d7`
-(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R3 tip including
-`pluginPackages` and the required boot proof), fixture package
-`m5host-fixture` v1 `sha256:014624…`, v2 broken-patch `sha256:9fe6e4…`. It has exactly one owner-only endpoint, no generic
+`5856dd9aeb2d284efbab3f98fb4e43665a73ec401cc645c445c5ef9570722cca`
+(`m5hostsmoke-1.0.0-rc.1.tgz`, rebuilt from committed `f6dc728`), fixture
+package `m5host-fixture` v1 `sha256:014624…`, v2 broken-patch `sha256:9fe6e4…`. It has exactly one owner-only endpoint, no generic
 input:
 
 - owner cookie `POST /api/m5hostsmoke/run` with payload `{args:{}}`;
