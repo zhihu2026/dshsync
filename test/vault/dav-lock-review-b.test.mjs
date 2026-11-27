@@ -144,7 +144,7 @@ test('a prequalification peer validator remains usable after selecting lock mode
   const existing = await store.readPeer('device-peer');
   assert.match(existing.revisionToken, /^digest:/);
   const updated = await store.putPeer('device-peer', Buffer.from('{"v":2}'), {
-    ifMatch: existing.etag,
+    ifMatch: existing.revisionToken,
   });
   assert.equal(updated.status, 'applied', JSON.stringify(updated));
   assert.equal(server.read(`${BASE}/peers/device-peer.json`).toString('utf8'), '{"v":2}');

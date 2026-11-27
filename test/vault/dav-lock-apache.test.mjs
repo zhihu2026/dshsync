@@ -95,11 +95,11 @@ test('stock Apache mod_dav qualifies through exclusive locks and preserves stale
   assert.equal(peer.status, 'applied');
   const existing = await store.readPeer('device-apache-b');
   const updated = await store.putPeer('device-apache-b', Buffer.from('{"dshVersion":"1.2.4"}'), {
-    ifMatch: existing.etag,
+    ifMatch: existing.revisionToken,
   });
   assert.equal(updated.status, 'applied');
   const stalePeer = await store.putPeer('device-apache-b', Buffer.from('{"dshVersion":"1.2.5"}'), {
-    ifMatch: existing.etag,
+    ifMatch: existing.revisionToken,
   });
   assert.equal(stalePeer.status, 'conflict');
 

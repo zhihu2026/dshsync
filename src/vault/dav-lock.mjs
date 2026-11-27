@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 522, 524]);
+const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
 const DEFAULT_LOCK_TIMEOUT_SECONDS = 120;
 const MAX_LOCK_TIMEOUT_SECONDS = 3600;
 const DEFAULT_REFRESH_LEAD_MS = 30_000;
@@ -108,55 +108,224 @@ function escapeXml(value) {
     .replaceAll('"', '&quot;');
 }
 
-function blockValue(xml, name) {
-  const match = new RegExp(
-    `<(?:[\\w.-]+:)?${name}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${name}>`,
-    'i',
-  ).exec(xml);
-  return match ? match[1] : null;
+function stripXmlNoise(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, '').replace(/<\?[\s\S]*?\?>/g, '');
 }
 
-function hrefValue(block) {
-  if (typeof block !== 'string') return null;
-  const match = /<(?:[\w.-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?href>/i.exec(block);
-  return match ? decodeXml(match[1].trim()) : null;
+function parseAttributes(text) {
+  const attributes = {};
+  const regex = /([A-Za-z_][\w.:-]*)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    attributes[match[1]] = decodeXml(match[3] ?? match[4] ?? '');
+  }
+  return attributes;
+}
+
+function tagEnd(text, start) {
+  let quote = null;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote !== null) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '>') {
+      return index;
+    }
+  }
+  throw new Error('unterminated tag');
+}
+
+function splitElementName(name) {
+  const index = name.indexOf(':');
+  return index === -1 ? { prefix: '', local: name } : { prefix: name.slice(0, index), local: name.slice(index + 1) };
+}
+
+function parseXmlTree(xml) {
+  const text = stripXmlNoise(xml);
+  const root = { ns: '', local: '#document', children: [], text: '' };
+  const stack = [{ node: root, ns: { '': '' } }];
+  let index = 0;
+  while (index < text.length) {
+    const open = text.indexOf('<', index);
+    if (open === -1) {
+      stack.at(-1).node.text += decodeXml(text.slice(index));
+      break;
+    }
+    if (open > index) stack.at(-1).node.text += decodeXml(text.slice(index, open));
+    if (text.startsWith('<![CDATA[', open)) {
+      const close = text.indexOf(']]>', open);
+      if (close === -1) throw new Error('unterminated cdata');
+      stack.at(-1).node.text += text.slice(open + 9, close);
+      index = close + 3;
+      continue;
+    }
+    if (text.startsWith('<!', open)) {
+      const close = text.indexOf('>', open);
+      if (close === -1) throw new Error('unterminated declaration');
+      index = close + 1;
+      continue;
+    }
+    const close = tagEnd(text, open);
+    const raw = text.slice(open + 1, close).trim();
+    if (raw.startsWith('/')) {
+      const name = raw.slice(1).trim();
+      if (stack.length === 1) throw new Error('unbalanced close');
+      const current = stack.at(-1).node;
+      const expected = `${current.prefix ?? ''}${current.prefix ? ':' : ''}${current.local}`;
+      const closing = splitElementName(name);
+      if (closing.prefix !== (current.prefix ?? '') || closing.local !== current.local) {
+        throw new Error('mismatched close');
+      }
+      void expected;
+      stack.pop();
+      index = close + 1;
+      continue;
+    }
+    const selfClosing = raw.endsWith('/');
+    const inner = selfClosing ? raw.slice(0, -1).trim() : raw;
+    const nameMatch = /^([A-Za-z_][\w.-]*(?::[\w.-]+)?)/.exec(inner);
+    if (nameMatch === null) throw new Error('invalid element name');
+    const name = nameMatch[1];
+    const attrs = parseAttributes(inner.slice(name.length));
+    const parentNs = stack.at(-1).ns;
+    const ns = { ...parentNs };
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === 'xmlns') ns[''] = value;
+      else if (key.startsWith('xmlns:')) ns[key.slice(6)] = value;
+    }
+    const { prefix, local } = splitElementName(name);
+    const resolved = prefix === '' ? ns[''] ?? '' : ns[prefix];
+    const node = {
+      prefix,
+      local,
+      ns: resolved ?? 'urn:undeclared',
+      children: [],
+      text: '',
+      attrs,
+    };
+    stack.at(-1).node.children.push(node);
+    if (!selfClosing) stack.push({ node, ns });
+    index = close + 1;
+  }
+  if (stack.length !== 1) throw new Error('unclosed elements');
+  return root;
+}
+
+function davChildren(node, local) {
+  return node.children.filter((child) => child.ns === 'DAV:' && child.local === local);
+}
+
+function collectDav(node, local, out = []) {
+  for (const child of node.children) {
+    if (child.ns === 'DAV:' && child.local === local) out.push(child);
+    collectDav(child, local, out);
+  }
+  return out;
+}
+
+function directText(node) {
+  return node.text.trim();
+}
+
+function hasElementChildren(node) {
+  return node.children.length > 0;
+}
+
+function elementHref(node, label) {
+  const hrefs = davChildren(node, 'href');
+  if (node.children.length !== 1 || hrefs.length !== 1 || hasElementChildren(hrefs[0])) {
+    return { error: `${label}-shape` };
+  }
+  const value = directText(hrefs[0]);
+  if (value === '') return { error: `${label}-empty` };
+  return { value };
 }
 
 function parseLockDiscovery(xml) {
-  if (typeof xml !== 'string' || xml.length === 0) return [];
-  const discovery = blockValue(xml, 'lockdiscovery');
-  if (discovery === null) return [];
-  const locks = [];
-  for (const entry of discovery.matchAll(
-    /<(?:[\w.-]+:)?activelock\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?activelock>/gi,
-  )) {
-    const body = entry[1];
-    const token = hrefValue(blockValue(body, 'locktoken'));
-    const root = hrefValue(blockValue(body, 'lockroot'));
-    const scopeBlock = blockValue(body, 'lockscope');
-    const scope = scopeBlock === null
-      ? null
-      : (/<(?:[\w.-]+:)?exclusive\b/i.test(scopeBlock) ? 'exclusive' : 'shared');
-    const depthBlock = blockValue(body, 'depth');
-    const timeoutBlock = blockValue(body, 'timeout');
-    locks.push({
-      token: token === null ? null : parseLockTokenValue(`<${token}>`),
+  if (typeof xml !== 'string' || xml.trim() === '') {
+    return { ok: false, reason: 'missing-lockdiscovery' };
+  }
+  let document;
+  try {
+    document = parseXmlTree(xml);
+  } catch {
+    return { ok: false, reason: 'malformed-xml' };
+  }
+  const discoveries = collectDav(document, 'lockdiscovery');
+  if (discoveries.length === 0) return { ok: false, reason: 'missing-lockdiscovery' };
+  if (discoveries.length > 1) return { ok: false, reason: 'multiple-lockdiscovery' };
+  const discovery = discoveries[0];
+  if (directText(discovery) !== '') return { ok: false, reason: 'lockdiscovery-text' };
+  if (discovery.children.length !== 1) return { ok: false, reason: 'lockdiscovery-children' };
+  const active = discovery.children[0];
+  if (active.ns !== 'DAV:' || active.local !== 'activelock') {
+    return { ok: false, reason: 'non-dav-activelock' };
+  }
+  if (directText(active) !== '') return { ok: false, reason: 'activelock-text' };
+
+  const known = ['locktype', 'lockscope', 'depth', 'owner', 'timeout', 'locktoken', 'lockroot'];
+  const fields = {};
+  for (const child of active.children) {
+    if (child.ns !== 'DAV:' || !known.includes(child.local)) {
+      return { ok: false, reason: 'foreign-activelock-child' };
+    }
+    if (fields[child.local] !== undefined) {
+      return { ok: false, reason: `duplicate-${child.local}` };
+    }
+    fields[child.local] = child;
+  }
+  for (const required of ['locktype', 'lockscope', 'locktoken', 'timeout']) {
+    if (fields[required] === undefined) return { ok: false, reason: `missing-${required}` };
+  }
+
+  const locktype = fields.locktype;
+  if (directText(locktype) !== '' || locktype.children.length !== 1
+    || locktype.children[0].ns !== 'DAV:' || locktype.children[0].local !== 'write') {
+    return { ok: false, reason: 'locktype-not-write' };
+  }
+  const lockscope = fields.lockscope;
+  if (directText(lockscope) !== '' || lockscope.children.length !== 1) {
+    return { ok: false, reason: 'lockscope-shape' };
+  }
+  const scopeElement = lockscope.children[0];
+  if (scopeElement.ns !== 'DAV:' || (scopeElement.local !== 'exclusive' && scopeElement.local !== 'shared')) {
+    return { ok: false, reason: 'lockscope-not-dav' };
+  }
+  if (hasElementChildren(scopeElement) || directText(scopeElement) !== '') {
+    return { ok: false, reason: 'lockscope-shape' };
+  }
+  const scope = scopeElement.local;
+
+  const locktoken = elementHref(fields.locktoken, 'locktoken');
+  if (locktoken.error !== undefined) return { ok: false, reason: locktoken.error };
+  let root = null;
+  if (fields.lockroot !== undefined) {
+    const parsedRoot = elementHref(fields.lockroot, 'lockroot');
+    if (parsedRoot.error !== undefined) return { ok: false, reason: parsedRoot.error };
+    root = parsedRoot.value;
+  }
+  const timeoutNode = fields.timeout;
+  if (hasElementChildren(timeoutNode)) return { ok: false, reason: 'timeout-shape' };
+  const timeout = directText(timeoutNode);
+  if (timeout === '') return { ok: false, reason: 'missing-timeout-value' };
+  let depth = null;
+  if (fields.depth !== undefined) {
+    if (hasElementChildren(fields.depth)) return { ok: false, reason: 'depth-shape' };
+    depth = directText(fields.depth);
+  }
+
+  return {
+    ok: true,
+    locks: [{
+      token: parseLockTokenValue(`<${locktoken.value}>`),
       root,
       scope,
-      depth: depthBlock === null ? null : decodeXml(depthBlock.trim()),
-      timeout: timeoutBlock === null ? null : decodeXml(timeoutBlock.trim()),
-    });
-  }
-  if (locks.length > 0) return locks;
-  for (const match of xml.matchAll(
-    /<(?:[\w.-]+:)?locktoken\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?locktoken>/gi,
-  )) {
-    const href = hrefValue(match[1]);
-    if (href !== null) {
-      locks.push({ token: parseLockTokenValue(`<${href}>`), root: null, scope: null, depth: null, timeout: null });
-    }
-  }
-  return locks;
+      depth,
+      timeout,
+    }],
+  };
 }
 
 function canonicalUrlPath(pathname) {
@@ -213,7 +382,14 @@ function lockFromResponse(path, response, options) {
   const requestUrl = options.requestUrl ?? null;
   const headerToken = parseLockTokenValue(headerValue(response, 'lock-token'));
   const xml = Buffer.isBuffer(response.bytes) ? response.bytes.toString('utf8') : '';
-  const locks = parseLockDiscovery(xml);
+  if (xml.trim() === '' && headerToken === null) {
+    return { status: 'unknown', reason: 'missing-lock-token' };
+  }
+  const parsedDiscovery = parseLockDiscovery(xml);
+  if (!parsedDiscovery.ok) {
+    return { status: 'ambiguous', reason: `lockdiscovery-${parsedDiscovery.reason}` };
+  }
+  const locks = parsedDiscovery.locks;
   const bodyTokens = [...new Set(locks.map((lock) => lock.token).filter((token) => token !== null))];
 
   if (headerToken !== null && bodyTokens.some((token) => token !== headerToken)) {
@@ -336,8 +512,12 @@ export async function acquireExclusiveLock(dav, path, options = {}) {
     if (parsed.status !== 'held') return parsed;
     const lock = makeLock(dav, target, parsed.token, parsed, { now, startedAt, requestUrl });
     if (lock.remainingMs <= 0) {
-      await releaseLock(lock);
-      return { status: 'unknown', reason: 'lease-exhausted-before-use' };
+      const cleanup = await releaseLock(lock);
+      return {
+        status: 'unknown',
+        reason: 'lease-exhausted-before-use',
+        cleanup: cleanup.status,
+      };
     }
     return { status: 'held', lock };
   }
@@ -380,8 +560,8 @@ export async function refreshLock(lock, options = {}) {
     }
     const expiresAt = startedAt + parsed.timeoutSeconds * 1000;
     if (expiresAt <= state.now()) {
-      state.closed = true;
-      return { status: 'lost', reason: 'refresh-lease-exhausted' };
+      const cleanup = await releaseLock(lock);
+      return { status: 'lost', reason: 'refresh-lease-exhausted', cleanup: cleanup.status };
     }
     lock.setExpiry(expiresAt);
     lock.timeoutSeconds = parsed.timeoutSeconds;

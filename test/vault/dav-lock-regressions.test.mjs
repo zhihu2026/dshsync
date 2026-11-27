@@ -327,11 +327,11 @@ test('lock-mode publish results expose a content-bound validator and accept it b
   const firstSealed = sealText('validator revision one');
   const first = await store.publish({ sealedBytes: firstSealed });
   assert.equal(first.status, 'applied');
-  assert.match(first.etag, /^"sha256-[a-f0-9]{64}"$/);
-  assert.equal(first.etag, `"sha256-${first.revisionToken.slice('digest:'.length)}"`);
+  assert.match(first.etag, /^W\//);
+  assert.match(first.revisionToken, /^digest:[a-f0-9]{64}$/);
   const second = await store.publish({
     sealedBytes: sealText('validator revision two'),
-    expectedEtag: first.etag,
+    expectedEtag: first.revisionToken,
   });
   assert.equal(second.status, 'applied');
   assert.notEqual(second.reason, 'legacy-validator-not-content-bound');

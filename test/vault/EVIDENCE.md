@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 222
-# pass 220
+# tests 229
+# pass 227
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (222 pass / 0 fail). The M2 suite is
+qualification container below, both pass (229 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -447,23 +447,32 @@ retry reconciliation and partial-read refusal.
 
 - `createWebDavTransport` gained `urlFor(path)`, `lock()`, `unlock()`, and now
   reads LOCK response bodies. Existing signatures are unchanged.
+- Previews are always read-only: `readHead`, `readPeer`, `readRevision` and
+  `getStatus` issue GET/PROPFIND only and work on strong, weak and (via
+  `readHead({allowMissingEtag:true})` / `readPeer`) no-ETag records without a
+  write probe.
 - `store.qualifyWriteStrategy()` returns `{ strategy: "etag" | "lock" |
-  "unsupported", capability, reasons }`. Call it once per connection before the
-  first preview if the server may only offer weak ETags; it writes only isolated
-  `_probe/` objects and caches a successful strategy for the store instance.
+  "unsupported", capability, reasons }`. Run it before the first *write* (or
+  before a mutating preview-confirmation flow) only when the server may offer
+  weak or non-refreshing ETags; qualification may create namespace/probe objects
+  and caches a successful strategy for the store instance.
 - `store.writeStrategy` is `null` before qualification, then `"etag"` or `"lock"`.
   A strategy is never switched inside or after an operation.
-- Mutable reads (`readHead`, `readPeer`, `readRevision`) expose `revisionToken`
-  (`etag:<strong-etag>` in etag mode, `digest:<sha256>` in lock mode) and
-  `etag`. In lock mode the `etag` value is a content-bound stable validator
-  (`"sha256-<digest>"`) used only by the store; it is never sent as HTTP
-  `If-Match`. `expectedEtag` accepts either a `revisionToken` or the synthetic
-  validator in lock mode; a raw weak ETag is refused with
-  `reason: "legacy-validator-not-content-bound"` because it cannot detect a
-  same-size same-second change.
-- `putPeer` accepts either `{ ifNoneMatch: "*" }` or `{ ifMatch: revisionToken | validator }`.
-  `peer.mjs` needs no change.
-- `publish`/`repairHead` results add `revisionToken`; conflicts add
+- `revisionToken` is always a content credential `digest:<sha256>` of the same
+  complete GET representation, before and after qualification; it is the only
+  portable token. The `etag`/`contentDigest` fields remain the raw opaque server
+  values and arbitrary quoted ETags (including text of the form
+  `"sha256-<64hex>"`) are never reinterpreted as digests. A raw strong ETag is
+  accepted as HTTP `If-Match` only on the strong path; lock mode requires the
+  digest token and refuses raw validators (`legacy-validator-not-content-bound`
+  for `expectedEtag`, `INVALID_OPTION` for peer conditions).
+- `putPeer` strong path preserves `If-Match` wildcard/lists and
+  `If-None-Match`; the lock path accepts a digest `revisionToken`, `If-Match: *`
+  (existence), or `If-None-Match: *` (create) and refuses combinations it cannot
+  express. `peer.mjs` now uses `existing.revisionToken` and exposes it in its
+  records.
+- `publish`/`repairHead` results add `revisionToken`; `etag` is the raw server
+  ETag (strong in ETag mode, weak/absent in lock mode). Conflicts add
   `revisionToken`, `expectedEtag` and a `reason`. `getStatus()` adds
   `writeStrategy`, `capabilities` (after qualification) and a tolerant
   read-only head snapshot. `limits` now also reports `lockTimeoutSeconds` and
@@ -477,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **220 pass / 2 skipped** without the Apache env, **222 pass /
+regressions: **227 pass / 2 skipped** without the Apache env, **229 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -506,15 +515,16 @@ regressions: **220 pass / 2 skipped** without the Apache env, **222 pass /
   previews/status remain read-only.
 - Public contract: `readHead`/`readPeer` expose `revisionToken`; weak-ETag heads
   and peer records preview read-only before any write qualification (digest
-  token + synthetic validator, no GET/HEAD mix). A fully no-ETag head preview is
+  token, raw ETag kept opaque, no GET/HEAD mix). A fully no-ETag head preview is
   available read-only via `readHead({ allowMissingEtag: true })` or
   `getStatus()`; `readPeer` is always tolerant so the pre-write peer version gate
   works on such a vault. Default `readHead` still refuses a missing ETag, which
   preserves the M2 same-representation invariant and keeps CAS writes safe.
 - Lock-mode results (`publish`, `repairHead`, `putPeer`, immutable create)
-  return the content-bound `"sha256-<digest>"` validator as `etag`; the raw
-  server weak ETag is never exposed as a reusable HTTP validator. The strong
-  path rejects any weak `ifMatch` before sending it (`INVALID_VALIDATOR`).
+  return the raw server ETag as `etag` plus the `digest:<sha256>`
+  `revisionToken`; callers must reuse the token, never the weak ETag. The strong
+  path rejects weak `ifMatch` values before sending them
+  (`INVALID_VALIDATOR`), while accepting `If-Match: *` and strong lists.
 - Lockroot is compared to the actual canonical request URL including origin and
   base path; body-only tokens require lockroot metadata. Apache LOCK/refresh
   bodies omit lockroot, so a header token (or the refresh token) with one
@@ -537,14 +547,15 @@ fail**. GREEN after the fixes: **10 pass / 0 fail**.
   (`INVALID_OPTION`) instead of silently dropping a condition; lock mode also
   only accepts `If-None-Match: *` for creation.
 - Prequalification reads are content-bound and portable: before strategy
-  selection `readHead` keeps the server ETag for diagnostics but exposes a
-  `digest:<sha256>` `revisionToken`; `readPeer` exposes the content-bound
-  `"sha256-<digest>"` validator in `etag` so the signed-peer update path can
-  reuse the prequalification read. The same token works after selecting either
+  selection `readHead` keeps the raw server ETag in `etag` and exposes a
+  `digest:<sha256>` `revisionToken`; `readPeer` does the same so the signed-peer
+  update path can reuse the prequalification read through
+  `existing.revisionToken`. The same token works after selecting either
   strategy: the ETag path resolves it through a complete same-response GET and
   sends the current strong ETag; the lock path uses the digest under the held
-  lock. No ETag-only check is used in lock mode. First-use publish/peer updates
-  no longer require a write probe before the read.
+  lock. No ETag-only check is used in lock mode, and no synthetic ETag is
+  created or parsed. First-use publish/peer updates no longer require a write
+  probe before the read.
 - Lock proof requires exactly one exclusive write lock: one activelock entry,
   the operation token, explicit `exclusive` scope, a finite grant, and, when a
   lockroot is present, the canonical request URL including authority and base.
@@ -561,6 +572,37 @@ fail**. GREEN after the fixes: **10 pass / 0 fail**.
   with different readback is `unknown`, not `collision`.
 - Preview paths remain read-only: the new prequalification reads issue GET only
   (no LOCK/PUT/HEAD mix), and the existing regression verifies it.
+
+### R1 reviewer-c fixes (58e2c4e)
+
+Behavior-level RED: `test/vault/dav-lock-review-c.test.mjs` against the exact
+58e2c4e product modules (new tests, old `src/vault`) produced **0 pass / 7
+fail**. GREEN after the fixes: **7 pass / 0 fail**.
+
+- Entity-tags are opaque. `revisionToken` is always `digest:<sha256>` of the
+  complete same GET; `etag`/`contentDigest` stay the raw server value. A quoted
+  ETag shaped like `"sha256-<64hex>"` is never converted to a digest: a stale
+  prequalification ETag now conflicts instead of overwriting the later
+  representation, and the same shaped ETag still works as its own `If-Match`.
+- The strong peer path preserves `If-Match: *` and comma lists of strong ETags
+  (plus `If-None-Match`); weak values are refused. The lock path accepts a
+  digest token, `If-Match: *`, or `If-None-Match: *`, and explicitly refuses
+  combinations/raw ETags it cannot verify.
+- Lock proof is namespace-aware and structural: exactly one `DAV:lockdiscovery`
+  with one `DAV:activelock`, `DAV:write` locktype, exactly one
+  `DAV:exclusive|shared` scope (exclusive required), one token, a finite
+  timeout, optional depth/lockroot; foreign namespaces, comments, duplicate or
+  missing fields, and multiple discoveries are ambiguous. Apache header-token
+  responses without lockroot remain accepted.
+- A refresh whose client lease is exhausted while the server grant is still
+  valid now attempts `UNLOCK` on the proven token and reports the cleanup
+  status; acquisition exhaustion does the same. The PUT remains blocked.
+- 520, 522 and 524 upstream/gateway statuses are ambiguous; a single PUT plus
+  complete readback yields `unknown` rather than a thrown `SERVER` failure.
+- Documentation now states the read-only preview lifecycle separately from
+  write qualification: previews need no qualification; qualification may create
+  namespace/probe objects and is only for writes. `revisionToken` is stable
+  across qualification, while `etag` stays the raw server value.
 
 ### Limits / follow-ups
 

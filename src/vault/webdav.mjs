@@ -19,7 +19,7 @@ const GENERATION_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_HEAD_BYTES = 64 * 1024;
-const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 522, 524]);
+const AMBIGUOUS_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
 const WRITE_STRATEGIES = Object.freeze(['auto', 'etag', 'lock']);
 const REVISION_TOKEN_PATTERN = /^(?:etag|digest):/;
 const DEFAULT_LOCK_TIMEOUT_SECONDS = 120;
@@ -113,6 +113,14 @@ function isCompletedPutStatus(status) {
 
 function isStrongEtag(value) {
   return typeof value === 'string' && /^"[^"]*"$/.test(value);
+}
+
+function isStrongIfMatchValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed === '*') return true;
+  if (trimmed === '') return false;
+  return trimmed.split(',').every((part) => isStrongEtag(part.trim()));
 }
 
 async function readLimitedBody(response, limit) {
@@ -809,69 +817,28 @@ export function createVaultStore(options = {}) {
       : null;
     const strong = isStrongEtag(rawEtag);
     const weak = typeof rawEtag === 'string' && rawEtag.startsWith('W/');
-    if (writeState === null) {
-      if (!strong && !weak && readOptions.allowMissingEtag !== true) {
-        throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
-          path,
-          etag: rawEtag,
-        });
-      }
-      return {
-        bytes,
-        etag: strong ? rawEtag : `"sha256-${digest}"`,
-        rawEtag,
-        serverEtag: rawEtag,
-        digest,
-        token: `digest:${digest}`,
-        revisionToken: `digest:${digest}`,
-        strongEtag: strong,
-      };
-    }
-    if (writeState?.strategy === 'etag' && !strong) {
+    if (!strong && writeState?.strategy === 'etag') {
       throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
         path,
         etag: rawEtag,
       });
     }
-    if (writeState?.strategy === 'lock') {
-      return {
-        bytes,
-        etag: `"sha256-${digest}"`,
-        rawEtag,
-        serverEtag: rawEtag,
-        digest,
-        token: `digest:${digest}`,
-        revisionToken: `digest:${digest}`,
-        strongEtag: true,
-      };
-    }
-    if (strong) {
-      return {
-        bytes,
+    if (!strong && writeState === null && !weak && readOptions.allowMissingEtag !== true) {
+      throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
+        path,
         etag: rawEtag,
-        rawEtag,
-        digest,
-        token: `etag:${rawEtag}`,
-        revisionToken: `etag:${rawEtag}`,
-        strongEtag: true,
-      };
+      });
     }
-    if ((weak && readOptions.allowWeakEtag !== false) || readOptions.allowMissingEtag === true) {
-      return {
-        bytes,
-        etag: `"sha256-${digest}"`,
-        rawEtag,
-        serverEtag: rawEtag,
-        digest,
-        token: `digest:${digest}`,
-        revisionToken: `digest:${digest}`,
-        strongEtag: false,
-      };
-    }
-    throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
-      path,
+    return {
+      bytes,
       etag: rawEtag,
-    });
+      rawEtag,
+      serverEtag: rawEtag,
+      digest,
+      token: `digest:${digest}`,
+      revisionToken: `digest:${digest}`,
+      strongEtag: strong,
+    };
   }
 
   async function resolveAmbiguous(path, bytes, conditions) {
@@ -1068,12 +1035,6 @@ export function createVaultStore(options = {}) {
     return selectWriteStrategy();
   }
 
-  function syntheticEtagDigest(value) {
-    if (typeof value !== 'string') return null;
-    const match = /^"sha256-([a-f0-9]{64})"$/.exec(value);
-    return match ? match[1] : null;
-  }
-
   function digestFromToken(token) {
     if (typeof token !== 'string' || !token.startsWith('digest:')) return null;
     const digest = token.slice('digest:'.length);
@@ -1088,13 +1049,13 @@ export function createVaultStore(options = {}) {
     if (typeof expected !== 'string') {
       throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
     }
-    const expectedDigest = digestFromToken(expected) ?? syntheticEtagDigest(expected);
+    const expectedDigest = digestFromToken(expected);
     if (expectedDigest !== null) return current.digest === expectedDigest;
     if (expected.startsWith('etag:')) {
-      return writeState?.strategy === 'etag' && current.token === expected;
+      return writeState?.strategy === 'etag' && current.etag === expected.slice('etag:'.length);
     }
     if (writeState?.strategy === 'lock') return false;
-    return current.token === `etag:${expected}`;
+    return current.etag === expected;
   }
 
   function lockResult(result, path, body) {
@@ -1102,7 +1063,7 @@ export function createVaultStore(options = {}) {
       const digest = sha256Hex(body);
       return {
         status: 'applied',
-        etag: `"sha256-${digest}"`,
+        etag: result.etag ?? null,
         digest,
         revisionToken: `digest:${digest}`,
         ...(result.recovery ? { recovery: result.recovery } : {}),
@@ -1112,7 +1073,7 @@ export function createVaultStore(options = {}) {
     if (result.status === 'collision') {
       return {
         status: 'precondition-failed',
-        etag: `"sha256-${result.digest}"`,
+        etag: result.etag ?? null,
         digest: result.digest,
         revisionToken: `digest:${result.digest}`,
         reason: 'representation-collision',
@@ -1129,10 +1090,8 @@ export function createVaultStore(options = {}) {
       const result = await createIfAbsent(transport, path, body);
       return lockResult(result, path, body);
     }
-    const expectedDigest = expectation.current?.digest
-      ?? digestFromToken(expectation.token)
-      ?? syntheticEtagDigest(expectation.token);
-    if (expectedDigest === null) {
+    const expectedDigest = expectation.current?.digest ?? digestFromToken(expectation.token);
+    if (expectedDigest === null && expectation.exists !== true) {
       throw new VaultError(
         'INVALID_OPTION',
         'lock write protection requires a content-bound revisionToken (digest:...) or a same-representation read',
@@ -1175,13 +1134,17 @@ export function createVaultStore(options = {}) {
 
     let result;
     try {
-      const under = await readUnderLock(transport, path, { expectedDigest });
+      const under = await readUnderLock(
+        transport,
+        path,
+        expectedDigest === null ? {} : { expectedDigest },
+      );
       if (under.status === 'missing') {
         result = { status: 'precondition-failed', etag: null, reason: 'missing' };
       } else if (under.status === 'stale') {
         result = {
           status: 'precondition-failed',
-          etag: `"sha256-${under.digest}"`,
+          etag: under.etag ?? null,
           digest: under.digest,
           revisionToken: `digest:${under.digest}`,
           reason: 'stale-preview',
@@ -1199,7 +1162,7 @@ export function createVaultStore(options = {}) {
           const digest = written.digest ?? sha256Hex(body);
           result = {
             status: 'applied',
-            etag: `"sha256-${digest}"`,
+            etag: written.etag ?? null,
             digest,
             revisionToken: `digest:${digest}`,
             ...(written.recovery ? { recovery: written.recovery } : {}),
@@ -1207,7 +1170,7 @@ export function createVaultStore(options = {}) {
         } else if (written.status === 'stale') {
           result = {
             status: 'precondition-failed',
-            etag: written.digest ? `"sha256-${written.digest}"` : null,
+            etag: written.etag ?? null,
             reason: 'stale-preview',
             ...(written.digest ? { digest: written.digest, revisionToken: `digest:${written.digest}` } : {}),
           };
@@ -1241,11 +1204,12 @@ export function createVaultStore(options = {}) {
     } else {
       let etag = expectation.current?.etag ?? null;
       let portableDigest = null;
+      let rawIfMatch = null;
       if (typeof expectation.token === 'string') {
-        if (expectation.token.startsWith('etag:')) etag = expectation.token.slice('etag:'.length);
-        else portableDigest = digestFromToken(expectation.token) ?? syntheticEtagDigest(expectation.token);
-        if (etag === null && portableDigest === null && !REVISION_TOKEN_PATTERN.test(expectation.token)) {
-          etag = expectation.token;
+        if (expectation.token.startsWith('etag:')) rawIfMatch = expectation.token.slice('etag:'.length);
+        else {
+          portableDigest = digestFromToken(expectation.token);
+          if (portableDigest === null) rawIfMatch = expectation.token;
         }
       }
       if (portableDigest !== null) {
@@ -1266,11 +1230,19 @@ export function createVaultStore(options = {}) {
           };
         }
         etag = current.etag;
+      } else if (rawIfMatch !== null) {
+        if (!isStrongIfMatchValue(rawIfMatch)) {
+          throw new VaultError(
+            'INVALID_VALIDATOR',
+            'conditional writes require a strong If-Match wildcard or strong ETag list',
+          );
+        }
+        etag = rawIfMatch;
       }
-      if (!isStrongEtag(etag)) {
+      if (!isStrongIfMatchValue(etag)) {
         throw new VaultError(
           'INVALID_VALIDATOR',
-          'conditional writes require a strong same-representation validator',
+          'conditional writes require a strong If-Match wildcard or strong ETag list',
         );
       }
       conditions = { ifMatch: etag };
@@ -1295,7 +1267,7 @@ export function createVaultStore(options = {}) {
         const digest = sha256Hex(body);
         return {
           status: 'created',
-          etag: `"sha256-${digest}"`,
+          etag: locked.etag ?? null,
           digest,
           revisionToken: `digest:${digest}`,
           ...(locked.recovery ? { recovery: locked.recovery } : {}),
@@ -1303,12 +1275,12 @@ export function createVaultStore(options = {}) {
       }
       if (locked.status === 'exists') {
         const digest = sha256Hex(body);
-        return { status: 'exists', etag: `"sha256-${digest}"`, digest };
+        return { status: 'exists', etag: locked.etag ?? null, digest };
       }
       if (locked.status === 'collision') {
         return {
           status: 'collision',
-          etag: `"sha256-${locked.digest}"`,
+          etag: locked.etag ?? null,
           digest: locked.digest,
           revisionToken: `digest:${locked.digest}`,
         };
@@ -1539,14 +1511,7 @@ export function createVaultStore(options = {}) {
 
   async function readPeer(deviceIdToRead) {
     validateDeviceId(deviceIdToRead);
-    const raw = await readRaw(`${paths.peers}${deviceIdToRead}.json`, { allowMissingEtag: true });
-    if (raw === null || writeState !== null) return raw;
-    return {
-      ...raw,
-      etag: `"sha256-${raw.digest}"`,
-      revisionToken: `digest:${raw.digest}`,
-      token: `digest:${raw.digest}`,
-    };
+    return readRaw(`${paths.peers}${deviceIdToRead}.json`, { allowMissingEtag: true });
   }
 
   async function prepareStrongPeerConditions(path, conditions) {
@@ -1554,7 +1519,7 @@ export function createVaultStore(options = {}) {
     if (prepared.ifMatch === undefined) return { conditions: prepared };
     let etag = prepared.ifMatch;
     if (etag.startsWith('etag:')) etag = etag.slice('etag:'.length);
-    const portableDigest = digestFromToken(prepared.ifMatch) ?? syntheticEtagDigest(prepared.ifMatch);
+    const portableDigest = digestFromToken(prepared.ifMatch);
     if (portableDigest !== null) {
       let current;
       try {
@@ -1576,10 +1541,17 @@ export function createVaultStore(options = {}) {
       }
       etag = current.etag;
     }
-    if (!isStrongEtag(etag)) {
+    if (!isStrongIfMatchValue(etag)) {
       throw new VaultError(
         'INVALID_VALIDATOR',
-        'peer conditionals require a strong same-representation validator',
+        'peer conditionals require a strong If-Match wildcard or strong ETag list',
+      );
+    }
+    if (prepared.ifNoneMatch !== undefined && prepared.ifNoneMatch !== '*'
+      && !isStrongIfMatchValue(prepared.ifNoneMatch)) {
+      throw new VaultError(
+        'INVALID_VALIDATOR',
+        'peer conditionals require a strong If-None-Match wildcard or strong ETag list',
       );
     }
     prepared.ifMatch = etag;
@@ -1597,7 +1569,14 @@ export function createVaultStore(options = {}) {
       throw new VaultError('INVALID_OPTION', 'lock strategy only supports If-None-Match: * for peer creates');
     }
     if (conditions.ifNoneMatch === '*') return putMutable(path, bytes, { create: true });
-    return putMutable(path, bytes, { token: conditions.ifMatch });
+    if (conditions.ifMatch === '*') return putMutable(path, bytes, { exists: true });
+    if (digestFromToken(conditions.ifMatch) !== null) {
+      return putMutable(path, bytes, { token: conditions.ifMatch });
+    }
+    throw new VaultError(
+      'INVALID_OPTION',
+      'lock strategy requires a digest revisionToken for peer updates; a raw ETag is not content-bound',
+    );
   }
 
   async function putPeer(deviceIdToWrite, bytes, conditions = {}) {
@@ -1846,9 +1825,7 @@ export function createVaultStore(options = {}) {
           etag: current.etag,
           revisionToken: current.token,
           expectedEtag: expected,
-          reason: writeState?.strategy === 'lock'
-            && !REVISION_TOKEN_PATTERN.test(String(expected))
-            && syntheticEtagDigest(String(expected)) === null
+          reason: writeState?.strategy === 'lock' && digestFromToken(String(expected)) === null
             ? 'legacy-validator-not-content-bound'
             : 'expected-revision-token-mismatch',
         };

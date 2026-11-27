@@ -189,7 +189,8 @@ test('repairs an invalid head under an exclusive lock and quarantines the owned 
   const read = await store.readHead();
   assert.equal(read.invalid.reason, 'invalid-json');
   assert.deepEqual(read.invalid.bytes, invalidBytes);
-  assert.match(read.invalid.etag, /^"sha256-[a-f0-9]{64}"$/);
+  assert.match(read.invalid.etag, /^W\//);
+  assert.match(read.invalid.revisionToken, /^digest:[a-f0-9]{64}$/);
 
   await assert.rejects(
     store.repairHead({
@@ -221,11 +222,12 @@ test('conditional peer records use the content-bound validator in lock mode', as
   assert.equal(first.status, 'applied');
   assert.match(first.revisionToken, /^digest:/);
   const existing = await store.readPeer('device-local-b');
-  assert.match(existing.etag, /^"sha256-[a-f0-9]{64}"$/);
-  const updated = await store.putPeer('device-local-b', Buffer.from('{"v":2}'), { ifMatch: existing.etag });
+  assert.match(existing.etag, /^W\//);
+  assert.match(existing.revisionToken, /^digest:[a-f0-9]{64}$/);
+  const updated = await store.putPeer('device-local-b', Buffer.from('{"v":2}'), { ifMatch: existing.revisionToken });
   assert.equal(updated.status, 'applied');
   assert.equal(server.read(peerPath).toString('utf8'), '{"v":2}');
-  const stale = await store.putPeer('device-local-b', Buffer.from('{"v":3}'), { ifMatch: existing.etag });
+  const stale = await store.putPeer('device-local-b', Buffer.from('{"v":3}'), { ifMatch: existing.revisionToken });
   assert.equal(stale.status, 'conflict');
   assert.equal(stale.reason, 'stale-preview');
   assert.equal(server.read(peerPath).toString('utf8'), '{"v":2}');

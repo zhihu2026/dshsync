@@ -146,6 +146,7 @@ export async function startLockDav(options = {}) {
   }
 
   function etagFor(entry) {
+    if (typeof entry.etagOverride === 'string') return entry.etagOverride;
     const value = `${entry.bytes.length}-${entry.mtimeSecond.toString(16)}`;
     return weakEtags ? `W/"${value}"` : `"${value}"`;
   }
@@ -565,6 +566,10 @@ export async function startLockDav(options = {}) {
     },
     setLockTimeoutValue(value) {
       lockTimeoutValue = value;
+    },
+    setEtag(path, value) {
+      const entry = files.get(asFile(path));
+      if (entry !== undefined) entry.etagOverride = value;
     },
     close() {
       return new Promise((resolve) => {
