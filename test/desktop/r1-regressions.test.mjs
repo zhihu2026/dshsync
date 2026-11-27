@@ -298,3 +298,35 @@ test('R1-8b explicit portable deletes are journaled, undoable and reject changed
   assert.equal(throughLink.code, 'symlink-component')
   assert.equal(await readFile(join(outside, 'SKILL.md'), 'utf8'), 'outside\n')
 })
+
+
+test('R1-2b a failed replacement whose Host already removed the slot restores v1 without requiring a second remove', async () => {
+  const fixture = await makeFixture()
+  const host = makeLiveHost(fixture, { failRemoveWhenAbsent: true })
+  const tx = await createTransaction(fixture, { host })
+  const fp1 = await fixture.packageFingerprint('dsh-new-bundle', '2.0.0')
+  const first = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, { contentFingerprint: fp1 })],
+  }))
+  assert.equal(first.status, 'committed')
+  // A same-version replacement: the Host removes the slot, then fails install.
+  host.state.failInstallOnce = true
+  host.calls.length = 0
+  const failed = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: fp1, replacesVersion: '2.0.0', replacesFingerprint: fp1,
+    })],
+  }))
+  assert.equal(failed.ok, false)
+  assert.equal(failed.code, 'install-failed')
+  assert.equal(failed.rollback.status, 'rolled-back')
+  assert.equal(failed.rollback.previousUsable, true)
+  const inventory = await fixture.inventory()
+  const entry = inventory.plugins.find((plugin) => plugin.slot === 'dsh-new-bundle')
+  assert.equal(entry.version, '2.0.0')
+  assert.equal(entry.active, true)
+  // The rollback did not call removeBundle on an already-absent slot before
+  // reinstalling v1; the initial replacement removal is the only one.
+  const removeCalls = host.calls.filter((call) => call.method === 'removeBundle')
+  assert.equal(removeCalls.length, 1)
+})

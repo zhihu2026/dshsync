@@ -606,7 +606,8 @@ export function normalizeOrder(order) {
   const bundles = Array.isArray(order.bundles) ? order.bundles.map(normalizeName) : null
   const rows = Array.isArray(order.rowIds) ? order.rowIds.map(String)
     : Array.isArray(order.rows) ? order.rows.map(String) : []
-  return { bundles, rows }
+  const managedSlots = Array.isArray(order.managedSlots) ? order.managedSlots.map(normalizeName) : undefined
+  return { bundles, rows, ...(managedSlots === undefined ? {} : { managedSlots }) }
 }
 
 function normalizeName(value) {
@@ -639,4 +640,45 @@ export function readRowConfigValues(text, matcher) {
     return value
   }
   return readMap(document.lines.slice(rows[0].config.start, rows[0].config.end), rows[0].config.indent)
+}
+
+
+function removePath(lines, indent, segments) {
+  const parsed = parseMapBlock(lines, indent)
+  if (parsed.error !== undefined) return { error: parsed.error }
+  if (parsed.sequence === true) return { error: 'config block is a sequence' }
+  const matches = parsed.entries.filter((entry) => entry.key === segments[0])
+  if (matches.length > 1) return { error: `duplicate config key: ${segments[0]}` }
+  if (matches.length === 0) return { lines, changed: false }
+  const entry = matches[0]
+  if (segments.length === 1) {
+    return { lines: [...lines.slice(0, entry.start), ...lines.slice(entry.end)], changed: true }
+  }
+  const content = lines.slice(entry.start + 1, entry.end)
+  const first = content.find((line) => !isSkippable(line))
+  if (first === undefined || first.trimStart().startsWith('- ') || leadingSpaces(first) <= indent) {
+    return { error: `config path ${segments.join('.')} does not address a mapping` }
+  }
+  const nested = removePath(content, leadingSpaces(first), segments.slice(1))
+  if (nested.error !== undefined) return nested
+  return {
+    lines: [...lines.slice(0, entry.start + 1), ...nested.lines, ...lines.slice(entry.end)],
+    changed: nested.changed,
+  }
+}
+
+/** Remove one portable leaf path from a row's config, preserving unrelated fields. */
+export function unsetConfigField(text, matcher, segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return { ok: false, code: 'invalid-config', message: 'unset needs a decoded field path' }
+  const document = parsePatchDocument(text)
+  const rows = document.rows.filter((row) => row.id === matcher.id || (matcher.id === undefined && row.name === matcher.name))
+  if (rows.length !== 1) return { ok: false, code: 'patch-ambiguous', message: 'the row could not be addressed for unsets' }
+  if (rows[0].errors.length > 0) return { ok: false, code: 'patch-ambiguous', message: rows[0].errors[0] }
+  if (rows[0].config === undefined) return { ok: true, text, changed: false, rowId: rows[0].id }
+  const configLines = document.lines.slice(rows[0].config.start, rows[0].config.end)
+  const removed = removePath(configLines, rows[0].config.indent, segments)
+  if (removed.error !== undefined) return { ok: false, code: 'patch-ambiguous', message: removed.error }
+  if (!removed.changed) return { ok: true, text, changed: false, rowId: rows[0].id }
+  const lines = [...document.lines.slice(0, rows[0].config.start), ...removed.lines, ...document.lines.slice(rows[0].config.end)]
+  return { ok: true, text: joinLines(lines), changed: true, rowId: rows[0].id }
 }

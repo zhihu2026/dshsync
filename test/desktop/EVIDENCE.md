@@ -33,8 +33,8 @@ Final GREEN:
 
 ```
 node --test test/desktop/*.test.mjs
-# tests 74
-# pass 74
+# tests 81
+# pass 81
 # fail 0
 ```
 
@@ -302,6 +302,22 @@ bundle (1.0.0/2.0.0):
 - A separate real CLI/pnpm check installed a missing tarball (exit 254) and left
   `package.json`/`pnpm-lock.yaml` SHA-256 identical with the old package still
   loadable; an exact replacement to 2.0.0 succeeded.
+
+### Author integration contract (M6 review-b / M4 review-f)
+
+- **Raw affected guard**: `affected:[{key,kind,action,before:{digest,mode,absent},after:{digest,mode,absent}}]` (also flat `beforeDigest`/`beforeMode`/`beforeAbsent`) is compared to raw file bytes/mode/absence under the profile lock. M4's mode-aware semantic `beforeFingerprint`/`afterFingerprint` are intentionally ignored for files and never treated as byte hashes; mismatches return `local-changed-after-approval`.
+- **Portable leaf unset**: `rows.unset:[{rowId,field}]` removes a typed (`%2E`/`%25`) leaf from the row config, preserves sibling/private fields, journals the exact row before/after, supports live ConfigEditor deletion and offline YAML deletion, and verifies the leaf is absent; undo restores the exact prior row.
+- **Scoped package removal**: `packages.actions` may carry `action:'remove'` with exact version/fingerprint; the slot dependency and bundle entry are removed, `protectedPackages`/self slots are refused, offline/live removal is journaled, verification requires absence, and undo reinstalls the exact prior source/version.
+- **Scoped order**: `order.managedSlots` limits which bundle slots the transaction may reorder/remove; `target.protectedPackages` and DSHSYNC self are excluded. Unmanaged/protected slots keep their array positions even if the full order item lists them.
+- **Tagged alias+Git**: adapter parses `slot@git+https://…#<commit>&path:<sub>` into `{kind:'git',url,commit,alias,subdirectory}`, including rc.5's slot-prefixed non-registry specs; pinned Git sources keep the subdirectory for restoration.
+
+### Real Host fixed-action proof (M7 disposable rc.5 assembly)
+
+M7 flattened the test-only fixture package; with the latest M5 copy mounted as an owner-only Cordis service, owner `pluginInventory/list` and `POST /api/m5hostsmoke/run` were called against a fresh isolated rc.5 (no user DSH/profile):
+
+- v1 install from a verified file tarball: `status:'committed'`; independent owner inventory after v1 showed the fixture package `active:true`, `fiberPhase:'active'`, version 1.0.0, bundle order including it.
+- v2 replacement with a broken patch: Host returned `install-failed`; M5 rollback reported `rolled-back`, `previousUsable:true`; independent owner inventory after the failure showed the **same v1 package active/version/order** and no v2; M5 verification mismatches empty.
+- The first real run exposed a genuine M5 defect (duplicate manifest dependency effects treated as removable packages on rollback, then a required remove of an already-absent slot). Both were fixed and re-proven in the second run.
 
 ## Known limits
 

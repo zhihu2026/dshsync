@@ -490,6 +490,7 @@ export function makeLiveHost(fixture, options = {}) {
     hmr: options.hmr ?? true,
     failInstall: options.failInstall ?? false,
     failInstallOnce: options.failInstallOnce ?? false,
+    failRemoveWhenAbsent: options.failRemoveWhenAbsent ?? false,
     failVerify: options.failVerify ?? false,
     restartRequired: options.restartRequired ?? false,
     failRollback: options.failRollback ?? false,
@@ -512,6 +513,8 @@ export function makeLiveHost(fixture, options = {}) {
     entries,
     async inventory() {
       const inventory = await fixture.inventory()
+      const rowConfigs = new Map(entries.map((entry) => [entry.options.id, entry.options.config]))
+      inventory.rows = inventory.rows.map((row) => rowConfigs.has(row.id) ? { ...row, config: JSON.parse(JSON.stringify(rowConfigs.get(row.id))) } : row)
       const disabledEntries = [...state.disabledRows.entries()].filter(([, disabled]) => disabled).map(([id]) => id)
       const rowOrder = inventory.rowOrder.filter((id) => id !== 'managed-by-test' && !disabledEntries.includes(id))
       if (state.failVerify) return { ...inventory, plugins: inventory.plugins.map((plugin) => plugin.enabled ? { ...plugin, version: '1.0.0' } : plugin) }
@@ -550,6 +553,9 @@ export function makeLiveHost(fixture, options = {}) {
         calls.push({ method: 'removeBundle', name })
         if (state.failRollback) return { changed: false, application: 'failed', stage: 'remove', target: name, error: { code: 'operation-error' } }
         const manifest = JSON.parse(await fixture.file('package.json'))
+        if (state.failRemoveWhenAbsent && !manifest.dependencies?.[name]) {
+          return { changed: false, application: 'failed', stage: 'remove', target: name, error: { code: 'not-removable' } }
+        }
         delete manifest.dependencies[name]
         manifest.dsh.profile.bundles = manifest.dsh.profile.bundles.filter((bundle) => bundle !== name)
         await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
@@ -616,7 +622,7 @@ export function rowChange(id, name, config, extra = {}) {
   return { row: { id, name, config }, change: { id, changed: true, patch: extra.patch ?? 'update', ...extra } }
 }
 
-export function requestWith({ packages = [], rows = [], applied = [], order = null, files = null, approvals = [], target, planRevision = 'plan-r1', dshVersion = RELEASE.version } = {}) {
+export function requestWith({ packages = [], rows = [], applied = [], rowsUnset = [], affected = [], order = null, files = null, approvals = [], target, planRevision = 'plan-r1', dshVersion = RELEASE.version } = {}) {
   return makeRequest({
     planRevision,
     dshVersion,
@@ -628,12 +634,14 @@ export function requestWith({ packages = [], rows = [], applied = [], order = nu
       rows: rows.map((entry) => entry.row),
       changes: rows.map((entry) => entry.change),
       applied: applied.length > 0 ? applied : deriveApplied(rows),
+      unset: rowsUnset,
       refused: [],
       blocked: false,
     },
     order: order === null ? null : (Array.isArray(order) ? { bundles: [], rows: order } : order),
     approvals: { builds: Array.isArray(approvals) ? approvals : approvals.builds ?? [] },
     files,
+    affected,
     target: target ?? { installed: [], localMappings: [] },
   })
 }

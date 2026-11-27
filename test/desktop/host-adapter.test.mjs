@@ -349,3 +349,14 @@ test('the context wrapper forwards loader so direct and wrapper adapters agree o
   assert.deepEqual(a.rows, b.rows)
   assert.equal(b.rows.find((row) => row.id === 'old-plugin').disabledRaw, '!!js condition')
 })
+
+
+test('tagged alias Git specs parse to a pinned Git source with subdirectory', () => {
+  const commit = 'a'.repeat(40)
+  const parsed = sourceFromDependencySpec(`alias-slot@git+https://forge.example.com/a/b.git#${commit}&path:packages/mod`, 'canonical-name')
+  assert.deepEqual(parsed, {
+    kind: 'git', url: 'https://forge.example.com/a/b.git', commit, alias: 'alias-slot', subdirectory: 'packages/mod',
+  })
+  const single = sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}`, 'repo')
+  assert.deepEqual(single, { kind: 'git', url: 'https://git.example.com/repo.git', commit })
+})

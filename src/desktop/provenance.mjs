@@ -9,7 +9,7 @@ import { isPlainObject } from './util.mjs'
 const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 const GIT_COMMIT = /^[0-9a-f]{40}$/i
 const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
-const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/]+\/[^/#?]+(?:\/.+)?$/
+const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/#?]+(?:\/[^/#?]+)*(?:\.git)?$/
 const HTTP_USER_INFO = /^(?:git\+)?https?:\/\/[^/]*@/i
 const SAFE_SUBDIRECTORY = /^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/
 
@@ -219,6 +219,27 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
     return {
       ok: true, action: 'keep', slot, name, family: sourceFamily(record.source) ?? 'registry',
       version: record.version, fingerprint: record.contentFingerprint,
+    }
+  }
+  if (action.action === 'remove') {
+    if (isBuiltIn) return { ok: false, code: 'built-in-mismatch', message: `${name} is built-in and cannot be removed` }
+    if (target?.protectedPackages?.some?.((entry) => (entry.slot ?? entry) === slot)) {
+      return { ok: false, code: 'protected-occupant', message: `${slot} is protected on this target` }
+    }
+    const record = installed ?? targetInstalled
+    if (record === undefined || record.version === null || record.version === undefined) {
+      return { ok: true, action: 'remove', slot, name, family: null, version: null, fingerprint: null, absent: true }
+    }
+    if (action.version !== undefined && record.version !== action.version) {
+      return { ok: false, code: 'plan-mismatch', message: `${slot} is at ${record.version}, not the previewed ${action.version}` }
+    }
+    const fingerprint = action.contentFingerprint ?? record.contentFingerprint
+    if (typeof fingerprint !== 'string' || record.contentFingerprint === undefined || fingerprint !== record.contentFingerprint) {
+      return { ok: false, code: 'missing-content-fingerprint', message: `${slot} removal needs its exact installed fingerprint` }
+    }
+    return {
+      ok: true, action: 'remove', slot, name, family: sourceFamily(record.source), version: record.version, fingerprint,
+      previous: { slot, name: record.name, version: record.version, source: record.source, contentFingerprint: record.contentFingerprint },
     }
   }
   if (action.action !== 'install') {

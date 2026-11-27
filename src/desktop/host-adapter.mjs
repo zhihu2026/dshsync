@@ -35,8 +35,15 @@ function exactVersion(value) {
 }
 
 /** Parse a trusted profile dependency spec into an M4 source descriptor, without guessing. */
-export function sourceFromDependencySpec(spec, name, { requiresContentVerification = false } = {}) {
-  if (typeof spec !== 'string' || textEmpty(spec)) return null
+export function sourceFromDependencySpec(rawSpec, name, { requiresContentVerification = false } = {}) {
+  if (typeof rawSpec !== 'string' || textEmpty(rawSpec)) return null
+  // rc.5 `dependencySpec` prefixes a non-registry source with the dependency
+  // slot when the slot differs from the canonical package name: `slot@git+…`.
+  let spec = rawSpec
+  const tagged = /^(@[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+|[A-Za-z0-9._~-]+)@(git\+https:\/\/.*|https:\/\/[^?#]+\.git(?:#.*)?)$/.exec(rawSpec)
+  if (tagged !== null) {
+    spec = tagged[2]
+  }
   if (/^git\+/.test(spec) || /^https:\/\/[^/]+\/[^/]+\/[^/#]+\.git(?:#|$)/.test(spec)) {
     const hash = spec.indexOf('#')
     const parameters = hash === -1 ? [] : spec.slice(hash + 1).split('&')
@@ -48,7 +55,11 @@ export function sourceFromDependencySpec(spec, name, { requiresContentVerificati
       || subdirectory.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))) return null
     const url = spec.slice(spec.startsWith('git+') ? 4 : 0, hash === -1 ? undefined : hash)
     if (!/^https:\/\//i.test(url)) return null
-    return { kind: 'git', url, commit: commits[0].toLowerCase(), ...(subdirectory === undefined ? {} : { subdirectory }) }
+    return {
+      kind: 'git', url, commit: commits[0].toLowerCase(),
+      ...(tagged === null ? {} : { alias: tagged[1] }),
+      ...(subdirectory === undefined ? {} : { subdirectory }),
+    }
   }
   if (/^https:\/\/.*\.(?:tgz|tar\.gz)$/i.test(spec)) {
     return { kind: 'tarball', url: spec, requiresContentVerification: true }

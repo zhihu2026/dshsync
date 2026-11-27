@@ -12,7 +12,7 @@ import { stageInstall } from './stage.mjs'
 import { verifyReleaseToolchain } from './toolchain.mjs'
 import { buildExpectedProof, proofFromInventory, verifyInventoryProof } from './verify.mjs'
 import {
-  applyBuildApprovals, applyConfigRow, readRowText, removeBuildApprovals, restoreConfigRow,
+  applyBuildApprovals, applyConfigRow, readRowText, removeBuildApprovals, restoreConfigRow, unsetConfigField,
   mergeLiveConfig, normalizeOrder, validatePortableConfig,
 } from './yaml.mjs'
 import {
@@ -84,7 +84,12 @@ function normalizeRequest(input) {
   if (!isPlainObject(request.rows) || !Array.isArray(request.rows.rows) || !Array.isArray(request.rows.changes)) {
     return { ok: false, message: 'rows must carry the projected rows and changes' }
   }
+  if (request.rows.unset !== undefined && !Array.isArray(request.rows.unset)) return { ok: false, message: 'rows.unset must be an array' }
+  request.rows.unset = request.rows.unset ?? []
   request.order = normalizeOrder(request.order)
+  if (request.order.managedSlots !== undefined && !Array.isArray(request.order.managedSlots)) {
+    return { ok: false, message: 'order.managedSlots must be an array' }
+  }
   if (!isPlainObject(request.approvals)) request.approvals = { builds: [] }
   if (!Array.isArray(request.approvals.builds)) return { ok: false, message: 'approvals.builds must be an array' }
   for (const key of request.approvals.builds) {
@@ -244,19 +249,48 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
   if (orderError !== undefined) refusals.push(orderError)
   if (refusals.length > 0) return { ok: false, refusals }
 
-  const managedNames = new Set(actionPlans.filter((plan) => plan.family !== 'built-in').map((plan) => plan.slot ?? plan.name))
-  for (const name of request.order.bundles ?? []) managedNames.add(name)
+  const installPlans = actionPlans.filter((plan) => plan.action === 'install')
+  const removePlans = actionPlans.filter((plan) => plan.action === 'remove')
+  const protectedNames = new Set((request.target.protectedPackages ?? []).map((entry) => entry?.slot ?? entry).filter((entry) => typeof entry === 'string'))
+  const managedNames = new Set(actionPlans
+    .filter((plan) => plan.family !== 'built-in' && !protectedNames.has(plan.slot ?? plan.name))
+    .map((plan) => plan.slot ?? plan.name))
+  for (const name of request.order.managedSlots ?? request.order.bundles ?? []) {
+    if (!protectedNames.has(name) && !/dshsync/i.test(name)) managedNames.add(name)
+  }
 
   const control = await readStateFiles(profileDir)
   const manifest = applyManifestText(control.files['package.json'] ?? '', {
-    installPlans: actionPlans.filter((plan) => plan.action === 'install'),
+    installPlans,
+    removePlans,
     managedNames,
-    requestedOrder: request.order.bundles,
+    requestedOrder: request.order.bundles === null ? null : request.order.bundles.filter((name) => managedNames.has(name)),
   })
   if (manifest.ok === false) return { ok: false, refusals: [refusal(manifest.code, manifest.message)] }
 
   let patchText = control.files['cordis.patch.yml'] ?? '[]\n'
   const rowEffects = []
+  for (const unset of request.rows.unset ?? []) {
+    if (!isPlainObject(unset) || typeof unset.rowId !== 'string' || typeof unset.field !== 'string') {
+      return { ok: false, refusals: [refusal('invalid-config', 'each rows.unset entry needs rowId and field')] }
+    }
+    const segments = decodeConfigFieldPath(unset.field)
+    if (segments === undefined) return { ok: false, refusals: [refusal('invalid-config', `unset field ${unset.field} is not a safe typed path`)] }
+    const beforeRead = readRowText(patchText, { id: unset.rowId })
+    if (beforeRead.ok === false) return { ok: false, refusals: [refusal(beforeRead.code, beforeRead.message, { row: unset.rowId })] }
+    const unsetResult = unsetConfigField(patchText, { id: unset.rowId }, segments)
+    if (unsetResult.ok === false) return { ok: false, refusals: [refusal(unsetResult.code, unsetResult.message, { row: unset.rowId })] }
+    if (unsetResult.changed === true) {
+      patchText = unsetResult.text
+      const afterRead = readRowText(patchText, { id: unset.rowId })
+      if (afterRead.ok === false) return { ok: false, refusals: [refusal(afterRead.code, afterRead.message, { row: unset.rowId })] }
+      rowEffects.push({
+        rowId: unset.rowId, name: (request.rows.rows.find((row) => row.id === unset.rowId)?.name) ?? unset.rowId,
+        created: false, beforeRow: beforeRead.text, afterRow: afterRead.text,
+        unset: [unset.field],
+      })
+    }
+  }
   for (const change of changes) {
     const applied = applyConfigRow(patchText, { id: change.id, name: change.name }, change.config, {
       disabled: change.disabled, patch: change.patch,
@@ -299,12 +333,13 @@ async function buildPlan({ request, inventory, profileDir, transactionId, roots 
     actionPlans,
     order: request.order,
     rowChanges: changes,
+    rowUnsets: (request.rows.unset ?? []).map((unset) => ({ id: unset.rowId, field: unset.field })),
     expectedRelease: { version: request.dshVersion },
     managedNames,
   })
 
   return {
-    ok: true, actionPlans, managedNames, order: request.order, changes,
+    ok: true, actionPlans, installPlans, removePlans, managedNames, order: request.order, changes,
     control, manifest, patch: { before: control.files['cordis.patch.yml'] ?? '[]\n', after: patchText },
     workspace, rowEffects,
     fileEffects: allFileEffects,
@@ -338,27 +373,43 @@ function digestOfBase64(base64) {
 }
 
 /** Compare the planned file effects with M6's approved affected items before writing. */
+function affectedState(entry, side) {
+  const nested = entry?.[side]
+  if (nested !== undefined && nested !== null) return nested
+  return {
+    digest: entry?.[`${side}Digest`] ?? entry?.[`${side}RawDigest`],
+    mode: entry?.[`${side}Mode`],
+    absent: entry?.[`${side}Absent`] === true,
+  }
+}
+
 function verifyAffectedFileState(affected, effects) {
   const byKey = new Map(affected.filter((entry) => typeof entry?.key === 'string').map((entry) => [entry.key, entry]))
   for (const effect of effects) {
     const approved = byKey.get(effect.key)
     if (approved === undefined) continue
+    const before = affectedState(approved, 'before')
+    const after = affectedState(approved, 'after')
+    // Legacy semantic `beforeFingerprint`/`afterFingerprint` from M4 item
+    // identities are NOT raw file digests and are deliberately ignored here.
+    if (before.absent === true) {
+      if (effect.prior.kind !== 'absent') return `${effect.rel} was approved as absent but currently exists`
+    } else if (typeof before.digest === 'string') {
+      const current = effect.prior.kind === 'file' ? digestOfBase64(effect.prior.base64) : null
+      if (current !== before.digest) return `${effect.rel} changed after the approved preview`
+      if (typeof before.mode === 'number' && effect.prior.kind === 'file' && (effect.prior.mode & 0o777) !== before.mode) {
+        return `${effect.rel} mode changed after the approved preview`
+      }
+    }
     if (effect.operation === 'delete') {
-      if (effect.prior.kind === 'file' && typeof approved.beforeFingerprint === 'string'
-        && digestOfBase64(effect.prior.base64) !== approved.beforeFingerprint) {
-        return `${effect.rel} no longer matches the approved deletion content`
-      }
-      if (approved.afterFingerprint !== undefined && approved.afterFingerprint !== null) {
-        return `${effect.rel} was approved as present after a delete`
-      }
+      if (after.absent !== true && after.digest !== undefined) return `${effect.rel} was approved as present after a delete`
       continue
     }
-    if (typeof approved.beforeFingerprint === 'string' && effect.prior.kind === 'file'
-      && digestOfBase64(effect.prior.base64) !== approved.beforeFingerprint) {
-      return `${effect.rel} changed after the approved preview`
-    }
-    if (typeof approved.afterFingerprint === 'string' && digestOfBase64(effect.bytes?.toString('base64')) !== approved.afterFingerprint) {
-      return `${effect.rel} does not match the approved replacement content`
+    if (after.absent === true) return `${effect.rel} was approved as absent after a write`
+    if (typeof after.digest === 'string') {
+      if (effect.bytes === undefined) return `${effect.rel} has no planned bytes for the approved after state`
+      if (digestOfBase64(effect.bytes.toString('base64')) !== after.digest) return `${effect.rel} does not match the approved replacement content`
+      if (typeof after.mode === 'number' && (effect.mode ?? 0) !== after.mode) return `${effect.rel} mode does not match the approved replacement mode`
     }
   }
   return undefined
@@ -652,7 +703,7 @@ export function createDesktopTransaction(options = {}) {
       }
       const staging = await stageInstall({
         profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
-        installPlans: plan.actionPlans.filter((action) => action.action === 'install'),
+        installPlans: plan.installPlans,
         manifestText: plan.manifest.text,
         requestedApprovals: request.approvals.builds,
       })
@@ -722,7 +773,7 @@ export function createDesktopTransaction(options = {}) {
       // A frozen install alone may keep an already-linked same-version copy.
       // Remove the staged slots so pnpm relinks exactly the verified lockfile
       // entry; a failure still rolls back through the recorded inverse.
-      for (const planAction of plan.actionPlans.filter((action) => action.action === 'install')) {
+      for (const planAction of [...plan.installPlans, ...plan.removePlans]) {
         await rm(join(profileDir, 'node_modules', planAction.slot ?? planAction.name), { recursive: true, force: true })
       }
       const install = await runProfilePnpm({ runner, pnpmPath: release.pnpmPath, profileDir, frozen: true, timeoutMs })
@@ -774,7 +825,7 @@ export function createDesktopTransaction(options = {}) {
     }
     const staging = await stageInstall({
       profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
-      installPlans: plan.actionPlans.filter((action) => action.action === 'install'),
+      installPlans: plan.installPlans,
       manifestText: plan.manifest.text, requestedApprovals: request.approvals.builds,
     })
     if (staging.ok === false) {
@@ -792,6 +843,10 @@ export function createDesktopTransaction(options = {}) {
       requestSummary: { planRevision: request.planRevision, actions: request.packages.actions, order: request.order, rows: plan.rowEffects },
     }
     journal.effects = planJournalEffects(plan)
+    // Live package changes are Host-managed: only the per-package effects below
+    // describe them. Manifest-only dependency effects would look like package
+    // removals to the rollback pass and would demand an impossible beforeSpec.
+    journal.effects.dependencies = []
     journal.effects.rows = []
     journal.effects.enablement = []
     journal.effects.order = null
@@ -809,7 +864,7 @@ export function createDesktopTransaction(options = {}) {
     const restarted = []
     let touched = false
     try {
-      for (const planAction of plan.actionPlans.filter((action) => action.action === 'install')) {
+      for (const planAction of plan.installPlans) {
         const slot = planAction.slot ?? planAction.name
         const existing = beforeInventory.plugins?.find((plugin) => (plugin.slot ?? plugin.name) === slot)
         const restore = existing === undefined ? undefined : restoreSpecOfInventoryRecord(existing, request.target)
@@ -848,6 +903,32 @@ export function createDesktopTransaction(options = {}) {
         }
         if (result?.application === 'restart-required') restarted.push({ slot, reason: result.restartReason ?? 'host-module' })
       }
+      for (const planAction of plan.removePlans) {
+        const slot = planAction.slot ?? planAction.name
+        const existing = beforeInventory.plugins?.find((plugin) => (plugin.slot ?? plugin.name) === slot)
+        if (existing === undefined || existing.version === null || existing.version === undefined) continue
+        const restore = restoreSpecOfInventoryRecord(existing, request.target)
+        if (restore === undefined) throw new Error(`no exact restoration spec for removing ${slot}`)
+        journal.effects.dependencies.push({
+          slot, name: planAction.name,
+          before: existing.version, beforeSpec: restore.installSpec, beforeRecorded: restore.recorded,
+          after: undefined,
+        })
+        await writeJournal(profileDir, { ...journal, state: 'applying' })
+        touched = true
+        const removal = await host.pluginManager.removeBundle(slot)
+        if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
+          let stillPresent = true
+          try {
+            const inventory = await host.inventory()
+            stillPresent = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
+          } catch { stillPresent = true }
+          if (stillPresent) {
+            const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'remove-failed' })
+            return { ok: false, status: 'failed', code: 'install-failed', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+          }
+        }
+      }
       for (const change of plan.changes) {
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === change.id)
         if (entry === undefined) {
@@ -876,6 +957,28 @@ export function createDesktopTransaction(options = {}) {
         })
         await writeJournal(profileDir, { ...journal, state: 'applying' })
         touched = true
+      }
+      for (const unset of request.rows.unset ?? []) {
+        const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === unset.rowId)
+        if (entry === undefined) {
+          const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'live-row-unavailable' })
+          return { ok: false, status: 'failed', code: 'live-row-unavailable', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+        }
+        const segments = decodeConfigFieldPath(unset.field)
+        if (segments === undefined) return { ok: false, status: 'rejected', code: 'invalid-config', targetUntouched: true }
+        const beforeConfig = cloneJson(entry.options.config ?? {})
+        await host.configEditor.edit(entry, (current) => {
+          const next = cloneJson(current ?? {})
+          let cursor = next
+          for (const segment of segments.slice(0, -1)) {
+            if (!isPlainObject(cursor[segment])) return next
+            cursor = cursor[segment]
+          }
+          delete cursor[segments[segments.length - 1]]
+          return next
+        })
+        journal.effects.rows.push({ rowId: unset.rowId, name: unset.rowId, created: false, liveBeforeConfig: beforeConfig, unset: [unset.field] })
+        await writeJournal(profileDir, { ...journal, state: 'applying' })
       }
       for (const change of plan.changes) {
         if (typeof change.disabled !== 'boolean') continue
@@ -979,15 +1082,35 @@ export function createDesktopTransaction(options = {}) {
           continue
         }
         if (effect.beforeSpec === undefined) throw new Error(`no exact restoration spec for ${slot}`)
-        const removal = await host.pluginManager.removeBundle(slot)
-        if (removal?.application === 'failed' || removal?.application === 'cancelled') {
-          throw new Error(`the previous ${slot} could not be removed before reinstalling`)
+        // A failed install may already have removed the slot (rc.5 restores the
+        // manifest on install failure). Only a slot that is still present needs
+        // removal before the exact prior package can be reinstalled.
+        let present = true
+        try {
+          const inventory = await host.inventory()
+          present = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
+        } catch { present = true }
+        if (present) {
+          const removal = await host.pluginManager.removeBundle(slot)
+          if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
+            let stillPresent = true
+            try {
+              const inventory = await host.inventory()
+              stillPresent = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
+            } catch { stillPresent = true }
+            if (stillPresent) throw new Error(`the previous ${slot} could not be removed before reinstalling`)
+          }
         }
         const restored = await host.pluginManager.installBundle(effect.beforeSpec, {
           saveExact: true, expected: { name: slot, version: effect.before },
         })
         if (restored?.application === 'failed' || restored?.application === 'cancelled') {
           throw new Error(`the previous ${slot} could not be reinstalled`)
+        }
+        const afterInstall = await host.inventory()
+        const restoredEntry = (afterInstall.plugins ?? []).find((plugin) => (plugin.slot ?? plugin.name) === slot)
+        if (restoredEntry === undefined || restoredEntry.version !== effect.before) {
+          throw new Error(`the previous ${slot} is not active at ${String(effect.before)} after reinstallation`)
         }
       }
       for (const row of [...(journal.effects.rows ?? [])].reverse()) {

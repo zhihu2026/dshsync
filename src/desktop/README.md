@@ -37,14 +37,17 @@ Methods:
   packages: { actions:[{ name, action:'install'|'keep'|'keep-local'|'blocked',
                          version, source, contentFingerprint, ... }], blocked },
   rows: { rows:[{ id, name, config, disabled? }], changes:[{ id, changed, patch }],
-          applied:[{ rowId, field, value, changed }] },
-  order: { bundles:[package names], rows:[stable patchIds] } | null,
+          applied:[{ rowId, field, value, changed }],
+          unset:[{ rowId, field }] },
+  packages: { actions:[{ slot, name, action:'install'|'keep'|'keep-local'|'remove', ... }], blocked },
+  order: { bundles:[package names], rows:[stable patchIds], managedSlots?:[slots] } | null,
   approvals: { builds:[exact allowBuilds keys] },
   files: { writes:[{ root, path, data|contentDigest, mode }],
            deletes:[{ key, category, root, path, expectedContentDigest? }],
            blobs?: Map },
   affected:[{ key, kind, action, beforeFingerprint, afterFingerprint }],
-  target: { installed:[], localMappings:[] } }
+  target: { installed:[], localMappings:[], protectedPackages?:[], rows? },
+  affected: [{ key, kind, action, before:{ digest?, mode?, absent? }, after:{...} }] }
 ```
 
 Production mount (M7) uses `createDesktopHostAdapter`, which consumes the real

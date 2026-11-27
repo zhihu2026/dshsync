@@ -9,6 +9,10 @@ function slotOf(record) {
     : typeof record?.name === 'string' ? record.name : undefined
 }
 
+function isPlainObjectSegment(value, segment) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, segment)
+}
+
 function findPlugin(inventory, slot, name) {
   const plugins = inventory?.plugins ?? []
   return plugins.find((plugin) => slotOf(plugin) === slot)
@@ -19,9 +23,10 @@ function rowOf(inventory, id) {
   return (inventory?.rows ?? []).find((row) => row.id === id)
 }
 
-export function buildExpectedProof({ actionPlans, order, rowChanges, expectedRelease, managedNames }) {
+export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames }) {
   const plugins = actionPlans
-    .filter((plan) => plan.family !== 'built-in' && plan.action !== 'blocked')
+    .filter((plan) => plan.action === 'install' || plan.action === 'keep' || plan.action === 'keep-local')
+    .filter((plan) => plan.family !== 'built-in')
     .map((plan) => ({
       slot: plan.slot, name: plan.name, version: plan.version,
       family: plan.family, fingerprint: plan.fingerprint,
@@ -30,8 +35,12 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, expectedRel
   return {
     dshVersion: expectedRelease.version,
     plugins,
+    pluginsAbsent: actionPlans
+      .filter((plan) => plan.action === 'remove')
+      .map((plan) => ({ slot: plan.slot, name: plan.name })),
     managedNames: [...managedNames].sort(),
-    managedBundleOrder: order.bundles === null ? null : [...order.bundles],
+    managedBundleOrder: order.bundles === null ? null
+      : [...order.bundles].filter((name) => (order.managedSlots ?? [...managedNames]).includes(name)),
     rowOrder: [...order.rows],
     rowsDisabled: rowChanges
       .filter((entry) => typeof entry.disabled === 'boolean')
@@ -39,6 +48,7 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, expectedRel
     rowConfigs: rowChanges
       .filter((entry) => entry.config !== undefined && Object.keys(entry.config).length > 0)
       .map((entry) => ({ id: entry.id, config: entry.config })),
+    rowUnsets: (rowUnsets ?? []).map((entry) => ({ id: entry.id, field: entry.field })),
   }
 }
 
@@ -70,6 +80,12 @@ export function verifyInventoryProof(proof, inventory) {
   const mismatches = []
   if (proof.dshVersion !== null && (typeof inventory?.dshVersion !== 'string' || inventory.dshVersion !== proof.dshVersion)) {
     mismatches.push({ code: 'version-mismatch', expected: proof.dshVersion, actual: inventory?.dshVersion ?? null, scope: 'dsh' })
+  }
+  for (const expected of proof.pluginsAbsent ?? []) {
+    const actual = findPlugin(inventory, expected.slot, expected.name)
+    if (actual !== undefined && actual.version !== null && actual.version !== undefined) {
+      mismatches.push({ code: 'package-not-removed', slot: expected.slot, plugin: expected.name, actual: actual.version })
+    }
   }
   for (const expected of proof.plugins) {
     const actual = findPlugin(inventory, expected.slot, expected.name)
@@ -132,6 +148,20 @@ export function verifyInventoryProof(proof, inventory) {
     if (typeof actual.disabled === 'boolean' && actual.disabled !== row.disabled) {
       mismatches.push({ code: 'row-enablement-mismatch', scope: 'rows', rowId: row.id, expected: row.disabled, actual: actual.disabled })
     }
+  }
+  for (const expected of proof.rowUnsets ?? []) {
+    const actual = rowOf(inventory, expected.id)
+    if (actual === undefined || actual.config === undefined) {
+      mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id })
+      continue
+    }
+    let cursor = actual.config
+    let present = true
+    for (const segment of String(expected.field).split('.')) {
+      if (!isPlainObjectSegment(cursor, segment)) { present = false; break }
+      cursor = cursor[segment]
+    }
+    if (present) mismatches.push({ code: 'config-not-removed', scope: 'rows', rowId: expected.id, field: expected.field })
   }
   for (const expected of proof.rowsConfig ?? []) {
     const actual = rowOf(inventory, expected.id)

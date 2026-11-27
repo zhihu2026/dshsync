@@ -51,7 +51,7 @@ function managedBundleOrder(before, managed, requested) {
  * @param managedNames Package names this transaction owns.
  * @param requestedOrder Bundle names from the projected order item, or null.
  */
-export function applyManifestText(text, { installPlans, managedNames, requestedOrder }) {
+export function applyManifestText(text, { installPlans, removePlans = [], managedNames, requestedOrder }) {
   const parsed = parseManifest(text)
   if (parsed.ok === false) return parsed
   const before = cloneJson(parsed.manifest)
@@ -65,8 +65,18 @@ export function applyManifestText(text, { installPlans, managedNames, requestedO
       dependencyEffects.push({ slot, name: plan.name, before: previous, after: manifest.dependencies[slot] })
     }
   }
+  for (const plan of removePlans) {
+    const slot = plan.slot ?? plan.name
+    const previous = before.dependencies[slot]
+    delete manifest.dependencies[slot]
+    if (previous !== undefined) dependencyEffects.push({ slot, name: plan.name, before: previous, after: undefined })
+  }
   const beforeBundles = Array.isArray(before.dsh?.profile?.bundles) ? before.dsh.profile.bundles : []
-  const bundles = managedBundleOrder(beforeBundles, new Set(managedNames), requestedOrder)
+  const removeNames = new Set(removePlans.map((plan) => plan.slot ?? plan.name))
+  const effectiveOrder = requestedOrder === null ? null : requestedOrder.filter((name) => !removeNames.has(name))
+  const orderManaged = new Set([...managedNames].filter((name) => !removeNames.has(name)))
+  const bundles = managedBundleOrder(beforeBundles, orderManaged, effectiveOrder)
+    .filter((name) => !removeNames.has(name))
   manifest.dsh = { ...manifest.dsh, profile: { ...manifest.dsh?.profile, bundles } }
   const addedBundles = bundles.filter((name) => !beforeBundles.includes(name))
   const removedBundles = beforeBundles.filter((name) => !bundles.includes(name))
@@ -78,7 +88,7 @@ export function applyManifestText(text, { installPlans, managedNames, requestedO
     effects: {
       dependencies: dependencyEffects,
       bundles: { before: beforeBundles, after: bundles, added: addedBundles, removed: removedBundles },
-      managedBundles: bundles.filter((name) => managedNames.has(name)),
+      managedBundles: [...managedNames],
     },
   }
 }
