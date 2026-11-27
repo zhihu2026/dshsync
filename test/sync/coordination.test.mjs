@@ -152,7 +152,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   seedAlphaDesktop(world);
   await bootstrap(world);
   const betaOmissions = world.desktops[DEVICE_B];
-  betaOmissions.setOmissions([{ category: 'plugin', scope: 'unresolved-row', reason: 'row-id-unresolved' }]);
+  betaOmissions.setOmissions([{ category: 'plugin', scope: 'alpha', reason: 'row-id-unresolved' }]);
   world.server.requests.length = 0;
   const captureBlocked = await world.engines[DEVICE_B].preview({});
   assert.equal(captureBlocked.status, 'blocked', JSON.stringify(captureBlocked));
@@ -169,7 +169,8 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   assert.equal(pushed.status, 'applied', JSON.stringify(pushed));
 
   const beta = world.desktops[DEVICE_B];
-  beta.setItem(settingItem('setting:beta#local-only', 'keep-me'));
+  const localOnlyFile = fileItem('skill', 'agents-home', 'beta.md', 'keep-me\n');
+  beta.setItem(localOnlyFile.item, localOnlyFile.blob);
   world.server.requests.length = 0;
   const headBefore = await world.stores[DEVICE_B].readHead();
   const preview = await world.engines[DEVICE_B].preview({});
@@ -183,13 +184,13 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   assert.deepEqual(mutations, [], 'follower must not write remote objects');
   assert.equal((await world.stores[DEVICE_B].readHead()).head.generation, headBefore.head.generation);
   assert.equal(beta.listItems().some((item) => item.key === 'plugin-config:row-1#alpha#color' && item.value === 'green'), true);
-  assert.equal(beta.listItems().some((item) => item.key === 'setting:beta#local-only'), false);
+  assert.equal(beta.listItems().some((item) => item.key === localOnlyFile.item.key), false);
   assert.equal(applied.replacement.localCount, 2);
   const copies = beta.retainedCopies();
   assert.ok(copies.length >= 1);
   const restored = await world.engines[DEVICE_B].undo({ revision: applied.undoRevision });
   assert.equal(restored.status, 'undone', JSON.stringify(restored));
-  assert.equal(beta.listItems().some((item) => item.key === 'setting:beta#local-only' && item.value === 'keep-me'), true);
+  assert.equal(beta.listItems().some((item) => item.key === localOnlyFile.item.key), true);
   assert.equal(beta.listItems().some((item) => item.key === 'plugin-config:row-1#alpha#color' && item.value === 'blue'), true);
 });
 
@@ -236,7 +237,8 @@ test('first join adopts server snapshot, preserves local-only copies and can und
   await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
   await world.engines[DEVICE_A].syncNow({ seed: true });
   world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
-  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-b#beta#note', 'local note'));
+  const localOnlyFile = fileItem('skill', 'agents-home', 'beta.md', 'local note\n');
+  world.desktops[DEVICE_B].setItem(localOnlyFile.item, localOnlyFile.blob);
   const preview = await world.engines[DEVICE_B].preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
   assert.equal(preview.plan.firstJoin, true);
@@ -254,11 +256,11 @@ test('first join adopts server snapshot, preserves local-only copies and can und
   assert.equal(applied.status, 'applied');
   assert.equal(applied.replacement.localCount, 2);
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'blue');
-  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'plugin-config:row-b#beta#note'), false);
+  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === localOnlyFile.item.key), false);
   const undone = await world.engines[DEVICE_B].undo({ revision: applied.undoRevision });
   assert.equal(undone.status, 'undone', JSON.stringify(undone));
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'red');
-  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === 'plugin-config:row-b#beta#note'), true);
+  assert.equal(world.desktops[DEVICE_B].listItems().some((item) => item.key === localOnlyFile.item.key), true);
   const remoteHead = await world.stores[DEVICE_B].readHead();
   assert.equal(remoteHead.head.deviceId, DEVICE_A);
 });

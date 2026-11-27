@@ -179,6 +179,14 @@ test('upgraded peers migrate the snapshot source only after explicit confirmatio
     await world.registerVersion(deviceId, '0.2.3-rc.6', 4);
     world.rebuildEngine(deviceId, '0.2.3-rc.6');
   }
+  const followerPreview = await world.engines[DEVICE_B].preview({});
+  assert.equal(followerPreview.status, 'noop', 'follower must not advertise a publishable migration');
+  assert.equal(followerPreview.confirmation.required, false);
+  const followerHead = await world.stores[DEVICE_B].readHead();
+  const followerApply = await world.engines[DEVICE_B].apply({ revision: followerPreview.observation.planRevision });
+  assert.equal(followerApply.status, 'noop');
+  assert.equal((await world.stores[DEVICE_B].readHead()).head.generation, followerHead.head.generation);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
   const preview = await world.engines[DEVICE_B].preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
   assert.equal(preview.plan.status, 'noop');
@@ -254,7 +262,8 @@ test('approval binding rejects missing revisions and carries first-adoption inpu
   seed(world);
   await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
   await world.engines[DEVICE_A].syncNow({ seed: true });
-  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-b#beta#note', 'local'));
+  const localOnlyFile = fileItem('skill', 'agents-home', 'beta.md', 'local\n');
+  world.desktops[DEVICE_B].setItem(localOnlyFile.item, localOnlyFile.blob);
   const preview = await world.engines[DEVICE_B].preview({});
   const withoutRevision = await world.engines[DEVICE_B].apply({});
   assert.equal(withoutRevision.status, 'stale-preview');
@@ -346,6 +355,7 @@ test('opaque M10 token is used for effect and unmatched weak ETags fail closed',
   const weak = await weakEngine.preview({});
   assert.equal(weak.status, 'blocked');
   assert.equal(weak.code, 'weak-etag');
+  assert.equal(JSON.stringify(weak).includes('W/'), false, 'raw weak ETag must not leak into DTO');
 });
 
 test('undo restores file bytes from the durable undo record after restart', { skip: SKIP }, async (t) => {
@@ -378,4 +388,180 @@ test('undo restores file bytes from the durable undo record after restart', { sk
   const undone = await restarted.undo({ revision: state.undo.revision });
   assert.equal(undone.status, 'undone', JSON.stringify(undone));
   assert.equal(desktopNoArchive.listItems().find((item) => item.kind === 'file').value.contentDigest, fileA.item.value.contentDigest);
+});
+
+test('first adoption of an identical server snapshot still requires confirmation before base mutation', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  seed(world);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  await world.engines[DEVICE_A].syncNow({ seed: true });
+  for (const item of world.desktops[DEVICE_A].listItems()) {
+    const digest = item.kind === 'file' ? item.value.contentDigest : null;
+    world.desktops[DEVICE_B].setItem(item, digest ? world.desktops[DEVICE_A].capture().blobs.get(digest) : undefined);
+  }
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'noop', JSON.stringify(preview));
+  assert.equal(preview.confirmation.required, true);
+  const refused = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(refused.status, 'blocked');
+  assert.equal(refused.code, 'confirmation-required');
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, null);
+  const accepted = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(accepted.status, 'noop');
+  assert.notEqual((await world.stateOf(DEVICE_B)).baseRevisionId, null);
+});
+
+test('established automatic noop advances its base so later edits do not conflict', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  const auto = await world.engines[DEVICE_B].automaticTick();
+  assert.equal(auto.status, 'noop', JSON.stringify(auto));
+  const head = await world.stores[DEVICE_B].readHead();
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, head.head.revision);
+
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_B].setItem(settingItem('plugin-config:row-1#alpha#color', 'red'));
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.plan.items.find((entry) => entry.key === 'plugin-config:row-1#alpha#color').action, 'push');
+});
+
+test('portable setting deletion is applied through the adapter unset contract', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_A].removeItem('plugin-config:row-1#alpha#color');
+  const preview = await world.engines[DEVICE_A].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.plan.items.find((entry) => entry.key === 'plugin-config:row-1#alpha#color').action, 'delete-remote');
+  const headBefore = await world.stores[DEVICE_A].readHead();
+  const applied = await world.engines[DEVICE_A].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.notEqual((await world.stores[DEVICE_A].readHead()).head.generation, headBefore.head.generation);
+  assert.equal((await world.readRemoteItems(DEVICE_A)).items.some((item) => item.key === 'plugin-config:row-1#alpha#color'), false);
+});
+
+test('global capture truncation blocks all remote effects', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_B].setOmissions([{ category: 'global', scope: '$', reason: 'work-limit' }]);
+  const filesBefore = world.server.filePaths().slice();
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.deepEqual(world.server.filePaths(), filesBefore);
+});
+
+test('resumeFollow refuses a field whose category is disabled', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const pull = await world.engines[DEVICE_B].preview({});
+  await world.engines[DEVICE_B].apply({ revision: pull.observation.planRevision });
+  world.desktops[DEVICE_B].setItem(settingItem(key, 'blue'));
+  await world.engines[DEVICE_B].configure({ categories: ['instruction', 'skill'] });
+  const released = await world.engines[DEVICE_B].resumeFollow({ key });
+  assert.equal(released.status, 'blocked');
+  assert.equal(released.code, 'override-category-disabled');
+});
+
+test('repair binds the running version and reconciles a landed repair once', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const invalid = Buffer.from('{broken', 'utf8');
+  world.server.seedFile(`/dshsync/v1/${world.vaultId}/snapshots/head.json`, invalid);
+  const status = await world.engines[DEVICE_A].status();
+  for (const deviceId of [DEVICE_A, DEVICE_B]) await world.registerVersion(deviceId, '0.2.3-rc.6', 5);
+  const mismatched = await world.engines[DEVICE_A].repairRemote({
+    expectedHeadGeneration: status.remote.headGeneration,
+    confirmationTag: status.remote.invalid.confirmationTag,
+  });
+  assert.equal(mismatched.status, 'blocked');
+  assert.equal(mismatched.code, 'running-version-mismatch');
+
+  await world.registerVersion(DEVICE_A, '0.2.2-rc.5', 6);
+  await world.registerVersion(DEVICE_B, '0.2.2-rc.5', 6);
+  const real = world.engines[DEVICE_A];
+  const base = await real.status();
+  const realStore = {
+    ...world.stores[DEVICE_A],
+    async repairHead(options) {
+      const result = await world.stores[DEVICE_A].repairHead(options);
+      const error = new Error('dropped repair reply');
+      error.code = 'WRITE_OUTCOME_UNKNOWN';
+      throw error;
+    },
+  };
+  const engine = engineFor(world, DEVICE_A, { store: realStore, stateStore: world.states[DEVICE_A] });
+  const unknown = await engine.repairRemote({
+    expectedHeadGeneration: base.remote.headGeneration,
+    confirmationTag: base.remote.invalid.confirmationTag,
+  });
+  assert.equal(unknown.status, 'unknown', JSON.stringify(unknown));
+  const recovered = await engine.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  const head = await world.stores[DEVICE_A].readHead();
+  assert.ok(head.head);
+  assert.equal(head.head.revision, (await world.stateOf(DEVICE_A)).baseRevisionId);
+});
+
+test('recovery refuses a replay after peer or head changed', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'unknown');
+  await world.registerVersion(DEVICE_B, '0.2.3-rc.6', 7);
+  world.rebuildEngine(DEVICE_B, '0.2.3-rc.6');
+  const restarted = engineFor(world, DEVICE_B, { stateStore: world.states[DEVICE_B], dshVersion: '0.2.3-rc.6' });
+  const recovered = await restarted.recover();
+  assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
+  assert.equal(recovered.code.startsWith('recovery-peer-'), true, recovered.code);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'blue');
+});
+
+test('an unknown restore reply is recovered once and exposes restore undo', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  const restored = await world.engines[DEVICE_B].restore({
+    expectedHeadGeneration: preview.observation.headGeneration,
+    confirmationTag: preview.observation.confirmationTag,
+  });
+  assert.equal(restored.status, 'unknown', JSON.stringify(restored));
+  assert.equal((await world.stateOf(DEVICE_B)).operation.kind, 'restore');
+  const recovered = await world.engines[DEVICE_B].recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
+  assert.equal((await world.stateOf(DEVICE_B)).restoreUndo !== null, true);
+});
+
+test('an unknown undo reply is recovered once and consumes the undo record', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  await world.engines[DEVICE_A].syncNow({});
+  const preview = await world.engines[DEVICE_B].preview({});
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'applied');
+  const record = (await world.stateOf(DEVICE_B)).undo;
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  const undone = await world.engines[DEVICE_B].undo({ revision: record.revision });
+  assert.equal(undone.status, 'unknown', JSON.stringify(undone));
+  const recovered = await world.engines[DEVICE_B].recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'blue');
+  assert.equal((await world.stateOf(DEVICE_B)).undo, null);
 });

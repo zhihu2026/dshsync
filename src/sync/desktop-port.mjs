@@ -31,26 +31,41 @@ function orderFromItems(items) {
   };
 }
 
-function snapshotDigest(items, blobs) {
-  const sortedItems = [...items].sort((left, right) => left.key.localeCompare(right.key));
-  const rows = [];
-  if (blobs instanceof Map) {
-    for (const [digest, bytes] of blobs) rows.push([digest, digestOfFile(bytes)]);
-  }
-  rows.sort(([left], [right]) => left.localeCompare(right));
-  return `sha256:${jsonHash(JSON.stringify({ items: sortedItems, blobs: rows }))}`;
+function rowUnsetForRemovedSetting(item) {
+  const prefix = 'plugin-config:';
+  if (!item?.key?.startsWith(prefix)) return null;
+  const rest = item.key.slice(prefix.length);
+  const first = rest.indexOf('#');
+  const last = rest.lastIndexOf('#');
+  if (first <= 0 || last <= first + 1) return null;
+  let rowId;
+  try { rowId = decodeURIComponent(rest.slice(0, first)); } catch { return null; }
+  return { rowId, field: rest.slice(last + 1) };
 }
 
-function jsonHash(text) {
-  return requireHash(text);
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
 function requireHash(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function digestOfFile(bytes) {
-  return createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+function snapshotDigest(items, blobs) {
+  const sortedItems = [...items].sort((left, right) => left.key.localeCompare(right.key));
+  const digests = new Set();
+  for (const item of sortedItems) {
+    if (item?.kind === 'file' && typeof item.value?.contentDigest === 'string') digests.add(item.value.contentDigest);
+  }
+  const rows = [...digests].sort().map((digest) => {
+    const bytes = blobs instanceof Map ? blobs.get(digest) : undefined;
+    return [digest, bytes === undefined ? null : requireHash(Buffer.from(bytes))];
+  });
+  return `sha256:${requireHash(stableStringify({ items: sortedItems, blobs: rows }))}`;
 }
 
 function fileWriteDescriptor(item) {
@@ -110,7 +125,6 @@ export function buildDesktopPort(options = {}) {
   if (typeof dshVersion !== 'string' || dshVersion.length === 0) throw new SyncError('invalid-config', 'dshVersion is required');
 
   let lastSnapshot = null;
-  const knownBlobs = new Map();
 
   async function captureLocal() {
     const extraCapture = typeof capture === 'function' ? await capture() : capture;
@@ -124,9 +138,6 @@ export function buildDesktopPort(options = {}) {
       throw new SyncError('desktop-invalid', 'snapshot capture returned no items');
     }
     lastSnapshot = snapshot;
-    if (snapshot.blobs instanceof Map) {
-      for (const [digest, bytes] of snapshot.blobs) knownBlobs.set(digest, Buffer.from(bytes));
-    }
     const extraOmissions = [
       ...(Array.isArray(extraCapture.omissions) ? extraCapture.omissions : []),
       ...(typeof omissions === 'function' ? await omissions() : (omissions ?? [])),
@@ -147,8 +158,8 @@ export function buildDesktopPort(options = {}) {
 
   function readBlob(ref) {
     const digest = digestOf(ref);
-    const bytes = digest === null ? null : knownBlobs.get(digest) ?? lastSnapshot?.blobs?.get(digest);
-    if (!bytes) throw new SyncError('missing-local-blob', `local blob ${String(ref)} is unavailable`, { ref });
+    const bytes = digest === null ? null : lastSnapshot?.blobs?.get(digest);
+    if (!bytes) throw new SyncError('missing-local-blob', 'local blob is unavailable');
     return Buffer.from(bytes);
   }
 
@@ -162,7 +173,6 @@ export function buildDesktopPort(options = {}) {
     if (request.blobs instanceof Map) {
       for (const [digest, bytes] of request.blobs) {
         blobs.set(digest, Buffer.from(bytes));
-        knownBlobs.set(digest, Buffer.from(bytes));
       }
     }
     let resultItems;
@@ -199,7 +209,9 @@ export function buildDesktopPort(options = {}) {
         refusals: projectionRefusal(projected),
       };
     }
-    const order = orderFromItems(resultItems);
+    const currentOrder = orderFromItems(current.items);
+    const resultOrder = orderFromItems(resultItems);
+    const orderChanged = JSON.stringify(currentOrder) !== JSON.stringify(resultOrder);
     const files = projected.files ?? { writes: [], omissions: [] };
     const currentByKey = new Map(current.items.map((item) => [item.key, item]));
     const resultByKey = new Map(resultItems.map((item) => [item.key, item]));
@@ -234,15 +246,59 @@ export function buildDesktopPort(options = {}) {
     const writes = (files.writes ?? [])
       .filter((write) => write.key === undefined || changedFiles.has(write.key))
       .map((write) => ({ ...write, contentDigest: write.contentDigest ?? write.value?.contentDigest }));
+    const rowsUnset = current.items
+      .filter((item) => item.kind === 'setting' && item.category === 'plugin' && !resultByKey.has(item.key))
+      .map((item) => rowUnsetForRemovedSetting(item))
+      .filter(Boolean);
+    const installedFacts = (effectiveTarget?.installed ?? []);
+    const packageRemovals = current.items
+      .filter((item) => item.kind === 'plugin' && !resultByKey.has(item.key))
+      .map((item) => {
+        const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.value?.name;
+        const installed = installedFacts.find((entry) => entry.slot === name || entry.name === name);
+        if (!installed) return null;
+        return {
+          slot: installed.slot ?? name,
+          name: installed.name ?? name,
+          action: 'remove',
+          version: installed.version ?? item.value?.version,
+          contentFingerprint: installed.contentFingerprint ?? item.value?.contentFingerprint,
+        };
+      })
+      .filter(Boolean);
+    const packages = {
+      ...(projected.plugins ?? { actions: [], blocked: false }),
+      actions: [...(projected.plugins?.actions ?? []), ...packageRemovals],
+    };
+    const projectedOrders = projected.orders;
+    const protectedPackages = effectiveTarget?.protectedPackages ?? [];
+    const managedSlots = Array.isArray(projectedOrders?.bundles?.requested)
+      ? projectedOrders.bundles.requested
+      : installedFacts
+        .filter((entry) => entry.source?.kind !== 'built-in' && !protectedPackages.includes(entry.slot) && !protectedPackages.includes(entry.name))
+        .map((entry) => entry.slot)
+        .filter(Boolean);
+    const order = orderChanged
+      ? {
+        bundles: Array.isArray(projectedOrders?.bundles?.effective)
+          ? projectedOrders.bundles.effective
+          : resultOrder?.bundles ?? [],
+        rows: Array.isArray(projectedOrders?.rows?.effective)
+          ? projectedOrders.rows.effective
+          : resultOrder?.rows ?? [],
+        managedSlots,
+      }
+      : null;
     const m5Request = {
       planRevision: request.planRevision,
       expectedLocalDigest: request.expectedLocalDigest,
       dshVersion: request.dshVersion ?? dshVersion,
-      packages: projected.plugins,
+      packages,
       rows: {
         rows: projected.configs?.rows ?? [],
         changes: projected.configs?.changes ?? [],
         applied: projected.configs?.applied ?? [],
+        unset: rowsUnset,
         blocked: projected.configs?.blocked === true,
       },
       order,
@@ -307,14 +363,28 @@ export function createDesktopPort(options = {}) {
   const baseTarget = async () => {
     const inventory = await hostAdapter.readInventory();
     const configs = typeof hostAdapter.pluginConfigs === 'function' ? await hostAdapter.pluginConfigs() : [];
-    const rows = Array.isArray(configs) && configs.length > 0
-      ? configs.map((entry) => ({ id: entry.id, name: entry.name, config: entry.config ?? {}, ...(entry.disabled === undefined ? {} : { disabled: entry.disabled }) }))
-      : (inventory.rows ?? []);
+    const configById = new Map((configs ?? []).map((entry) => [entry.id, entry]));
+    const rows = (inventory.rows ?? []).map((row) => {
+      const config = configById.get(row.id);
+      return {
+        ...row,
+        ...(config === undefined ? {} : { config: config.config ?? {} }),
+        ...(config?.disabled === undefined ? {} : { disabled: config.disabled }),
+        ...(config?.disabledRaw === undefined ? {} : { disabledRaw: config.disabledRaw }),
+      };
+    });
+    for (const [id, config] of configById) {
+      if (!rows.some((row) => row.id === id)) rows.push({ id, name: config.name, config: config.config ?? {}, ...(config.disabled === undefined ? {} : { disabled: config.disabled }) });
+    }
     return {
       roots,
       installed: inventory.plugins ?? [],
       localMappings: inventory.localMappings ?? [],
       rows,
+      protectedRowIds: inventory.protectedRowIds ?? (typeof facts.protectedRowIds !== 'undefined' ? facts.protectedRowIds : []),
+      protectedPackages: inventory.protectedPackages ?? facts.protectedPackages ?? [],
+      excludePackages: inventory.excludePackages ?? facts.excludePackages ?? [],
+      providerRoutes: inventory.providerRoutes ?? facts.providerRoutes ?? [],
       ...(Array.isArray(inventory.bundleOrder) ? { bundleOrder: inventory.bundleOrder } : {}),
       ...(Array.isArray(inventory.rowOrder) ? { rowOrder: inventory.rowOrder } : {}),
       ...(typeof target === 'function' ? await target(inventory) : target ?? {}),

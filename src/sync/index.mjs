@@ -214,6 +214,13 @@ export async function createSyncCoordinator(input = {}) {
   let engineSignature = null;
   let cachedPorts = null;
   let disposed = false;
+  let facadeTail = Promise.resolve();
+
+  function facadeExclusive(work) {
+    const run = facadeTail.then(work, work);
+    facadeTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
   async function currentState() {
     return normalizeState(await stateStore.read());
@@ -514,7 +521,7 @@ export async function createSyncCoordinator(input = {}) {
     engineSignature = null;
   }
 
-  return {
+  const raw = {
     status,
     connect,
     preview,
@@ -535,6 +542,15 @@ export async function createSyncCoordinator(input = {}) {
     updateSettings,
     dispose,
   };
+  const serialized = {};
+  for (const [name, method] of Object.entries(raw)) {
+    if (name === 'dispose') {
+      serialized[name] = method;
+      continue;
+    }
+    serialized[name] = (...args) => facadeExclusive(() => method(...args));
+  }
+  return serialized;
 }
 
 export { createSyncEngine } from './engine.mjs';

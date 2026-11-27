@@ -172,6 +172,20 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - Desktop 请求包含 `planRevision`、`expectedLocalDigest`（M5 四文件摘要）、`approvedLocalDigest`、`approvedSnapshotDigest`、`affected[{key,kind,action,beforeFingerprint,afterFingerprint}]`、`packages`、`rows{rows,changes,applied,blocked}`、`order{bundles,rows}`、`files{writes,blobs,deletes}`、`approvals`、`target{roots,installed,localMappings,rows}`。效果前调用 `desktop.recover()`；M5 journal pending 时禁止新写入。
 - M10：`readHead().revisionToken`（`digest:<sha256>`）与 `readPeer().etag` 是内容绑定 validator；协调层从不解析/拼接原始弱 ETag；prequalification 预览只读，`qualifyWriteStrategy()` 只在 `connect`/首次实际写入；facade 缓存已限定策略的 store，预览/应用复用同一对象；token 命名空间变化在效果前重读并拒绝 stale，不自动切换。
 
+## R2 可靠性补充（reviewer-b）
+
+- **文件 affected 必须是字节身份**：文件项传 `affected[{before:{digest,mode}|{absent:true}, after:{...}}]`，同时保留 raw contentDigest 供 M5 delete 使用；不再把 M4 语义 fingerprint 当文件 CAS。
+- **canonical snapshot proof**：`approvedSnapshotDigest/expectedAfterSnapshotDigest` 只覆盖最终 items 及其**可达** blob 的内容哈希，不并入已删除/无关 blob；apply、restore、undo、recovery 使用同一函数。
+- **完整 WAL**：remote candidate `revisionId/sealedDigest` 在发布/head CAS 前持久化；undo/restore/restoreUndo 在 Desktop 应用前也创建 operation（localActions、approved/expected digests、restoreRecord）；失败后 recovery 可只补一次本机效果。
+- **串行化**：facade 的 connect/preview/apply/auto/undo/restore/status 全部过同一串行队列；engine 自身 exclusive；automatic summary 重新读取状态，不覆盖 pending。
+- **恢复门禁**：recover 先读 head、全部认证 peer、running identity；peer/head/committed revision 变化即 blocked；应用前比较 approved snapshot 与 relevant before-images；M5 restart-pending/needs-attention 保持 pending/unknown。
+- **M5 最终效果契约**：`affected` 文件 before/after、`rows.applied`/`rows.unset`、包 `remove`、M4 `projected.orders`（`effective` + `managedSlots`）、`target.protected*`；setting 删除走 unset，package 删除走 remove；row/order 删除仍拒绝 unsupported。
+- **repair**：必须同时验证 running DSH 版本与全部认证 peer 版本，写前再读 peer；M2 实际 generation 从结果返回；unknown 以 target revision 恢复；head-too-large/unsupported 不可修复。
+- **omission**：global/truncation 阻断整次 map；文件按 category+root+path/subtree，plugin/row 按 slot/name 匹配；device-local/secret/protected omission 不当作删除证据。
+- **noop 与来源迁移**：首次采用/分类重开确认先于 noop base 变更；established automatic noop 推进 base；source migration 只允许 bidirectional，follower 永不 publish。
+- **状态安全**：损坏 JSON 或非法 operation 抛 `StateError`，不当作 fresh；undo blob 保留上限 64MB；adapter 不跨 capture 缓存全部 blob。
+- **harness**：M4/M5 通过固定 SHA 校验，缺失/不匹配 exit 2；每次在 `HARNESS_DIR` 下用 `mktemp -d` 子目录并只清理该子目录。
+
 ## 正确性边界（必须明确）
 
 - 协调层不直接使用 HTTP `If-Match`，也不构造/比较原始弱 ETag。head 的 `revisionToken`（M10：`etag:<strong-etag>` 或 `digest:<sha256>`）优先作为不透明 validator；只有弱 ETag 且无 token → `blocked` `weak-etag`。

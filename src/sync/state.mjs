@@ -4,6 +4,16 @@ import { dirname, join } from 'node:path';
 import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
 
 export const STATE_VERSION = 1;
+export const STATE_MAX_BYTES = 256 * 1024 * 1024;
+const OPERATION_PHASES = new Set(['prepared', 'remote-pending', 'remote-committed', 'local-pending', 'local-unknown', 'completed']);
+
+export class StateError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'StateError';
+    this.code = code;
+  }
+}
 export const STATE_FILE = 'coordinator.json';
 
 export function createInitialState({ deviceId = null } = {}) {
@@ -30,7 +40,14 @@ export function createInitialState({ deviceId = null } = {}) {
 export function normalizeState(value) {
   const initial = createInitialState();
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return initial;
-  if (value.version !== STATE_VERSION) return initial;
+  if (value.version !== STATE_VERSION) throw new StateError('STATE_VERSION_UNSUPPORTED', 'coordinator state version is not supported');
+  if (value.operation !== null && value.operation !== undefined) {
+    if (typeof value.operation !== 'object' || Array.isArray(value.operation)
+      || typeof value.operation.phase !== 'string' || !OPERATION_PHASES.has(value.operation.phase)
+      || typeof value.operation.id !== 'string' || value.operation.id.length === 0) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable operation record is corrupted');
+    }
+  }
   const state = {
     ...initial,
     ...value,
@@ -84,10 +101,13 @@ export async function createFileStateStore({ directory }) {
   async function read() {
     try {
       const bytes = await readFile(file, 'utf8');
+      if (Buffer.byteLength(bytes, 'utf8') > STATE_MAX_BYTES) {
+        throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
+      }
       return normalizeState(JSON.parse(bytes));
     } catch (error) {
       if (error && error.code === 'ENOENT') return createInitialState();
-      if (error instanceof SyntaxError) return createInitialState();
+      if (error instanceof SyntaxError) throw new StateError('STATE_CORRUPTED', 'coordinator state is not valid JSON');
       throw error;
     }
   }

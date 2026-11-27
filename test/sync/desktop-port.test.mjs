@@ -71,7 +71,7 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
   const request = calls[0];
   assert.equal(request.planRevision, 'sha256:plan');
   assert.equal(request.expectedLocalDigest, 'sha256:local');
-  assert.deepEqual(request.order, { bundles: ['alpha'], rows: ['row-1'] });
+  assert.equal(request.order, null, 'unchanged order is out of scope');
   assert.equal(request.packages.actions[0].action, 'install');
   assert.equal(request.rows.changes[0].patch, 'update');
   assert.equal(request.rows.applied[0].field, 'color');
@@ -297,4 +297,114 @@ test('buildDesktopPort rejects a local snapshot that moved after approval', asyn
   assert.equal(result.status, 'rejected');
   assert.equal(result.code, 'local-changed-after-approval');
   assert.equal(applied, false);
+});
+
+test('removed settings and plugin slots become rows.unset and explicit package removals', async () => {
+  const settingValue = 'blue';
+  const setting = { key: 'plugin-config:row-1#alpha#color', kind: 'setting', category: 'plugin', value: settingValue, fingerprint: 'sha256:setting' };
+  const plugin = { key: 'plugin:alpha', kind: 'plugin', category: 'plugin', value: { name: 'alpha', version: '2.0.0', source: { kind: 'registry', name: 'alpha', version: '2.0.0' }, contentFingerprint: 'sha256:fp' }, fingerprint: 'sha256:plugin' };
+  const source = { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'test', profile: 'desktop' };
+  const current = { schema: 'dshsync/snapshot@1', source, items: [setting, plugin], omissions: [], blobs: new Map() };
+  const result = { ...current, items: [] };
+  const calls = [];
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile', dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => current,
+    projectSnapshot: () => ({ files: { writes: [], omissions: [] }, plugins: { actions: [], blocked: false }, configs: { rows: [{ id: 'row-1', name: 'alpha', config: {} }], changes: [], applied: [], blocked: false }, blocked: false }),
+    transaction: { apply: async (request) => { calls.push(request); return { status: 'committed' }; } },
+    target: { roots: { 'dsh-home': '/tmp/d', 'agents-home': '/tmp/a' }, installed: [{ slot: 'alpha', name: 'alpha', version: '2.0.0', source: { kind: 'registry' }, contentFingerprint: 'sha256:fp' }], localMappings: [], rows: [], protectedPackages: ['protected'] },
+  });
+  const applied = await port.apply({ planRevision: 'sha256:plan', actions: [{ key: setting.key, action: 'delete', item: null }, { key: plugin.key, action: 'delete', item: null }], blobs: new Map() });
+  assert.equal(applied.status, 'committed');
+  assert.deepEqual(calls[0].rows.unset, [{ rowId: 'row-1', field: 'color' }]);
+  assert.equal(calls[0].packages.actions.some((action) => action.action === 'remove' && action.slot === 'alpha'), true);
+});
+
+const desktopModule = await import('../../src/desktop/index.mjs').catch(() => null);
+
+test('real M4 capture/projection through M6 bridge commits in the real M5 offline transaction', { skip: (snapshotModule && desktopModule) ? false : 'requires M4 + M5' }, async () => {
+  const { mkdtemp, mkdir, writeFile, readFile, chmod, realpath } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'm6-rtl-'))); 
+  const profileDir = join(root, 'profile'); const dshHome = join(root, 'dsh'); const agentsHome = join(root, 'agents'); const stageRoot = join(root, 'stage'); const appDir = join(root, 'app');
+  await mkdir(profileDir, { recursive: true }); await mkdir(dshHome, { recursive: true }); await mkdir(agentsHome, { recursive: true }); await mkdir(stageRoot, { recursive: true }); await mkdir(appDir, { recursive: true });
+  await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'fixture-profile', version: '1.0.0', dependencies: {} }));
+  await writeFile(join(profileDir, 'pnpm-lock.yaml'), 'lockfileVersion: "9.0"\n');
+  const cliPath = join(appDir, 'dsh'); const pnpmPath = join(appDir, 'pnpm');
+  await writeFile(cliPath, '#!/bin/sh\necho "0.2.2-rc.5"\n'); await writeFile(pnpmPath, '#!/bin/sh\necho "11.28.5"\n');
+  await chmod(cliPath, 0o755); await chmod(pnpmPath, 0o755);
+  const descriptorPath = join(appDir, 'descriptor.json');
+  await writeFile(descriptorPath, JSON.stringify({ release: { version: '0.2.2-rc.5', hostProtocolVersion: desktopModule.PINNED_RELEASE.hostProtocolVersion, pnpmVersion: desktopModule.PINNED_RELEASE.pnpm, nodeVersion: '24.21.0' } }));
+  await writeFile(join(agentsHome, 'AGENTS.md'), 'v1\n');
+  await mkdir(join(agentsHome, 'skills'), { recursive: true });
+  await writeFile(join(agentsHome, 'skills', 'SKILL.md'), 'skill\n');
+  await writeFile(join(agentsHome, 'skills', 'old.md'), 'old\n');
+  const inventory = async () => ({ dshVersion: '0.2.2-rc.5', plugins: [] });
+  const runner = { async run({ command, args }) { if (args?.includes('--version')) return { exitCode: 0, stdout: command === cliPath ? '0.2.2-rc.5' : '11.28.5', stderr: '' }; return { exitCode: 0, stdout: '', stderr: '' }; } };
+  const tx = desktopModule.createDesktopTransaction({
+    profileDir, roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
+    release: { appDir, cliPath, pnpmPath, descriptorPath, expected: desktopModule.PINNED_RELEASE },
+    stageRoot, runner, readInventory: inventory, fingerprintPackage: async () => 'sha256:unused',
+    now: () => new Date('2026-11-28T02:00:00.000Z'), newId: () => 'tx-rtl-1', isProcessAlive: () => false,
+    timeoutMs: 2000,
+  });
+  const bodyV2 = Buffer.from('v2\n');
+  const bodyNew = Buffer.from('new\n');
+  const v1Value = { root: 'agents-home', path: 'AGENTS.md', contentDigest: snapshotModule.sha256Digest(Buffer.from('v1\n')), mode: 0o644 };
+  const v1 = { key: 'file:instruction/agents-home/AGENTS.md', kind: 'file', category: 'instruction', value: v1Value, fingerprint: snapshotModule.itemFingerprint('file', v1Value), ref: `blob:${v1Value.contentDigest}` };
+  const v2Value = { root: 'agents-home', path: 'AGENTS.md', contentDigest: snapshotModule.sha256Digest(bodyV2), mode: 0o644 };
+  const v2 = { key: v1.key, kind: 'file', category: 'instruction', value: v2Value, fingerprint: snapshotModule.itemFingerprint('file', v2Value), ref: `blob:${v2Value.contentDigest}` };
+  const oldValue = { root: 'agents-home', path: 'old.md', contentDigest: snapshotModule.sha256Digest(Buffer.from('old\n')), mode: 0o644 };
+  const old = { key: 'file:skill/agents-home/old.md', kind: 'file', category: 'skill', value: oldValue, fingerprint: snapshotModule.itemFingerprint('file', oldValue), ref: `blob:${oldValue.contentDigest}` };
+  const newValue = { root: 'agents-home', path: 'new.md', contentDigest: snapshotModule.sha256Digest(bodyNew), mode: 0o644 };
+  const fresh = { key: 'file:skill/agents-home/new.md', kind: 'file', category: 'skill', value: newValue, fingerprint: snapshotModule.itemFingerprint('file', newValue), ref: `blob:${newValue.contentDigest}` };
+  const port = buildDesktopPort({
+    profileDir, dshVersion: '0.2.2-rc.5',
+    captureSnapshot: (options) => snapshotModule.captureSnapshot({ ...options, dshHome, agentsHome, profile: 'desktop' }),
+    projectSnapshot: snapshotModule.projectSnapshot,
+    transaction: tx,
+    target: { roots: { 'dsh-home': dshHome, 'agents-home': agentsHome }, installed: [], localMappings: [], rows: [], bundleOrder: [], rowOrder: [] },
+  });
+  const captured = await port.capture();
+  assert.equal(captured.items.filter((item) => item.kind === 'file').length >= 3, true);
+  const localDigest = await port.localDigest();
+  const applied = await port.apply({
+    planRevision: 'sha256:rtl-plan',
+    expectedLocalDigest: localDigest,
+    actions: [
+      { key: v1.key, kind: 'file', action: 'restore', item: v2 },
+      { key: old.key, kind: 'file', action: 'delete', item: null },
+      { key: fresh.key, kind: 'file', action: 'restore', item: fresh },
+    ],
+    affected: [
+      { key: v1.key, kind: 'file', action: 'pull', before: { digest: v1Value.contentDigest, mode: 0o644 }, after: { digest: v2Value.contentDigest, mode: 0o644 } },
+      { key: old.key, kind: 'file', action: 'delete', before: { digest: oldValue.contentDigest, mode: 0o644 }, after: { absent: true } },
+      { key: fresh.key, kind: 'file', action: 'pull', before: { absent: true }, after: { digest: newValue.contentDigest, mode: 0o644 } },
+    ],
+    blobs: new Map([[v2Value.contentDigest, bodyV2], [newValue.contentDigest, bodyNew]]),
+  });
+  assert.equal(['committed', 'restart-pending'].includes(applied.status), true, JSON.stringify(applied));
+  assert.equal(await readFile(join(agentsHome, 'AGENTS.md'), 'utf8'), 'v2\n');
+  assert.equal(await readFile(join(agentsHome, 'skills', 'new.md'), 'utf8'), 'new\n');
+  await assert.rejects(readFile(join(agentsHome, 'skills', 'old.md')));
+});
+
+test('M4 protected target rows are refused by the bridge before M5', { skip: snapshotModule ? false : 'requires M4' }, async () => {
+  const settingValue = true;
+  const setting = { key: 'plugin-config:row-1#@deepseek-ai/dsh-skill-filesystem#watch', kind: 'setting', category: 'plugin', value: settingValue, fingerprint: snapshotModule.itemFingerprint('setting', settingValue) };
+  const source = { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'test', profile: 'desktop' };
+  const snapshot = { schema: snapshotModule.SNAPSHOT_SCHEMA, source, items: [setting], omissions: [], blobs: new Map() };
+  let m5Called = false;
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile', dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => ({ ...snapshot, items: [], blobs: new Map() }),
+    projectSnapshot: snapshotModule.projectSnapshot,
+    transaction: { apply: async () => { m5Called = true; return { status: 'committed' }; } },
+    target: { roots: { 'dsh-home': '/tmp/d', 'agents-home': '/tmp/a' }, installed: [], localMappings: [], rows: [{ id: 'row-1', name: '@deepseek-ai/dsh-skill-filesystem', config: { watch: false }, protected: true }] },
+  });
+  const result = await port.apply({ planRevision: 'sha256:plan', actions: [{ key: setting.key, action: 'restore', item: setting }], blobs: new Map() });
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.code, 'projection-blocked');
+  assert.equal(m5Called, false);
 });

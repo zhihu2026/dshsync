@@ -68,15 +68,11 @@ export function describeError(error) {
   }
   if (error === null || typeof error !== 'object') {
     return {
-    code: 'unexpected',
-    message: '同步操作失败。',
-    details: {
-      errorName: error.name ?? null,
-      errorCode: error.code ?? null,
-
-    },
-    retryable: false,
-  };
+      code: 'unexpected',
+      message: '同步操作失败。',
+      details: { errorName: 'NonObjectError' },
+      retryable: false,
+    };
   }
   const mapped = lookup(VAULT_CODES, error)
     ?? lookup(SEAL_CODES, error)
@@ -104,7 +100,7 @@ export function describeError(error) {
     details: {
       errorName: error.name ?? null,
       errorCode: error.code ?? null,
-
+      ...(process.env.DSH_DEBUG === '1' ? { stack: error.stack } : {}),
     },
     retryable: false,
   };
