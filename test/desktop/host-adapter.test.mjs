@@ -357,6 +357,5 @@ test('tagged alias Git specs parse to a pinned Git source with subdirectory', ()
   assert.deepEqual(parsed, {
     kind: 'git', url: 'https://forge.example.com/a/b.git', commit, alias: 'alias-slot', subdirectory: 'packages/mod',
   })
-  const single = sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}`, 'repo')
-  assert.deepEqual(single, { kind: 'git', url: 'https://git.example.com/repo.git', commit })
+  assert.equal(sourceFromDependencySpec(`git+https://git.example.com/repo.git#${commit}`, 'repo'), null)
 })

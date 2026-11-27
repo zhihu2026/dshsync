@@ -311,13 +311,47 @@ bundle (1.0.0/2.0.0):
 - **Scoped order**: `order.managedSlots` limits which bundle slots the transaction may reorder/remove; `target.protectedPackages` and DSHSYNC self are excluded. Unmanaged/protected slots keep their array positions even if the full order item lists them.
 - **Tagged alias+Git**: adapter parses `slot@git+https://…#<commit>&path:<sub>` into `{kind:'git',url,commit,alias,subdirectory}`, including rc.5's slot-prefixed non-registry specs; pinned Git sources keep the subdirectory for restoration.
 
-### Real Host fixed-action proof (M7 disposable rc.5 assembly)
+### Real Host fixed-action proof (M7/M8 disposable rc.5 assembly, committed fixture)
 
-M7 flattened the test-only fixture package; with the latest M5 copy mounted as an owner-only Cordis service, owner `pluginInventory/list` and `POST /api/m5hostsmoke/run` were called against a fresh isolated rc.5 (no user DSH/profile):
+The reproducible fixture is committed at `test/desktop/host-fixture/` and built from the M5 tip with:
 
-- v1 install from a verified file tarball: `status:'committed'`; independent owner inventory after v1 showed the fixture package `active:true`, `fiberPhase:'active'`, version 1.0.0, bundle order including it.
-- v2 replacement with a broken patch: Host returned `install-failed`; M5 rollback reported `rolled-back`, `previousUsable:true`; independent owner inventory after the failure showed the **same v1 package active/version/order** and no v2; M5 verification mismatches empty.
-- The first real run exposed a genuine M5 defect (duplicate manifest dependency effects treated as removable packages on rollback, then a required remove of an already-absent slot). Both were fixed and re-proven in the second run.
+```
+node test/desktop/host-fixture/build.mjs /tmp/m5-host-smoke
+```
+
+Build output used for the proof: tarball SHA-256
+`924ab923032d040b928a442f2ed1038dfb780e525b24f117ca502b4648337730`
+(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R2 tip), fixture
+package `m5host-fixture` v1 `sha256:014624…`, v2 broken-patch `sha256:9fe6e4…`.
+It has exactly one owner-only endpoint, no generic input:
+
+- owner cookie `POST /api/m5hostsmoke/run` with payload `{args:{}}`;
+- one fixed sequence: install v1 from a verified file tarball, then request a
+  v2 replacement whose `dsh.bundle.patch` points at a missing file; returns
+  before/afterV1/after trusted inventories and both M5 results.
+
+Isolated real rc.5 (fresh `HOME`/`DSH_HOME`/`--user-data-dir`; no user DSH):
+
+- HTTP 200 `result.ok:true`; fixture v1 M5 result `committed`; independent owner
+  `pluginInventory/list` after v1 showed package `active:true`,
+  `fiberPhase:'active'`, version `1.0.0`, order base/web/v1.
+- The v2 request performed a real Host mutation (Host removed/replaced the
+  slot) before returning `install-failed`; M5 rollback result
+  `status:'rolled-back'`, `previousUsable:true`, verification `ok:true`.
+- Independent owner inventory after the failure again showed **v1 active at
+  `1.0.0`**, same bundle order, same content fingerprint; no v2 package.
+- Protected profile state: `package.json` and `pnpm-lock.yaml` mode 0600,
+  `cordis.patch.yml` unchanged `[]`, bundle order restored; no remote writes.
+- The first real run exposed two genuine M5 defects (duplicate manifest
+  dependency effects on live rollback, and requiring removal of an already
+  absent slot); both are fixed and this second run is from the committed tip.
+
+Retry/exact-version/undo are covered by the scoped suite: same-version live
+replacement failure with an already-absent slot (`R1-2b`), exact replacement and
+downgrade, live/offline undo, undo failure restoring the committed portable
+state, and package-removal undo. The real Host fixture exercises the failing
+replacement/rollback path; retry and undo on real Host remain M7/M8 integration
+follow-ups.
 
 ## Known limits
 

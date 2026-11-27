@@ -1,0 +1,1 @@
+{"name":"m5host-fixture","version":"2.0.0","type":"module","main":"index.mjs","files":["index.mjs"],"engines":{"dsh":"^0.2.2-rc.5"},"dsh":{"bundle":{"platforms":["darwin"],"patch":"./missing-patch.yml"}}}

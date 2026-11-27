@@ -55,6 +55,10 @@ export function sourceFromDependencySpec(rawSpec, name, { requiresContentVerific
       || subdirectory.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))) return null
     const url = spec.slice(spec.startsWith('git+') ? 4 : 0, hash === -1 ? undefined : hash)
     if (!/^https:\/\//i.test(url)) return null
+    // M4/M5 canonical Git origins require at least two path segments after the host.
+    let segments
+    try { segments = new URL(url).pathname.split('/').filter((segment) => segment.length > 0) } catch { return null }
+    if (segments.length < 2) return null
     return {
       kind: 'git', url, commit: commits[0].toLowerCase(),
       ...(tagged === null ? {} : { alias: tagged[1] }),

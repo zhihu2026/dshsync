@@ -9,7 +9,7 @@ import { isPlainObject } from './util.mjs'
 const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 const GIT_COMMIT = /^[0-9a-f]{40}$/i
 const NPM_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/
-const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/#?]+(?:\/[^/#?]+)*(?:\.git)?$/
+const CANONICAL_HTTPS_GIT = /^https:\/\/[^/]+\/[^/#?]+\/[^/#?]+(?:\/[^/#?]+)*(?:\.git)?$/
 const HTTP_USER_INFO = /^(?:git\+)?https?:\/\/[^/]*@/i
 const SAFE_SUBDIRECTORY = /^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/
 
