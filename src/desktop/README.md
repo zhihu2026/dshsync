@@ -76,9 +76,21 @@ enabled rows only while `rows`/`pluginConfigs` include resolvable disabled rows.
 `rowOmissions` lists entries whose `patchId` could not be resolved. Rows carry
 `disabledRaw`/other raw Cordis condition fields when the loader exposes them;
 projected enablement is refused rather than flattening a conditional row.
-Package records carry `loadedVersion`, `loadedPackageName` and
-`loadedOriginVerified`: verification fails closed unless `pluginPackages.packageOf`
-resolved the actual Loader fiber origin to the inventory slot, name and version.
+Package records carry `loadedVersion`, `loadedPackageName`,
+`loadedOriginVerified` and `loadedEvidence`: verification fails closed unless
+the Loader entry exposes a real `moduleNamespace`, that namespace maps to a
+loaded module URL inside the installed slot, and `pluginPackages.packageOf` names
+the same slot. Resolver publication alone is not activation: if the package
+version moves while the observed module-namespace identity stays unchanged, the
+record is reported unverified (`stale-module-namespace`).
+
+Successful live replacement/removal keeps a symlink-preserving byte backup of
+the previous slot through the committed record, so local undo can restore exact
+prior bytes after a reinstall that the source would not reproduce; the backup is
+cleared only when undo completes or a newer commit supersedes it. Order toggles
+are journaled in-flight and rollback recomposes the full prior managed
+subsequence. Portable inverses refuse current bytes/modes/links that match
+neither the recorded before nor after state.
 
 Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
@@ -94,13 +106,18 @@ before any mutation.
 
 Build approvals are bound to exactly one planned install
 (`build-approval-ambiguous` otherwise). Each install receives only its own keys,
-a key is never resent to a later install, and the consumed keys are journaled so a
-rollback restores them in the profile workspace. The live path still requires the
+a key is never resent to a later install, and the consumed keys are journaled
+with the exact prior pending/absent workspace value so rollback restores that
+value (not blanket `true`) and verifies it. The live path still requires the
 target workspace to already hold those exact undecided pending keys
 (`build-approval-not-pending`); recording a brand-new pending approval through a
 failure remains an M7 integration follow-up.
 
-Whole patch-row deletion is not a supported effect: `rows.deletes` or a
+Live and offline unsets share the same shape/secret/target-row
+protection/device-local checks before any staging; live also requires the row to
+be addressable. Undo verifies approved typed leaves (nested siblings preserved),
+and its in-lock transform refuses a value that is newer than the committed
+after-image. Whole patch-row deletion is not a supported effect: `rows.deletes` or a
 `patch:'delete'|'remove'` change returns `row-deletion-unsupported` before any
 write. Removing approved config leaves with `rows.unset` is the supported
 row-content operation.

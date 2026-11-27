@@ -365,6 +365,32 @@ export async function applyPortableWrites(effects) {
   return { ok: true, applied }
 }
 
+async function currentFileState(effect) {
+  const info = await optionalLstat(effect.abs)
+  if (info === undefined) return { kind: 'absent' }
+  if (info.isSymbolicLink()) return { kind: 'symlink', target: await readlink(effect.abs) }
+  if (info.isFile()) return { kind: 'file', digest: digestOf(await readFile(effect.abs)), mode: info.mode & 0o777 }
+  return { kind: 'other' }
+}
+
+function matchesFileState(current, expected) {
+  if (expected === undefined) return true
+  if (expected.kind === 'absent') return current.kind === 'absent'
+  if (expected.kind === 'symlink') return current.kind === 'symlink' && current.target === expected.target
+  if (expected.kind === 'file' || (expected.kind === undefined && typeof expected.digest === 'string')) {
+    return current.kind === 'file' && current.digest === expected.digest && current.mode === expected.mode
+  }
+  return false
+}
+
+async function assertCurrentState(effect, phases) {
+  const current = await currentFileState(effect)
+  const candidates = phases.map((phase) => phase === 'after' ? effect.after : effect.prior)
+  if (!candidates.some((candidate) => matchesFileState(current, candidate))) {
+    throw new Error(`cannot restore ${effect.rel}: the current bytes/mode/link are newer than the recorded state`)
+  }
+}
+
 async function assertRestorable(effect) {
   const chain = await inspectPathChain(effect.rootAbs, effect.abs)
   if (chain.error !== undefined) throw new Error(`cannot restore ${effect.rel}: ${chain.error}`)
@@ -378,9 +404,10 @@ async function assertRestorable(effect) {
 }
 
 /** Undo/rollback restore; removes only files/directories this transaction created. */
-export async function restorePortableWrites(effects) {
+export async function restorePortableWrites(effects, { allowInflightBefore = true } = {}) {
   for (const effect of [...effects].reverse()) {
     await assertRestorable(effect)
+    await assertCurrentState(effect, ['after', 'before'])
     const info = await optionalLstat(effect.abs)
     if (effect.prior.kind === 'symlink') {
       if (info !== undefined) await rm(effect.abs, { force: true })
@@ -501,6 +528,7 @@ export async function restorePortableWritesAfter(effects) {
   for (const effect of effects) {
     if (effect.after === undefined) continue
     await assertRestorable(effect)
+    await assertCurrentState(effect, ['before', 'after'])
     if (effect.operation === 'delete') {
       const info = await optionalLstat(effect.abs)
       if (info !== undefined) {

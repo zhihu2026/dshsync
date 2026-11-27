@@ -111,6 +111,14 @@ export function proofFromInventory(inventory, managedNames) {
   }
 }
 
+function containsValue(expected, actual) {
+  if (expected === null || typeof expected !== 'object' || Array.isArray(expected)) {
+    return JSON.stringify(expected) === JSON.stringify(actual)
+  }
+  if (actual === null || typeof actual !== 'object' || Array.isArray(actual)) return false
+  return Object.entries(expected).every(([key, value]) => containsValue(value, actual[key]))
+}
+
 export function verifyInventoryProof(proof, inventory, options = {}) {
   const mismatches = []
   if (proof.dshVersion !== null && (typeof inventory?.dshVersion !== 'string' || inventory.dshVersion !== proof.dshVersion)) {
@@ -227,7 +235,7 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
       continue
     }
     for (const [key, value] of Object.entries(expected.config)) {
-      if (JSON.stringify(actual.config[key]) !== JSON.stringify(value)) {
+      if (!containsValue(value, actual.config[key])) {
         mismatches.push({ code: 'config-mismatch', scope: 'rows', rowId: expected.id, field: key, expected: value, actual: actual.config[key] })
       }
     }
@@ -241,6 +249,8 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
         slot: slotOf(plugin), name: plugin.name, version: plugin.version,
         family: plugin.source?.kind, enabled: plugin.enabled, active: plugin.active,
         fingerprint: plugin.contentFingerprint,
+        loadedOriginVerified: plugin.loadedOriginVerified, loadedVersion: plugin.loadedVersion,
+        ...(plugin.loadedEvidence === undefined ? {} : { loadedEvidence: plugin.loadedEvidence }),
       })),
       bundleOrder: inventory?.bundleOrder ?? [],
       rowOrder: inventory?.rowOrder ?? [],

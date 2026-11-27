@@ -104,8 +104,8 @@ test('R3-5 build approvals bind to the owning planned install and are restored o
   assert.equal(failed.ok, false, JSON.stringify(failed))
   assert.equal(failed.rollback.previousUsable, true)
   const workspace = await readFile(join(fixture2.profileDir, 'pnpm-workspace.yaml'), 'utf8')
-  assert.match(workspace, /dsh-build-bundle: true/)
-  assert.match(workspace, /dsh-build-bundle-2: true/)
+  assert.match(workspace, /dsh-build-bundle: set this to true or false/)
+  assert.match(workspace, /dsh-build-bundle-2: set this to true or false/)
 })
 
 test('R3-6 an inherited Host row is editable live and undo restores only approved leaves', async () => {

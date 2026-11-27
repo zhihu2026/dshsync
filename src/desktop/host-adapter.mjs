@@ -3,7 +3,7 @@
 // this adapter validates them but never invents or spoofs a release identity.
 import { execFile } from 'node:child_process'
 import { readFile, realpath } from 'node:fs/promises'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { PINNED_RELEASE } from './constants.mjs'
@@ -169,6 +169,30 @@ export function createDesktopHostAdapter(options = {}) {
     return entries
   }
 
+  const moduleObservations = new Map()
+
+  function namespaceUrl(loader, namespace) {
+    if (namespace === undefined || namespace === null || typeof namespace !== 'object') return undefined
+    const cache = loader?.internal?.loadCache
+    if (cache === undefined || cache === null || typeof cache.keys !== 'function') return undefined
+    for (const url of cache.keys()) {
+      const job = cache.get(url)
+      try {
+        const candidate = typeof job?.module?.getNamespace === 'function' ? job.module.getNamespace() : job?.namespace
+        if (candidate === namespace) return typeof url === 'string' ? url : undefined
+      } catch { /* an unfinished job has no namespace */ }
+    }
+    return undefined
+  }
+
+  async function urlInsidePackage(url, packageDir) {
+    if (typeof url !== 'string' || typeof packageDir !== 'string') return false
+    let pathname
+    try { pathname = await realpath(fileURLToPath(url)) } catch { return false }
+    const directory = packageDir.endsWith('/') ? packageDir.slice(0, -1) : packageDir
+    return pathname === directory || pathname.startsWith(`${directory}/`)
+  }
+
   async function canonicalName(slot) {
     try {
       const manifest = JSON.parse(await readFile(join(profileContext.dir, 'node_modules', slot, 'package.json'), 'utf8'))
@@ -238,7 +262,9 @@ export function createDesktopHostAdapter(options = {}) {
       const active = completeRows && requiredEntries.length > 0 && requiredEntries.every((entry) => entry.fiberPhase === 'active')
       const enabled = record.enabled === true && active
       let loaded
+      let loadedGeneration
       let loadedEvidenceComplete = completeRows && requiredEntries.length > 0 && !builtIn
+      let loadedEvidence = builtIn ? 'built-in' : 'complete'
       if (!builtIn) {
         let installedDir
         try { installedDir = await realpath(join(profileContext.dir, 'node_modules', slot)) } catch { installedDir = undefined }
@@ -246,36 +272,52 @@ export function createDesktopHostAdapter(options = {}) {
         for (const entry of requiredEntries) {
           const loaderEntry = loaderEntries.find((candidate) => candidate.id === entry.entryId)
           const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
-          if (loaderEntry === undefined || typeof baseUrl !== 'string' || baseUrl.length === 0) {
-            loadedEvidenceComplete = false
-            continue
-          }
+          const namespace = loaderEntry?.moduleNamespace
+          const namespaceLocation = namespaceUrl(services.loader, namespace)
+          if (loaderEntry === undefined) { loadedEvidence = 'no-loader-entry'; loadedEvidenceComplete = false; continue }
+          if (typeof baseUrl !== 'string' || baseUrl.length === 0) { loadedEvidence = 'no-base-url'; loadedEvidenceComplete = false; continue }
+          if (namespace === undefined || namespace === null) { loadedEvidence = 'no-module-namespace'; loadedEvidenceComplete = false; continue }
+          if (namespaceLocation === undefined) { loadedEvidence = 'namespace-not-in-load-cache'; loadedEvidenceComplete = false; continue }
           const candidate = services.pluginPackages.packageOf(loaderEntry.options?.name ?? entry.moduleName, baseUrl)
           if (candidate === undefined || typeof candidate.name !== 'string' || typeof candidate.version !== 'string'
             || typeof candidate.dir !== 'string') {
-            loadedEvidenceComplete = false
+            loadedEvidence = 'package-unresolved'; loadedEvidenceComplete = false
             continue
           }
           let candidateDir
           try { candidateDir = await realpath(candidate.dir) } catch { candidateDir = undefined }
-          if (candidateDir === undefined || candidateDir !== installedDir
-            || candidate.name !== name
-            || (record.version !== undefined && candidate.version !== record.version)) {
+          if (candidateDir === undefined || candidateDir !== installedDir) { loadedEvidence = 'package-dir-mismatch'; loadedEvidenceComplete = false; continue }
+          if (!(await urlInsidePackage(namespaceLocation, candidateDir))) { loadedEvidence = 'namespace-url-outside-package'; loadedEvidenceComplete = false; continue }
+          if (candidate.name !== name) { loadedEvidence = 'package-name-mismatch'; loadedEvidenceComplete = false; continue }
+          if (record.version !== undefined && candidate.version !== record.version) { loadedEvidence = 'package-version-mismatch'; loadedEvidenceComplete = false; continue }
+          const previous = moduleObservations.get(entry.entryId)
+          const generationAdvanced = previous === undefined || previous.namespace !== namespace
+          if (previous !== undefined && previous.namespaceVersion !== candidate.version && !generationAdvanced) {
+            // Resolver publication moved the package while the imported module
+            // namespace stayed the same: the running module is the older one.
             loadedEvidenceComplete = false
+            loadedEvidence = 'stale-module-namespace'
+            moduleObservations.set(entry.entryId, {
+              namespace, namespaceVersion: candidate.version, namespaceLocation,
+            })
             continue
           }
-          loaded = loaded ?? { name: candidate.name, version: candidate.version, dir: candidateDir }
+          moduleObservations.set(entry.entryId, { namespace, namespaceVersion: candidate.version, namespaceLocation })
+          loaded = loaded ?? { name: candidate.name, version: previous !== undefined && !generationAdvanced ? previous.namespaceVersion : candidate.version, dir: candidateDir }
+          if (previous !== undefined && generationAdvanced) loadedGeneration = 'advanced'
         }
       }
-      const loadedOriginVerified = loadedEvidenceComplete && loaded !== undefined
-      const loadedVersion = loaded?.version
+      const loadedOriginVerified = loadedEvidenceComplete && loaded !== undefined && loadedGeneration !== 'stale'
+      const loadedVersion = loadedOriginVerified ? loaded?.version : undefined
       const firstEntryId = (record.rows ?? []).find((row) => typeof row?.entryId === 'string')?.entryId
       const rowInfo = firstEntryId === undefined ? undefined : rowByEntry.get(firstEntryId)
       plugins.push({
         slot, name, version: loadedVersion ?? version ?? null,
         loadedVersion,
-        loadedPackageName: loaded?.name,
+        loadedPackageName: loadedOriginVerified ? loaded?.name : undefined,
         loadedOriginVerified,
+        loadedEvidence,
+        ...(loadedGeneration === undefined ? {} : { loadedGeneration }),
         source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, slot),
         enabled, active, fiberPhase: active ? 'active' : entriesForBundle.find((entry) => entry?.fiberPhase)?.fiberPhase ?? null,
         ...(record.error === undefined ? {} : { error: record.error?.code ?? 'bundle-error' }),

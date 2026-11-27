@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -39,20 +39,31 @@ function makeAdapterServices(fixture, live) {
       },
     },
     configEditor: live.configEditor,
-    loader: {
-      entries() {
-        const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
-        const rows = []
-        for (const name of Object.keys(manifest.dependencies ?? {})) {
-          rows.push({
-            id: name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`,
-            options: { name },
-            parent: { tree: { ctx: { baseUrl: pathToFileURL(join(fixture.profileDir, 'package.json')).href } } },
-          })
-        }
-        return rows
-      },
-    },
+    loader: (() => {
+      const cache = new Map()
+      const stableNamespaces = new Map()
+      return {
+        internal: { loadCache: cache },
+        entries() {
+          const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
+          const rows = []
+          for (const name of Object.keys(manifest.dependencies ?? {})) {
+            const id = name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`
+            const namespace = stableNamespaces.get(id) ?? { slot: name }
+            stableNamespaces.set(id, namespace)
+            cache.set(pathToFileURL(join(fixture.profileDir, 'node_modules', name, 'index.js')).href, {
+              module: { getNamespace: () => namespace },
+            })
+            rows.push({
+              id, moduleNamespace: namespace,
+              options: { name },
+              parent: { tree: { ctx: { baseUrl: pathToFileURL(join(fixture.profileDir, 'package.json')).href } } },
+            })
+          }
+          return rows
+        },
+      }
+    })(),
     pluginPackages: {
       packageOf(moduleName) {
         const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
@@ -523,4 +534,24 @@ test('R3-1 every declared bundle row must resolve to an active Loader fiber', as
   assert.equal(plugin.active, false)
   assert.equal(plugin.enabled, false)
   assert.equal(plugin.loadedOriginVerified, false)
+})
+
+test('R4-1 resolver metadata moving without a new module namespace is not the loaded version', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0' } })
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live)
+  const first = await adapter.readInventory()
+  const before = first.plugins.find((plugin) => plugin.slot === 'dsh-old-bundle')
+  assert.equal(before.loadedOriginVerified, true)
+  assert.equal(before.loadedVersion, '1.0.0')
+
+  const manifestPath = join(fixture.profileDir, 'node_modules', 'dsh-old-bundle', 'package.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.version = '1.1.0'
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+
+  const second = await adapter.readInventory()
+  const after = second.plugins.find((plugin) => plugin.slot === 'dsh-old-bundle')
+  assert.equal(after.loadedOriginVerified, false)
+  assert.equal(after.loadedVersion, undefined)
 })
