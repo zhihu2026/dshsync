@@ -300,24 +300,48 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'First seed then follower adopt with explicit confirmation',
     requires: ['status', 'preview', 'apply'],
     async run(session) {
-      const seed = await session.rpcA.preview({})
-      if (seed?.confirmation?.seedRequired !== true && seed?.plan?.status !== 'ready') {
-        throw new Error(`seed preview not ready (${String(seed?.status ?? seed?.plan?.status)}): ${JSON.stringify(seed ?? null).slice(0, 900)}`)
-      }
-      const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: seed?.confirmation?.seedRequired === true })
-      assert(['applied', 'pending'].includes(applied?.status), `seed apply ${String(applied?.status)}`)
-      const vault = (await session.deviceIdOf(session.rpcA)).vaultId
-      const remote = await session.remoteOf(vault)
-      assert(remote.revisionBytes !== null, 'seed did not produce a sealed revision')
-      const adopt = await session.rpcB.preview({})
-      if (adopt?.plan?.revision === undefined) return { status: 'blocked', reason: `follower preview ${String(adopt?.status ?? adopt?.plan?.status)}` }
-      const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
-      assert(['applied', 'pending', 'noop'].includes(pulled?.status), `follower adopt ${String(pulled?.status)}`)
-      return {
-        evidence: [
-          { source: 'observed', detail: `publisher seed ${String(applied.status)}; remote revision ${String(remote.head?.revision).slice(0, 12)}` },
-          { source: 'observed', detail: `follower adopt ${String(pulled.status)} with confirmFirstPull` },
-        ],
+      const fs = process.getBuiltinModule('node:fs')
+      const files = [
+        join(session.a.agents, 'AGENTS.md'),
+        join(session.a.home, 'AGENTS.md'),
+      ]
+      const skillDir = join(session.a.agents, 'skills', 'focused-first-seed')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const base = files.map(file => (existsSync(file) ? readFileSync(file, 'utf8') : null))
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : null
+      const marker = `first-seed ${String(Date.now())}`
+      fs.mkdirSync(skillDir, { recursive: true })
+      fs.writeFileSync(join(skillDir, 'SKILL.md'), `# focused skill\n\n${marker}\n`)
+      for (const file of files) fs.writeFileSync(file, `# focused acceptance\n\n${marker}\n`)
+      try {
+        const seed = await session.rpcA.preview({})
+        assert(['ready', 'conflict', 'noop'].includes(seed?.status), `seed preview ${String(seed?.status)} code=${String(seed?.code)}: ${String(seed?.message ?? '')}`)
+        assert(seed?.plan?.revision !== undefined, `seed preview produced no plan: ${JSON.stringify(seed ?? null).slice(0, 900)}`)
+        const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: seed?.confirmation?.seedRequired === true })
+        assert(['applied', 'pending', 'noop'].includes(applied?.status), `seed apply ${String(applied?.status)} code=${String(applied?.code)}: ${JSON.stringify(applied ?? null).slice(0, 700)}`)
+        assert(applied?.status !== 'noop', `first publish was a noop: plan=${JSON.stringify({ status: seed?.plan?.status, summary: seed?.plan?.summary, items: (seed?.plan?.items ?? []).length, firstJoin: seed?.plan?.firstJoin, confirmation: seed?.confirmation }).slice(0, 900)}; applied=${JSON.stringify(applied ?? null).slice(0, 500)}`)
+        const vault = (await session.deviceIdOf(session.rpcA)).vaultId
+        const remote = await session.remoteOf(vault)
+        assert(remote.revisionBytes !== null, 'seed did not produce a sealed revision')
+        const { plaintext } = unsealEnvelope(remote.revisionBytes, session.passphrase)
+        assert(plaintext.includes(marker), 'sealed archive does not contain the first-seed instruction marker')
+        const adopt = await session.rpcB.preview({})
+        assert(['ready', 'conflict'].includes(adopt?.status), `follower preview ${String(adopt?.status)} code=${String(adopt?.code)}`)
+        assert(adopt?.plan?.revision !== undefined, 'follower preview produced no plan for adoption')
+        const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
+        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}`)
+        assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
+        return {
+          evidence: [
+            { source: 'observed', detail: `publisher preview ${String(seed.status)} seedRequired=${String(seed?.confirmation?.seedRequired)}; apply ${String(applied.status)}; archive revision ${String(remote.head?.revision).slice(0, 12)}` },
+            { source: 'observed', detail: `follower preview ${String(adopt.status)}; adopt ${String(pulled.status)}; local bytes contain the marker` },
+            { source: 'observed', detail: 'independently unsealed archive contains the first-seed marker' },
+          ],
+        }
+      } finally {
+        for (const [index, file] of files.entries()) fs.writeFileSync(file, base[index] ?? '')
+        fs.writeFileSync(fileB, baseB ?? '')
+        fs.rmSync(skillDir, { recursive: true, force: true })
       }
     },
   },

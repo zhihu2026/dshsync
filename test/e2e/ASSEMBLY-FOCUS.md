@@ -119,3 +119,22 @@ Pins: M7 `dd14c13`, M4 `4377cbf`, M5 `f6dc728` (final review pending), M6
   (`normalizeCategories` rejects the object). F2/P2 aborted, no mutations.
 - Expected fix: M7 map flags through M6's `categoriesFromSettings` (or M6 accept
   the flags object) before preview/apply; then re-run.
+
+
+## Fifth focused run (M7 categories fix b30cb99)
+
+Pins: M7 `b30cb99`, M4 `24d6842`, M5 `f6dc728`, M6 `b9e7103`, M10 main
+`f727960`, plan `ff10882`; tarball SHA-256
+`b6ec9acb7f6e62327305060fe1ad23fd297589b8f9ce1fa319fcfa6cef70455b`.
+Fresh empty loopback DAV.
+
+- PASS F0. F1 preview now returns a real M6 plan (not invalid-settings):
+  `status:'noop'`, `plan.items.length=0`, `summary.total=0`,
+  `firstJoin:true`, `confirmation.kind='initialize-publish'`,
+  `seedRequired:true`. Apply with `seed:true` → `status:'noop'`,
+  `changed:{local:0,remote:0}`, no remote revision.
+- Fixture: synthetic `AGENTS.md` in both dsh-home/agents-home plus
+  `agents/skills/focused-first-seed/SKILL.md`; direct M4 `captureSnapshot` on
+  the same profile/roots returns 5 items, so the local capture items are lost
+  between M4 capture and the M6 plan (or M6 first-seed is noop).
+- F2/P2 aborted; no mutations. Next assembly planned with M6 `f662646`.
