@@ -628,3 +628,29 @@ test('a landed uncertain initial publish is reconciled by a fresh engine instead
   assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
   assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
 });
+
+test('a landed uncertain established publish is reconciled by a fresh engine instead of fenced', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  const real = world.stores[DEVICE_A];
+  const store = {
+    ...real,
+    async publish(options) {
+      const result = await real.publish(options);
+      const error = new Error('lost reply');
+      error.code = 'WRITE_OUTCOME_UNKNOWN';
+      throw error;
+    },
+  };
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_A].read());
+  const engine = engineFor(world, DEVICE_A, { store, stateStore });
+  const attempted = await engine.syncNow();
+  assert.equal(attempted.status, 'unknown', JSON.stringify(attempted));
+  const head = await real.readHead();
+  assert.ok(head.head);
+  const fresh = engineFor(world, DEVICE_A, { store: real, stateStore });
+  const recovered = await fresh.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
+});

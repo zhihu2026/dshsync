@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 83
-# pass 83
+# tests 84
+# pass 84
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 61 total, pass 8, fail 0, skipped 53
+# tests 62 total, pass 8, fail 0, skipped 54
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 83/83 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 84/84 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -280,15 +280,15 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 对照与验证
 
-- reviewer-d 在 M10 `ac351da` 下指出 78/80（2 个是合法 `writeStrategy:'etag'` 字符串断言）；修复后同一 M6 代码在 M10 main `f727960`、M4 `4377cbf`、M5 R3 `f6dc728` 的 harness 为 **83 tests / 83 pass**。
+- reviewer-d 在 M10 `ac351da` 下指出 78/80（2 个是合法 `writeStrategy:'etag'` 字符串断言）；修复后同一 M6 代码在 M10 main `f727960`、M4 `4377cbf`、M5 R3 `f6dc728` 的 harness 为 **84 tests / 84 pass**。
 - 新增 landed-uncertain publish recovery、M10 prepared repair、row/order scope、automatic no-op、connection rebind、validator 泄漏字段检查等回归；reviewer-c 的 15 probes 仍全绿。
 - M5 R3 契约（`f6dc728`）新增真实 M4→M6→M5 leaf unset 回归：同一 row 含可转移 `watch` 与 device-local `dshHome`，远端仅撤 `watch`；M6 请求只含 `rows.unset:[{rowId,field:'watch'}]`、无 `rows.deletes`、`order:null`，M5 写入后 `watch` 移除、`dshHome` 与其他 leaf 保留，engine undo 恢复 `watch` 且设备本地字段仍在。
 - 真实 M4→M6 port 对整行 `plugin-row:` 删除在调用 M5 前返回 `rejected/unsupported-effect`（`row-removal-unsupported`），patch 字节不变；engine preview 对远端整行删除返回同一稳定诊断并保持两侧不动。
-- worktree 直接运行：**61 total，8 pass / 53 explicit skip**（M4/M5 未合 main）。
+- worktree 直接运行：**62 total，8 pass / 54 explicit skip**（M4/M5 未合 main）。
 
 ### R4 覆盖
 
-- P1.1 landed publish：recovery 先按 `target.revisionId` 识别实际落地的 candidate，再校验 generation/validator/raw/peer/running version；新增 loopback lost-reply 测试（fresh engine 返回 applied，base 指向实际 head）。
+- P1.1 landed publish：recovery 先按 `target.revisionId` 识别实际落地的 candidate，再校验 generation/validator/raw/peer/running version；新增 loopback lost-reply 测试（initial seed 与已建立同步后的 publish 各一：fresh engine 返回 applied，base 指向实际 head）。
 - P1.2 repair identity：prepared M10 candidate 的 `candidateDigest/generation/bytes/original/observedHead` 持久化并在恢复时按实际 bytes/generation 匹配；exact-landed 成功、unchanged-original 明确 not-applied、superseded 清 fence；legacy M2 路径保留本地 quarantine bytes；damaged revision 与 invalid head 两形式均走 WAL。
 - P1.3 CAS：pre-CAS 独立比较 raw head digest 与 opaque validator；raw 变化即 stale；仅 raw 相同（已限定策略的 token 转换）允许 validator 变化；实际 guard 持久化后再 dispatch；post-commit 比较 revision/generation/validator/raw（token 转换按同 raw 允许）。
 - P1.4 Desktop scope：order 只传实际变化的维度；row/order 删除在 preview、engine execute 与 port 入口一致拒绝（`unsupported-effect`），remote-only 与 local-only 不再一个 ready 一个拒绝；真实 M4 order 双键测试只传 bundles，protected row 预拒绝。M5 R3 只表达 `rows.unset` leaf 删除，M6 不再发送 `rows.deletes`；整行删除要求回 preview/port 的稳定诊断，不做“成功但行仍在”的 committed 报告。
