@@ -265,7 +265,6 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - P1.8：undo/restoreUndo 使用 affected-key omission proof，不再被无关 capture omission 阻断；undo 本地 proof 足够时 remote 读取 best-effort，恢复本地操作可在无远端可用时推进。
 - P1.9：damaged referenced revision 通过 M10 `prepareHeadRepair`（若存在）/兼容 publish fallback 修复，status 区分 missing/hash-mismatch/forbidden/auth/unavailable，仅 missing/hash-mismatch 生成确认 tag；原始 head 内容保留在 operation/quarantine id，不覆盖未观察数据。
 - M8/F0：connect 在连接验证前显式 `ensureNamespace`（loopback 空 DAV 测试验证集合创建）；`secrets.webdav().vaultId='default'` 原样使用，缺省由 base+username 派生；connectionId 绑定 base+user+vault。另：capture 透传 `hostCwd/approvedSourceRoots` 并纳入 proof；`private-boundary-unavailable` 按全局 omission 阻断。
-- M8/F0：connect 在连接验证前显式 `ensureNamespace`（user effect path，preview/status 不写），空 DAV connect 通过并注册；`vaultId:'default'` 原样使用，缺省时由规范化 base+username 派生稳定 ID；connectionId 绑定 base+user+vault，变化时无 pending 则清空 base/undo/preview，有 pending 拒绝。
 - P2：state 读前 stat 限额、写前序列化限额、phase-specific WAL 校验、JSON null 拒绝、retained blobs 校验；repair DTO 不含 revisionToken/raw validator；status 测试改为拒绝 raw validator 而非合法 `writeStrategy:'etag'`；harness 唯一 mktemp + pinned archive + 缺失即 exit 2。
 
 ### R3 未完成
