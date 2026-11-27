@@ -464,6 +464,9 @@ export async function startLoopbackDav(options = {}) {
         return;
       }
       const xmlEntries = [...entries];
+      if (typeof faults.preHref === 'string') {
+        xmlEntries.unshift({ href: faults.preHref, collection: false, etag: '"pre"', size: 1 });
+      }
       if (typeof faults.extraHref === 'string') {
         xmlEntries.push({ href: faults.extraHref, collection: false, etag: '"extra"', size: 1 });
       }

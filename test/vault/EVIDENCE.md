@@ -329,6 +329,29 @@ Round-4 behavior now enforced:
 
 Full scoped suite after round 4: **154 pass / 0 fail**.
 
+## Review round 5 evidence
+
+`test/vault/review-round5.test.mjs` (4 tests) was run against 9bed77e before
+implementation: **0 pass / 4 fail**.
+
+Round-5 behavior now enforced:
+
+- Public writes own their CAS inputs before the first await. `publish` captures
+  `expectedEtag`, `putPeer` captures conditional headers, and
+  `putWithConditions` snapshots/freezes conditions for qualification, retries
+  and readback. Mutating the caller's options after invocation cannot turn a
+  stale conflict into an applied write.
+- Absolute DAV hrefs validate raw path segments before `new URL` normalization;
+  `./`, `../`, encoded dot segments and interior empty segments are rejected
+  consistently for path-only and absolute forms.
+- The ZIP reader omits `executable` on directory entries, matching the writer's
+  logical input shape; unpack→pack with a directory and executable child
+  succeeds.
+- General input ownership covers head/peer writes rather than only the tested
+  probes; repair already snapshots its candidate and invalid bytes.
+
+Full scoped suite after round 5: **158 pass / 0 fail**.
+
 ## Known limits / follow-ups
 
 - ZIP64 and data-descriptor archives are deliberately unsupported.

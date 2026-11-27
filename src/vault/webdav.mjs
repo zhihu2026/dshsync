@@ -283,9 +283,34 @@ function canonicalPathname(pathname) {
   }).join('/');
 }
 
+function validateRawDavPath(rawPath) {
+  const segments = rawPath.split('/');
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    let decoded;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw malformedDiscovery('invalid DAV href encoding');
+    }
+    if (decoded === '.' || decoded === '..') {
+      throw malformedDiscovery('non-canonical DAV href');
+    }
+    if (decoded === '' && index > 0 && index < segments.length - 1) {
+      throw malformedDiscovery('non-canonical DAV href');
+    }
+  }
+}
+
+function absoluteRawPath(rawHref) {
+  const match = rawHref.match(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/i);
+  return match?.[1] ?? '/';
+}
+
 function canonicalHref(rawHref, context = {}) {
   let urlPath;
   if (/^https?:\/\//i.test(rawHref)) {
+    validateRawDavPath(absoluteRawPath(rawHref));
     let parsed;
     try {
       parsed = new URL(rawHref);
@@ -297,8 +322,10 @@ function canonicalHref(rawHref, context = {}) {
     }
     urlPath = parsed.pathname;
   } else if (rawHref.startsWith('/')) {
+    validateRawDavPath(rawHref.split(/[?#]/)[0]);
     urlPath = rawHref;
   } else {
+    validateRawDavPath(rawHref.split(/[?#]/)[0]);
     if (!context.origin || !context.expectedPath) {
       throw malformedDiscovery('relative DAV href cannot be resolved');
     }
@@ -622,6 +649,29 @@ function conditionHeaders(conditions) {
   return headers;
 }
 
+function captureConditions(conditions) {
+  if (conditions === null || typeof conditions !== 'object' || Array.isArray(conditions)) {
+    throw new VaultError('INVALID_OPTION', 'conditional writes require a conditions object');
+  }
+  const captured = {};
+  if (conditions.ifMatch !== undefined) {
+    if (typeof conditions.ifMatch !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'If-Match must be a string');
+    }
+    captured.ifMatch = conditions.ifMatch;
+  }
+  if (conditions.ifNoneMatch !== undefined) {
+    if (typeof conditions.ifNoneMatch !== 'string') {
+      throw new VaultError('INVALID_OPTION', 'If-None-Match must be a string');
+    }
+    captured.ifNoneMatch = conditions.ifNoneMatch;
+  }
+  if (captured.ifMatch === undefined && captured.ifNoneMatch === undefined) {
+    throw new VaultError('INVALID_OPTION', 'conditional writes require If-Match or If-None-Match');
+  }
+  return Object.freeze(captured);
+}
+
 export function createVaultStore(options = {}) {
   const { transport } = options;
   if (!transport || typeof transport.request !== 'function') {
@@ -742,9 +792,7 @@ export function createVaultStore(options = {}) {
   }
 
   async function putWithConditions(path, bytes, conditions) {
-    if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
-      throw new VaultError('INVALID_OPTION', 'conditional writes require If-Match or If-None-Match');
-    }
+    const capturedConditions = captureConditions(conditions);
     let retried = false;
 
     const verifyRepresentation = async (recoveryReason, nullReason = 'etag-verification-failed') => {
@@ -794,7 +842,7 @@ export function createVaultStore(options = {}) {
     const attempt = async () => {
       let response;
       try {
-        response = await transport.put(path, bytes, conditionHeaders(conditions));
+        response = await transport.put(path, bytes, conditionHeaders(capturedConditions));
       } catch (error) {
         if (!isAmbiguousError(error)) {
           if (retried && error instanceof DavError && error.status !== undefined) {
@@ -802,7 +850,7 @@ export function createVaultStore(options = {}) {
           }
           throw error;
         }
-        const resolved = await resolveAmbiguous(path, bytes, conditions);
+        const resolved = await resolveAmbiguous(path, bytes, capturedConditions);
         if (resolved.status === 'not-applied') {
           if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
           retried = true;
@@ -825,7 +873,7 @@ export function createVaultStore(options = {}) {
         return { status: 'precondition-failed', etag: response.etag ?? null };
       }
       if (isAmbiguousStatus(response.status)) {
-        const resolved = await resolveAmbiguous(path, bytes, conditions);
+        const resolved = await resolveAmbiguous(path, bytes, capturedConditions);
         if (resolved.status === 'not-applied') {
           if (retried) return { status: 'unknown', reason: 'retry-outcome-unknown' };
           retried = true;
@@ -1029,13 +1077,11 @@ export function createVaultStore(options = {}) {
     if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
       throw new VaultError('INVALID_OPTION', 'peer record must be a Buffer or Uint8Array');
     }
-    if (conditions.ifMatch === undefined && conditions.ifNoneMatch === undefined) {
-      throw new VaultError('INVALID_OPTION', 'peer records require a conditional write');
-    }
+    const capturedConditions = captureConditions(conditions);
     const peerBytes = Buffer.from(bytes);
     assertMetadataSize('peer', peerBytes);
     await ensureCapabilities();
-    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, peerBytes, conditions);
+    const result = await putWithConditions(`${paths.peers}${deviceIdToWrite}.json`, peerBytes, capturedConditions);
     if (result.status === 'applied') {
       return {
         status: 'applied',
@@ -1229,8 +1275,8 @@ export function createVaultStore(options = {}) {
       throw new VaultError('DEVICE_ID_REQUIRED', 'a stable deviceId is required to publish');
     }
     validateDeviceId(publisherDeviceId);
-    if (publishOptions.expectedEtag !== undefined && publishOptions.expectedEtag !== null
-      && typeof publishOptions.expectedEtag !== 'string') {
+    const expectedEtag = publishOptions.expectedEtag;
+    if (expectedEtag !== undefined && expectedEtag !== null && typeof expectedEtag !== 'string') {
       throw new VaultError('INVALID_OPTION', 'expectedEtag must be a string or null');
     }
 
@@ -1242,8 +1288,8 @@ export function createVaultStore(options = {}) {
         { invalid: { ...current.invalid } },
       );
     }
-    if (publishOptions.expectedEtag !== undefined) {
-      const expected = publishOptions.expectedEtag;
+    if (expectedEtag !== undefined) {
+      const expected = expectedEtag;
       if ((expected === null && current.etag !== null) || (expected !== null && current.etag !== expected)) {
         return {
           status: 'conflict',

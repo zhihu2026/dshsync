@@ -540,14 +540,15 @@ export function readZip(input, options = {}) {
     }
     const rawMode = rawModeFull & 0o7777;
     const mode = rawMode === 0 ? (directory ? 0o755 : 0o644) : rawMode;
-    entries.push({
+    const entry = {
       path,
       type: directory ? 'directory' : 'file',
       data,
       mode,
-      executable: !directory && (mode & 0o111) !== 0,
       crc32: checksum,
-    });
+    };
+    if (!directory) entry.executable = (mode & 0o111) !== 0;
+    entries.push(entry);
 
     cursor = recordEnd;
   }
