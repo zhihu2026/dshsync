@@ -54,9 +54,11 @@ async function assertPrivate(snapshot, { logicalPath, canary, privatePaths }) {
   assert.equal(omissionText.includes(canary), false);
 }
 
-/* Spec P1.1 RED at 04af7b7: the trimmed path, empty dshHome, and tilde dshHome
- * variants resolved to a different store than the tagged rc.5 resolver, so
- * their backing bytes entered raw blobs and the real M2 ZIP. */
+/* Spec P1.1 RED at 04af7b7: classification-only run. The fixture stores sit
+ * outside the approved skill library, so the first resolver variant stopped at
+ * the `symlink-outside-approved` versus `private-profile` omission assertion
+ * before any archive assertion or the other variants. Raw/M2 ZIP inclusion was
+ * reviewer-k's separate synthetic observation, not this checked-in RED. */
 
 const resolverCases = [
   {

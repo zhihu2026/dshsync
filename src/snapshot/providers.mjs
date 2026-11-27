@@ -1,4 +1,5 @@
 import { isAbsolute, join, resolve } from 'node:path';
+import { isDynamicValue } from './policy.mjs';
 
 export const CREDENTIALS_FILENAME = '.credentials.yaml';
 export const CREDENTIALS_LOCAL_PATTERN = /^(?:@[^/]+\/)?dsh-credentials-local$/;
@@ -7,6 +8,12 @@ export function isCredentialsLocalRecord(record) {
   return [record?.name, record?.slot].some((name) => (
     typeof name === 'string' && CREDENTIALS_LOCAL_PATTERN.test(name)
   ));
+}
+
+function isLiteralConfigRoot(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 /**
@@ -29,13 +36,17 @@ function providerLocation(value, hostCwd) {
 
 /**
  * Resolve one credentials-local store from trusted Host facts using tagged
- * rc.5 `resolveSpec`/`resolveDshHome` precedence. An explicit `path` wins even
- * when empty; otherwise `dshHome` plus the fixed filename. Every byte of a
- * configured value is preserved before resolution; a missing fact leaves the
- * store unresolved rather than guessing.
+ * rc.5 `resolveSpec`/`resolveDshHome` precedence. Only a literal object root is
+ * accepted; a whole-config Loader expression (or any other non-literal root)
+ * leaves the store unresolved because it can select an arbitrary location at
+ * runtime. An explicit literal `path` wins even when empty; otherwise `dshHome`
+ * plus the fixed filename. Every byte of a configured value is preserved before
+ * resolution; a missing fact leaves the store unresolved rather than guessing.
  */
 export function resolveCredentialsLocalStore(config, facts = {}) {
-  if (config === null || typeof config !== 'object') return { incomplete: true };
+  if (!isLiteralConfigRoot(config) || Object.hasOwn(config, '__jsExpr') || isDynamicValue(config)) {
+    return { incomplete: true };
+  }
   if (config.path !== undefined) {
     if (typeof config.path !== 'string') return { incomplete: true };
     const resolved = providerLocation(config.path, facts.hostCwd);

@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 13)
+# M4 evidence — portable snapshot and privacy boundary (review round 14)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -100,14 +100,22 @@ node --test 'test/snapshot/*.test.mjs'
    `/fixture/host/work/../provider.txt`, while tagged rc.5 `resolve` selects
    `/fixture/host/provider.txt`. This is an ordinary `AssertionError`; no filesystem
    entry, archive or credential content was read.
-14. Existing tests were updated only for intentional API/reason shifts; failures
+14. After reviewer-m, `test/snapshot/review-m.test.mjs` added 3 tests and was run at the
+   exact reviewed tip **699cbde** (`/tmp/m4-reviewm-699-red.log`): **all 3 failed with
+   ordinary `AssertionError`**. The pure resolver returned `{paths:[]}` (a completed
+   literal default) for the inert whole-config marker `{__jsExpr:'ctx.config'}`, for the
+   same marker carrying a literal `path`, and for an array root; provider extraction
+   reported `complete:true`; and capture admitted ordinary skill files with no
+   `private-boundary-unavailable` omission. The literal empty config control passed at
+   baseline. No expression was evaluated and no credential content was used.
+15. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **121 tests, 121 pass, 0 fail** (`/tmp/m4-reviewl-scoped.log`).
-Combined vault/plan/snapshot suite: **361 tests, 361 pass, 0 fail**
-(`/tmp/m4-reviewl-combined.log`).
+Final run: **124 tests, 124 pass, 0 fail** (`/tmp/m4-reviewm-scoped.log`).
+Combined vault/plan/snapshot suite: **364 tests, 364 pass, 0 fail**
+(`/tmp/m4-reviewm-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -120,6 +128,7 @@ Combined vault/plan/snapshot suite: **361 tests, 361 pass, 0 fail**
 | `review-j.test.mjs` | 5 | round-10 reviewer: both initial and ordinal Profile backup names and a trusted-cwd-relative credentials-local path stay out of raw/M2 ZIP; ordinary skill-filesystem home/dir config keeps authorized homes and skills; canonical and slot facts survive a canonical/slot name collision with permutation independence and real M2 ZIP; bounded private discovery fails closed (`private-boundary-unavailable`) without naming paths, including a relative credential path lacking a trusted cwd |
 | `review-k.test.mjs` | 4 | round-11 reviewer: tagged rc.5 provider resolver semantics (trailing-space explicit path, explicit empty dshHome, trusted-account-home tilde) keep every supported store out of raw/M2 ZIP; unknown/disallowed forms fail closed redacted; a DSHSYNC-reserved slot is refused across package/config projection and real M2 ZIP; provider candidate materialization is budget-bounded and skipped after Profile discovery failure |
 | `review-l.test.mjs` | 1 | round-12 reviewer: provider resolver parity with Node `resolve` before any filesystem discovery, for already-absolute `path` and `dshHome` values and a trusted-cwd-relative value, using inert strings only |
+| `review-m.test.mjs` | 3 | round-13 reviewer: a whole-config Loader marker (inert, never evaluated), an array root and a marker carrying a literal path are unresolved and fail closed redacted, while the literal empty config stays the accepted default; resolver, extraction and capture-level coverage |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -231,8 +240,12 @@ Evidence highlights:
   already-absolute values — before any filesystem discovery, so path spelling parity and
   normalization match Desktop. Values resolve against the trusted absolute `hostCwd`.
   Missing `hostCwd`/`hostHome`, non-string `path`/`dshHome`, relative values without a
-  trusted cwd, or any other unsupported form fail closed. Omissions carry only the
-  logical path and reason, never a private canonical path.
+  trusted cwd, or any other unsupported form fail closed. The config root itself must be
+  a literal object: a whole-config Loader marker (`__jsExpr`, extra fields included), an
+  array, a primitive or another non-literal root is unresolved and goes through the
+  same redacted `private-boundary-unavailable` path before file capture; the literal
+  empty object stays the supported default. Omissions carry only the logical path and
+  reason, never a private canonical path.
 - Private discovery is bounded by the `maxVisitedEntries` budget while enumerating
   Profile recovery names and provider candidates, before any `realpath`/`stat` of
   discovered roots. Provider candidates are materialized only for the remaining
