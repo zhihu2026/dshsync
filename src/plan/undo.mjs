@@ -3,8 +3,9 @@ import {
   cloneItem,
   digestOf,
   indexItems,
-  itemContent,
+  itemCategory,
   sameItem,
+  validateItem,
 } from './canonical.mjs';
 
 const LOCAL_MUTATING = new Set(['pull', 'delete-local', 'delete-both']);
@@ -15,23 +16,7 @@ function keyOrder(left, right) {
 
 function validateStoredItem(item, label, code = 'invalid-record') {
   if (item === null || item === undefined) return null;
-  if (typeof item !== 'object' || Array.isArray(item)) {
-    throw new PlanInputError(code, `${label} must be an item or null`);
-  }
-  if (typeof item.key !== 'string' || item.key.length === 0) {
-    throw new PlanInputError(code, `${label} has no logical key`);
-  }
-  if (typeof item.kind !== 'string' || item.kind.length === 0) {
-    throw new PlanInputError(code, `${label} has no kind`);
-  }
-  const hasFingerprint = Object.hasOwn(item, 'fingerprint');
-  if (hasFingerprint && (typeof item.fingerprint !== 'string' || item.fingerprint.length === 0)) {
-    throw new PlanInputError(code, `${label} has an invalid fingerprint`);
-  }
-  if (!hasFingerprint && !(Object.hasOwn(item, 'value') && item.value !== undefined)) {
-    throw new PlanInputError(code, `${label} needs a value or fingerprint`);
-  }
-  itemContent(item);
+  validateItem(item, label, code);
   return item;
 }
 
@@ -61,11 +46,14 @@ function normalizeAffectedEntry(entry, code) {
   if (!before && !after) {
     throw new PlanInputError(code, `affected entry ${entry.key} does not represent a local change`);
   }
+  if (before && before.kind !== entry.kind) {
+    throw new PlanInputError(code, `before item kind ${before.kind} does not match affected kind ${entry.kind}`);
+  }
   if (after && after.kind !== entry.kind) {
     throw new PlanInputError(code, `after item kind ${after.kind} does not match affected kind ${entry.kind}`);
   }
-  if (!after && before.kind !== entry.kind) {
-    throw new PlanInputError(code, `before item kind ${before.kind} does not match affected kind ${entry.kind}`);
+  if (before && after && itemCategory(before) !== itemCategory(after)) {
+    throw new PlanInputError(code, `affected entry ${entry.key} changes category between before and after`);
   }
   if (before && after && sameItem(before, after)) {
     throw new PlanInputError(code, `affected entry ${entry.key} does not change content`);
@@ -82,7 +70,7 @@ function normalizeAffectedEntry(entry, code) {
 function sameSlot(current, expected) {
   if (!current && !expected) return true;
   if (!current || !expected) return false;
-  return sameItem(current, expected);
+  return sameItem(current, expected) && itemCategory(current) === itemCategory(expected);
 }
 
 function finalizeUndo(body) {
@@ -112,12 +100,21 @@ export function createUndoRecord({ plan } = {}) {
       if (typeof entry.kind !== 'string' || entry.kind.length === 0) {
         throw new PlanInputError('invalid-plan', `plan item ${entry.key} has no kind`);
       }
-      const before = entry.previousLocal === null || entry.previousLocal === undefined
-        ? null
-        : cloneItem(entry.previousLocal);
-      const after = entry.action === 'pull' && entry.item !== null && entry.item !== undefined
-        ? cloneItem(entry.item)
-        : null;
+      if (!Object.hasOwn(entry, 'previousLocal') || entry.previousLocal === undefined) {
+        throw new PlanInputError('invalid-plan', `plan item ${entry.key} has no explicit previousLocal`);
+      }
+      if (!Object.hasOwn(entry, 'item') || entry.item === undefined) {
+        throw new PlanInputError('invalid-plan', `plan item ${entry.key} has no explicit item field`);
+      }
+      const isPull = entry.action === 'pull';
+      if (isPull && entry.item === null) {
+        throw new PlanInputError('invalid-plan', `pull item ${entry.key} has no target item`);
+      }
+      if (!isPull && entry.item !== null) {
+        throw new PlanInputError('invalid-plan', `delete item ${entry.key} must have a null item`);
+      }
+      const before = entry.previousLocal === null ? null : cloneItem(entry.previousLocal);
+      const after = isPull ? cloneItem(entry.item) : null;
       return normalizeAffectedEntry(
         { key: entry.key, kind: entry.kind, before, after },
         'invalid-plan',

@@ -138,3 +138,41 @@ node --test test/plan/*.test.mjs
 ```
 
 结论：原始行为 RED 只能作为 retrospective 重建证据；新回归（版本无损、分类稳定、undo 严格校验）的 RED 是修复前真实断言级证据。
+
+## 3. Follow-on review r1 (reviewer-b) — new RED then GREEN
+
+Pre-fix tip: `1f58619`. New tests added in `test/plan/review-r2.test.mjs`, run before any fix:
+
+```bash
+cd .tower/worktrees/wt-3
+node --test test/plan/review-r2.test.mjs
+# tests 8, pass 2, fail 6
+```
+
+Failures were assertion-level, not loader errors:
+
+```text
+partial ready plan missing pull previousLocal: Missing expected exception.
+partial ready plan missing pull item: Missing expected exception.
+partial ready plan missing delete entry item: Missing expected exception.
+persisted record with before.category: []: Missing expected exception.
+undo after category drift: expected 'blocked', actual 'ready'
+mixed-kind per logical key: expected 'noop', actual 'conflict'
+```
+
+Two guard tests (equivalent explicit/default categories and kind-stable plan-to-undo actions) passed before and after.
+
+Fixes:
+- `src/plan/undo.mjs`: `createUndoRecord` requires explicit `previousLocal` and `item` fields plus action-consistent shapes; embedded items are validated through the same `validateItem` path as planner inputs; undo compares normalized `itemCategory` and kind, and rejects before/after category or kind drift.
+- `src/plan/plan.mjs`: `kind` is treated as immutable per logical key; mixed-kind keys are excluded from all sides (`excluded` with `reason:'ambiguous-kind'`), never merged, deleted or converted into mixed writable/restore kinds.
+- `src/plan/canonical.mjs`: extracted shared `validateItem` used by both normal item indexing and embedded undo items.
+- `src/plan/README.md`: preview confirmation now requires recomputing the whole plan and comparing `revision` + remote ETag; documents that per-side `digests` / standalone `stateDigest` cannot reconstruct joint cross-side exclusions.
+
+Final GREEN after these fixes:
+
+```bash
+node --test test/plan/*.test.mjs
+# tests 67, pass 67, fail 0
+```
+
+The original historical limitation remains as stated in section 2: the original logs only contain loader errors and no original assertion-level behavioral RED exists; the corrective RED above is genuine pre-fix at `1f58619`, while section 2's baseline replays remain retrospective reconstructions.

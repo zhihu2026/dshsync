@@ -57,25 +57,33 @@ function unionKeys(...maps) {
   return [...keys].sort(keyOrder);
 }
 
-function stabilizeCategories(categories, ...maps) {
+function stabilizeKeyClassification(categories, ...maps) {
   const observed = new Map();
   for (const map of maps) {
     if (!map) continue;
     for (const [key, item] of map) {
-      let categoriesForItem = observed.get(key);
-      if (!categoriesForItem) {
-        categoriesForItem = new Set();
-        observed.set(key, categoriesForItem);
+      let classification = observed.get(key);
+      if (!classification) {
+        classification = { kinds: new Set(), categories: new Set() };
+        observed.set(key, classification);
       }
-      categoriesForItem.add(itemCategory(item));
+      classification.kinds.add(item.kind);
+      classification.categories.add(itemCategory(item));
     }
   }
 
   const excluded = [];
   const excludedKeys = new Set();
-  for (const [key, categoriesForItem] of observed) {
-    if (categoriesForItem.size < 2) continue;
-    const observedCategories = [...categoriesForItem].sort(keyOrder);
+  for (const [key, classification] of observed) {
+    const kinds = [...classification.kinds].sort(keyOrder);
+    if (kinds.length > 1) {
+      excludedKeys.add(key);
+      excluded.push({ key, reason: 'ambiguous-kind', kinds });
+      continue;
+    }
+
+    const observedCategories = [...classification.categories].sort(keyOrder);
+    if (observedCategories.length < 2) continue;
     if (categories && !observedCategories.some((category) => categories.includes(category))) {
       continue;
     }
@@ -507,7 +515,7 @@ export function buildPlan(input) {
   const rawLocalMap = indexItems(input.local, 'local');
   const rawRemoteMap = remoteProvided ? indexItems(input.remote, 'remote') : null;
 
-  const { excluded, excludedKeys } = stabilizeCategories(categories, rawBaseMap, rawLocalMap, rawRemoteMap);
+  const { excluded, excludedKeys } = stabilizeKeyClassification(categories, rawBaseMap, rawLocalMap, rawRemoteMap);
   const baseMap = rawBaseMap ? filterItems(rawBaseMap, categories, excludedKeys) : null;
   const localMap = filterItems(rawLocalMap, categories, excludedKeys);
   const remoteMap = rawRemoteMap ? filterItems(rawRemoteMap, categories, excludedKeys) : null;

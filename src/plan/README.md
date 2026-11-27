@@ -27,7 +27,7 @@ import {
 ```
 
 - `key`：跨设备稳定的逻辑键，例如 `plugin:<name>`、`setting:<plugin>#<path>`、`file:<logical-path>`、`order:enabled-plugins`。
-- `kind`：`plugin | setting | file | order | ...`，由上层定义。
+- `kind`：`plugin | setting | file | order | ...`，由上层定义。**同一逻辑键的 `kind` 必须在所有侧保持不变**；同键不同 `kind` 会让该键从所有侧排除（`excluded` 中 `reason:'ambiguous-kind'`），绝不当作删除或迁移。
 - `value`：内联 JSON 值（配置、插件版本/来源、有序启用数组）。
 - `fingerprint`：内容指纹（如 `sha256:...`）。文件项用它做相等判断。
 - `ref`：上层水合用的内容引用（如 `blob:sha256:...`）。**不参与相等判断**，计划原样输出给上层。
@@ -67,7 +67,7 @@ buildPlan({
   version: { local, remote, localIdentity, remoteIdentity,
              comparison, equal, lowerDevice },  // lowerDevice: 'local' | 'remote' | null
   guidance,                     // null 或 { code, device, message, ... }
-  digests: { base, local, remote },  // 适用域内容摘要；null 表示该侧不存在
+  digests: { base, local, remote },  // 各侧单独观察的适用域摘要；null 表示该侧不存在。不能单独重建跨侧联合排除
   items: [{
     key, kind, action,
     item,                       // 动作后应存在的项；删除为 null
@@ -78,7 +78,8 @@ buildPlan({
   sides: { local: [...], remote: [...] },  // 分别给 UI 的本机/远端变更
   conflicts: [{ key, kind, reason, base, local, remote, choices }],
   resolved,
-  excluded: [{ key, reason: 'ambiguous-category', categories: [...] }],
+  excluded: [{ key, reason: 'ambiguous-kind', kinds: [...] }
+           | { key, reason: 'ambiguous-category', categories: [...] }],
   summary,
   revision,                     // sha256:...，绑定动作、冲突、版本、摘要与两侧状态
 }
@@ -124,7 +125,7 @@ buildPlan({
 - **已有 base 但 `remote` 缺失**：`status:'blocked'`、`guidance.code:'remote-snapshot-missing'`，避免把“快照缺失”误判成“全部删除”。
 - **显式本地权威**：`firstJoinAuthority:'local'` 且服务器有快照时，本机全量 `push`，远端独有项 `delete-remote`；这是用户显式选择，默认不会发生。M6 应把该选择绑定到首次预览确认。
 - **follow-server**：只产生 `keep` / `pull` / `delete-local`，永不 `push` 或删除远端项；每次以服务器为准，被替换内容仍在 `previousLocal` / 撤销记录中。
-- **首次预览确认**：`firstJoin:true`，配合 `summary.overwritesLocal` / `overwritesRemote` 供 UI 要求显式确认。
+- **首次预览确认**：`firstJoin:true`，配合 `summary.overwritesLocal` / `overwritesRemote` 供 UI 要求显式确认。确认后也不能直接应用旧计划：M6 必须用当前两侧状态、相同 `categories` 和同一远端 ETag 重新 `buildPlan`，核对 `revision` 与 ETag 后再应用。
 
 ## 版本门禁
 
@@ -141,16 +142,22 @@ buildPlan({
 
 - 未捕获/未启用分类的项不会被当作删除、冲突或推送；
 - 同一逻辑键在两侧观察到不同分类时视为歧义，键会从所有侧排除并列入 `excluded`（`reason:'ambiguous-category'`），绝不因一侧被过滤而生成删除/覆盖；
+- 同一逻辑键观察到不同 `kind` 时同样从所有侧排除（`reason:'ambiguous-kind'`）；`kind` 被视为不可变身份，不做跨类型迁移；
 - `digests` 与 `revision` 只反映适用域；
 - 要真实删除某个分类内的项，调用方必须把该分类包含在 `categories` 并让该项缺席。
 
-## 过期预览
+## 过期预览确认
 
-`digests` / `revision` 绑定预览时两侧的适用域状态。M6 在执行前用相同的 `categories` 重新计算当前两侧摘要（或调用 `stateDigest(items, { categories })`）：
+预览是一次完整计划；确认必须在应用前**重算整份计划**，而不是只比较某一侧摘要。M6 的流程：
 
-- 任一侧适用项变化 → 摘要变化 → 拒绝旧预览，重新 `buildPlan`；
-- 两侧同时改成相同新值、动作集合仍是 `keep` 时，`revision` 也会变化；
-- 域外变化不影响摘要，也不使预览过期。
+1. 记住预览时的 `revision` 与远端 WebDAV 条件头（ETag/版本标识）。
+2. 应用前用当前 base/local/remote、相同 `categories` 重新调用 `buildPlan`。
+3. 新 `revision` 必须与预览一致，且远端 ETag 仍为同一值；任一不同即拒绝旧预览并让用户重新确认。
+4. 只有 `status === 'ready'` 且上述检查通过才应用。
+
+- `plan.digests` 是各侧单独观察摘要，供 UI/诊断；**不能**用 `stateDigest(remote, {categories})` 等单侧调用重建跨侧联合排除集合，否则可能误拒绝或误放行。
+- `revision` 绑定完整计划的动作、冲突、版本、分类联合排除结果和两侧观察摘要；任一侧适用变化（即使动作仍为 `keep`）都会改变它。
+- 首次加入、显式本地权威等确认也走同一路径：确认后重算整份计划并复核 `revision` + ETag。
 
 ## 撤销（仅本机）
 

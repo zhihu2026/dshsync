@@ -63,6 +63,33 @@ export function itemCategory(item) {
   return Object.hasOwn(item, 'category') ? item.category : item.kind;
 }
 
+export function validateItem(item, label = 'item', code = 'invalid-item') {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new PlanInputError(code, `${label} contains a non-object item`);
+  }
+  if (typeof item.key !== 'string' || item.key.length === 0) {
+    throw new PlanInputError(code, `${label} contains an item without a logical key`);
+  }
+  if (typeof item.kind !== 'string' || item.kind.length === 0) {
+    throw new PlanInputError(code, `${label} item ${item.key} has no kind`);
+  }
+
+  const hasFingerprint = Object.hasOwn(item, 'fingerprint');
+  if (hasFingerprint && (typeof item.fingerprint !== 'string' || item.fingerprint.length === 0)) {
+    throw new PlanInputError(code, `${label} item ${item.key} has an invalid fingerprint`);
+  }
+  const hasValue = Object.hasOwn(item, 'value') && item.value !== undefined;
+  if (!hasFingerprint && !hasValue) {
+    throw new PlanInputError(code, `${label} item ${item.key} needs a value or fingerprint`);
+  }
+  if (Object.hasOwn(item, 'category') && (typeof item.category !== 'string' || item.category.length === 0)) {
+    throw new PlanInputError(code, `${label} item ${item.key} has an invalid category`);
+  }
+
+  itemContent(item);
+  return item;
+}
+
 export function indexItems(items, label) {
   if (!Array.isArray(items)) {
     throw new PlanInputError('invalid-items', `${label} must be an array of items`);
@@ -70,32 +97,10 @@ export function indexItems(items, label) {
 
   const byKey = new Map();
   for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      throw new PlanInputError('invalid-item', `${label} contains a non-object item`);
-    }
-    if (typeof item.key !== 'string' || item.key.length === 0) {
-      throw new PlanInputError('invalid-item', `${label} contains an item without a logical key`);
-    }
-    if (typeof item.kind !== 'string' || item.kind.length === 0) {
-      throw new PlanInputError('invalid-item', `${label} item ${item.key} has no kind`);
-    }
-
-    const hasFingerprint = Object.hasOwn(item, 'fingerprint');
-    if (hasFingerprint && (typeof item.fingerprint !== 'string' || item.fingerprint.length === 0)) {
-      throw new PlanInputError('invalid-item', `${label} item ${item.key} has an invalid fingerprint`);
-    }
-    const hasValue = Object.hasOwn(item, 'value') && item.value !== undefined;
-    if (!hasFingerprint && !hasValue) {
-      throw new PlanInputError('invalid-item', `${label} item ${item.key} needs a value or fingerprint`);
-    }
-    if (Object.hasOwn(item, 'category') && (typeof item.category !== 'string' || item.category.length === 0)) {
-      throw new PlanInputError('invalid-item', `${label} item ${item.key} has an invalid category`);
-    }
+    validateItem(item, label);
     if (byKey.has(item.key)) {
       throw new PlanInputError('duplicate-key', `${label} contains duplicate logical key ${item.key}`);
     }
-
-    itemContent(item);
     byKey.set(item.key, item);
   }
   return byKey;
