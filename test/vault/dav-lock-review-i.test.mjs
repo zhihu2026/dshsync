@@ -241,6 +241,43 @@ test('signed peer registry preserves lockRelease on an asynchronous UNLOCK', asy
   assert.equal(second.lockRelease, 'unknown', JSON.stringify(second));
 });
 
+test('signed peer registry forwards cleanup on conflict and unknown store results', async () => {
+  const makeRegistry = (putPeer) => createPeerRegistry({
+    store: {
+      vaultId: VAULT_ID,
+      deviceId: 'device-peer',
+      ensureNamespace: async () => {},
+      qualifyWriteStrategy: async () => ({ strategy: 'lock', capability: {}, reasons: [] }),
+      readPeer: async () => null,
+      putPeer,
+      listPeerIds: async () => [],
+    },
+    passphrase: PASSPHRASE,
+    pairedDeviceIds: ['device-peer'],
+  });
+  const identity = createDeviceIdentity({ deviceId: 'device-peer' });
+  const conflict = await makeRegistry(async () => ({
+    status: 'conflict',
+    etag: null,
+    revisionToken: `digest:${'a'.repeat(64)}`,
+    lockRelease: 'unknown',
+    lockCleanup: 'unknown',
+  })).register({ identity, dshVersion: '1.2.3' });
+  assert.equal(conflict.status, 'conflict');
+  assert.equal(conflict.lockRelease, 'unknown');
+  assert.equal(conflict.lockCleanup, 'unknown');
+
+  const unknown = await makeRegistry(async () => ({
+    status: 'unknown',
+    reason: 'write-outcome-unknown',
+    lockRelease: 'unknown',
+    lockCleanup: 'unknown',
+  })).register({ identity, dshVersion: '1.2.3' });
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.lockRelease, 'unknown');
+  assert.equal(unknown.lockCleanup, 'unknown');
+});
+
 test('an unexpected success-class LOCK response without proof is unknown, not a thrown failure', async (t) => {
   const server = await startLockDav();
   t.after(() => server.close());

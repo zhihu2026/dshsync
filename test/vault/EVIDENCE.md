@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 283
-# pass 280
+# tests 285
+# pass 282
 # fail 0
 # skipped 3
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The three skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, all pass (283 pass / 0 fail). The M2 suite is
+qualification container below, all pass (285 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **280 pass / 3 skipped** without the Apache env, **283 pass /
+regressions: **282 pass / 3 skipped** without the Apache env, **285 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -865,6 +865,25 @@ after the fixes it is **18 pass / 0 fail**.
   `repairHead({invalid,newHead})` keeps its previous retry behavior.
 - Apache root and `/dav-test/` reruns remain green, including prepared
   missing/hash-mismatch repair fixtures.
+
+### Prepared repair public-contract corrections (review of a04e979)
+
+Contemporaneous RED (recorded 2026-11-27T23:10:00Z) on the new public-contract
+assertions: 24 pass / 3 fail across the repair and signed-peer tests; after the
+fixes 27/27. Timestamp: 2026-11-27T23:10:00Z.
+
+- `repairHead({attempt})` now forwards `readbackCode` on a prepared-write
+  unknown result, matching `reason:'prepared-write-readback-<code>'`; the
+  existing 403 readback regression asserts `readbackCode:'FORBIDDEN'`.
+- A lock-protected PUT that returns an explicit 401/403 is decided without a
+  confirmation GET: `writeUnderLock` returns a definitive auth failure, the
+  store throws AUTH/FORBIDDEN with its status, and the lock is released once
+  with `lockRelease` attached even when the later read is also denied.
+  Ordinary completion/unknown semantics remain for genuinely ambiguous writes.
+- The signed peer registry now copies `lockRelease`/`lockCleanup` on both its
+  `conflict` and `unknown` branches, not only `applied`, while retaining one
+  UNLOCK.
+- Apache root and `/dav-test/` full suites remain green.
 
 ### Limits / follow-ups
 

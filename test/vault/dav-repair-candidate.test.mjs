@@ -394,6 +394,49 @@ test('a failed post-dispatch readback returns unknown with the candidate identit
   assert.equal(repaired.generation, candidate.generation);
   assert.equal(server.requests.filter((request) => request.method === 'PUT' && request.path === HEAD_PATH).length, 1);
   assert.ok(repaired.reason.startsWith('prepared-write-readback'), JSON.stringify(repaired));
+  assert.equal(repaired.readbackCode, 'FORBIDDEN');
+});
+
+test('lock-mode explicit 403 survives a denied confirmation GET with one cleanup', async (t) => {
+  const { server, store } = await setup(t, { server: 'weak' });
+  await store.qualifyWriteStrategy();
+  const target = sealText('lock forbidden target');
+  server.seedFile(HEAD_PATH, headBytes(REVISION_A));
+  server.seedFile(revisionPath(sha256Hex(target)), target);
+  const read = await store.readHead();
+  const candidate = prepareDamaged(store, read, {
+    newHead: { format: 'dshsync.head/1', revision: sha256Hex(target), parent: null, deviceId: 'device-cand', createdAt: '2026-01-03T04:05:06.000Z' },
+  });
+  let putSeen = false;
+  server.faults.onRequest = ({ method, path }) => {
+    if (method === 'PUT' && path === HEAD_PATH) {
+      putSeen = true;
+      return { status: 403 };
+    }
+    if (putSeen && method === 'GET' && path === HEAD_PATH) return { status: 403 };
+    if (method === 'UNLOCK') return { status: 202 };
+    return null;
+  };
+  server.requests.length = 0;
+  await assert.rejects(
+    store.repairHead({ attempt: candidate }),
+    (error) => {
+      assert.equal(error.code, 'FORBIDDEN');
+      assert.equal(error.status, 403);
+      assert.equal(error.lockRelease, 'unknown', JSON.stringify(error));
+      return true;
+    },
+  );
+  const headPuts = server.requests.filter((request) => request.method === 'PUT' && request.path === HEAD_PATH);
+  assert.equal(headPuts.length, 1);
+  const headPutIndex = server.requests.findIndex((request) => request.method === 'PUT' && request.path === HEAD_PATH);
+  assert.equal(
+    server.requests.slice(headPutIndex + 1).filter((request) => request.method === 'GET' && request.path === HEAD_PATH).length,
+    0,
+  );
+  assert.equal(server.requests.filter((request) => request.method === 'UNLOCK').length, 1);
+  assert.equal(server.locks.size, 1);
+  assert.deepEqual(server.read(HEAD_PATH), headBytes(REVISION_A));
 });
 
 test('an explicit 403 head PUT is a FORBIDDEN rejection, not an unknown write', async (t) => {

@@ -261,6 +261,8 @@ export function createPeerRegistry(options = {}) {
         record,
         etag: result.etag,
         ...(result.revisionToken ? { revisionToken: result.revisionToken } : {}),
+        ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+        ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
       };
     }
     return {
@@ -268,6 +270,8 @@ export function createPeerRegistry(options = {}) {
       record,
       reason: result.reason,
       ...(result.retryStatus !== undefined ? { retryStatus: result.retryStatus } : {}),
+      ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
+      ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),
     };
   }
 

@@ -2617,6 +2617,7 @@ export function createVaultStore(options = {}) {
       generation: attempt.generation,
       quarantinedId,
       reason: result.reason ?? 'repair-outcome-unknown',
+      ...(result.readbackCode !== undefined ? { readbackCode: result.readbackCode } : {}),
       ...(retainedRevision ? { retainedRevision } : {}),
       ...(result.lockRelease !== undefined ? { lockRelease: result.lockRelease } : {}),
       ...(result.lockCleanup !== undefined ? { lockCleanup: result.lockCleanup } : {}),

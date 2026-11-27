@@ -953,6 +953,9 @@ export async function writeUnderLock(dav, path, bytes, options = {}) {
   }
 
   const httpStatus = transportFailure ? null : response.status;
+  if (!transportFailure && (httpStatus === 401 || httpStatus === 403)) {
+    return { status: 'failed', httpStatus, reason: 'put-denied' };
+  }
   const ambiguous = transportFailure || AMBIGUOUS_STATUSES.has(httpStatus);
 
   if (!ambiguous && isSuccess(httpStatus)) {
