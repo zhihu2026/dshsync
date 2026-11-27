@@ -127,7 +127,11 @@ function parseAttributes(text) {
     const close = text.indexOf(quote, index + 1);
     if (close === -1) throw new Error('unterminated attribute value');
     if (attributes[name] !== undefined) throw new Error('duplicate attribute');
-    attributes[name] = decodeXml(text.slice(index + 1, close));
+    const rawValue = text.slice(index + 1, close);
+    if (rawValue.includes('<') || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(rawValue)) {
+      throw new Error('invalid attribute character');
+    }
+    attributes[name] = decodeXml(rawValue);
     index = close + 1;
     if (index < text.length && !/\s/.test(text[index])) throw new Error('attributes must be separated');
   }
@@ -155,7 +159,13 @@ function splitElementName(name) {
 }
 
 function parseXmlTree(xml) {
-  const text = xml;
+  let text = xml;
+  const declaration = /^\s*<\?xml(?:\s+[^?]*)?\?>/i.exec(text);
+  if (declaration !== null) {
+    text = text.slice(declaration[0].length);
+  } else if (/^\s*<\?/.test(text)) {
+    throw new Error('processing instruction before root');
+  }
   const root = { ns: '', local: '#document', children: [], text: '' };
   const stack = [{ node: root, ns: { '': '' } }];
   let index = 0;
@@ -169,15 +179,11 @@ function parseXmlTree(xml) {
     if (text.startsWith('<!--', open)) {
       const close = text.indexOf('-->', open + 4);
       if (close === -1) throw new Error('unterminated comment');
+      if (text.slice(open + 4, close).includes('--')) throw new Error('invalid comment');
       index = close + 3;
       continue;
     }
-    if (text.startsWith('<?', open)) {
-      const close = text.indexOf('?>', open + 2);
-      if (close === -1) throw new Error('unterminated processing instruction');
-      index = close + 2;
-      continue;
-    }
+    if (text.startsWith('<?', open)) throw new Error('processing instruction not allowed');
     if (text.startsWith('<![CDATA[', open)) {
       const close = text.indexOf(']]>', open);
       if (close === -1) throw new Error('unterminated cdata');
@@ -185,13 +191,7 @@ function parseXmlTree(xml) {
       index = close + 3;
       continue;
     }
-    if (text.startsWith('<!', open)) {
-      if (stack.length !== 1) throw new Error('declaration inside element');
-      const close = text.indexOf('>', open);
-      if (close === -1) throw new Error('unterminated declaration');
-      index = close + 1;
-      continue;
-    }
+    if (text.startsWith('<!', open)) throw new Error('declaration not allowed');
     const close = tagEnd(text, open);
     const raw = text.slice(open + 1, close).trim();
     if (raw.startsWith('/')) {
@@ -405,7 +405,7 @@ function canonicalResourceUrl(value, base) {
     const url = new URL(value, base ?? 'http://dav.invalid');
     return {
       origin: url.origin.toLowerCase(),
-      path: canonicalUrlPath(url.pathname).replace(/\/$/, '') || '/',
+      path: canonicalUrlPath(url.pathname),
       search: url.search,
       hash: url.hash,
     };
@@ -535,7 +535,15 @@ function makeLock(dav, path, token, detail, options) {
       expiresAt = value;
     },
   };
-  LOCK_STATE.set(lock, { token, dav, closed: false, now, requestUrl: options.requestUrl ?? null });
+  LOCK_STATE.set(lock, {
+    token,
+    dav,
+    closed: false,
+    cleanupAttempted: false,
+    lastCleanup: null,
+    now,
+    requestUrl: options.requestUrl ?? null,
+  });
   return lock;
 }
 
@@ -636,26 +644,38 @@ export async function refreshLock(lock, options = {}) {
     return { status: 'refreshed', timeoutSeconds: parsed.timeoutSeconds, expiresAt };
   }
   if (response.status === 412) {
-    state.closed = true;
-    return { status: 'lost', reason: 'refresh-rejected', httpStatus: 412 };
-  }
-  if (response.status === 202 || response.status === 204 || response.status === 207) {
-    state.closed = true;
-    return { status: 'unknown', reason: `refresh-not-completed-${response.status}`, httpStatus: response.status };
-  }
-  if (response.status === 423) {
-    state.closed = true;
-    return { status: 'locked', httpStatus: 423 };
+    const cleanupResult = await releaseLock(lock);
+    return {
+      status: 'lost',
+      reason: 'refresh-rejected',
+      httpStatus: 412,
+      cleanup: cleanupResult.status,
+    };
   }
   if (response.status === 405 || response.status === 501) {
     return { status: 'unsupported', httpStatus: response.status };
   }
-  if (AMBIGUOUS_STATUSES.has(response.status)) {
-    state.closed = true;
-    return { status: 'unknown', reason: 'refresh-outcome-unknown', httpStatus: response.status };
+  const cleanupResult = await releaseLock(lock);
+  if (response.status === 202 || response.status === 204 || response.status === 207) {
+    return {
+      status: 'unknown',
+      reason: `refresh-not-completed-${response.status}`,
+      httpStatus: response.status,
+      cleanup: cleanupResult.status,
+    };
   }
-  state.closed = true;
-  return { status: 'failed', httpStatus: response.status };
+  if (response.status === 423) {
+    return { status: 'locked', httpStatus: 423, cleanup: cleanupResult.status };
+  }
+  if (AMBIGUOUS_STATUSES.has(response.status)) {
+    return {
+      status: 'unknown',
+      reason: 'refresh-outcome-unknown',
+      httpStatus: response.status,
+      cleanup: cleanupResult.status,
+    };
+  }
+  return { status: 'failed', httpStatus: response.status, cleanup: cleanupResult.status };
 }
 
 export async function ensureLockFresh(lock, options = {}) {
@@ -672,7 +692,11 @@ export async function ensureLockFresh(lock, options = {}) {
 
 export async function releaseLock(lock) {
   const state = LOCK_STATE.get(lock);
-  if (!state || state.closed) return { status: 'not-held', reason: 'closed' };
+  if (!state) return { status: 'not-held', reason: 'unknown-lock' };
+  if (state.cleanupAttempted) {
+    return state.lastCleanup ?? { status: 'not-held', reason: 'cleanup-attempted' };
+  }
+  state.cleanupAttempted = true;
   state.closed = true;
   let response;
   try {
@@ -680,17 +704,25 @@ export async function releaseLock(lock) {
       headers: { 'Lock-Token': tokenText(state.token) },
     });
   } catch {
-    return { status: 'unknown', reason: 'unlock-transport' };
+    state.lastCleanup = { status: 'unknown', reason: 'unlock-transport' };
+    return state.lastCleanup;
   }
-  if (isSuccess(response.status)) return { status: 'released', httpStatus: response.status };
-  if (response.status === 400 || response.status === 404 || response.status === 409) {
-    return { status: 'not-held', httpStatus: response.status };
+  let result;
+  if (response.status === 200 || response.status === 204) {
+    result = { status: 'released', httpStatus: response.status };
+  } else if (isSuccess(response.status)) {
+    result = { status: 'unknown', reason: 'unlock-not-completed', httpStatus: response.status };
+  } else if (response.status === 400 || response.status === 404 || response.status === 409) {
+    result = { status: 'not-held', httpStatus: response.status };
+  } else if (response.status === 423) {
+    result = { status: 'locked', httpStatus: 423 };
+  } else if (AMBIGUOUS_STATUSES.has(response.status)) {
+    result = { status: 'unknown', reason: 'unlock-outcome-unknown', httpStatus: response.status };
+  } else {
+    result = { status: 'failed', httpStatus: response.status };
   }
-  if (response.status === 423) return { status: 'locked', httpStatus: 423 };
-  if (AMBIGUOUS_STATUSES.has(response.status)) {
-    return { status: 'unknown', reason: 'unlock-outcome-unknown', httpStatus: response.status };
-  }
-  return { status: 'failed', httpStatus: response.status };
+  state.lastCleanup = result;
+  return result;
 }
 
 export function davConditionalHeader(lock, resourceUrl) {
@@ -1182,13 +1214,24 @@ export async function probeLockWrites(dav, options = {}) {
       if (freshLock.status !== 'held') {
         detail.reasons.push(`guard-new-lock-${freshLock.status}`);
       } else {
-        const baseline = await readUnderLock(dav, guardPath);
-        let staleAttempt = null;
-        if (oldHeader !== null && baseline.status === 'read') {
+        const leaseLive = () => freshLock.lock.remainingMs > 0;
+        const positiveA = leaseLive()
+          ? await writeUnderLock(dav, guardPath, PROBE_B, {
+            lock: freshLock.lock,
+            expectedDigest: sha256Hex(PROBE_A),
+            refreshLeadMs: 0,
+          })
+          : { status: 'lock-lost', reason: 'guard-lease-exhausted' };
+        if (positiveA.status !== 'applied') {
+          detail.reasons.push(`guard-positive-${positiveA.status}${positiveA.reason ? `-${positiveA.reason}` : ''}`);
+        }
+        let negativeOk = false;
+        if (leaseLive() && oldHeader !== null) {
+          let staleAttempt = null;
           try {
             staleAttempt = await dav.request('PUT', guardPath, {
               headers: { If: oldHeader, 'Content-Type': 'application/octet-stream' },
-              body: PROBE_D,
+              body: PROBE_C,
             });
           } catch {
             staleAttempt = null;
@@ -1198,17 +1241,34 @@ export async function probeLockWrites(dav, options = {}) {
           } else if (staleAttempt.status !== 412 && staleAttempt.status !== 423) {
             detail.reasons.push('stale-token-accepted');
           } else {
-            const after = await readUnderLock(dav, guardPath, { expectedDigest: baseline.digest });
+            const after = await readUnderLock(dav, guardPath, { expectedDigest: sha256Hex(PROBE_B) });
             if (after.status === 'read') {
               detail.staleTokenRejected = true;
               detail.staleTokenPreservesBytes = true;
+              negativeOk = true;
             } else {
               detail.reasons.push('stale-token-mutated');
             }
           }
+        } else if (!leaseLive()) {
+          detail.reasons.push('guard-lease-exhausted');
         } else {
           detail.reasons.push('stale-token-proof-unavailable');
         }
+        const positiveB = !leaseLive()
+          ? { status: 'lock-lost', reason: 'guard-lease-exhausted' }
+          : await writeUnderLock(dav, guardPath, PROBE_C, {
+            lock: freshLock.lock,
+            expectedDigest: sha256Hex(PROBE_B),
+            refreshLeadMs: 0,
+          });
+        if (positiveB.status !== 'applied') {
+          detail.reasons.push(`guard-positive-after-negative-${positiveB.status}${positiveB.reason ? `-${positiveB.reason}` : ''}`);
+        }
+        if (!leaseLive()) {
+          detail.reasons.push('guard-lease-exhausted-after-bracket');
+        }
+        if (!positiveA || !negativeOk) detail.lastGuard = false;
         await releaseLock(freshLock.lock);
       }
     }

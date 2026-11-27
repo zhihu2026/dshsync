@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 246
-# pass 244
+# tests 251
+# pass 249
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (246 pass / 0 fail). The M2 suite is
+qualification container below, both pass (251 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **244 pass / 2 skipped** without the Apache env, **246 pass /
+regressions: **249 pass / 2 skipped** without the Apache env, **251 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -680,6 +680,38 @@ product modules with the new tests: **1 pass / 6 fail**. GREEN after the fixes:
   UNLOCK cleanup outcome (`cleanup: unknown|released|...`) through the store's
   unknown write result, alongside the refresh-exhaustion cleanup already
   reported.
+
+### R1 reviewer-g fixes (0cd5295)
+
+Timestamped RED: on 2026-11-27T21:57:07Z the new
+`test/vault/dav-lock-review-g.test.mjs` was run against the exact 0cd5295
+product modules with the new tests: **0 pass / 5 fail**. GREEN after the fixes:
+**5 pass / 0 fail**.
+
+- Qualification's stale-token proof is now a live bracket using the same new
+  lock: positive PUT with the new token, negative PUT with the old token
+  (412/423 plus exact re-read of the positive bytes), positive PUT with the new
+  token again. The conservative lease must remain positive before each step
+  and after the bracket; a lock that expires mid-probe fails qualification
+  (`guard-positive-*`, `guard-positive-after-negative-*`,
+  `guard-lease-exhausted*`). A server that accepts provided tokens only while
+  active can no longer be qualified when that active lock lapses.
+- XML parsing is a fail-closed bounded subset: one optional legal `<?xml ...?>`
+  declaration at document start, no other processing instructions, comments
+  only between tags and without internal `--`, no DOCTYPE/other declarations,
+  attribute values reject literal `<` and control characters, attributes must
+  be separated/declared, and exactly one root. Lockroot comparison uses the
+  exact normalized path including a trailing slash on a non-collection
+  resource (plus query/fragment). Apache's rootless header-token form remains
+  accepted.
+- Refresh outcomes that are not a completed 200 attempt exactly one safe UNLOCK
+  of the original proven token. Only completed 200/204 count as `released`;
+  202/207 and other 2xx are `unknown` (`unlock-not-completed`), ambiguous
+  statuses stay unknown, and the cleanup result is propagated. Handles are
+  retired for writes separately, so no later PUT is sent.
+- A managed peer write whose UNLOCK is accepted asynchronously now reports
+  `lockRelease: unknown` instead of omitting cleanup; a direct `releaseLock`
+  with 202 returns `unknown/httpStatus:202`, not `released`.
 
 ### Limits / follow-ups
 

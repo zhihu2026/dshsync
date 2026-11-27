@@ -96,7 +96,9 @@ function sleep(ms) {
 }
 
 export async function startLockDav(options = {}) {
-  const now = options.clock ?? Date.now;
+  let clockOffset = 0;
+  const baseClock = options.clock ?? Date.now;
+  const now = () => baseClock() + clockOffset;
   const files = new Map();
   const dirs = new Set(['/']);
   const locks = new Map();
@@ -117,6 +119,9 @@ export async function startLockDav(options = {}) {
   let lockTimeoutValue = options.lockTimeoutValue;
   let acceptAnyTokenWhenLocked = options.acceptAnyProvidedTokenWhenLocked === true;
   const deleteAfterGet = new Set();
+  let advanceOnGetOnce = 0;
+  let advanceOnGetPath = null;
+  let advanceOnGetSkip = 0;
   let ignoreLockIfMatch = options.ignoreLockIfMatch === true;
   const omitGetEtag = options.omitGetEtag === true;
   const lockBodyOverride = options.lockBodyOverride;
@@ -339,6 +344,15 @@ export async function startLockDav(options = {}) {
         deleteAfterGet.delete(target);
         files.delete(target);
       }
+      if (advanceOnGetOnce > 0 && (advanceOnGetPath === null || target.includes(advanceOnGetPath))) {
+        if (advanceOnGetSkip > 0) {
+          advanceOnGetSkip -= 1;
+        } else {
+          clockOffset += advanceOnGetOnce;
+          advanceOnGetOnce = 0;
+          advanceOnGetPath = null;
+        }
+      }
       return;
     }
 
@@ -466,7 +480,7 @@ export async function startLockDav(options = {}) {
         lock.expiresAt = now() + granted * 1000;
         locks.set(token, lock);
         const refreshBody = typeof lockBodyOverride === 'function'
-          ? lockBodyOverride({ path: target })
+          ? lockBodyOverride({ path: target, token })
           : null;
         respond(200, { 'Content-Type': 'application/xml; charset=utf-8' }, refreshBody ?? lockDiscoveryBody(target));
         return;
@@ -502,7 +516,7 @@ export async function startLockDav(options = {}) {
       if (lockTokenHeader === 'normal') responseHeaders['Lock-Token'] = `<${token}>`;
       if (lockTokenHeader === 'mismatch') responseHeaders['Lock-Token'] = `<opaquelocktoken:${randomUUID()}>`;
       const overrideBody = typeof lockBodyOverride === 'function'
-        ? lockBodyOverride({ path: target })
+        ? lockBodyOverride({ path: target, token })
         : null;
       respond(
         status,
@@ -599,6 +613,11 @@ export async function startLockDav(options = {}) {
     },
     setAcceptAnyProvidedTokenWhenLocked(value) {
       acceptAnyTokenWhenLocked = value === true;
+    },
+    setAdvanceClockOnGet(ms, pathIncludes = null, skip = 0) {
+      advanceOnGetOnce = ms;
+      advanceOnGetPath = pathIncludes;
+      advanceOnGetSkip = skip;
     },
     deleteFileAfterGet(path) {
       deleteAfterGet.add(asFile(path));
