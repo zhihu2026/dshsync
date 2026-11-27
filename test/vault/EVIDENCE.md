@@ -383,3 +383,104 @@ Full scoped suite after round 5: **158 pass / 0 fail**.
 - Peer records authenticate vault membership; they are not a substitute for the
   M6 coordination/version policy, which consumes exact `dshVersion` values from
   `getDshVersions()`/`list()` and applies its own SemVer policy.
+
+## M10 — standard WebDAV lock write compatibility
+
+Runs on Node 22.22.3 with the same `node --test 'test/vault/*.test.mjs'` command.
+No new dependency: lock transport reuses the existing fetch transport, and all
+lock state is memory inside the store instance.
+
+### RED evidence
+
+Two independent slices were recorded before the integration was accepted:
+
+| Slice | Command | Result |
+| --- | --- | --- |
+| Lock protocol module | `dav-lock.test.mjs` against a `NOT_IMPLEMENTED` stub exporting the public names | 0 pass / 24 fail |
+| Store integration | `dav-lock-store.test.mjs` against the unchanged M2 r5 `webdav.mjs` (no `qualifyWriteStrategy`, weak ETag refused) | 0 pass / 12 fail |
+
+The stub was then removed and the real module restored; no assertion was
+weakened while watching the failures. The integration RED run used a temporary
+copy of the merged M2 tree, so the production files were not modified.
+
+### GREEN evidence
+
+```
+# tests 196
+# pass 194
+# fail 0
+# skipped 2
+```
+
+The two skipped cases are `dav-lock-apache.test.mjs`; they run when
+`DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
+`DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
+qualification container below, both pass (196 pass / 0 fail). The M2 suite is
+unchanged and still green, including the strong-ETag path, peer records, repair,
+retry reconciliation and partial-read refusal.
+
+### Stock Apache mod_dav qualification
+
+- Disposable `local/webdav:2.4.69` container on `127.0.0.1:18117`, temporary
+  config/data/lock/htpasswd under `/tmp/dshsync-dav-lock`, generated Basic-auth
+  user, synthetic bytes only. No production or user DAV was contacted.
+- `mod_dav` + `mod_dav_fs` + `mod_dav_lock`, `DavLockDB`, `Dav On`,
+  `Require valid-user`; GET/PROPFIND only expose `W/"..."`.
+- `qualifyWriteStrategy()` returns `strategy: "lock"` with reasons `[]`. The probe
+  proved a second exclusive LOCK receives 423, an untokened PUT receives 423
+  with bytes unchanged, a `If: (<token>)` PUT (tagged with the resource URL)
+  changes the same-size representation, `If-None-Match: *` rejects a duplicate
+  with 412 and preserves bytes, and UNLOCK restores an untokened write.
+- `probeConditionalWrites()` on the same server reports `conditionalWrites:
+  false` with `weak-etags`; weak validators are never sent as HTTP `If-Match`.
+- End-to-end through the store: two publications, stale `revisionToken` conflict
+  after a head change (the weak ETag cannot distinguish it), external lock
+  contention reported as `locked-by-other` with no head change, peer create /
+  update / stale conflict, invalid-head repair with quarantine, and read-only
+  diagnostics before qualification. The container was removed after the run.
+
+### Adapter contract for M6/M7/M8
+
+- `createWebDavTransport` gained `urlFor(path)`, `lock()`, `unlock()`, and now
+  reads LOCK response bodies. Existing signatures are unchanged.
+- `store.qualifyWriteStrategy()` returns `{ strategy: "etag" | "lock" |
+  "unsupported", capability, reasons }`. Call it once per connection before the
+  first preview if the server may only offer weak ETags; it writes only isolated
+  `_probe/` objects and caches a successful strategy for the store instance.
+- `store.writeStrategy` is `null` before qualification, then `"etag"` or `"lock"`.
+  A strategy is never switched inside or after an operation.
+- Mutable reads (`readHead`, `readPeer`, `readRevision`) expose `revisionToken`
+  (`etag:<strong-etag>` in etag mode, `digest:<sha256>` in lock mode) and
+  `etag`. In lock mode the `etag` value is a content-bound stable validator
+  (`"sha256-<digest>"`) used only by the store; it is never sent as HTTP
+  `If-Match`. `expectedEtag` accepts either a `revisionToken` or the synthetic
+  validator in lock mode; a raw weak ETag is refused with
+  `reason: "legacy-validator-not-content-bound"` because it cannot detect a
+  same-size same-second change.
+- `putPeer` accepts either `{ ifNoneMatch: "*" }` or `{ ifMatch: revisionToken | validator }`.
+  `peer.mjs` needs no change.
+- `publish`/`repairHead` results add `revisionToken`; conflicts add
+  `revisionToken`, `expectedEtag` and a `reason`. `getStatus()` adds
+  `writeStrategy`, `capabilities` (after qualification) and a tolerant
+  read-only head snapshot. `limits` now also reports `lockTimeoutSeconds` and
+  `refreshLeadMs`.
+- Store options: `writeStrategy: "auto" | "etag" | "lock"` (default `auto`),
+  `lockTimeoutSeconds` (default 120, finite), `refreshLeadMs` (default 30000).
+
+### Limits / follow-ups
+
+- Qualification is write-verified, so it mutates only the isolated probe area;
+  a server whose LOCK returns 500 is reported as unknown, not as a conflict, and
+  no discovered `lockdiscovery` token is ever adopted.
+- If a LOCK response omits both the `Lock-Token` header and a body token, or its
+  header and body disagree, the operation is `unknown` and no write follows.
+  The finite lease expires on the server; no token recovery is attempted.
+- A create on a server that answers LOCK for unmapped URLs with 201 lock-null is
+  refused (`lock-null-created`); creation always uses `If-None-Match: *`.
+- File-level exclusive locks are used; collection locks, shared locks and
+  DELETE/MOVE tagged-If integration are out of this mission.
+- `_probe/` objects are deleted best-effort; a failed cleanup leaves only
+  synthetic probe bytes and is reported through the capability reasons.
+- `src/vault/index.mjs` intentionally is not modified (M2 scope). M6/M7 import
+  the new store methods from the store object; re-exporting `dav-lock.mjs` from
+  `index.mjs` is a follow-up for the vault owner.
