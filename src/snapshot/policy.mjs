@@ -237,7 +237,7 @@ function validGitSubdirectory(value) {
 }
 
 const GIT_SUBDIRECTORY = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
-const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/[^/?#]+\/[^/?#]+(?:\/[^/?#]+)*(?:\.git)?$/;
+const CANONICAL_GIT_URL = /^https:\/\/[^/?#]+\/[^/?#]+(?:\/[^/?#]+)*(?:\.git)?$/;
 const TARBALL_URL_PATH = /\.(?:tgz|tar\.gz)$/i;
 
 /**
@@ -546,6 +546,8 @@ function parseGitSource(rawSpec) {
 
 function urlValidationReason(url) {
   if (typeof url !== 'string' || url !== url.trim()) return 'invalid-source';
+  if (url.startsWith('http://')) return 'insecure-source';
+  if (!url.startsWith('https://')) return 'invalid-source';
   const hashIndex = url.indexOf('#');
   if (hashIndex !== -1) return url.slice(hashIndex + 1).length === 0 ? 'invalid-source' : 'auth-bearing-source';
   const queryIndex = url.indexOf('?');
@@ -575,6 +577,12 @@ export function validatePackageSource({ name, version, source, contentFingerprin
     return { ok: false, reason: 'missing-content-fingerprint' };
   }
   if (alias !== undefined && !isPackageName(alias)) return { ok: false, reason: 'invalid-alias' };
+  if (source.alias !== undefined) {
+    if (typeof source.alias !== 'string' || !isPackageName(source.alias)) {
+      return { ok: false, reason: 'invalid-alias' };
+    }
+    if (source.alias !== alias) return { ok: false, reason: 'source-alias-mismatch' };
+  }
   if (source === null || typeof source !== 'object') return { ok: false, reason: 'unsupported-source' };
   if (source.kind === 'local'
     && (Object.hasOwn(source, 'path') || Object.hasOwn(source, 'url') || Object.hasOwn(source, 'location'))) {
@@ -582,9 +590,9 @@ export function validatePackageSource({ name, version, source, contentFingerprin
   }
   const allowedFields = {
     registry: ['kind', 'name', 'version', 'alias'],
-    git: ['kind', 'url', 'commit', 'subdirectory'],
-    tarball: ['kind', 'url', 'requiresContentVerification'],
-    local: ['kind'],
+    git: ['kind', 'url', 'commit', 'subdirectory', 'alias'],
+    tarball: ['kind', 'url', 'requiresContentVerification', 'alias'],
+    local: ['kind', 'alias'],
     'built-in': [],
   };
   const allowed = Object.hasOwn(allowedFields, source.kind) ? allowedFields[source.kind] : undefined;
@@ -666,15 +674,17 @@ export function sanitizePackageSource(source) {
         url: source.url,
         commit: source.commit,
         ...(typeof source.subdirectory === 'string' ? { subdirectory: source.subdirectory } : {}),
+        ...(typeof source.alias === 'string' ? { alias: source.alias } : {}),
       };
     case 'tarball':
       return {
         kind: 'tarball',
         url: source.url,
         requiresContentVerification: true,
+        ...(typeof source.alias === 'string' ? { alias: source.alias } : {}),
       };
     case 'local':
-      return { kind: 'local' };
+      return { kind: 'local', ...(typeof source.alias === 'string' ? { alias: source.alias } : {}) };
     default:
       return null;
   }

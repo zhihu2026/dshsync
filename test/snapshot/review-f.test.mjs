@@ -219,13 +219,13 @@ test('a searchable-but-unlistable skill resource directory yields an omission an
 
 /* P2.2 M5 exact source admission */
 
-test('single-segment pinned Git and whitespace tarballs are refused like M5 preflight', () => {
+test('single-segment pinned Git is accepted while whitespace tarballs are refused like M5 preflight', () => {
   assert.equal(api.validatePackageSource({
     name: '@acme/p',
     version: '1.0.0',
     source: { kind: 'git', url: 'https://forge.example.com/acme.git', commit: 'f'.repeat(40) },
     contentFingerprint: FULL,
-  }).reason, 'invalid-source');
+  }).ok, true);
 
   assert.equal(api.validatePackageSource({
     name: '@acme/p',

@@ -164,7 +164,7 @@ function containingRoot(roots, candidate) {
   return selected;
 }
 
-async function resolveEntry(absolutePath, allowedRoots) {
+async function resolveEntry(absolutePath, allowedRoots, privateRoots = []) {
   const info = await lstat(absolutePath);
   if (info.isSymbolicLink()) {
     let realPath;
@@ -173,6 +173,7 @@ async function resolveEntry(absolutePath, allowedRoots) {
     } catch {
       return { kind: 'broken-link' };
     }
+    if (privateBoundaryReason(realPath, privateRoots) !== undefined) return { kind: 'private', realPath };
     if (containingRoot(allowedRoots, realPath) === undefined) return { kind: 'outside' };
     const target = await stat(realPath);
     return {
@@ -182,8 +183,10 @@ async function resolveEntry(absolutePath, allowedRoots) {
       symlink: true,
     };
   }
-  if (info.isDirectory()) return { kind: 'directory', realPath: await realpath(absolutePath), info };
-  if (info.isFile()) return { kind: 'file', realPath: await realpath(absolutePath), info };
+  const realPath = await realpath(absolutePath);
+  if (privateBoundaryReason(realPath, privateRoots) !== undefined) return { kind: 'private', realPath };
+  if (info.isDirectory()) return { kind: 'directory', realPath, info };
+  if (info.isFile()) return { kind: 'file', realPath, info };
   return { kind: 'other', info };
 }
 
@@ -342,7 +345,11 @@ async function captureSkillTree(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsafe-path');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, state.allowedRoots);
+    const resolved = await resolveEntry(absolutePath, state.allowedRoots, state.privateRoots);
+    if (resolved.kind === 'private') {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'private-profile');
+      continue;
+    }
     if (resolved.kind === 'outside') {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'symlink-outside-approved');
       continue;
@@ -454,7 +461,11 @@ async function captureSkillRoot(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'unsafe-path');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, scopedRoots);
+    const resolved = await resolveEntry(absolutePath, scopedRoots, state.privateRoots);
+    if (resolved.kind === 'private') {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'private-profile');
+      continue;
+    }
     if (resolved.kind === 'outside') {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'symlink-outside-approved');
       continue;
@@ -476,10 +487,14 @@ async function captureSkillRoot(state, options) {
         continue;
       }
       const skillFile = join(resolved.realPath, 'SKILL.md');
-      const skillResolved = await resolveEntry(skillFile, scopedRoots).catch((error) => ({
+      const skillResolved = await resolveEntry(skillFile, scopedRoots, state.privateRoots).catch((error) => ({
         kind: error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'missing' : 'unreadable',
       }));
       const markerLogicalPath = `${entry.name}/SKILL.md`;
+      if (skillResolved.kind === 'private') {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'private-profile');
+        continue;
+      }
       if (skillResolved.kind === 'unreadable') {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, 'marker-unreadable');
         continue;
@@ -561,7 +576,11 @@ async function captureInstruction(state, options) {
     return;
   }
   const allowed = [homeReal, ...state.approvedRoots];
-  const resolved = await resolveEntry(path, allowed);
+  const resolved = await resolveEntry(path, allowed, state.privateRoots);
+  if (resolved.kind === 'private') {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'private-profile');
+    return;
+  }
   if (resolved.kind === 'outside') {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'symlink-outside-approved');
     return;

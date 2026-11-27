@@ -1,5 +1,12 @@
 import { canonicalJson, SnapshotError } from './canonical.mjs';
-import { isDshSyncPackage } from './capture.mjs';
+import {
+  isConditionValue,
+  rowHasCondition,
+  targetFacts,
+  excludedRowName,
+  packageExclusionReason,
+  containsCondition,
+} from './facts.mjs';
 import {
   createPortablePolicy,
   isDynamicValue,
@@ -19,20 +26,6 @@ const INDEX_PATTERN = /^(0|[1-9][0-9]*)$/;
 
 function cloneJson(value) {
   return structuredClone(value);
-}
-
-function isConditionValue(value) {
-  return isDynamicValue(value) || (typeof value === 'string' && value.trim().startsWith('!!js'));
-}
-
-function rowHasCondition(row) {
-  return row !== undefined && row !== null && (
-    isConditionValue(row.disabled)
-    || isConditionValue(row.disabledRaw)
-    || isConditionValue(row.rawDisabled)
-    || isConditionValue(row.disabledExpression)
-    || isConditionValue(row.condition)
-  );
 }
 
 function occupantReason(facts, current, slot) {
@@ -57,34 +50,8 @@ function sourceValidForRecord(record, slot) {
   return result.ok === true;
 }
 
-function targetFacts(target) {
-  return {
-    excludePackages: Array.isArray(target?.excludePackages) ? target.excludePackages : [],
-    protectedPackages: Array.isArray(target?.protectedPackages) ? target.protectedPackages : [],
-    protectedRowIds: new Set([
-      ...(Array.isArray(target?.protectedRowIds) ? target.protectedRowIds : []),
-      ...(Array.isArray(target?.protectedRows) ? target.protectedRows : []),
-    ]),
-    providerRoutes: Array.isArray(target?.providerRoutes) ? target.providerRoutes : [],
-  };
-}
-
-function excludedRowName(facts, ...names) {
-  return names.some((name) => (
-    typeof name === 'string'
-    && (isDshSyncPackage(name) || facts.excludePackages.includes(name) || facts.protectedPackages.includes(name))
-  ));
-}
-
 function knownProviderRoute(facts, plugin, route) {
   return facts.providerRoutes.includes(route) || facts.providerRoutes.includes(`${plugin}:${route}`);
-}
-
-function packageExclusionReason(facts, ...names) {
-  const clean = names.filter((name) => typeof name === 'string' && name.length > 0);
-  if (clean.some((name) => isDshSyncPackage(name) || facts.excludePackages.includes(name))) return 'self-package';
-  if (clean.some((name) => facts.protectedPackages.includes(name))) return 'protected-package';
-  return undefined;
 }
 
 function sourcesAgree(existing, incoming) {
@@ -157,16 +124,6 @@ function ensureContainer(node, segment) {
   if (expected.error !== undefined) return expected;
   if (expected.create !== undefined) node[segment] = expected.create;
   return { container: node[segment] };
-}
-
-function containsCondition(value, depth = 0) {
-  if (depth > 8) return true;
-  if (isConditionValue(value)) return true;
-  if (Array.isArray(value)) return value.some((entry) => containsCondition(entry, depth + 1));
-  if (value !== null && typeof value === 'object') {
-    return Object.keys(value).some((key) => containsCondition(value[key], depth + 1));
-  }
-  return false;
 }
 
 function targetLeafError(descriptor, existing) {

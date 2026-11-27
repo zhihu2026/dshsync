@@ -11,28 +11,23 @@ import {
   validatePackageSource,
 } from './policy.mjs';
 import { captureGlobalFiles, SNAPSHOT_CATEGORIES } from './files.mjs';
+import {
+  hasRawCondition,
+  isConditionValue,
+  isDshSyncPackage,
+} from './facts.mjs';
 
 export const SNAPSHOT_SCHEMA = 'dshsync/snapshot@1';
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
-/** DSHSYNC must never sync, install, configure or reorder itself. */
-export function isDshSyncPackage(name) {
-  return typeof name === 'string' && /dshsync/i.test(name);
-}
+export { isDshSyncPackage };
 
 function excludedPackage(name, extra = []) {
   return isDshSyncPackage(name) || extra.includes(name);
 }
 
-function isConditionValue(value) {
-  return isDynamicValue(value) || (typeof value === 'string' && value.trim().startsWith('!!js'));
-}
-
-function hasRawCondition(...values) {
-  return values.some((value) => isConditionValue(value));
-}
 
 function compareOmissions(left, right) {
   return `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
@@ -100,6 +95,8 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
   const excludedNames = new Set();
   const slotById = new Map();
   const negativeRowIds = new Set();
+  const attemptedSlots = new Set();
+  const successfulSlots = new Set();
   for (const record of inventory.plugins ?? []) {
     if (record === null || typeof record !== 'object' || typeof record.name !== 'string') continue;
     const slot = typeof record.slot === 'string' && record.slot.length > 0
@@ -135,6 +132,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       }
       continue;
     }
+    attemptedSlots.add(slot);
     if (typeof record.version !== 'string' || record.version.length === 0) {
       omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: record.name, reason: 'plugin-version-missing' });
       continue;
@@ -190,11 +188,12 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       name: canonicalName,
       slot,
       version: record.version,
-      source: sanitizedSource?.kind === 'registry'
-        ? { ...sanitizedSource, ...(slot === record.name ? {} : { alias: slot }) }
-        : sanitizedSource,
+      source: sanitizedSource === null
+        ? null
+        : { ...sanitizedSource, ...(slot === canonicalName ? {} : { alias: slot }) },
       contentFingerprint,
     };
+    successfulSlots.add(slot);
     if (!seenSlots.has(slot)) {
       seenSlots.add(slot);
       items.push({
@@ -236,7 +235,15 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       });
     }
   }
-  return { items, managed, builtIn, excludedNames, slotById, negativeRowIds };
+  return {
+    items,
+    managed,
+    builtIn,
+    excludedNames,
+    slotById,
+    negativeRowIds,
+    failedSlots: new Set([...attemptedSlots].filter((slot) => !successfulSlots.has(slot))),
+  };
 }
 
 async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }) {
@@ -431,12 +438,13 @@ function captureConfigs({
   return items;
 }
 
-function selectedBundleOrder(manifest, inventory, excludedNames, excluded) {
+function selectedBundleOrder(manifest, inventory, excludedNames, excluded, failedSlots) {
   const source = Array.isArray(inventory?.bundleOrder) ? inventory.bundleOrder : manifest?.dsh?.profile?.bundles;
   if (!Array.isArray(source)) return [];
   const order = [];
   for (const name of source) {
-    if (typeof name !== 'string' || excludedNames.has(name) || excluded(name) || order.includes(name)) continue;
+    if (typeof name !== 'string' || excludedNames.has(name) || excluded(name)
+      || failedSlots?.has(name) || order.includes(name)) continue;
     order.push(name);
   }
   return order;
@@ -492,6 +500,7 @@ export async function captureSnapshot(options = {}) {
   let eligibleRowIds = new Set();
   let negativeRowIds = new Set();
   let slotById = new Map();
+  let failedSlots = new Set();
   if (inventory !== undefined) {
     if (inventory === null || typeof inventory !== 'object') {
       throw new SnapshotError('INVALID_INVENTORY', 'inventory must be trusted Desktop metadata');
@@ -503,6 +512,7 @@ export async function captureSnapshot(options = {}) {
       excluded,
     });
     pluginItems = trusted.items;
+    failedSlots = trusted.failedSlots;
     const builtInRows = trusted.builtIn;
     excludedNames = new Set(trusted.excludedNames);
     const negativeReasons = new Map();
@@ -667,7 +677,7 @@ export async function captureSnapshot(options = {}) {
     slotById,
   });
 
-  const bundles = selectedBundleOrder(manifest, inventory, excludedNames, excluded);
+  const bundles = selectedBundleOrder(manifest, inventory, excludedNames, excluded, failedSlots);
   const bundleItem = {
     key: 'order:bundles',
     kind: 'order',
@@ -705,6 +715,13 @@ export async function captureSnapshot(options = {}) {
     approvedSourceRoots: options.approvedSourceRoots,
     privateRoots: [
       options.profileDir,
+      join(options.profileDir, 'package.json'),
+      join(options.profileDir, 'cordis.patch.yml'),
+      join(options.profileDir, 'pnpm-lock.yaml'),
+      join(options.profileDir, 'pnpm-workspace.yaml'),
+      join(options.profileDir, 'compatibility.json'),
+      join(options.profileDir, '.plugin-manager'),
+      join(options.profileDir, '.dsh-module-fallback'),
       join(options.dshHome, 'profiles'),
       join(options.dshHome, 'package.json'),
       join(options.dshHome, 'cordis.patch.yml'),

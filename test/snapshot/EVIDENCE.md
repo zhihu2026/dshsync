@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 7)
+# M4 evidence — portable snapshot and privacy boundary (review round 8)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -45,12 +45,18 @@ node --test 'test/snapshot/*.test.mjs'
    control roots under a broad approval, self alias in bundle order, order
    shape/identity/duplicate validation, target-aware projected order, unlistable
    directories, and M5 single-segment/whitespace source parity.
-8. Existing tests were updated only for intentional API/reason shifts; failures
+8. After reviewer-g, `test/snapshot/review-g.test.mjs` added 6 tests; all 6 failed
+   on reviewed tip ed6c520 when run from Git archive modules
+   (`/tmp/m4-reviewg-ed6-red.log`): linked Profile control backing files, target
+   installed self aliases/conditions in projected order, absent-vs-empty order,
+   rc.5/M5 single-segment Git + alias descriptors + WHATWG rejection, refused
+   dependency slots in bundle order, and structured row-order consistency.
+9. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **98 tests, 98 pass, 0 fail** (`/tmp/m4-allf1.log`).
+Final run: **104 tests, 104 pass, 0 fail** (`/tmp/m4-allg3.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -58,6 +64,7 @@ Final run: **98 tests, 98 pass, 0 fail** (`/tmp/m4-allf1.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
+| `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
 | `review-d.test.mjs` | 13 | round-4 reviewer: both-home approval and canonical volume aliases, case-insensitive protected dirs and M2 ZIP, slot-aware negative membership, conditional omissions/target raw conditions, protected/unverified occupants, canonical source/target provenance, category ownership + M3 filter, rejected-marker omissions, prototype-named provider route |
@@ -164,6 +171,20 @@ Evidence highlights:
   marker and other authorized content stay captured.
 - Portable Git origins require at least two HTTPS path segments; tarball URLs reject
   trailing whitespace and raw delimiters, matching M5 exact preflight.
+- Known Profile control files (`package.json`, `cordis.patch.yml`, lock/workspace/
+  compatibility files, `.plugin-manager`) are resolved to their canonical backing
+  targets and added as private roots; private precedence runs before approved
+  containment, through symlink chains, so linked control files emit `private-profile`.
+- Order projection preserves target-installed DSHSYNC aliases and condition-bearing
+  rows, filters self/protected from requested selections, validates structured row
+  identity/enablement and duplicate order items, and returns `present`,
+  `managedSlots`/`managedIds` plus `effective`/`removed`. An absent order means no
+  effect; explicit empty is deliberate managed clearing. M6 applies `effective`.
+- Order bundle requests drop slots whose package descriptor was refused, so no
+  unsupported installation is requested by order alone.
+- Source grammar accepts single- and multi-segment pinned HTTPS Git (with M5 alias
+  fields and safe subdirectories) while rejecting WHATWG `https:host/...` spellings,
+  whitespace and raw URL delimiters.
 - Registry validation requires exact source name, a valid ≤214-character alias when
   the slot differs, canonical semver (no leading-zero/prerelease/build-empty forms),
   and a 40-digit Git commit. Git accepts pinned multi-segment HTTPS origins with

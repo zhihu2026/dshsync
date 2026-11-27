@@ -1,5 +1,5 @@
 import { SnapshotError } from './canonical.mjs';
-import { isDshSyncPackage } from './capture.mjs';
+import { isDshSyncPackage, rowHasCondition } from './facts.mjs';
 import { assertItemCategory } from './items.mjs';
 import { isPackageName } from './policy.mjs';
 
@@ -9,31 +9,49 @@ function invalidOrder(message) {
   return new SnapshotError('INVALID_ORDER', message);
 }
 
-function rowIdsFromItems(items) {
-  const ids = new Set();
+function rowRecordsFromItems(items) {
+  const rows = new Map();
   for (const item of items) {
     if (item?.kind !== 'setting' || typeof item.key !== 'string' || !item.key.startsWith('plugin-row:')) continue;
     const rest = item.key.slice('plugin-row:'.length);
     const hash = rest.indexOf('#');
-    if (hash <= 0) continue;
+    if (hash <= 0 || hash === rest.length - 1) {
+      rows.set(`invalid-${item.key}`, { valid: false });
+      continue;
+    }
+    let id;
     try {
-      ids.add(decodeURIComponent(rest.slice(0, hash)));
+      id = decodeURIComponent(rest.slice(0, hash));
     } catch {
-      // The archive category/identity validator rejects malformed keys elsewhere.
+      rows.set(`invalid-${item.key}`, { valid: false });
+      continue;
+    }
+    const name = rest.slice(hash + 1);
+    const value = item.value;
+    const valid = typeof value?.name === 'string' && value.name.length > 0
+      && value.name === name
+      && typeof value.disabled === 'boolean';
+    if (!valid || rows.has(id)) {
+      rows.set(id, { valid: false });
+    } else {
+      rows.set(id, { valid: true, name, disabled: value.disabled });
     }
   }
-  return ids;
+  return rows;
 }
 
 /** Validate order payloads, identities, category and duplicate membership. */
 export function validateOrderItems(items) {
   if (!Array.isArray(items)) throw new SnapshotError('INVALID_SNAPSHOT', 'snapshot items must be an array');
-  const rowIds = rowIdsFromItems(items);
+  const rowRecords = rowRecordsFromItems(items);
   const result = {};
+  const seenOrderKeys = new Set();
   for (const item of items) {
     if (item?.kind !== 'order') continue;
     assertItemCategory(item);
     if (!ORDER_KEYS.has(item.key)) throw invalidOrder(`unsupported order key: ${item.key}`);
+    if (seenOrderKeys.has(item.key)) throw invalidOrder(`duplicate order item: ${item.key}`);
+    seenOrderKeys.add(item.key);
     if (!Array.isArray(item.value)) throw invalidOrder(`${item.key} value must be an array`);
     if (item.value.length > 10_000) throw invalidOrder(`${item.key} has too many entries`);
     const seen = new Set();
@@ -49,8 +67,12 @@ export function validateOrderItems(items) {
       if (item.key === 'order:bundles' && !isPackageName(entry)) {
         throw invalidOrder(`order:bundles entry is not a package identity: ${entry}`);
       }
-      if (item.key === 'order:rows' && !rowIds.has(entry)) {
-        throw invalidOrder(`order:rows entry has no matching row item: ${entry}`);
+      if (item.key === 'order:rows') {
+        const row = rowRecords.get(entry);
+        if (row === undefined || row.valid !== true) {
+          throw invalidOrder(`order:rows entry has no valid matching row item: ${entry}`);
+        }
+        if (row.disabled !== false) throw invalidOrder(`order:rows entry names a disabled row: ${entry}`);
       }
     }
     result[item.key] = [...item.value];
@@ -67,11 +89,16 @@ function targetSets(target) {
   const builtins = setOf(target?.builtinPackages);
   const locals = setOf(target?.localPackages);
   const preserved = setOf(target?.preservedPackages);
+  const self = new Set();
   for (const record of installed) {
     if (record === null || typeof record !== 'object') continue;
-    const names = [record.name, record.slot, record.source?.name, record.source?.alias];
-    if (record.source?.kind === 'built-in') for (const name of names) if (typeof name === 'string') builtins.add(name);
-    if (record.source?.kind === 'local') for (const name of names) if (typeof name === 'string') locals.add(name);
+    const names = [record.name, record.slot, record.source?.name, record.source?.alias]
+      .filter((name) => typeof name === 'string');
+    if (record.source?.kind === 'built-in') for (const name of names) builtins.add(name);
+    if (record.source?.kind === 'local') for (const name of names) locals.add(name);
+    if (names.some((name) => isDshSyncPackage(name))) {
+      for (const name of names) self.add(name);
+    }
   }
   return {
     exclude: setOf(target?.excludePackages),
@@ -79,6 +106,7 @@ function targetSets(target) {
     builtins,
     locals,
     preserved,
+    self,
     protectedRowIds: new Set([
       ...setOf(target?.protectedRowIds),
       ...setOf(target?.protectedRows),
@@ -114,6 +142,7 @@ export function projectOrders({ items, target } = {}) {
 
   const isExcludedPackage = (name) => typeof name === 'string' && (
     isDshSyncPackage(name)
+    || facts.self.has(name)
     || facts.exclude.has(name)
     || facts.protectedPackages.has(name)
   );
@@ -123,15 +152,23 @@ export function projectOrders({ items, target } = {}) {
     || facts.locals.has(name)
     || facts.preserved.has(name)
   );
+  const bundlesPresent = Object.hasOwn(orders, 'order:bundles');
   const rawBundles = orders['order:bundles'] ?? [];
-  const requestedBundles = [...new Set(rawBundles.filter((name) => !isPreservedBundle(name)) )];
+  const requestedBundles = bundlesPresent
+    ? [...new Set(rawBundles.filter((name) => !isPreservedBundle(name)))]
+    : [];
   const excludedBundles = rawBundles.filter((name) => isPreservedBundle(name));
   const preservedBundles = beforeBundles.filter(isPreservedBundle);
+  const mergedBundles = bundlesPresent
+    ? mergeOrder(beforeBundles, requestedBundles, preservedBundles)
+    : { effective: [...beforeBundles], removed: [] };
   const bundles = {
+    present: bundlesPresent,
     requested: requestedBundles,
+    managedSlots: [...requestedBundles],
     preserved: preservedBundles,
     before: beforeBundles,
-    ...mergeOrder(beforeBundles, requestedBundles, preservedBundles),
+    ...mergedBundles,
     excludedRequested: excludedBundles,
   };
 
@@ -143,20 +180,29 @@ export function projectOrders({ items, target } = {}) {
     const row = rowMap.get(id);
     if (row === undefined) return facts.protectedRowIds.has(id);
     if (row.local === true || row.deviceLocal === true || row.protected === true || row.managed === false) return true;
+    if (rowHasCondition(row)) return true;
     if (facts.protectedRowIds.has(id)) return true;
     return [id, row.slot, row.name].some((name) => typeof name === 'string' && (
       isDshSyncPackage(name) || facts.exclude.has(name) || facts.protectedPackages.has(name)
     ));
   };
+  const rowsPresent = Object.hasOwn(orders, 'order:rows');
   const rawRows = orders['order:rows'] ?? [];
-  const requestedRows = [...new Set(rawRows.filter((id) => !isPreservedRow(id)))];
+  const requestedRows = rowsPresent
+    ? [...new Set(rawRows.filter((id) => !isPreservedRow(id)))]
+    : [];
   const excludedRows = rawRows.filter(isPreservedRow);
   const preservedRows = beforeRows.filter(isPreservedRow);
+  const mergedRows = rowsPresent
+    ? mergeOrder(beforeRows, requestedRows, preservedRows)
+    : { effective: [...beforeRows], removed: [] };
   const rows = {
+    present: rowsPresent,
     requested: requestedRows,
+    managedIds: [...requestedRows],
     preserved: preservedRows,
     before: beforeRows,
-    ...mergeOrder(beforeRows, requestedRows, preservedRows),
+    ...mergedRows,
     excludedRequested: excludedRows,
   };
 
