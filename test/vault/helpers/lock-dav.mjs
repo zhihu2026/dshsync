@@ -103,7 +103,7 @@ export async function startLockDav(options = {}) {
   const requests = [];
   const faults = options.faults ?? {};
   const weakEtags = options.weakEtags !== false;
-  const lockOnMissing = options.lockOnMissing ?? 'apache';
+  let lockOnMissing = options.lockOnMissing ?? 'apache';
   const lockTokenHeader = options.lockTokenHeader ?? 'normal';
   const unlockUnknownStatus = options.unlockUnknownStatus ?? 400;
   const putReturnsEtag = options.putReturnsEtag === true;
@@ -115,7 +115,9 @@ export async function startLockDav(options = {}) {
     ? options.basePath.replace(/\/$/, '')
     : '';
   let lockTimeoutValue = options.lockTimeoutValue;
-  const ignoreLockIfMatch = options.ignoreLockIfMatch === true;
+  let acceptAnyTokenWhenLocked = options.acceptAnyProvidedTokenWhenLocked === true;
+  const deleteAfterGet = new Set();
+  let ignoreLockIfMatch = options.ignoreLockIfMatch === true;
   const omitGetEtag = options.omitGetEtag === true;
   const lockBodyOverride = options.lockBodyOverride;
   const acceptInactiveTokens = options.acceptInactiveTokens === true;
@@ -178,6 +180,7 @@ export async function startLockDav(options = {}) {
       return { ok: true };
     }
     if (candidates.length === 0) return { ok: false, status: 423 };
+    if (acceptAnyTokenWhenLocked) return { ok: true };
     if (active.some((lock) => candidates.includes(lock.token))) {
       return { ok: true };
     }
@@ -332,6 +335,10 @@ export async function startLockDav(options = {}) {
       };
       if (!omitGetEtag) responseHeaders.ETag = etagFor(entry);
       respond(200, responseHeaders, method === 'HEAD' ? null : entry.bytes);
+      if (deleteAfterGet.has(target)) {
+        deleteAfterGet.delete(target);
+        files.delete(target);
+      }
       return;
     }
 
@@ -583,6 +590,18 @@ export async function startLockDav(options = {}) {
     setEtag(path, value) {
       const entry = files.get(asFile(path));
       if (entry !== undefined) entry.etagOverride = value;
+    },
+    setIgnoreLockIfMatch(value) {
+      ignoreLockIfMatch = value === true;
+    },
+    setLockOnMissing(value) {
+      lockOnMissing = value;
+    },
+    setAcceptAnyProvidedTokenWhenLocked(value) {
+      acceptAnyTokenWhenLocked = value === true;
+    },
+    deleteFileAfterGet(path) {
+      deleteAfterGet.add(asFile(path));
     },
     close() {
       return new Promise((resolve) => {

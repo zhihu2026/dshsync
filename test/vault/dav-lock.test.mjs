@@ -48,7 +48,7 @@ test('qualifies a server with real exclusive locks and verified rejections', asy
   assert.deepEqual(server.filePaths().sort(), [FILE]);
   assert.ok(server.requests.every((request) => request.path.startsWith(BASE) || request.path === '/'));
   const lockRequests = quickly(server, 'LOCK');
-  assert.ok(lockRequests.every((request) => request.path.includes('-lock.dav') || request.path.includes('-missing.dav')));
+  assert.ok(lockRequests.every((request) => ['-lock.dav','-missing.dav','-guard.dav'].some((suffix) => request.path.includes(suffix))));
   assert.ok(server.requests.every((request) => request.headers['if-unmodified-since'] === undefined));
 });
 
@@ -388,7 +388,7 @@ test('never uses If-Unmodified-Since and never locks creation paths', async (t) 
   assert.equal(capability.supported, true);
   assert.ok(server.requests.every((request) => request.headers['if-unmodified-since'] === undefined));
   const lockPaths = quickly(server, 'LOCK').map((request) => request.path);
-  assert.ok(lockPaths.every((path) => path.endsWith('-lock.dav') || path.endsWith('-missing.dav')));
+  assert.ok(lockPaths.every((path) => ['-lock.dav','-missing.dav','-guard.dav'].some((suffix) => path.endsWith(suffix))));
   assert.equal(lockPaths.some((path) => path.endsWith('-create.dav')), false);
   assert.deepEqual(server.filePaths().sort(), [FILE]);
 });

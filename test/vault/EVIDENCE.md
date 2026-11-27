@@ -406,8 +406,8 @@ copy of the merged M2 tree, so the production files were not modified.
 ### GREEN evidence
 
 ```
-# tests 239
-# pass 237
+# tests 246
+# pass 244
 # fail 0
 # skipped 2
 ```
@@ -415,7 +415,7 @@ copy of the merged M2 tree, so the production files were not modified.
 The two skipped cases are `dav-lock-apache.test.mjs`; they run when
 `DSHSYNC_APACHE_DAV_URL`, `DSHSYNC_APACHE_DAV_USER` and
 `DSHSYNC_APACHE_DAV_PASSWORD` point at a disposable loopback Apache. With the
-qualification container below, both pass (239 pass / 0 fail). The M2 suite is
+qualification container below, both pass (246 pass / 0 fail). The M2 suite is
 unchanged and still green, including the strong-ETag path, peer records, repair,
 retry reconciliation and partial-read refusal.
 
@@ -486,7 +486,7 @@ Behavior-level RED was recorded before product fixes with
 `test/vault/dav-lock-regressions.test.mjs` against the exact d0510a2 product
 modules (new tests, old `src/vault`): **0 pass / 16 fail**. GREEN after the
 fixes: **16 pass / 0 fail**. Current totals including the reviewer-b
-regressions: **237 pass / 2 skipped** without the Apache env, **239 pass /
+regressions: **244 pass / 2 skipped** without the Apache env, **246 pass /
 0 fail** with it.
 
 - Lease: acquisition now requires an explicit finite server grant
@@ -641,6 +641,45 @@ fail**. GREEN after the fixes: **10 pass / 0 fail**.
   PUT, not a thrown unexpected-status failure.
 - A refresh whose proven token cannot be released (e.g. UNLOCK 520) keeps
   `cleanup: unknown` on the write result; the PUT is still never sent.
+
+### R1 reviewer-e fixes (8e3a1bd)
+
+Timestamped RED: on 2026-11-27T21:41:11Z the new
+`test/vault/dav-lock-review-e.test.mjs` was run against the exact 8e3a1bd
+product modules with the new tests: **1 pass / 6 fail**. GREEN after the fixes:
+**7 pass / 0 fail**. The RED run predates every fix below.
+
+- XML lexing no longer pre-strips comments or processing instructions:
+  comments are skipped only between tags, a declaration inside an element is an
+  error, attributes must be separated by whitespace, duplicate/valueless
+  attributes are errors, undeclared element and attribute prefixes are errors,
+  and exactly one root element is required. Element names containing comments
+  therefore fail instead of being repaired into a valid name.
+- Lockroot proof now compares the exact canonical URL including query and
+  fragment, not only origin/path; a root with `?x=1` or `#frag` no longer
+  matches the request.
+- Refresh accepts only a completed HTTP 200. 202/204/207 responses are
+  `unknown` and close the handle, so a subsequent write cannot send a PUT on an
+  unconfirmed refresh.
+- Qualification now proves isolation while a new lock is active: it creates a
+  guard object, locks it, records the old token, releases, re-locks it, then
+  sends a PUT with the old token. The server must reject it 412/423 and preserve
+  bytes (`staleTokenRejected`/`staleTokenPreservesBytes`). A synthetic server
+  that accepts any provided token while a lock is active fails qualification.
+- Compensation DELETE for managed records is removed. If a guarded update LOCK
+  unexpectedly returns a created lock-null resource, the store reports
+  `unknown` with `reason: lock-null-created`, `targetDisposition:
+  created-by-lock-empty|nonempty|unverified`, `targetMutatedByClient: false`,
+  and only UNLOCKs the proven token; no DELETE is sent for the managed path. The
+  qualification missing-object probe likewise never falls back to an
+  unconditioned DELETE and is excluded from the probe cleanup list.
+- Strong peer conditionals preserve a legal weak `If-None-Match` (weak
+  comparison) together with a strong `If-Match`; weak `If-Match` remains
+  refused.
+- An acquisition whose conservative lease is exhausted now carries the
+  UNLOCK cleanup outcome (`cleanup: unknown|released|...`) through the store's
+  unknown write result, alongside the refresh-exhaustion cleanup already
+  reported.
 
 ### Limits / follow-ups
 

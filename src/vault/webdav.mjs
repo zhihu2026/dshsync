@@ -6,7 +6,6 @@ import {
   createIfAbsent,
   probeLockWrites,
   readUnderLock,
-  removeLockedEmptyResource,
   releaseLock,
   writeUnderLock,
 } from './dav-lock.mjs';
@@ -114,6 +113,29 @@ function isCompletedPutStatus(status) {
 
 function isStrongEtag(value) {
   return typeof value === 'string' && /^"[^"]*"$/.test(value);
+}
+
+function isValidIfNoneMatchValue(value) {
+  if (typeof value !== 'string') return false;
+  let index = 0;
+  while (index < value.length && /\s/.test(value[index])) index += 1;
+  if (index < value.length && value[index] === '*') {
+    index += 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    return index === value.length;
+  }
+  for (;;) {
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (value.startsWith('W/', index)) index += 2;
+    if (index >= value.length || value[index] !== '"') return false;
+    const close = value.indexOf('"', index + 1);
+    if (close === -1) return false;
+    index = close + 1;
+    while (index < value.length && /\s/.test(value[index])) index += 1;
+    if (index >= value.length) return true;
+    if (value[index] !== ',') return false;
+    index += 1;
+  }
 }
 
 function isStrongIfMatchValue(value) {
@@ -1136,6 +1158,7 @@ export function createVaultStore(options = {}) {
           status: 'unknown',
           reason: acquired.reason ?? 'lock-outcome-unknown',
           ...(acquired.httpStatus !== undefined ? { httpStatus: acquired.httpStatus } : {}),
+          ...(acquired.cleanup !== undefined ? { lockCleanup: acquired.cleanup } : {}),
         };
       }
       if (acquired.status === 'ambiguous') {
@@ -1154,13 +1177,27 @@ export function createVaultStore(options = {}) {
       return { status: 'precondition-failed', etag: null, reason: 'lock-precondition-failed' };
     }
     if (acquired.lock.lockNullCreated) {
-      const cleanup = await removeLockedEmptyResource(transport, path, acquired.lock, {});
-      await releaseLock(acquired.lock);
+      let targetDisposition = 'created-by-lock';
+      try {
+        const created = await readUnderLock(transport, path);
+        if (created.status === 'read') {
+          targetDisposition = created.bytes.length === 0
+            ? 'created-by-lock-empty'
+            : 'created-by-lock-nonempty';
+        }
+      } catch {
+        targetDisposition = 'created-by-lock-unverified';
+      }
+      const cleanup = await releaseLock(acquired.lock);
       return {
-        status: 'precondition-failed',
+        status: 'unknown',
         etag: null,
         reason: 'lock-null-created',
-        ...(cleanup.status !== 'released' ? { lockCleanup: cleanup.status } : {}),
+        targetDisposition,
+        targetMutatedByClient: false,
+        ...(cleanup.status !== 'released' && cleanup.status !== 'not-held'
+          ? { lockCleanup: cleanup.status }
+          : {}),
       };
     }
 
@@ -1584,8 +1621,7 @@ export function createVaultStore(options = {}) {
         'peer conditionals require a strong If-Match wildcard or strong ETag list',
       );
     }
-    if (prepared.ifNoneMatch !== undefined && prepared.ifNoneMatch !== '*'
-      && !isStrongIfMatchValue(prepared.ifNoneMatch)) {
+    if (prepared.ifNoneMatch !== undefined && !isValidIfNoneMatchValue(prepared.ifNoneMatch)) {
       throw new VaultError(
         'INVALID_VALIDATOR',
         'peer conditionals require a strong If-None-Match wildcard or strong ETag list',

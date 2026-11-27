@@ -108,10 +108,6 @@ function escapeXml(value) {
     .replaceAll('"', '&quot;');
 }
 
-function stripXmlNoise(xml) {
-  return xml.replace(/<!--[\s\S]*?-->/g, '').replace(/<\?[\s\S]*?\?>/g, '');
-}
-
 function parseAttributes(text) {
   const attributes = {};
   let index = 0;
@@ -133,6 +129,7 @@ function parseAttributes(text) {
     if (attributes[name] !== undefined) throw new Error('duplicate attribute');
     attributes[name] = decodeXml(text.slice(index + 1, close));
     index = close + 1;
+    if (index < text.length && !/\s/.test(text[index])) throw new Error('attributes must be separated');
   }
   return attributes;
 }
@@ -158,7 +155,7 @@ function splitElementName(name) {
 }
 
 function parseXmlTree(xml) {
-  const text = stripXmlNoise(xml);
+  const text = xml;
   const root = { ns: '', local: '#document', children: [], text: '' };
   const stack = [{ node: root, ns: { '': '' } }];
   let index = 0;
@@ -169,6 +166,18 @@ function parseXmlTree(xml) {
       break;
     }
     if (open > index) stack.at(-1).node.text += decodeXml(text.slice(index, open));
+    if (text.startsWith('<!--', open)) {
+      const close = text.indexOf('-->', open + 4);
+      if (close === -1) throw new Error('unterminated comment');
+      index = close + 3;
+      continue;
+    }
+    if (text.startsWith('<?', open)) {
+      const close = text.indexOf('?>', open + 2);
+      if (close === -1) throw new Error('unterminated processing instruction');
+      index = close + 2;
+      continue;
+    }
     if (text.startsWith('<![CDATA[', open)) {
       const close = text.indexOf(']]>', open);
       if (close === -1) throw new Error('unterminated cdata');
@@ -177,6 +186,7 @@ function parseXmlTree(xml) {
       continue;
     }
     if (text.startsWith('<!', open)) {
+      if (stack.length !== 1) throw new Error('declaration inside element');
       const close = text.indexOf('>', open);
       if (close === -1) throw new Error('unterminated declaration');
       index = close + 1;
@@ -209,6 +219,13 @@ function parseXmlTree(xml) {
     for (const [key, value] of Object.entries(attrs)) {
       if (key === 'xmlns') ns[''] = value;
       else if (key.startsWith('xmlns:')) ns[key.slice(6)] = value;
+    }
+    for (const key of Object.keys(attrs)) {
+      if (key === 'xmlns' || key.startsWith('xmlns:')) continue;
+      const attribute = splitElementName(key);
+      if (attribute.prefix !== '' && attribute.prefix !== 'xml' && ns[attribute.prefix] === undefined) {
+        throw new Error('undeclared attribute namespace prefix');
+      }
     }
     const { prefix, local } = splitElementName(name);
     if (prefix !== '' && ns[prefix] === undefined) throw new Error('undeclared namespace prefix');
@@ -389,6 +406,8 @@ function canonicalResourceUrl(value, base) {
     return {
       origin: url.origin.toLowerCase(),
       path: canonicalUrlPath(url.pathname).replace(/\/$/, '') || '/',
+      search: url.search,
+      hash: url.hash,
     };
   } catch {
     return null;
@@ -398,7 +417,9 @@ function canonicalResourceUrl(value, base) {
 function sameResourceUrl(left, right) {
   const a = canonicalResourceUrl(left, right);
   const b = canonicalResourceUrl(right, right);
-  return a !== null && b !== null && a.origin === b.origin && a.path === b.path;
+  return a !== null && b !== null
+    && a.origin === b.origin && a.path === b.path
+    && a.search === b.search && a.hash === b.hash;
 }
 
 function parseTimeoutValue(value) {
@@ -596,7 +617,7 @@ export async function refreshLock(lock, options = {}) {
   } catch {
     return { status: 'unknown', reason: 'refresh-transport' };
   }
-  if (isSuccess(response.status)) {
+  if (response.status === 200) {
     const parsed = lockFromResponse(lock.path, response, {
       requestUrl: state.requestUrl,
       requestedTimeoutSeconds: timeoutSeconds,
@@ -618,13 +639,22 @@ export async function refreshLock(lock, options = {}) {
     state.closed = true;
     return { status: 'lost', reason: 'refresh-rejected', httpStatus: 412 };
   }
-  if (response.status === 423) return { status: 'locked', httpStatus: 423 };
+  if (response.status === 202 || response.status === 204 || response.status === 207) {
+    state.closed = true;
+    return { status: 'unknown', reason: `refresh-not-completed-${response.status}`, httpStatus: response.status };
+  }
+  if (response.status === 423) {
+    state.closed = true;
+    return { status: 'locked', httpStatus: 423 };
+  }
   if (response.status === 405 || response.status === 501) {
     return { status: 'unsupported', httpStatus: response.status };
   }
   if (AMBIGUOUS_STATUSES.has(response.status)) {
+    state.closed = true;
     return { status: 'unknown', reason: 'refresh-outcome-unknown', httpStatus: response.status };
   }
+  state.closed = true;
   return { status: 'failed', httpStatus: response.status };
 }
 
@@ -909,31 +939,6 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
   return { status: 'failed', httpStatus: response.status };
 }
 
-export async function removeLockedEmptyResource(dav, path, lock, options) {
-  const current = await readUnderLock(dav, path);
-  if (current.status !== 'read' || current.bytes.length !== 0) {
-    return { status: 'not-empty', readStatus: current.status };
-  }
-  let header;
-  try {
-    header = davConditionalHeader(lock, resourceUrlFor(dav, path, options));
-  } catch {
-    return { status: 'header-unavailable' };
-  }
-  let response;
-  try {
-    response = await dav.request('DELETE', path, { headers: { If: header } });
-  } catch {
-    return { status: 'unknown' };
-  }
-  if (isSuccess(response.status) || response.status === 404) {
-    return { status: 'released', httpStatus: response.status };
-  }
-  if (AMBIGUOUS_STATUSES.has(response.status)) {
-    return { status: 'unknown', httpStatus: response.status };
-  }
-  return { status: 'failed', httpStatus: response.status };
-}
 
 export async function probeLockWrites(dav, options = {}) {
   const prefix = options.probePrefix ?? PROBE_PREFIX_DEFAULT;
@@ -946,6 +951,7 @@ export async function probeLockWrites(dav, options = {}) {
   const lockPath = `${prefix}${suffix}-lock.dav`;
   const createPath = `${prefix}${suffix}-create.dav`;
   const missingPath = `${prefix}${suffix}-missing.dav`;
+  const guardPath = `${prefix}${suffix}-guard.dav`;
   const detail = {
     strategy: 'lock',
     supported: false,
@@ -961,6 +967,8 @@ export async function probeLockWrites(dav, options = {}) {
     lockNullCreated: false,
     guardedLock: false,
     guardMode: null,
+    staleTokenRejected: false,
+    staleTokenPreservesBytes: false,
     timeoutSeconds,
     reasons: [],
   };
@@ -1144,6 +1152,67 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
+    const guardCreated = await createIfAbsent(dav, guardPath, PROBE_A);
+    if (guardCreated.status !== 'created') {
+      detail.reasons.push(`guard-create-${guardCreated.status}`);
+    } else {
+      const oldLock = await acquireExclusiveLock(dav, guardPath, {
+        timeoutSeconds,
+        now,
+        origin: options.origin,
+        ifMatchExists: true,
+      });
+      let oldHeader = null;
+      if (oldLock.status !== 'held') {
+        detail.reasons.push(`guard-old-lock-${oldLock.status}`);
+      } else {
+        try {
+          oldHeader = davConditionalHeader(oldLock.lock, resourceUrlFor(dav, guardPath, options));
+        } catch {
+          oldHeader = davConditionalHeader(oldLock.lock);
+        }
+        await releaseLock(oldLock.lock);
+      }
+      const freshLock = await acquireExclusiveLock(dav, guardPath, {
+        timeoutSeconds,
+        now,
+        origin: options.origin,
+        ifMatchExists: true,
+      });
+      if (freshLock.status !== 'held') {
+        detail.reasons.push(`guard-new-lock-${freshLock.status}`);
+      } else {
+        const baseline = await readUnderLock(dav, guardPath);
+        let staleAttempt = null;
+        if (oldHeader !== null && baseline.status === 'read') {
+          try {
+            staleAttempt = await dav.request('PUT', guardPath, {
+              headers: { If: oldHeader, 'Content-Type': 'application/octet-stream' },
+              body: PROBE_D,
+            });
+          } catch {
+            staleAttempt = null;
+          }
+          if (staleAttempt === null) {
+            detail.reasons.push('stale-token-write-ambiguous');
+          } else if (staleAttempt.status !== 412 && staleAttempt.status !== 423) {
+            detail.reasons.push('stale-token-accepted');
+          } else {
+            const after = await readUnderLock(dav, guardPath, { expectedDigest: baseline.digest });
+            if (after.status === 'read') {
+              detail.staleTokenRejected = true;
+              detail.staleTokenPreservesBytes = true;
+            } else {
+              detail.reasons.push('stale-token-mutated');
+            }
+          }
+        } else {
+          detail.reasons.push('stale-token-proof-unavailable');
+        }
+        await releaseLock(freshLock.lock);
+      }
+    }
+
     const missingLock = await acquireExclusiveLock(dav, missingPath, {
       timeoutSeconds,
       now,
@@ -1153,11 +1222,10 @@ export async function probeLockWrites(dav, options = {}) {
     if (missingLock.status === 'held') {
       if (missingLock.lock.lockNullCreated) {
         detail.reasons.push('lock-creates-missing-resource');
-        const cleanup = await removeLockedEmptyResource(dav, missingPath, missingLock.lock, options);
-        if (cleanup.status !== 'released' && cleanup.status !== 'not-empty') {
+        const cleanup = await releaseLock(missingLock.lock);
+        if (cleanup.status !== 'released' && cleanup.status !== 'not-held') {
           detail.reasons.push(`missing-lock-cleanup-${cleanup.status}`);
         }
-        await releaseLock(missingLock.lock);
       } else {
         const observed = await readUnderLock(dav, missingPath);
         if (observed.status === 'missing') {
@@ -1183,7 +1251,7 @@ export async function probeLockWrites(dav, options = {}) {
     return detail;
   } finally {
     if (lock !== null) await releaseLock(lock);
-    for (const path of [lockPath, createPath, missingPath]) {
+    for (const path of [lockPath, createPath, guardPath]) {
       try {
         const cleanup = await dav.request('DELETE', path, {});
         if (cleanup !== null && cleanup.status !== undefined
@@ -1205,6 +1273,8 @@ export async function probeLockWrites(dav, options = {}) {
       && detail.releaseWorks
       && detail.immutableCreate
       && detail.lockNullCreated === false
-      && detail.guardedLock;
+      && detail.guardedLock
+      && detail.staleTokenRejected
+      && detail.staleTokenPreservesBytes;
   }
 }
