@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `6894cf7c`（review tip） |
-| M5 desktop transaction | wt-5 工作树 | `a663df6` |
+| M4 snapshot | wt-4 工作树 | `35d23a2`（review tip） |
+| M5 desktop transaction | wt-5 工作树 | `3cb4dfa` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
 ## 测试命令
@@ -23,8 +23,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 59
-# pass 59
+# tests 80
+# pass 80
 # fail 0
 # skipped 0
 # duration_ms ~17s
@@ -34,12 +34,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 59, pass 8, fail 0, skipped 51
+# tests 80, pass 8, fail 0, skipped 52
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 59/59 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 80/80 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -74,7 +74,7 @@ node --test test/sync/*.test.mjs
 | 23 | 缺失/伪造 peer 记录 | blocked | noop |
 | 27 | M7 门面/撤销持久化 | follow-server / applied | bidirectional / 其他 |
 
-## GREEN 覆盖（59 项）
+## GREEN 覆盖（80 项）
 
 `test/sync/coordination.test.mjs`（13）：
 
@@ -209,8 +209,8 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 
 真实依赖 pin（脚本会校验并在缺失/不匹配时 `exit 2`）：
 
-- M4 `6894cf7c718d48f7bc177837777c261dfb2c9aeb`
-- M5 `5ae7e0704e2025a2ba5d83e33f41db09a3ae138b`
+- M4 `35d23a20ea93a974f616bc57972a881f7661b026`
+- M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`
 
 ### R2 覆盖映射
 
@@ -230,3 +230,45 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 - 真实 M4→M6→M5 fixture 只覆盖 portable file writes/deletes（M5 offline status restart-pending），未执行 Host live apply/rollback 或 rc.4→rc.5 restart；M5 74/74 自证。
 - 未运行 Apache mod_dav/M10 实际锁模式；token 契约按最终文本实现。
 - 多协调器进程并发仍由 head CAS/fence 检测，非跨资源原子。
+
+
+## R3（reviewer-c）修复证据
+
+### 对照基线（reviewer-c 的 synthetic probes，旧实现 e9c58b8）
+
+```bash
+# /tmp/m6-c: e9c58b8 src/sync + reviewer-c probes + M4/M5
+node --test test/sync/reviewer-c-probes.test.mjs
+# tests 15, pass 2, fail 13
+```
+
+失败覆盖：repair candidate 前无 WAL/他人修复误归属、pull-only 新 head/running version recovery、automatic noop 采用未批准 head、syncNow first-adopt noop 未确认、undo 被无关 omission 阻断、damaged revision repair 无路由、JSON null state、rejoin 部分完成被清除、recovery ledger、最终 CAS token 替换、row follower deletion、explicit restore override。
+
+### 当前修复后
+
+```bash
+HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
+# tests 80, pass 80, fail 0
+```
+
+新增真实依赖 pin：M4 `35d23a20ea93a974f616bc57972a881f7661b026`，M5 `3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be`。harness 显式运行实际 probes（`reviewer-c-probes.harness.mjs`, `review-m4-m5-effects.harness.mjs`）并归档 pinned commit；worktree 直接运行只执行 8 个不依赖上游的测试，其余显式 skip。
+
+### R3 覆盖映射
+
+- P1.1：engine/adapter 统一 code-unit item 顺序 + 可达 blob digest/mode 校验；真实 M4 mixed-case capture→M6 engine/bridge→真实 M5 pull/undo 通过；真实 rows.unset 与 package remove/order 维度按 M4 `managed*` 传入，protected row 在 M5 前拒绝。
+- P1.2：M4 `projected.orders` 只传 requested/managed 维度，未请求 rows/present 省略；row follower deletion 走本地效果（remote-only guard 只拒绝无法表达的远端 row/order 删除）；真实 fixture 覆盖 add/replace/delete 与 undo。
+- P1.3：repair operation 在 `prepareHeadRepair`/`repairHead` 前持久化 exact original/candidate generation/bytes/digest；他人设备相同 revision 的修复被识别为 superseded，不再误报 repair-recovered；M10 seam 已接入，legacy M2 fallback 保留。
+- P1.4：recovery 先验证 running DSH 版本、全部配对记录、已提交/已观察 head revision/generation、peer fingerprint，再做 M5 recover/replay；pull-only 新 head 和 running-version 变体均 blocked；undo/restoreUndo 可离线仅用 local proof（明确 scope）。
+- P1.5：pre-CAS 同时比较 generation/revision/raw head digest/opaque validator；同 generation 的字节/validator 替换拒绝；persist 实际 write guard；reconcile token 优先。
+- P1.6：所有 no-op 走 apply 的确认/base reducer；automatic noop 用预览观察的 generation 再核对，head 变化返回 stale；first-adopt syncNow 未确认 blocked、确认后 noop 并记录 base。
+- P1.7：operation 持久化 `rejoinCategories/releasedKeys`，completion 只清除本次实际完成项；恢复也走同一 reducer 并 `updateFieldLedgerFromActions`；显式 restore bypass override 并采用服务器值。
+- P1.8：undo/restoreUndo 使用 affected-key omission proof，不再被无关 capture omission 阻断；undo 本地 proof 足够时 remote 读取 best-effort，恢复本地操作可在无远端可用时推进。
+- P1.9：damaged referenced revision 通过 M10 `prepareHeadRepair`（若存在）/兼容 publish fallback 修复，status 区分 missing/hash-mismatch/forbidden/auth/unavailable，仅 missing/hash-mismatch 生成确认 tag；原始 head 内容保留在 operation/quarantine id，不覆盖未观察数据。
+- M8/F0：connect 在连接验证前显式 `ensureNamespace`（user effect path，preview/status 不写），空 DAV connect 通过并注册；`vaultId:'default'` 原样使用，缺省时由规范化 base+username 派生稳定 ID；connectionId 绑定 base+user+vault，变化时无 pending 则清空 base/undo/preview，有 pending 拒绝。
+- P2：state 读前 stat 限额、写前序列化限额、phase-specific WAL 校验、JSON null 拒绝、retained blobs 校验；repair DTO 不含 revisionToken/raw validator；status 测试改为拒绝 raw validator 而非合法 `writeStrategy:'etag'`；harness 唯一 mktemp + pinned archive + 缺失即 exit 2。
+
+### R3 未完成
+
+- M10 的真实 lock lifecycle/Apache 未由 M6 执行。
+- M7/M8 live Host/Desktop mixed-case facade F0/F1/F2 需用下一 pinned assembly 重跑；M6 已给出 connect namespace/vaultId 与 connection binding。
+- 跨协调器分布式原子性仍为效果前重验+CAS/fence+事后检测。

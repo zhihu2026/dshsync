@@ -186,6 +186,19 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - **状态安全**：损坏 JSON 或非法 operation 抛 `StateError`，不当作 fresh；undo blob 保留上限 64MB；adapter 不跨 capture 缓存全部 blob。
 - **harness**：M4/M5 通过固定 SHA 校验，缺失/不匹配 exit 2；每次在 `HARNESS_DIR` 下用 `mktemp -d` 子目录并只清理该子目录。
 
+## R3 补充（reviewer-c）
+
+- **统一字节证明**：engine 与 adapter 都用 code-unit item 顺序；canonical proof 只覆盖最终 items 及其可达、已验证 digest/mode 的 blob + `approvedSourceRoots` 覆盖；真实 M4 mixed-case capture→M6→M5 通过。
+- **M4 顺序投影**：只消费 `orders.*.present/managedSlots/managedIds/effective`；未请求的 rows 维度不传给 M5；protected target facts（installed slot/canonical、protectedRowIds/protectedPackages/bundleOrder/rowOrder）传入。
+- **效果 scope**：可表达的效果（文件 write/delete、rows.unset、package remove、managed order）在 remote publish 前按真实 M5 preflight/request 形状验证；无法表达的远端 row/order 删除在 preview/所有执行器统一 `unsupported-effect`；local-only row deletion 走本地效果。
+- **WAL/recovery**：repair 在 `prepareHeadRepair` 前持久化 original/candidate bytes/generation/digest；recovery 比较运行中 DSH 版本、全部认证 peer、committed/observed head generation/revision/token/raw digest；pull-only 失败不会被后续新 head replay；undo/restoreUndo 仅需 local proof 时可离线完成。
+- **no-op**：所有 no-op（首次采用、established、分类重开）走同一 apply reducer；确认先于 base 变更；automatic noop 只采用已验证预览的 generation，head 变化即 stale。
+- **completion delta**：operation 记录本次实际完成 rejoin/release；completion 与 recovery 共用 reducer，保留其他义务；恢复同时更新 field ledger；显式 restore 忽略 override 采用服务器值。
+- **undo omissions**：affected-key 结构化 proof；无关 omission 不再阻断 undo。
+- **damaged revision repair**：M10 `prepareHeadRepair/readRevisionStatus/repairHead({attempt})` 优先；legacy M2 以兼容 publish fallback；仅 missing/hash-mismatch 有确认 tag，forbidden/auth/network/too-large/malformed 分开；原 head 内容保留不覆盖。
+- **connection identity**：connect 在用户效果路径先 `ensureNamespace()` 再 verify/register（preview/status 不写）；`vaultId` 使用显式值（如 `default`），缺省由规范化 baseUrl+username 派生；state 绑定 opaque `connectionId`（base+user+vault），变化时无 pending 清空 base/undo/preview，pending 则拒绝。
+- **状态边界**：state 读前 stat 限额、写前序列化限额；WAL phase-specific 字段校验；JSON null 拒绝；retained blobs 完整性；repair DTO 不含 raw validator/revisionToken。
+
 ## 正确性边界（必须明确）
 
 - 协调层不直接使用 HTTP `If-Match`，也不构造/比较原始弱 ETag。head 的 `revisionToken`（M10：`etag:<strong-etag>` 或 `digest:<sha256>`）优先作为不透明 validator；只有弱 ETag 且无 token → `blocked` `weak-etag`。

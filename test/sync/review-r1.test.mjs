@@ -577,3 +577,24 @@ test('an approval source-root change invalidates the preview proof even when byt
   assert.equal(stale.status, 'stale-preview', JSON.stringify(stale));
   assert.equal(stale.code, 'coverage-changed');
 });
+
+test('connect initializes the WebDAV namespace on an empty server before verifying it', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const port = world.server.port;
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const stateDir = await mkdtemp(join(tmpdir(), 'm6-f0-'));
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir,
+    desktop: { version: world.versions[DEVICE_A], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: `http://127.0.0.1:${port}/`, username: 'u', password: 'p', vaultId: 'default' }) },
+  });
+  const result = await coordinator.connect({ pairWith: [DEVICE_A] });
+  assert.equal(result.vaultId, 'default');
+  assert.equal(world.server.collections.has('/dshsync/v1/default/'), true, 'connect must initialize the server namespace');
+  assert.equal(result.paired, false);
+  assert.equal(typeof result.devices.length, 'number');
+});

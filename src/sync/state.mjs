@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
@@ -21,6 +21,7 @@ export function createInitialState({ deviceId = null } = {}) {
     version: STATE_VERSION,
     deviceId,
     vaultId: null,
+    connectionId: null,
     pairedDeviceIds: [],
     settings: { ...DEFAULT_SETTINGS, categories: [...DEFAULT_SETTINGS.categories] },
     baseRevisionId: null,
@@ -39,13 +40,34 @@ export function createInitialState({ deviceId = null } = {}) {
 
 export function normalizeState(value) {
   const initial = createInitialState();
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return initial;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new StateError('STATE_CORRUPTED', 'coordinator state must be an object');
+  }
   if (value.version !== STATE_VERSION) throw new StateError('STATE_VERSION_UNSUPPORTED', 'coordinator state version is not supported');
   if (value.operation !== null && value.operation !== undefined) {
-    if (typeof value.operation !== 'object' || Array.isArray(value.operation)
-      || typeof value.operation.phase !== 'string' || !OPERATION_PHASES.has(value.operation.phase)
-      || typeof value.operation.id !== 'string' || value.operation.id.length === 0) {
+    const operation = value.operation;
+    if (typeof operation !== 'object' || Array.isArray(operation)
+      || typeof operation.phase !== 'string' || !OPERATION_PHASES.has(operation.phase)
+      || typeof operation.id !== 'string' || operation.id.length === 0
+      || typeof operation.kind !== 'string' || operation.kind.length === 0) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation record is corrupted');
+    }
+    if (operation.localActions !== undefined && !Array.isArray(operation.localActions)) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable operation localActions is corrupted');
+    }
+    if (operation.phase === 'local-pending' || operation.phase === 'local-unknown') {
+      if (typeof operation.approvedSnapshotDigest !== 'string'
+        || typeof operation.expectedAfterSnapshotDigest !== 'string'
+        || !Array.isArray(operation.localActions)) {
+        throw new StateError('OPERATION_WAL_INVALID', 'durable local operation lacks required proofs');
+      }
+    }
+    if (operation.phase === 'remote-pending' && operation.kind !== 'repairRemote' && !operation.target) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its candidate');
+    }
+    if (operation.phase === 'remote-committed' && operation.kind !== 'repairRemote'
+      && (!operation.committed || typeof operation.committed.revision !== 'string')) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable committed operation lacks its observer');
     }
   }
   const state = {
@@ -74,7 +96,7 @@ function clone(value) {
 }
 
 export function createMemoryStateStore(initial = null) {
-  let state = normalizeState(initial);
+  let state = normalizeState(initial ?? createInitialState());
   return {
     async read() {
       return clone(state);
@@ -100,10 +122,11 @@ export async function createFileStateStore({ directory }) {
 
   async function read() {
     try {
-      const bytes = await readFile(file, 'utf8');
-      if (Buffer.byteLength(bytes, 'utf8') > STATE_MAX_BYTES) {
+      const info = await stat(file);
+      if (info.size > STATE_MAX_BYTES) {
         throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
       }
+      const bytes = await readFile(file, 'utf8');
       return normalizeState(JSON.parse(bytes));
     } catch (error) {
       if (error && error.code === 'ENOENT') return createInitialState();
@@ -115,8 +138,12 @@ export async function createFileStateStore({ directory }) {
   async function write(next) {
     const normalized = normalizeState(next);
     await mkdir(dirname(file), { recursive: true });
+    const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > STATE_MAX_BYTES) {
+      throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
+    }
     const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
-    await writeFile(temp, `${JSON.stringify(normalized, null, 2)}\n`, { mode: 0o600 });
+    await writeFile(temp, serialized, { mode: 0o600 });
     await rename(temp, file);
     return clone(normalized);
   }

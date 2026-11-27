@@ -110,6 +110,15 @@ function pickDocuments(ports, snapshotModule) {
   throw new SyncError('invalid-config', 'documents port is required');
 }
 
+export function deriveVaultId({ baseUrl, username } = {}) {
+  let url;
+  try { url = new URL(baseUrl); } catch { throw new SyncError('not-configured', 'WebDAV 地址无效。'); }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new SyncError('not-configured', 'WebDAV 地址必须使用 http(s)。');
+  const path = url.pathname.endsWith('/') ? url.pathname : `${url.pathname}/`;
+  const account = typeof username === 'string' ? username : '';
+  return `vault-${sha256Hex(`${url.origin}${path}\u0000${account}`).slice(0, 40)}`;
+}
+
 function validateWebdav(webdav) {
   if (webdav === null || typeof webdav !== 'object' || Array.isArray(webdav)) {
     throw new SyncError('not-configured', '尚未配置 WebDAV 同步连接。');
@@ -118,8 +127,9 @@ function validateWebdav(webdav) {
   if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
     throw new SyncError('not-configured', '尚未配置 WebDAV 地址。');
   }
-  if (typeof webdav.vaultId !== 'string' || webdav.vaultId.length === 0) {
-    throw new SyncError('not-configured', '尚未配置同步目录标识。');
+  if (webdav.vaultId !== undefined && webdav.vaultId !== null
+    && (typeof webdav.vaultId !== 'string' || !DEVICE_ID_PATTERN.test(webdav.vaultId))) {
+    throw new SyncError('not-configured', '同步目录标识无效。');
   }
   if (webdav.username !== undefined && typeof webdav.username !== 'string') {
     throw new SyncError('invalid-config', 'WebDAV 用户名无效。');
@@ -129,7 +139,7 @@ function validateWebdav(webdav) {
   }
   return {
     baseUrl,
-    vaultId: webdav.vaultId,
+    vaultId: webdav.vaultId ?? null,
     username: webdav.username,
     password: webdav.password,
     allowInsecureHttp: webdav.allowInsecureHttp === true,
@@ -216,6 +226,10 @@ export async function createSyncCoordinator(input = {}) {
   let disposed = false;
   let facadeTail = Promise.resolve();
 
+  function activeOperationState(state) {
+    return state.operation && state.operation.phase !== 'completed' ? state.operation : null;
+  }
+
   function facadeExclusive(work) {
     const run = facadeTail.then(work, work);
     facadeTail = run.then(() => undefined, () => undefined);
@@ -262,7 +276,8 @@ export async function createSyncCoordinator(input = {}) {
 
     const defaults = await loadDefaultPorts();
     const webdav = validateWebdav(await secrets.webdav());
-    const vaultId = webdav.vaultId;
+    const vaultId = webdav.vaultId ?? current.vaultId ?? deriveVaultId(webdav);
+    if (!DEVICE_ID_PATTERN.test(vaultId)) throw new SyncError('not-configured', '同步目录标识无效。');
     const deviceId = current.deviceId;
     if (!isValidDeviceId(deviceId)) throw new SyncError('invalid-config', '本机设备标识无效。');
     const transport = (providedPorts?.transportFactory ?? defaults.createWebDavTransport)({
@@ -324,6 +339,26 @@ export async function createSyncCoordinator(input = {}) {
     if (disposed) throw new SyncError('disposed', '同步协调器已关闭。');
     const current = await currentState();
     const ports = await resolvePorts(current);
+    if (ports.connectionId) {
+      if (current.connectionId && current.connectionId !== ports.connectionId) {
+        if (activeOperationState(current)) {
+          throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
+        }
+        current.connectionId = ports.connectionId;
+        current.baseRevisionId = null;
+        current.lastPreview = null;
+        current.undo = null;
+        current.restoreUndo = null;
+        current.rejoinCategories = [];
+        current.fieldOverrides = [];
+        current.lastResult = null;
+        current.operation = null;
+        await stateStore.write(current);
+      } else if (!current.connectionId) {
+        current.connectionId = ports.connectionId;
+        await stateStore.write(current);
+      }
+    }
     if (!engine || force || engineSignature !== ports.signature) {
       engine = createSyncEngine({
         plan: ports.plan,
@@ -372,18 +407,30 @@ export async function createSyncCoordinator(input = {}) {
       throw new SyncError('passphrase', '口令缺失。');
     }
     const webdav = validateWebdav(await secrets.webdav());
+    const vaultId = webdav.vaultId ?? current.vaultId ?? deriveVaultId(webdav);
     const nextState = normalizeState({
       ...current,
-      vaultId: webdav.vaultId,
+      vaultId,
       pairedDeviceIds: paired,
     });
     const ports = await resolvePorts(nextState);
     const store = ports.store;
     const registry = ports.peers;
+    try {
+      if (typeof store.ensureNamespace !== 'function') {
+        throw new SyncError('invalid-config', 'vault store lacks explicit namespace initialization');
+      }
+      await store.ensureNamespace();
+    } catch (error) {
+      const mapped = describeError(error);
+      throw new SyncError('connection', '无法初始化 WebDAV 同步目录，请检查地址、账号与写入权限。', {
+        reason: mapped.code,
+      });
+    }
     const connection = await store.verifyConnection();
-    if (!connection.ok) {
+    if (!connection.ok || connection.namespaceReady !== true) {
       throw new SyncError('connection', '无法连接 WebDAV 同步目录，请检查地址与账号。', {
-        reason: connection.error?.code ?? null,
+        reason: connection.error?.code ?? (connection.namespaceReady === false ? 'namespace-not-ready' : null),
       });
     }
     let writeStrategy = store.writeStrategy ?? null;
@@ -406,7 +453,7 @@ export async function createSyncCoordinator(input = {}) {
       return stamp({
         status: 'pending',
         code: 'peer-registration-unknown',
-        vaultId: webdav.vaultId,
+        vaultId,
         deviceId: current.deviceId,
         paired: false,
         devices: [],
@@ -430,7 +477,7 @@ export async function createSyncCoordinator(input = {}) {
     const active = await getEngine(true);
     const deviceStatus = await active.devices();
     return stamp({
-      vaultId: webdav.vaultId,
+      vaultId,
       deviceId: current.deviceId,
       paired: deviceStatus.paired,
       devices: deviceStatus.devices,

@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
+import * as snapshot from '../../src/snapshot/index.mjs';
+import { makeFixture, createTransaction } from './helpers/m5-helpers.mjs';
+import { loadUpstream, upstreamSkipReason } from './helpers/availability.mjs';
+const __m4 = await import('../../src/snapshot/index.mjs').catch(() => null);
+const __m5 = await import('../../src/desktop/index.mjs').catch(() => null);
+const SKIP_REAL = (__m4 && __m5) ? false : upstreamSkipReason;
+const version = '0.2.2-rc.5';
+const plugin = '@deepseek-ai/dsh-skill-filesystem';
+const row = { id:'fs-check', slot:plugin, name:plugin, managed:true, disabled:false, config:{ watch:true } };
+const key=`plugin-config:${row.id}#${plugin}#watch`;
+const item=(key,kind,value)=>({key,kind,category:'plugin',value,fingerprint:snapshot.itemFingerprint(kind,value)});
+
+for (const protectedTarget of [false,true]) test(`real M4 capture to real M5 offline unset, protected=${protectedTarget}`, async (t) => {
+  const fixture=await makeFixture({patch:`- id: ${row.id}\n  name: "${plugin}"\n  config:\n    watch: true\n    localDirectory: /fixture-only\n`});
+  t.after(()=>rm(fixture.root,{recursive:true,force:true}));
+  const roots={'dsh-home':await realpath(fixture.dshHome),'agents-home':await realpath(fixture.agentsHome)};
+  const tx=await createTransaction(fixture,{verifyNow:fixture.inventory});
+  const targetRow=protectedTarget? {...row, protected:true}:row;
+  const port=buildDesktopPort({profileDir:fixture.profileDir,dshVersion:version,captureSnapshot:()=>snapshot.captureSnapshot({profileDir:fixture.profileDir,dshVersion:version,dshHome:roots['dsh-home'],agentsHome:roots['agents-home'],inventory:{plugins:[],bundleOrder:[],rowOrder:[],rows:[row]},pluginConfigs:[row]}), projectSnapshot:snapshot.projectSnapshot, target:{roots,installed:[],localMappings:[],rows:[targetRow]}, transaction:tx});
+  const old=(await port.capture()).items.find(i=>i.key===key);
+  assert.equal(old?.value,true);
+  const out=await port.apply({planRevision:'review-unset',expectedLocalDigest:await port.localDigest(),actions:[{key,kind:'setting',action:'delete',item:null}],affected:[{key,kind:'setting',action:'delete',beforeFingerprint:old.fingerprint,afterFingerprint:null}]});
+  const patch=await readFile(join(fixture.profileDir,'cordis.patch.yml'),'utf8');
+  const sample={status:out.status,code:out.code??null,stillPresent:patch.includes('watch: true'),localPreserved:patch.includes('localDirectory: /fixture-only')};
+  if(protectedTarget){assert.equal(sample.status,'rejected');assert.equal(sample.stillPresent,true);}
+  else {assert.equal(sample.status,'committed');assert.equal(sample.stillPresent,false);assert.equal(sample.localPreserved,true);}
+});
+
+test('real M4 protected order survives and unrelated order dimension is omitted', { skip: SKIP_REAL }, async () => {
+  const roots={'dsh-home':'/tmp/fixture-dsh','agents-home':'/tmp/fixture-agents'};
+  const target={roots, installed:[],localMappings:[],rows:[{id:'fs-check',name:plugin},{id:'protected-local',name:plugin,protected:true}],protectedPackages:['protected-bundle'],protectedRowIds:['protected-local'],bundleOrder:['bundle-a','protected-bundle','bundle-b'],rowOrder:['protected-local','fs-check']};
+  const first=item('order:bundles','order',['bundle-a','bundle-b']);
+  const next=item('order:bundles','order',['bundle-b','bundle-a']);
+  const rowItem=item(`plugin-row:${row.id}#${plugin}`,'setting',{name:plugin,disabled:false});
+  const source={kind:'dsh-desktop',dshVersion:version,os:'test',profile:'fixture'};
+  const captured={schema:snapshot.SNAPSHOT_SCHEMA,source,items:[first,rowItem],blobs:new Map(),omissions:[]};
+  let request;
+  const port=buildDesktopPort({profileDir:'/tmp/fixture-profile',dshVersion:version,captureSnapshot:async()=>captured,projectSnapshot:snapshot.projectSnapshot,transaction:{async apply(r){request=r;return {status:'committed'};}},target});
+  assert.equal((await port.apply({actions:[{key:first.key,kind:'order',action:'restore',item:next}]})).status,'committed');
+  assert.deepEqual(request.order.bundles,['bundle-b','protected-bundle','bundle-a']);
+  assert.deepEqual(request.order.managedSlots,['bundle-b','bundle-a']);
+  assert.ok(request.order.rows == null,JSON.stringify(request.order));
+});
+
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createSyncEngine } from '../../src/sync/engine.mjs';
+import { setupWorld, DEVICE_A as A, DEVICE_B as B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from './helpers/world.mjs';
+
+for (const upperCase of [true,false]) test(`real M4 → M6 engine/bridge → real M5 file pull shares one canonical approval order, mixed case=${upperCase}`, { skip: SKIP_REAL }, async(t)=>{
+  const fixture=await makeFixture();
+  t.after(()=>rm(fixture.root,{recursive:true,force:true}));
+  const roots={'dsh-home':await realpath(fixture.dshHome),'agents-home':await realpath(fixture.agentsHome)};
+  await mkdir(join(roots['agents-home'],'skills'),{recursive:true});
+  await writeFile(join(roots['agents-home'],'AGENTS.md'),'before\n');
+  await writeFile(join(roots['agents-home'],'skills',upperCase?'Z.md':'z.md'),'Z\n');
+  await writeFile(join(roots['agents-home'],'skills','a.md'),'a\n');
+  const tx=await createTransaction(fixture,{verifyNow:fixture.inventory});
+  const port=buildDesktopPort({profileDir:fixture.profileDir,dshVersion:version,captureSnapshot:()=>snapshot.captureSnapshot({profileDir:fixture.profileDir,dshVersion:version,dshHome:roots['dsh-home'],agentsHome:roots['agents-home'],inventory:{plugins:[],bundleOrder:[],rowOrder:[],rows:[]},pluginConfigs:[]}),projectSnapshot:snapshot.projectSnapshot,target:{roots,installed:[],localMappings:[],rows:[]},transaction:tx});
+  const w=await setupWorld(t,{desktopB:port});
+  const current=await port.capture();
+  const body=Buffer.from('after\n');
+  const digest=snapshot.sha256Digest(body);
+  const agents=current.items.find(i=>i.value?.path==='AGENTS.md');
+  const updated={...agents.value,contentDigest:digest};
+  const items=current.items.map(i=>i.key===agents.key? {...agents,value:updated,fingerprint:snapshot.itemFingerprint('file',updated),ref:`blob:${digest}`}:i);
+  const blobs=new Map(current.blobs); blobs.set(digest,body);
+  await w.publishDirect({items,blobs});
+  const e=w.engines[B];
+  const p=await e.preview();
+  assert.equal(p.status,'ready',JSON.stringify(p));
+  const r=await e.apply({revision:p.observation.planRevision,confirmFirstPull:true});
+  const got=await readFile(join(roots['agents-home'],'AGENTS.md'),'utf8');
+  assert.deepEqual({result:r.status,code:r.code??null,got},{result:'applied',code:null,got:'after\n'});
+  const undone=await e.undo({revision:r.undoRevision});
+  assert.equal(undone.status,'undone',JSON.stringify(undone));
+  assert.equal(await readFile(join(roots['agents-home'],'AGENTS.md'),'utf8'),'before\n');
+});

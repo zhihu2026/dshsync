@@ -55,15 +55,22 @@ function requireHash(text) {
   return createHash('sha256').update(text).digest('hex');
 }
 
+function codeUnitOrder(left, right) {
+  return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+}
+
 function snapshotDigest(items, blobs, coverage = null) {
-  const sortedItems = [...items].sort((left, right) => left.key.localeCompare(right.key));
+  const sortedItems = [...items].sort(codeUnitOrder);
   const digests = new Set();
   for (const item of sortedItems) {
     if (item?.kind === 'file' && typeof item.value?.contentDigest === 'string') digests.add(item.value.contentDigest);
   }
   const rows = [...digests].sort().map((digest) => {
     const bytes = blobs instanceof Map ? blobs.get(digest) : undefined;
-    return [digest, bytes === undefined ? null : requireHash(Buffer.from(bytes))];
+    if (!bytes) throw new SyncError('missing-local-blob', '本机文件字节不可用，拒绝继续。');
+    const actual = requireHash(Buffer.from(bytes));
+    if (`sha256:${actual}` !== digest) throw new SyncError('blob-digest-mismatch', '本机文件字节与其摘要不一致，拒绝继续。');
+    return [digest, actual];
   });
   return `sha256:${requireHash(stableStringify({ items: sortedItems, blobs: rows, coverage: coverage ?? null }))}`;
 }
@@ -96,7 +103,7 @@ function applyActionsToItems(items, actions, blobs) {
       }
     }
   }
-  return [...map.values()].sort((left, right) => left.key.localeCompare(right.key));
+  return [...map.values()].sort(codeUnitOrder);
 }
 
 /**
@@ -273,21 +280,30 @@ export function buildDesktopPort(options = {}) {
     };
     const projectedOrders = projected.orders;
     const protectedPackages = effectiveTarget?.protectedPackages ?? [];
-    const managedSlots = Array.isArray(projectedOrders?.bundles?.requested)
-      ? projectedOrders.bundles.requested
-      : installedFacts
-        .filter((entry) => entry.source?.kind !== 'built-in' && !protectedPackages.includes(entry.slot) && !protectedPackages.includes(entry.name))
-        .map((entry) => entry.slot)
-        .filter(Boolean);
-    const order = orderChanged
+    const bundlesPresent = projectedOrders?.bundles?.present === true;
+    const rowsPresent = projectedOrders?.rows?.present === true;
+    const managedSlots = Array.isArray(projectedOrders?.bundles?.managedSlots)
+      ? projectedOrders.bundles.managedSlots
+      : Array.isArray(projectedOrders?.bundles?.requested)
+        ? projectedOrders.bundles.requested
+        : installedFacts
+          .filter((entry) => entry.source?.kind !== 'built-in' && !protectedPackages.includes(entry.slot) && !protectedPackages.includes(entry.name))
+          .map((entry) => entry.slot)
+          .filter(Boolean);
+    const managedIds = Array.isArray(projectedOrders?.rows?.managedIds)
+      ? projectedOrders.rows.managedIds
+      : Array.isArray(projectedOrders?.rows?.requested)
+        ? projectedOrders.rows.requested
+        : [];
+    const order = (bundlesPresent || rowsPresent) && orderChanged
       ? {
-        bundles: Array.isArray(projectedOrders?.bundles?.effective)
-          ? projectedOrders.bundles.effective
-          : resultOrder?.bundles ?? [],
-        rows: Array.isArray(projectedOrders?.rows?.effective)
-          ? projectedOrders.rows.effective
-          : resultOrder?.rows ?? [],
-        managedSlots,
+        ...(bundlesPresent ? {
+          bundles: Array.isArray(projectedOrders?.bundles?.effective)
+            ? projectedOrders.bundles.effective
+            : resultOrder?.bundles ?? [],
+          managedSlots,
+        } : {}),
+        ...(rowsPresent ? { rows: managedIds } : {}),
       }
       : null;
     const m5Request = {

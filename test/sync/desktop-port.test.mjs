@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildDesktopPort, createDesktopPort } from '../../src/sync/desktop-port.mjs';
 
+import { createHash as __hash } from 'node:crypto';
+const __v1 = Buffer.from('v1\n');
+const __v1Digest = `sha256:${__hash('sha256').update(__v1).digest('hex')}`;
+
 function fakeSnapshot() {
   return {
     schema: 'dshsync/snapshot@1',
@@ -14,13 +18,13 @@ function fakeSnapshot() {
         key: 'file:instruction/agents-home/AGENTS.md',
         kind: 'file',
         category: 'instruction',
-        value: { root: 'agents-home', path: 'AGENTS.md', contentDigest: 'sha256:abc', mode: 0o644 },
+        value: { root: 'agents-home', path: 'AGENTS.md', contentDigest: __v1Digest, mode: 0o644 },
         fingerprint: 'sha256:file',
-        ref: 'blob:sha256:abc',
+        ref: `blob:${__v1Digest}`,
       },
     ],
     omissions: [],
-    blobs: new Map([['sha256:abc', Buffer.from('v1\n')]]),
+    blobs: new Map([[__v1Digest, __v1]]),
   };
 }
 
@@ -53,7 +57,7 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
   const captured = await port.capture();
   assert.equal(captured.items.length, 4);
   assert.equal(captured.dshVersion, '0.2.2-rc.5');
-  assert.ok(Buffer.from(port.readBlob('blob:sha256:abc')).equals(Buffer.from('v1\n')));
+  assert.ok(Buffer.from(port.readBlob(`blob:${__v1Digest}`)).equals(Buffer.from('v1\n')));
 
   const newFile = structruedCloneSafe(captured.items.find((item) => item.kind === 'file'));
   newFile.value.contentDigest = 'sha256:new';

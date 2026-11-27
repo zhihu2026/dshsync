@@ -10,8 +10,8 @@ HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
-M4_SHA_EXPECTED="${M4_SHA:-6894cf7c718d48f7bc177837777c261dfb2c9aeb}"
-M5_SHA_EXPECTED="${M5_SHA:-5ae7e07}"
+M4_SHA_EXPECTED="${M4_SHA:-35d23a20ea93a974f616bc57972a881f7661b026}"
+M5_SHA_EXPECTED="${M5_SHA:-3cb4dfaf3a5f56aa73555fcf85189f6e4b1185be}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
 trap 'rm -rf "$HARNESS"' EXIT
@@ -36,4 +36,4 @@ git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop | tar -x -C "$HARNESS"
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
-node --test test/sync/*.test.mjs
+node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs

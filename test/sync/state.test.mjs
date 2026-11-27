@@ -26,6 +26,8 @@ test('valid durable state and operation roundtrip', async () => {
   state.operation = {
     id: 'op-1', kind: 'apply', phase: 'remote-pending', planRevision: 'sha256:p',
     localActions: [], undo: null, reason: null, transaction: null,
+    target: { revisionId: 'a'.repeat(64) }, committed: null,
+    remoteBefore: { generation: null, revision: null, validator: null, peerFingerprint: null },
   };
   await memory.write(state);
   const read = await memory.read();

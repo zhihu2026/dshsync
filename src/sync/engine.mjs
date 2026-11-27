@@ -317,6 +317,7 @@ export function createSyncEngine(ports = {}) {
   function unsupportedPlanEffect(planObject) {
     for (const entry of planObject.items) {
       if (!['delete-local', 'delete-remote', 'delete-both'].includes(entry.action)) continue;
+      if (!REMOTE_MUTATING.has(entry.action)) continue;
       if (entry.kind === 'setting' && entry.key.startsWith('plugin-row:')) return { key: entry.key, kind: entry.kind, reason: 'row-removal-unsupported' };
       if (entry.kind === 'order') return { key: entry.key, kind: entry.kind, reason: 'order-removal-unsupported' };
     }
@@ -377,6 +378,26 @@ export function createSyncEngine(ports = {}) {
       items: document.items,
       snapshot: document.snapshot,
     };
+  }
+
+  async function revisionStatus(revisionId) {
+    if (typeof store.readRevisionStatus === 'function') {
+      try { return await store.readRevisionStatus(revisionId); } catch { return { status: 'unavailable' }; }
+    }
+    try {
+      const revision = await store.readRevision(revisionId);
+      return { status: 'ok', bytes: revision.bytes, etag: revision.etag };
+    } catch (error) {
+      const code = error?.code;
+      if (code === 'REVISION_NOT_FOUND') return { status: 'missing' };
+      if (code === 'REVISION_INTEGRITY') return { status: 'hash-mismatch' };
+      if (code === 'AUTH') return { status: 'auth' };
+      if (code === 'FORBIDDEN') return { status: 'forbidden' };
+      if (code === 'RESPONSE_TOO_LARGE') return { status: 'too-large' };
+      if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'SERVER') return { status: 'unavailable' };
+      if (error?.name === 'SealError') return { status: 'malformed' };
+      return { status: 'unavailable' };
+    }
   }
 
   async function readBase(passphrase, state) {
@@ -496,6 +517,10 @@ export function createSyncEngine(ports = {}) {
     return { rows, remoteDshVersion: rows[0].dshVersion, fingerprint };
   }
 
+  function tryIdentity(rawVersion) {
+    try { return planIdentity(rawVersion); } catch { return null; }
+  }
+
   function planIdentity(rawVersion) {
     if (typeof plan.versionIdentity === 'function') return plan.versionIdentity(rawVersion);
     if (typeof rawVersion !== 'string' || rawVersion.length === 0) throw new Error('bad version');
@@ -506,8 +531,9 @@ export function createSyncEngine(ports = {}) {
     return digestItems(plan, items);
   }
 
-  function localDigest(planObject, local) {
-    return engineDigest(scopedItems(local.items, planObject));
+  function localDigest(planObject, local, omitKeys = []) {
+    const omit = new Set(omitKeys);
+    return engineDigest(scopedItems(local.items, planObject).filter((item) => !omit.has(item.key)));
   }
 
   function expectedLocalAfter(planObject, local) {
@@ -545,17 +571,25 @@ export function createSyncEngine(ports = {}) {
     return JSON.stringify(value);
   }
 
+  function codeUnitOrder(left, right) {
+    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+  }
+
   function snapshotProof(items, blobs, coverage = null) {
+    const sortedItems = [...items].sort(codeUnitOrder);
     const digests = new Set();
-    for (const item of items) {
+    for (const item of sortedItems) {
       if (item?.kind === 'file' && typeof item.value?.contentDigest === 'string') digests.add(item.value.contentDigest);
     }
     const rows = [];
     for (const digest of [...digests].sort()) {
       const bytes = blobs instanceof Map ? blobs.get(digest) : undefined;
-      rows.push([digest, bytes === undefined ? null : sha256Hex(Buffer.from(bytes))]);
+      if (!bytes) throw new SyncError('missing-local-blob', '本机快照包含没有已验证字节的文件，拒绝继续。');
+      const actual = sha256Hex(Buffer.from(bytes));
+      if (`sha256:${actual}` !== digest) throw new SyncError('blob-digest-mismatch', '本机文件字节与其摘要不一致，拒绝继续。');
+      rows.push([digest, actual]);
     }
-    return `sha256:${sha256Hex(stableStringify({ items, blobs: rows, coverage: coverage ?? null }))}`;
+    return `sha256:${sha256Hex(stableStringify({ items: sortedItems, blobs: rows, coverage: coverage ?? null }))}`;
   }
 
   function fullSnapshotDigest(local) {
@@ -573,7 +607,7 @@ export function createSyncEngine(ports = {}) {
     if (remoteBlobs instanceof Map) {
       for (const [digest, bytes] of remoteBlobs) blobs.set(digest, Buffer.from(bytes));
     }
-    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs, local.coverage ?? null);
+    return snapshotProof([...map.values()], blobs, local.coverage ?? null);
   }
 
   function retainedFileBlobs(local, actions) {
@@ -610,7 +644,7 @@ export function createSyncEngine(ports = {}) {
     if (extraBlobs instanceof Map) {
       for (const [digest, bytes] of extraBlobs) blobs.set(digest, Buffer.from(bytes));
     }
-    return snapshotProof([...map.values()].sort((left, right) => left.key.localeCompare(right.key)), blobs, local.coverage ?? null);
+    return snapshotProof([...map.values()], blobs, local.coverage ?? null);
   }
 
   function sanitizePending(operation) {
@@ -912,6 +946,28 @@ export function createSyncEngine(ports = {}) {
     return overrides;
   }
 
+  function updateFieldLedgerFromActions(state, actions) {
+    const entries = new Map((state.fieldOverrides ?? []).map((entry) => [entry.key, entry]));
+    for (const action of actions) {
+      if (!portableFieldEntry(action.item)) {
+        if (action.action === 'delete') entries.delete(action.key);
+        continue;
+      }
+      if (action.action === 'restore') {
+        entries.set(action.key, {
+          key: action.key,
+          before: action.previousLocal ?? null,
+          after: action.item,
+          recognizedAt: nowIso(now),
+          released: false,
+        });
+      } else {
+        entries.delete(action.key);
+      }
+    }
+    state.fieldOverrides = [...entries.values()];
+  }
+
   function updateFieldLedger(state, planObject) {
     const ledger = state.fieldOverrides ?? [];
     const entries = new Map(ledger.map((entry) => [entry.key, entry]));
@@ -1001,7 +1057,7 @@ export function createSyncEngine(ports = {}) {
       headGeneration: headGenerationOf(context.remote.headRead),
       headRevision: context.remote.head?.revision ?? null,
       headValidator: context.remote.validator ?? null,
-      localDigest: localDigest(planObject, context.local),
+      localDigest: localDigest(planObject, context.local, (context.overrides ?? []).map((entry) => entry.key)),
       localDshVersion: context.local.dshVersion,
       remoteDshVersion: context.peer.remoteDshVersion,
       peerFingerprint: context.peer.fingerprint,
@@ -1024,13 +1080,14 @@ export function createSyncEngine(ports = {}) {
     return observation;
   }
 
-  function observationMatches(saved, context, planObject, { checkPlan = true } = {}) {
+  function observationMatches(saved, context, planObject, { checkPlan = true, omitKeys = [] } = {}) {
     const headGeneration = headGenerationOf(context.remote.headRead);
     if (saved.headGeneration !== headGeneration) return { ok: false, code: 'head-changed' };
     if ((saved.headRevision ?? null) !== (context.remote.head?.revision ?? null)) return { ok: false, code: 'head-changed' };
     if ((saved.headValidator ?? null) !== (context.remote.validator ?? null)) return { ok: false, code: 'head-changed' };
     if (saved.peerFingerprint !== context.peer.fingerprint) return { ok: false, code: 'peer-changed' };
-    if (saved.localDigest !== localDigest(planObject, context.local)) return { ok: false, code: 'local-changed' };
+    const effectiveOmit = [...new Set([...omitKeys, ...(saved.overrides ?? [])])];
+    if (saved.localDigest !== localDigest(planObject, context.local, effectiveOmit)) return { ok: false, code: 'local-changed' };
     const savedOverrides = [...(saved.overrides ?? [])].sort();
     const currentOverrides = (context.overrides ?? []).map((entry) => entry.key).sort();
     if (savedOverrides.join('\u0000') !== currentOverrides.join('\u0000')) return { ok: false, code: 'override-changed' };
@@ -1415,6 +1472,8 @@ export function createSyncEngine(ports = {}) {
       committed: null,
       localActions,
       undo,
+      rejoinCategories: planObject.rejoinCategories ?? [],
+      releasedKeys: planObject.releasedKeys ?? [],
       reason: null,
       transaction: null,
       startedAt: nowIso(now),
@@ -1498,6 +1557,15 @@ export function createSyncEngine(ports = {}) {
         state.operation = null;
         await writeState(state);
         return staleResult(operation, 'head-changed-before-write', { planRevision: planObject.revision });
+      }
+      const approvedHeadDigest = context.remote.headRead?.raw ? sha256Hex(Buffer.from(context.remote.headRead.raw)) : null;
+      const nowHeadDigest = headNow.raw ? sha256Hex(Buffer.from(headNow.raw)) : null;
+      const validatorChanged = (validatorNow ?? null) !== (context.remote.validator ?? null);
+      if (approvedHeadDigest && nowHeadDigest && approvedHeadDigest !== nowHeadDigest
+        && validatorChanged) {
+        state.operation = null;
+        await writeState(state);
+        return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
       }
       try {
         const peerNow = await readPeers(state, headNow.head);
@@ -1723,11 +1791,15 @@ export function createSyncEngine(ports = {}) {
     else if (op.consume === 'restoreUndo') state.restoreUndo = null;
     else if (op.consume === 'restore') state.restoreUndo = op.restoreRecord ?? state.restoreUndo;
     else state.undo = op.undo ?? state.undo;
+    if (op.kind === 'apply' || op.kind === 'follow') {
+      updateFieldLedgerFromActions(state, op.localActions ?? []);
+      const doneRejoin = new Set(op.rejoinCategories ?? []);
+      state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !doneRejoin.has(category));
+    }
     state.operation = null;
     state.pending = null;
     state.localTransaction = null;
     state.resumeFollow = null;
-    state.rejoinCategories = [];
   }
 
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
@@ -1890,7 +1962,6 @@ export function createSyncEngine(ports = {}) {
     if (previewed.status === 'blocked' || previewed.status === 'conflict' || previewed.status === 'stale-preview') {
       return {...previewed, operation: 'sync'};
     }
-    if (previewed.status === 'noop') return {...previewed, operation: 'sync'};
     const applied = await apply({
       revision: previewed.observation.planRevision,
       choices: options.choices,
@@ -1946,6 +2017,9 @@ export function createSyncEngine(ports = {}) {
       if (previewed.status === 'noop') {
         let head = null;
         try { head = await store.readHead({ allowMissingEtag: true }); } catch { head = null; }
+        if (head?.invalid || (head?.head?.generation ?? null) !== (previewed.observation?.headGeneration ?? null)) {
+          return note({ ...previewed, status: 'stale-preview', code: 'head-changed', planRevision: previewed.observation?.planRevision ?? null, changed: { local: 0, remote: 0 } });
+        }
         if (head?.head) state.baseRevisionId = head.head.revision;
         state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !(previewed.plan?.rejoinCategories ?? []).includes(category));
         state.settings = settings;
@@ -2139,15 +2213,6 @@ export function createSyncEngine(ports = {}) {
           return { status: 'blocked', operation: 'undo', code: 'stale-undo', message: '撤销记录已过期，请重新预览。' };
         }
         const local = await captureLocal();
-        if (!local.absentKeys && local.omissions.length > 0) {
-          return {
-            status: 'blocked',
-            operation: 'undo',
-            code: 'undo-unverified',
-            message: '无法完整读取本机状态，不能确认撤销目标的缺席状态，已拒绝撤销。',
-            omissions: local.omissions.map((entry) => ({ category: entry.category ?? null, reason: entry.reason ?? null })),
-          };
-        }
         const current = undoCurrent(local, record.record);
         if (current.blocked) {
           return {
@@ -2192,10 +2257,16 @@ export function createSyncEngine(ports = {}) {
         const beforeDigest = typeof desktop.localDigest === 'function'
           ? await desktop.localDigest()
           : approvedSemanticDigest;
-        let headRead;
-        try { headRead = await store.readHead({ allowMissingEtag: true }); } catch (error) { return fault('undo', error); }
-        if (headRead.invalid) return { status: 'blocked', operation: 'undo', code: 'head-invalid', message: '服务器指针无效，拒绝本机撤销。' };
-        const peerNow = await readPeers(state, headRead.head);
+        let headRead = null;
+        let peerNow = null;
+        try {
+          headRead = await store.readHead({ allowMissingEtag: true });
+          if (headRead.invalid) headRead = null;
+          else peerNow = await readPeers(state, headRead.head);
+        } catch {
+          headRead = null;
+          peerNow = null;
+        }
         const operation = {
           id: `op-${randomUUID()}`,
           kind: 'undo',
@@ -2209,10 +2280,10 @@ export function createSyncEngine(ports = {}) {
           expectedAfterDigest,
           expectedAfterSnapshotDigest,
           remoteBefore: {
-            generation: headRead.head?.generation ?? null,
-            revision: headRead.head?.revision ?? null,
-            validator: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null,
-            peerFingerprint: peerNow.fingerprint,
+            generation: headRead?.head?.generation ?? null,
+            revision: headRead?.head?.revision ?? null,
+            validator: headRead ? (headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null) : null,
+            peerFingerprint: peerNow?.fingerprint ?? null,
           },
           target: null,
           committed: null,
@@ -2322,22 +2393,21 @@ export function createSyncEngine(ports = {}) {
         const categories = saved.categories ?? settings.categories;
         const prepared = await prepare({ mode: 'follow-server', categories, choices: [], firstJoinAuthority: 'server', state });
         if (prepared.blocked) return { ...prepared.blocked, operation: 'restore' };
-        const match = observationMatches(saved, prepared, prepared.plan, { checkPlan: false });
+        const match = observationMatches(saved, prepared, prepared.plan, { checkPlan: false, omitKeys: saved.overrides ?? [] });
         if (!match.ok) {
           lastPreview = null;
           return staleResult('restore', match.code);
         }
-        const planObject = buildContextPlan({
+        const planObject = buildPlanObject({
           mode: 'follow-server',
           categories,
           choices: [],
           firstJoinAuthority: 'server',
           local: prepared.local,
           remote: prepared.remote,
-          base: prepared.base,
+          base: { items: null },
           peer: prepared.peer,
-          overrides: prepared.overrides,
-          state,
+          overrides: [],
         });
         if (planObject.status === 'blocked') return blockedFromPlan('restore', planObject, prepared);
         if (planObject.status === 'noop') {
@@ -2357,8 +2427,8 @@ export function createSyncEngine(ports = {}) {
         }
         const recheck = await prepare({ mode: 'follow-server', categories, choices: [], firstJoinAuthority: 'server', state });
         if (recheck.blocked) return { ...recheck.blocked, operation: 'restore' };
-        const recheckMatch = observationMatches(saved, recheck, planObject, { checkPlan: false });
-        if (!recheckMatch.ok || recheck.plan.revision !== planObject.revision) {
+        const recheckMatch = observationMatches(saved, recheck, planObject, { checkPlan: false, omitKeys: saved.overrides ?? [] });
+        if (!recheckMatch.ok) {
           return staleResult('restore', recheckMatch.code ?? 'plan-changed');
         }
         const localActions = localActionsOf(planObject);
@@ -2508,14 +2578,6 @@ export function createSyncEngine(ports = {}) {
           return { status: 'blocked', operation: 'restoreUndo', code: 'stale-undo', message: '恢复撤销记录已过期。' };
         }
         const local = await captureLocal();
-        if (!local.absentKeys && local.omissions.length > 0) {
-          return {
-            status: 'blocked',
-            operation: 'restoreUndo',
-            code: 'undo-unverified',
-            message: '无法完整读取本机状态，已拒绝撤销恢复。',
-          };
-        }
         const current = undoCurrent(local, entry.record);
         if (current.blocked) {
           return {
@@ -2560,15 +2622,21 @@ export function createSyncEngine(ports = {}) {
         const beforeDigest = typeof desktop.localDigest === 'function'
           ? await desktop.localDigest()
           : approvedSemanticDigest;
-        let headRead;
-        try { headRead = await store.readHead({ allowMissingEtag: true }); } catch (error) { return fault('restoreUndo', error); }
-        if (headRead.invalid) return { status: 'blocked', operation: 'restoreUndo', code: 'head-invalid', message: '服务器指针无效，拒绝本机撤销恢复。' };
-        const peerNow = await readPeers(state, headRead.head);
+        let headRead = null;
+        let peerNow = null;
+        try {
+          headRead = await store.readHead({ allowMissingEtag: true });
+          if (headRead.invalid) headRead = null;
+          else peerNow = await readPeers(state, headRead.head);
+        } catch {
+          headRead = null;
+          peerNow = null;
+        }
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
           expectedAfterDigest, expectedAfterSnapshotDigest,
-          remoteBefore: { generation: headRead.head?.generation ?? null, revision: headRead.head?.revision ?? null, validator: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null, peerFingerprint: peerNow.fingerprint },
+          remoteBefore: { generation: headRead?.head?.generation ?? null, revision: headRead?.head?.revision ?? null, validator: headRead ? (headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null) : null, peerFingerprint: peerNow?.fingerprint ?? null },
           target: null, committed: null, localActions: undoResult.actions, undo: null, retainedBlobs: entry.blobs ?? null, consume: 'restoreUndo',
           reason: null, transaction: null, startedAt: nowIso(now),
         };
@@ -2621,20 +2689,48 @@ export function createSyncEngine(ports = {}) {
       if (pendingOperation) return operationFence(pendingOperation, 'repairRemote');
       try {
         const headRead = await store.readHead({ allowMissingEtag: true });
-        if (!headRead.invalid) {
+        let invalidRepresentation = headRead.invalid;
+        let damagedRevision = null;
+        if (headRead.invalid === null && headRead.head) {
+          const revision = await revisionStatus(headRead.head.revision);
+          if (revision.status === 'missing' || revision.status === 'hash-mismatch') {
+            damagedRevision = {
+              status: revision.status,
+              head: headRead.head,
+              raw: headRead.raw,
+              etag: headRead.etag,
+              validator: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag,
+            };
+            invalidRepresentation = {
+              reason: `head-revision-${revision.status}`,
+              etag: headRead.etag,
+              bytes: headRead.raw,
+            };
+          } else if (revision.status !== 'ok') {
+            return {
+              status: 'blocked', operation: 'repairRemote', code: `head-revision-${revision.status}`,
+              message: '服务器指针引用的修订当前不可用，且不属于已确认损坏，拒绝修复。',
+            };
+          } else {
+            return { status: 'blocked', operation: 'repairRemote', code: 'head-valid', message: '服务器同步指针正常，不允许执行上传修复。' };
+          }
+        }
+        if (invalidRepresentation === null) {
           return { status: 'blocked', operation: 'repairRemote', code: 'head-valid', message: '服务器同步指针正常，不允许执行上传修复。' };
         }
         const repairable = ['invalid-json', 'invalid-revision', 'unexpected-fields',
           'invalid-created-at', 'invalid-device-id', 'invalid-generation', 'invalid-parent'];
-        if (!repairable.includes(headRead.invalid.reason)) {
+        if (!damagedRevision && !repairable.includes(invalidRepresentation.reason)) {
           return {
             status: 'blocked', operation: 'repairRemote', code: 'head-not-repairable',
             message: '该服务器同步指针不属于可显式修复的异常表示。',
-            reason: headRead.invalid.reason,
+            reason: invalidRepresentation.reason,
           };
         }
-        const tag = invalidHeadTag({ vaultId, headRead });
-        const generation = headGenerationOf(headRead);
+        const tag = invalidHeadTag({ vaultId, headRead: { invalid: invalidRepresentation } });
+        const generation = damagedRevision
+          ? (damagedRevision.head.generation ?? null)
+          : headGenerationOf(headRead);
         if (options.confirmationTag !== tag) {
           return staleResult('repairRemote', 'confirmation-tag-mismatch', {
             expectedHeadGeneration: generation,
@@ -2686,10 +2782,18 @@ export function createSyncEngine(ports = {}) {
             message: '保存的有效快照版本与本机 DSH 版本不一致，拒绝建立新的同步指针。',
           };
         }
+        let sealedRepair = null;
+        let repairRevision = state.baseRevisionId;
+        if (damagedRevision) {
+          const baseRevision = await store.readRevision(state.baseRevisionId);
+          const entries = await snapshots.unpack(baseRevision.bytes, await resolvePassphrase());
+          sealedRepair = await snapshots.pack(entries, await resolvePassphrase());
+          repairRevision = sha256Hex(sealedRepair);
+        }
         const newHead = {
           format: 'dshsync.head/1',
-          revision: state.baseRevisionId,
-          parent: null,
+          revision: repairRevision,
+          parent: damagedRevision ? damagedRevision.head.revision : null,
           deviceId,
           createdAt: nowIso(now),
         };
@@ -2703,50 +2807,143 @@ export function createSyncEngine(ports = {}) {
         if (peerAdjacent.fingerprint !== peerGate.fingerprint) {
           return { status: 'blocked', operation: 'repairRemote', code: 'peer-changed-before-repair', message: '设备版本在修复前变化，已停止。' };
         }
+        const repairOperation = {
+          id: `op-${randomUUID()}`,
+          kind: 'repairRemote',
+          vaultId,
+          deviceId,
+          phase: 'remote-pending',
+          planRevision: null,
+          mode: null,
+          categories: null,
+          localActions: [],
+          undo: null,
+          target: {
+            revisionId: newHead.revision,
+            candidate: {
+              revision: newHead.revision,
+              parent: newHead.parent,
+              deviceId: newHead.deviceId,
+              createdAt: newHead.createdAt,
+            },
+            observedHead: {
+              reason: invalidRepresentation.reason,
+              etag: invalidRepresentation.etag ?? null,
+              digest: invalidRepresentation.bytes ? sha256Hex(Buffer.from(invalidRepresentation.bytes)) : null,
+            },
+          },
+          remoteBefore: {
+            generation,
+            revision: damagedRevision ? damagedRevision.head.revision : null,
+            validator: invalidRepresentation.etag ?? null,
+            peerFingerprint: peerGate.fingerprint,
+          },
+          committed: null,
+          reason: null,
+          transaction: null,
+          startedAt: nowIso(now),
+        };
+        state.operation = repairOperation;
+        await writeState(state);
         let result;
         try {
-          result = await store.repairHead({ invalid: headRead.invalid, newHead });
+          if (damagedRevision && typeof store.prepareHeadRepair === 'function') {
+            const candidate = await store.prepareHeadRepair({
+              kind: 'damaged-revision',
+              observedHead: {
+                bytes: Buffer.from(headRead.raw),
+                etag: headRead.etag ?? null,
+                digest: sha256Hex(Buffer.from(headRead.raw)),
+                revisionToken: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null,
+                head: headRead.head,
+              },
+              damage: { revision: damagedRevision.head.revision, status: damagedRevision.status },
+              newHead: {
+                format: 'dshsync.head/1',
+                revision: state.baseRevisionId,
+                parent: null,
+                deviceId,
+                createdAt: nowIso(now),
+              },
+            });
+            repairOperation.target = {
+              revisionId: candidate.head.revision,
+              candidateDigest: candidate.digest,
+              candidateGeneration: candidate.generation,
+              candidateBytes: Buffer.from(candidate.bytes).toString('base64'),
+              candidate: {
+                revision: candidate.head.revision,
+                parent: candidate.head.parent,
+                deviceId: candidate.head.deviceId,
+                createdAt: candidate.head.createdAt,
+              },
+            };
+            state.operation = repairOperation;
+            await writeState(state);
+            const attempt = await store.repairHead({ attempt: candidate });
+            if (attempt.status === 'applied' || attempt.status === 'exact-landed') {
+              result = { ...attempt, head: attempt.head ?? candidate.head };
+            } else if (attempt.status === 'superseded') {
+              state.operation = null;
+              await writeState(state);
+              return staleResult('repairRemote', 'remote-superseded');
+            } else if (attempt.status === 'unchanged-original') {
+              state.operation = null;
+              await writeState(state);
+              return { status: 'stale-preview', operation: 'repairRemote', code: 'repair-not-applied', message: '条件写入未落地；请重新观察后再试。' };
+            } else if (attempt.status === 'refused') {
+              state.operation = null;
+              await writeState(state);
+              return { status: 'blocked', operation: 'repairRemote', code: attempt.reason ?? 'repair-refused', message: '服务器拒绝了修复候选。' };
+            } else {
+              repairOperation.reason = attempt.reason ?? 'repair-outcome-unknown';
+              state.operation = repairOperation;
+              await writeState(state);
+              return { status: 'unknown', operation: 'repairRemote', code: 'repair-outcome-unknown', pending: sanitizePending(repairOperation) };
+            }
+          } else if (damagedRevision) {
+            result = await store.publish({ sealedBytes: sealedRepair, deviceId, expectedEtag: headRead.etag });
+            if (result.status === 'conflict') {
+              state.operation = null;
+              await writeState(state);
+              return staleResult('repairRemote', 'head-representation-changed');
+            }
+            if (result.status === 'unknown') {
+              repairOperation.reason = 'repair-outcome-unknown';
+              state.operation = repairOperation;
+              await writeState(state);
+              return { status: 'unknown', operation: 'repairRemote', code: 'repair-outcome-unknown', pending: sanitizePending(repairOperation) };
+            }
+            if (result.status !== 'applied' && result.status !== 'unchanged') {
+              state.operation = null;
+              await writeState(state);
+              return fault('repairRemote', new SyncError('remote-data-invalid', '修复发布返回未知状态。'));
+            }
+            result = { ...result, head: result.head ?? newHead, quarantinedId: sha256Hex(Buffer.from(invalidRepresentation.bytes)) };
+          } else {
+            result = await store.repairHead({ invalid: invalidRepresentation, newHead });
+          }
         } catch (error) {
           const mapped = describeError(error);
           if (mapped.code === 'network' || mapped.code === 'write-unknown' || mapped.source === 'WRITE_OUTCOME_UNKNOWN') {
-            state.operation = {
-              id: `op-${randomUUID()}`,
-              kind: 'repairRemote',
-              vaultId,
-              deviceId,
-              phase: 'remote-pending',
-              planRevision: null,
-              mode: null,
-              categories: null,
-              localActions: [],
-              undo: null,
-              target: { revisionId: newHead.revision },
-              remoteBefore: {
-                generation: null,
-                revision: null,
-                validator: headRead.invalid.etag ?? null,
-                peerFingerprint: peerGate.fingerprint,
-              },
-              committed: null,
-              reason: mapped.code,
-              transaction: null,
-              startedAt: nowIso(now),
-            };
+            repairOperation.reason = mapped.code;
+            state.operation = repairOperation;
             await writeState(state);
             return { status: 'unknown', operation: 'repairRemote', code: 'repair-outcome-unknown', message: '修复写入结果无法确认，已保留待核对记录。', pending: sanitizePending(state.operation) };
           }
           return fault('repairRemote', error);
         }
-        state.baseRevisionId = newHead.revision;
+        const actualHead = result.head ?? newHead;
+        state.baseRevisionId = actualHead.revision;
+        state.operation = null;
         lastPreview = null;
         const repaired = {
           status: 'repaired',
           operation: 'repairRemote',
           code: null,
           quarantineId: result.quarantinedId ?? null,
-          headGeneration: result.head?.generation ?? null,
-          revision: newHead.revision,
-          revisionToken: result.revisionToken ?? null,
+          headGeneration: actualHead.generation ?? null,
+          revision: actualHead.revision,
         };
         recordResult(state, repaired);
         await writeState(state);
@@ -2768,23 +2965,34 @@ export function createSyncEngine(ports = {}) {
         if ((op.vaultId && op.vaultId !== vaultId) || (op.deviceId && op.deviceId !== deviceId)) {
           return { status: 'blocked', operation: 'recover', code: 'operation-identity-mismatch', message: '持久化操作属于其他 vault/设备，拒绝恢复。', pending: sanitizePending(op) };
         }
-        let recoveryHead;
-        let recoveryPeer;
+        const localOnlyRecovery = op.kind === 'undo' || op.kind === 'restoreUndo';
+        let recoveryHead = null;
+        let recoveryPeer = null;
         try {
           recoveryHead = await store.readHead({ allowMissingEtag: true });
           if (recoveryHead.invalid) {
-            return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器指针无效，拒绝自动恢复。', pending: sanitizePending(op) };
+            if (!localOnlyRecovery) return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器指针无效，拒绝自动恢复。', pending: sanitizePending(op) };
+            recoveryHead = null;
+          } else {
+            recoveryPeer = await readPeers(state, recoveryHead.head);
           }
-          recoveryPeer = await readPeers(state, recoveryHead.head);
         } catch (error) {
-          const mapped = describeError(error);
-          return { status: 'blocked', operation: 'recover', code: `recovery-${mapped.code}`, message: '恢复前无法验证当前设备/版本，已停止。', pending: sanitizePending(op) };
+          if (!localOnlyRecovery) {
+            const mapped = describeError(error);
+            return { status: 'blocked', operation: 'recover', code: `recovery-${mapped.code}`, message: '恢复前无法验证当前设备/版本，已停止。', pending: sanitizePending(op) };
+          }
+          recoveryHead = null;
+          recoveryPeer = null;
         }
-        if (op.remoteBefore?.peerFingerprint && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
+        if (recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-running-version-mismatch', message: '运行中的 DSH 版本与认证设备不一致，拒绝恢复。', pending: sanitizePending(op) };
+        }
+        if (op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
-        if (op.committed?.revision && (recoveryHead.head?.revision ?? null) !== op.committed.revision) {
-          return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
+        const expectedRecoveryRevision = op.committed?.revision ?? (op.kind === 'undo' || op.kind === 'restoreUndo' ? null : op.remoteBefore?.revision ?? null);
+        if (expectedRecoveryRevision && recoveryHead && (recoveryHead.head?.revision ?? null) !== expectedRecoveryRevision) {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
         }
         if (typeof desktop.recover === 'function') {
           let recovered;
@@ -2830,6 +3038,23 @@ export function createSyncEngine(ports = {}) {
             return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器同步指针无效，需要显式修复。' };
           }
           const targetRevision = op.target?.revisionId ?? null;
+          if (op.kind === 'repairRemote' && targetRevision) {
+            const candidate = op.target?.candidate ?? null;
+            if (headRead.head && headRead.head.revision === targetRevision
+              && candidate && headRead.head.deviceId !== candidate.deviceId) {
+              state.operation = null;
+              lastPreview = null;
+              await writeState(state);
+              return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+            }
+            if (headRead.head && headRead.head.revision === targetRevision
+              && candidate && headRead.head.createdAt !== candidate.createdAt) {
+              state.operation = null;
+              lastPreview = null;
+              await writeState(state);
+              return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+            }
+          }
           if (targetRevision && headRead.head?.revision === targetRevision) {
             op.phase = 'remote-committed';
             op.committed = {
@@ -3017,11 +3242,19 @@ export function createSyncEngine(ports = {}) {
           result.remote.reason = 'head-device-untrusted';
         }
         if (headRead.head) {
-          try {
-            await store.readRevision(headRead.head.revision);
-          } catch {
+          const revision = await revisionStatus(headRead.head.revision);
+          if (revision.status !== 'ok') {
             result.remote.valid = false;
-            result.remote.reason = 'head-revision-missing';
+            result.remote.reason = `head-revision-${revision.status}`;
+            if (revision.status === 'missing' || revision.status === 'hash-mismatch') {
+              result.remote.invalid = {
+                reason: `head-revision-${revision.status}`,
+                confirmationTag: invalidHeadTag({
+                  vaultId,
+                  headRead: { invalid: { reason: `head-revision-${revision.status}`, etag: headRead.etag, bytes: headRead.raw } },
+                }),
+              };
+            }
           }
         }
       }
