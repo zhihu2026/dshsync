@@ -8,6 +8,7 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
+import { firstSeedOf } from './first-seed.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
 
@@ -304,9 +305,12 @@ export class DshSyncService extends ServiceBase {
         planRevision: typeof request.planRevision === 'string' ? request.planRevision : null,
         expectedHeadGeneration: typeof request.expectedHeadGeneration === 'string' ? request.expectedHeadGeneration : null,
       })
-      this.lastPreview = result
+      const withFirstSeed = typeof result === 'object' && result !== null
+        ? { ...result, firstSeed: firstSeedOf(result, settings.mode) }
+        : result
+      this.lastPreview = withFirstSeed
       this.lastPreviewEpoch = this.stateEpoch
-      return result
+      return withFirstSeed
     })
   }
 
@@ -319,6 +323,13 @@ export class DshSyncService extends ServiceBase {
         throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection, vault or sync settings changed; run Preview again before syncing', {})
       }
       const revision = nonEmptyString(input.revision, 'DSHSYNC_PLAN_REVISION_REQUIRED', 'revision')
+      if (input.seed === true && this.settings.get().mode !== 'bidirectional') {
+        throw new RemoteError(
+          'DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL',
+          'First publication writes to the server and requires Two-way mode; Follow server only reads. Switch Mode to Two-way, preview again, then confirm the seed.',
+          {},
+        )
+      }
       const result = await coordinator.apply({
         revision,
         choices: validateChoices(input.choices),

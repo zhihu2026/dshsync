@@ -45,6 +45,7 @@ test('preview is a silent read-only plan that never writes device settings', asy
 
 test('apply forwards the preview revision, conflict choices and explicit seed, then records a summary', async () => {
   const { service, coordinator, settings } = await harness()
+  await settings.update({ mode: 'bidirectional' })
   const result = await service.apply({
     revision: 'rev-1',
     choices: [{ key: 'plugin:alpha', choice: 'remote' }],
@@ -62,6 +63,77 @@ test('apply forwards the preview revision, conflict choices and explicit seed, t
   assert.equal(last.undoRevision, 'undo-1')
   assert.deepEqual(last.replacement, { local: 1, remote: 0 })
   assert.equal(typeof last.at, 'string')
+})
+
+test('a follow-mode seed is refused before the coordinator and names the required mode', async () => {
+  const { service, coordinator } = await harness()
+  await assert.rejects(
+    () => service.apply({ revision: 'rev-1', choices: [], seed: true }),
+    (error) => error.code === 'DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL'
+      && /Two-way/.test(error.message)
+      && /Follow server only reads/.test(error.message),
+  )
+  assert.deepEqual(coordinator.calls, [], 'no apply reaches M6 in follow mode')
+})
+
+test('follow preview carries the waiting fact; a new bidirectional preview allows the explicit seed', async () => {
+  const previews = {
+    'follow-server': {
+      plan: { status: 'noop', mode: 'follow-server', revision: 'rev-wait', firstJoin: true, items: [], conflicts: [], summary: { total: 0, push: 0 }, digests: { base: null, local: 'l', remote: null } },
+      confirmation: { required: false, kind: 'waiting-for-initial-snapshot', waitingForInitialSnapshot: true, seedRequired: false, headGeneration: 'hg-1', tag: 'tag-1' },
+      guidance: { code: 'waiting-for-initial-snapshot', message: 'Waiting for an initial server snapshot' },
+    },
+    bidirectional: {
+      plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-seed', firstJoin: true, items: [{ key: 'file:AGENTS.md', kind: 'instruction', action: 'push' }], conflicts: [], summary: { total: 1, push: 1 }, digests: { base: null, local: 'l', remote: null } },
+      confirmation: { required: true, kind: 'initialize-publish', seedRequired: true, requiredInput: 'seed', headGeneration: 'hg-2', tag: 'tag-2' },
+    },
+  }
+  const coordinator = createFakeCoordinator({
+    async preview(input) {
+      this.calls.push(['preview', input])
+      return previews[input.mode]
+    },
+  })
+  const { service, settings } = await harness(coordinator)
+
+  const waiting = await service.preview({ silent: true })
+  assert.equal(waiting.plan.status, 'noop')
+  assert.equal(waiting.confirmation.kind, 'waiting-for-initial-snapshot')
+  assert.equal(waiting.confirmation.waitingForInitialSnapshot, true)
+  assert.equal(waiting.guidance.code, 'waiting-for-initial-snapshot')
+  assert.deepEqual(waiting.firstSeed, {
+    code: 'first-seed-requires-bidirectional',
+    serverEmpty: true,
+    configuredMode: 'follow-server',
+    requiredMode: 'bidirectional',
+    modeChangeRequired: true,
+    seedAllowed: false,
+  })
+  assert.equal(settings.get().mode, 'follow-server', 'preview never changes the configured mode')
+
+  await service.updateSettings({ mode: 'bidirectional' })
+  assert.equal(settings.get().mode, 'bidirectional')
+  const seeded = await service.preview({ silent: true })
+  assert.deepEqual(coordinator.calls.at(-1), ['preview', {
+    silent: true,
+    mode: 'bidirectional',
+    categories: ['plugin', 'instruction', 'skill'],
+    planRevision: null,
+    expectedHeadGeneration: null,
+  }])
+  assert.equal(seeded.confirmation.seedRequired, true)
+  assert.deepEqual(seeded.firstSeed, {
+    code: 'first-seed-bidirectional',
+    serverEmpty: true,
+    configuredMode: 'bidirectional',
+    requiredMode: 'bidirectional',
+    modeChangeRequired: false,
+    seedAllowed: true,
+  })
+
+  const applied = await service.apply({ revision: 'rev-seed', choices: [], seed: true })
+  assert.equal(applied.status, 'applied')
+  assert.deepEqual(coordinator.calls.at(-1), ['apply', { revision: 'rev-seed', choices: [], seed: true, confirmFirstPull: false }])
 })
 
 test('apply refuses a missing revision and an unknown conflict choice before the coordinator runs', async () => {

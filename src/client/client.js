@@ -95,6 +95,7 @@ window.__ModuleLoader__.load({
       firstJoin: '首次加入：服务器快照将替换本机；本机独有内容会先备份。',
       firstPullConfirm: '首次采用服务器快照需要显式确认；确认后本机独有内容会先备份。',
       seed: '首次发布本机状态',
+      firstSeedModeRequired: '服务器快照为空。跟随模式只读取；若要把本机状态首次上传，请把模式切换为双向，重新预览后在此显式确认发布。本页不会替你更改模式。',
       deviceLocal: '仅本机',
       conflictsHeading: '需要选择',
       conflictLocal: '用本机',
@@ -205,6 +206,7 @@ window.__ModuleLoader__.load({
       firstJoin: 'First join: the server snapshot replaces this device; local-only content is backed up first.',
       firstPullConfirm: 'Adopting the existing server snapshot needs explicit confirmation; local-only content is backed up first.',
       seed: 'Publish this device state for the first time',
+      firstSeedModeRequired: 'The server snapshot is empty. Follow mode only reads; to publish this device state for the first time, switch Mode to Two-way, preview again, then confirm the seed here. The configured mode is not changed for you.',
       deviceLocal: 'device-local',
       conflictsHeading: 'Choose',
       conflictLocal: 'Keep local',
@@ -574,6 +576,11 @@ window.__ModuleLoader__.load({
               return
             }
             const confirmation = state.preview?.confirmation ?? {}
+            const modeBlocked = state.preview?.firstSeed?.modeChangeRequired === true
+            if (modeBlocked) {
+              publish({ notice: { kind: 'error', message: 'The server snapshot is empty. Follow mode only reads; switch Mode to Two-way, preview again, then confirm the seed.' } })
+              return
+            }
             const seedRequired = confirmation.seedRequired === true
               || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
             const firstPull = confirmation.firstPullConfirmationRequired === true
@@ -1012,12 +1019,17 @@ window.__ModuleLoader__.load({
 
       function renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller) {
         const confirmation = snapshot.preview?.confirmation ?? {}
-        const seedRequired = confirmation.seedRequired === true
-          || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
-        const firstPull = confirmation.firstPullConfirmationRequired === true
-        const firstUse = confirmation.kind !== undefined
-          ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
-          : null
+        const firstSeed = snapshot.preview?.firstSeed
+        const modeBlocked = firstSeed?.modeChangeRequired === true
+        const waiting = confirmation.waitingForInitialSnapshot === true
+        const seedRequired = !modeBlocked && (confirmation.seedRequired === true
+          || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0)))
+        const firstPull = !modeBlocked && confirmation.firstPullConfirmationRequired === true
+        const firstUse = waiting || modeBlocked
+          ? null
+          : confirmation.kind !== undefined
+            ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
+            : null
         const excluded = plan.excluded !== undefined && plan.excluded.length > 0
           ? h('div', null,
             h('h4', null, t('excluded')),
@@ -1040,7 +1052,12 @@ window.__ModuleLoader__.load({
                 h('span', null, seedRequired ? t('seed') : t('firstJoin')))
               : null),
           firstUse,
-          (seedRequired || firstPull) ? h('p', { className: 'dshsync-hint' }, seedRequired ? t('firstJoin') : t('firstPullConfirm')) : null,
+          modeBlocked || waiting
+            ? h('p', { className: 'dshsync-hint' }, t('firstSeedModeRequired'))
+            : (seedRequired || firstPull) ? h('p', { className: 'dshsync-hint' }, seedRequired ? t('firstJoin') : t('firstPullConfirm')) : null,
+          (snapshot.preview?.guidance?.message !== undefined && !modeBlocked && !waiting)
+            ? h('p', { className: 'dshsync-hint' }, snapshot.preview.guidance.message)
+            : null,
           summary,
           digests,
           h('div', { className: 'dshsync-section' },

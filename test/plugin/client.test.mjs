@@ -259,6 +259,74 @@ test('apply sends revision, explicit seed and conflict choices; restart pending 
   assert.match(snapshot.notice.message, /quit|reopen|restart/i)
 })
 
+function harnessWithPreview(preview, statusOverrides = {}) {
+  const plugin = loadPlugin()
+  const calls = []
+  const base = responseTable()
+  const table = { ...base, status: { ...base.status, ...statusOverrides }, preview }
+  const call = async (method, args) => {
+    calls.push([method, args])
+    return table[method]
+  }
+  const controller = plugin.__test.createController({ call })
+  return { plugin, controller, calls }
+}
+
+function renderNodes(controller) {
+  const { Page } = loadPlugin().__test
+  const tree = Page({ t: (key) => key, controller })
+  const nodes = []
+  const walk = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node === 'object' && node.props) {
+      nodes.push(node)
+      walk(node.props.children)
+    }
+  }
+  walk(tree)
+  return { tree, nodes }
+}
+
+test('a follow-mode empty server shows the switch requirement and no seed switch', async () => {
+  const preview = {
+    plan: { status: 'noop', mode: 'follow-server', revision: 'rev-wait', firstJoin: true, items: [], conflicts: [], summary: { total: 0, push: 0 }, digests: { base: null, local: 'l', remote: null } },
+    confirmation: { required: false, kind: 'waiting-for-initial-snapshot', waitingForInitialSnapshot: true, seedRequired: false },
+    guidance: { code: 'waiting-for-initial-snapshot', message: 'Waiting for an initial server snapshot' },
+    firstSeed: { code: 'first-seed-requires-bidirectional', serverEmpty: true, configuredMode: 'follow-server', requiredMode: 'bidirectional', modeChangeRequired: true, seedAllowed: false },
+  }
+  const { controller, calls } = harnessWithPreview(preview)
+  await controller.load()
+  const { tree, nodes } = renderNodes(controller)
+  assert.ok(JSON.stringify(tree).includes('firstSeedModeRequired'), 'the mode requirement is visible')
+  assert.equal(nodes.some(node => node.type === 'Switch' && node.props.label === 'seed'), false, 'no seed switch in follow mode')
+  assert.equal(calls.some(([method]) => method === 'apply'), false)
+  assert.equal(controller.getSnapshot().seed, false)
+  assert.equal(controller.getSnapshot().data.settings.mode, 'follow-server', 'the configured mode stays unchanged')
+})
+
+test('a bidirectional empty server shows the explicit seed switch and applies it', async () => {
+  const preview = {
+    plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-seed', firstJoin: true, items: [{ key: 'file:AGENTS.md', kind: 'instruction', action: 'push' }], conflicts: [], summary: { total: 1, push: 1 }, digests: { base: null, local: 'l', remote: null } },
+    confirmation: { required: true, kind: 'initialize-publish', seedRequired: true, requiredInput: 'seed', headGeneration: 'hg-2', tag: 'tag-2' },
+    firstSeed: { code: 'first-seed-bidirectional', serverEmpty: true, configuredMode: 'bidirectional', requiredMode: 'bidirectional', modeChangeRequired: false, seedAllowed: true },
+  }
+  const { controller, calls } = harnessWithPreview(preview, {
+    mode: 'bidirectional',
+    settings: { ...responseTable().status.settings, mode: 'bidirectional' },
+  })
+  await controller.load()
+  const { tree, nodes } = renderNodes(controller)
+  assert.equal(JSON.stringify(tree).includes('firstSeedModeRequired'), false)
+  assert.ok(nodes.some(node => node.type === 'Switch' && node.props.label === 'seed'), 'the explicit seed switch is shown')
+  controller.setSeed(true)
+  calls.length = 0
+  await controller.apply()
+  const applyCall = calls.find(([method]) => method === 'apply')
+  assert.equal(applyCall[1].seed, true)
+  assert.equal(applyCall[1].revision, 'rev-seed')
+})
+
 test('restore and repair send the validated head generation and opaque tag', async () => {
   const { controller, calls } = harness()
   await controller.load()

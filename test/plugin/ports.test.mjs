@@ -6,8 +6,9 @@ function facts(overrides = {}) {
   const services = {
     pluginManager: { listPlugins: async () => [] },
     configEditor: { entries: async () => [] },
-    pluginPackages: { packageOf: () => undefined },
+    pluginPackages: { packageOf: () => ({ name: 'installed' }), replace: async () => {} },
     pluginInventory: { list: async () => ({ entries: [] }) },
+    loader: { internal: { loadCache: new Map() } },
   }
   const ctx = {
     get(key) {
@@ -15,6 +16,7 @@ function facts(overrides = {}) {
       if (key === 'configEditor') return services.configEditor
       if (key === 'pluginInventory') return services.pluginInventory
       if (key === 'pluginPackages') return services.pluginPackages
+      if (key === 'loader') return services.loader
       return undefined
     },
   }
@@ -86,10 +88,14 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.equal(adapterInput.hostCwd, '/tmp/host-cwd')
   assert.equal(adapterInput.hostHome, '/tmp/host-home')
   assert.equal(adapterInput.services.pluginManager, base.ctx.get('pluginManager'))
-  assert.equal(adapterInput.services.loader, base.ctx.get('loader'))
-  assert.equal(adapterInput.services.pluginPackages, base.ctx.get('pluginPackages'))
+  assert.equal(adapterInput.services.loader, base.ctx.get('loader'), 'the real Loader, never a copy, reaches M5')
+  assert.equal(adapterInput.services.loader.internal.loadCache, base.ctx.get('loader').internal.loadCache)
+  assert.equal(adapterInput.services.pluginPackages.packageOf, base.ctx.get('pluginPackages').packageOf, 'the installed-action resolver reaches M5')
+  assert.equal(adapterInput.services.pluginPackages.replace, base.ctx.get('pluginPackages').replace)
   assert.equal(typeof adapterInput.bootId, 'string')
   assert.ok(adapterInput.bootId.length > 0)
+  assert.equal(adapterInput.bootId, adapterInput.bootId.trim())
+  assert.notEqual(adapterInput.bootId, 'undefined')
 
   const portInput = calls.find(([name]) => name === 'createDesktopPort')[1]
   assert.equal(typeof portInput.hostAdapter.readInventory, 'function')
