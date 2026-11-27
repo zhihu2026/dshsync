@@ -78,14 +78,24 @@ async function readBody(request) {
   return Buffer.concat(chunks);
 }
 
-function responseXml(entries, style = 'prefix', mixedPropstat = false) {
+function responseXml(entries, style = 'prefix', mixedPropstat = false, hrefOptions = {}) {
   const prefix = style === 'arbitrary' ? 'x' : style === 'default' ? '' : 'D';
   const tag = prefix === '' ? '' : `${prefix}:`;
   const rootAttributes = style === 'default' ? ' xmlns="DAV:"' : ` xmlns:${prefix}="DAV:"`;
+  const renderHref = (href) => {
+    let value = escapeXml(encodeHref(href));
+    if (hrefOptions.characterReferences) value = value.replaceAll('.', '&#46;');
+    if (hrefOptions.authority === 'absolute' && hrefOptions.origin) {
+      value = `${escapeXml(hrefOptions.origin)}${value}`;
+    } else if (hrefOptions.authority === 'wrong') {
+      value = `http://other.invalid${value}`;
+    }
+    return value;
+  };
   const parts = ['<?xml version="1.0" encoding="utf-8"?>', `<${tag}multistatus${rootAttributes}>`];
   for (const entry of entries) {
     parts.push(`<${tag}response>`);
-    parts.push(`<${tag}href>${escapeXml(encodeHref(entry.href))}</${tag}href>`);
+    parts.push(`<${tag}href>${renderHref(entry.href)}</${tag}href>`);
     if (mixedPropstat) {
       parts.push(`<${tag}propstat><${tag}prop>`);
       parts.push(`<${tag}getetag>"bogus-propstat-etag"</${tag}getetag>`);
@@ -169,6 +179,9 @@ export async function startLoopbackDav(options = {}) {
         return;
       }
     }
+    if (typeof faults.onRequestBody === 'function') {
+      faults.onRequestBody({ method: request.method, path, body });
+    }
 
     const record = {
       method: request.method,
@@ -219,6 +232,17 @@ export async function startLoopbackDav(options = {}) {
 
     const ignoreConditions = faults.ignoreConditions === true;
 
+    if (typeof faults.errorResponse === 'function') {
+      const errorFault = faults.errorResponse({ method: request.method, path });
+      if (errorFault) {
+        const payload = Buffer.alloc(errorFault.bytes ?? 0, 0x45);
+        record.status = errorFault.status;
+        response.writeHead(errorFault.status, { 'Content-Length': String(payload.length) });
+        response.end(payload);
+        return;
+      }
+    }
+
     if (request.method === 'OPTIONS') {
       finish(200, {
         DAV: '1, 2',
@@ -255,6 +279,17 @@ export async function startLoopbackDav(options = {}) {
       }
       if (!collections.has(parentCollection(path))) {
         finish(409);
+        return;
+      }
+      const statusFault = typeof faults.putStatus === 'function'
+        ? faults.putStatus({ method: request.method, path, body })
+        : null;
+      if (statusFault) {
+        record.status = statusFault.status;
+        const headers = { 'Content-Length': '0' };
+        if (statusFault.etag) headers.ETag = makeEtag(body);
+        response.writeHead(statusFault.status, headers);
+        response.end();
         return;
       }
       const etag = makeEtag(body);
@@ -402,10 +437,26 @@ export async function startLoopbackDav(options = {}) {
         finish(207, { 'Content-Type': 'application/xml; charset=utf-8' }, '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/broken');
         return;
       }
+      const xmlEntries = [...entries];
+      if (typeof faults.extraHref === 'string') {
+        xmlEntries.push({ href: faults.extraHref, collection: false, etag: '"extra"', size: 1 });
+      }
+      if (faults.duplicateHref && entries.length > 1) {
+        xmlEntries.push({ ...entries[1] });
+      }
+      if (typeof faults.deepHref === 'string') {
+        xmlEntries.push({ href: faults.deepHref, collection: false, etag: '"deep"', size: 1 });
+      }
+      const origin = `http://${request.headers.host}`;
       finish(207, { 'Content-Type': 'application/xml; charset=utf-8' }, responseXml(
-        entries,
+        xmlEntries,
         faults.xmlStyle ?? 'prefix',
         faults.mixedPropstat === true,
+        {
+          characterReferences: faults.characterReferences === true,
+          authority: faults.hrefAuthority ?? null,
+          origin,
+        },
       ));
       return;
     }

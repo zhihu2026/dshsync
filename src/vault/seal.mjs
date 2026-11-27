@@ -69,8 +69,12 @@ export function seal(payload, passphrase, options = {}) {
   }
   const body = Buffer.from(payload);
   const maxPlaintextBytes = validateLimit(options.maxPlaintextBytes, SEAL_LIMITS.maxPlaintextBytes, 'maxPlaintextBytes');
+  const maxEnvelopeBytes = validateLimit(options.maxEnvelopeBytes, SEAL_LIMITS.maxEnvelopeBytes, 'maxEnvelopeBytes');
   if (body.length > maxPlaintextBytes) {
     throw new SealError('PAYLOAD_TOO_LARGE', `payload exceeds ${maxPlaintextBytes} bytes`);
+  }
+  if (HEADER_BYTES + body.length + TAG_BYTES > maxEnvelopeBytes) {
+    throw new SealError('PAYLOAD_TOO_LARGE', `sealed envelope would exceed ${maxEnvelopeBytes} bytes`);
   }
   if (body.length > Number.MAX_SAFE_INTEGER) {
     throw new SealError('PAYLOAD_TOO_LARGE', 'payload length is not representable');

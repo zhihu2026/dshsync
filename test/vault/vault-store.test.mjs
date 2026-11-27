@@ -52,6 +52,7 @@ function newStore(transport, vaultId = VAULT_ID, deviceId = 'device-local-a') {
 function headFor(revision, parent, deviceId = 'device-local-a') {
   return {
     format: 'dshsync.head/1',
+    generation: '44444444-4444-4444-8444-444444444444',
     revision,
     parent,
     deviceId,
@@ -73,7 +74,7 @@ test('publishes an immutable revision and a conditional head without leaking con
   assert.deepEqual(server.read(revisionPath(sealed)), sealed);
   const headBytes = server.read(HEAD_PATH);
   const head = JSON.parse(headBytes.toString('utf8'));
-  assert.deepEqual(Object.keys(head), ['format', 'revision', 'parent', 'deviceId', 'createdAt']);
+  assert.deepEqual(Object.keys(head), ['format', 'generation', 'revision', 'parent', 'deviceId', 'createdAt']);
   assert.equal(head.format, 'dshsync.head/1');
   assert.equal(head.revision, result.revisionId);
   assert.equal(head.parent, null);

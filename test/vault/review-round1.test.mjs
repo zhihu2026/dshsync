@@ -68,6 +68,7 @@ async function setup(t, options = {}) {
 function validHead(revision, parent = null, format = 'dshsync.head/1') {
   return {
     format,
+    generation: '33333333-3333-4333-8333-333333333333',
     revision,
     parent,
     deviceId: DEVICE,
@@ -560,11 +561,17 @@ test('P2.6 republishing an older revision creates a distinct history generation'
 
 // P2.7 — one strict peer verifier.
 test('P2.7 register and list reject a valid record stored under another device filename', async (t) => {
-  const { server, store } = await setup(t);
+  const { server, store, transport } = await setup(t);
   const peerPath = `${BASE}/peers/device-local-b.json`;
   server.seedFile(peerPath, peerRecordBytes(recordFor(DEVICE), PASSPHRASE));
   const registry = createPeerRegistry({
     store,
+    passphrase: PASSPHRASE,
+    pairedDeviceIds: [DEVICE, 'device-local-b'],
+  });
+  const storeB = createVaultStore({ transport, vaultId: VAULT_ID, deviceId: 'device-local-b' });
+  const registryB = createPeerRegistry({
+    store: storeB,
     passphrase: PASSPHRASE,
     pairedDeviceIds: [DEVICE, 'device-local-b'],
   });
@@ -574,7 +581,7 @@ test('P2.7 register and list reject a valid record stored under another device f
   assert.deepEqual(listed.rejected, [{ deviceId: 'device-local-b', reason: 'device-id-mismatch' }]);
 
   await assert.rejects(
-    registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }) }),
+    registryB.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }) }),
     (error) => error instanceof PeerError && error.code === 'PEER_RECORD_UNTRUSTED',
   );
   assert.equal(JSON.parse(server.read(peerPath).toString('utf8')).deviceId, DEVICE);

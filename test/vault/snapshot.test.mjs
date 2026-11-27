@@ -149,6 +149,7 @@ test('keeps package paths and source content out of remote metadata', async (t) 
   assert.notEqual(sha256(revisionBytes), sha256(plainZip));
   assert.deepEqual(Object.keys(JSON.parse(headBytes.toString('utf8'))), [
     'format',
+    'generation',
     'revision',
     'parent',
     'deviceId',

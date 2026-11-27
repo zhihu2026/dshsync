@@ -5,7 +5,8 @@ const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const REVISION_ID_PATTERN = /^[a-f0-9]{64}$/;
 const HEAD_FORMAT = 'dshsync.head/1';
-const HEAD_KEYS = Object.freeze(['format', 'revision', 'parent', 'deviceId', 'createdAt']);
+const HEAD_KEYS = Object.freeze(['format', 'generation', 'revision', 'parent', 'deviceId', 'createdAt']);
+const GENERATION_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_HEAD_BYTES = 64 * 1024;
@@ -93,6 +94,10 @@ function isSuccess(status) {
   return status >= 200 && status < 300;
 }
 
+function isCompletedPutStatus(status) {
+  return status === 200 || status === 201 || status === 204;
+}
+
 function isStrongEtag(value) {
   return typeof value === 'string' && /^"[^"]*"$/.test(value);
 }
@@ -162,6 +167,20 @@ function validateRevisionId(revisionId) {
 
 function decodeXml(value) {
   return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_match, hex) => {
+      try {
+        return String.fromCodePoint(Number.parseInt(hex, 16));
+      } catch {
+        throw malformedDiscovery('invalid XML hexadecimal character reference');
+      }
+    })
+    .replace(/&#(\d+);/g, (_match, decimal) => {
+      try {
+        return String.fromCodePoint(Number(decimal));
+      } catch {
+        throw malformedDiscovery('invalid XML decimal character reference');
+      }
+    })
     .replaceAll('&lt;', '<')
     .replaceAll('&gt;', '>')
     .replaceAll('&quot;', '"')
@@ -249,27 +268,70 @@ function davChildren(node, local) {
   return node.children.filter((child) => child.local === local && child.ns === 'DAV:');
 }
 
-function parseMultiStatus(xml) {
+function canonicalHref(rawHref, context = {}) {
+  let urlPath;
+  if (/^https?:\/\//i.test(rawHref)) {
+    let parsed;
+    try {
+      parsed = new URL(rawHref);
+    } catch {
+      throw malformedDiscovery('invalid absolute DAV href');
+    }
+    if (context.origin && parsed.origin !== context.origin) {
+      throw malformedDiscovery('DAV href authority does not match the requested server');
+    }
+    urlPath = parsed.pathname;
+  } else if (rawHref.startsWith('/')) {
+    urlPath = rawHref;
+  } else {
+    if (!context.origin || !context.expectedPath) {
+      throw malformedDiscovery('relative DAV href cannot be resolved');
+    }
+    try {
+      urlPath = new URL(rawHref, `${context.origin}${context.expectedPath}`).pathname;
+    } catch {
+      throw malformedDiscovery('invalid relative DAV href');
+    }
+  }
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    throw malformedDiscovery('invalid DAV href encoding');
+  }
+  if (context.expectedPath !== undefined) {
+    if (!decoded.startsWith(context.expectedPath)) {
+      throw malformedDiscovery('DAV href lies outside the requested collection');
+    }
+    const remainder = decoded.slice(context.expectedPath.length);
+    if (remainder !== '') {
+      const segments = remainder.split('/').filter(Boolean);
+      if (segments.length !== 1) {
+        throw malformedDiscovery('DAV href lies outside the requested depth');
+      }
+    }
+  }
+  return decoded;
+}
+
+function parseMultiStatus(xml, context = {}) {
   const document = parseXmlTree(xml);
   const root = document.children.find((node) => node.local === 'multistatus' && node.ns === 'DAV:');
   if (!root) throw malformedDiscovery('DAV multistatus root was not found');
 
   const entries = [];
   const unusable = [];
+  const seenHrefs = new Set();
   for (const response of davChildren(root, 'response')) {
     const hrefNode = davChildren(response, 'href')[0];
     if (!hrefNode) {
       unusable.push('missing-href');
       continue;
     }
-    let href = hrefNode.text.trim();
-    if (/^https?:\/\//i.test(href)) href = new URL(href).pathname;
-    try {
-      href = decodeURIComponent(href);
-    } catch {
-      unusable.push(href);
-      continue;
-    }
+    const href = canonicalHref(hrefNode.text.trim(), context);
+    if (seenHrefs.has(href)) continue;
+    seenHrefs.add(href);
 
     const properties = new Map();
     let successful = false;
@@ -397,8 +459,9 @@ export function createWebDavTransport(options = {}) {
       const limit = requestOptions.maxResponseBytes ?? maxResponseBytes;
       const declaredLength = Number(response.headers.get('content-length'));
       const needsBody = method === 'GET' || method === 'PROPFIND';
+      const definitiveStatusError = response.status < 200 || response.status >= 300;
       let bytes = Buffer.alloc(0);
-      if (needsBody) {
+      if (needsBody && !definitiveStatusError) {
         if (Number.isFinite(declaredLength) && declaredLength > limit) {
           try {
             await response.body?.cancel();
@@ -423,7 +486,7 @@ export function createWebDavTransport(options = {}) {
         try {
           await response.body?.cancel();
         } catch {
-          // A request that does not need the body ignores cancellation failures.
+          // Error/empty bodies are not needed for status classification.
         }
       }
       return {
@@ -464,6 +527,8 @@ export function createWebDavTransport(options = {}) {
   return {
     maxResponseBytes,
     timeoutMs,
+    origin,
+    basePath,
     request,
     get(path, requestOptions) {
       return request('GET', path, requestOptions);
@@ -507,6 +572,9 @@ function validateHeadValue(value) {
   const keys = Object.keys(value);
   if (keys.length !== HEAD_KEYS.length || keys.some((key) => !HEAD_KEYS.includes(key))) {
     return 'unexpected-fields';
+  }
+  if (typeof value.generation !== 'string' || !GENERATION_PATTERN.test(value.generation)) {
+    return 'invalid-generation';
   }
   if (typeof value.revision !== 'string' || !REVISION_ID_PATTERN.test(value.revision)) {
     return 'invalid-revision';
@@ -559,7 +627,7 @@ export function createVaultStore(options = {}) {
     : DEFAULT_MAX_RESPONSE_BYTES;
   const maxRevisionBytes = options.maxRevisionBytes === undefined
     ? transportLimit
-    : options.maxRevisionBytes;
+    : Math.min(transportLimit, options.maxRevisionBytes);
   if (!Number.isSafeInteger(maxRevisionBytes) || maxRevisionBytes <= 0) {
     throw new VaultError('INVALID_OPTION', 'maxRevisionBytes must be a positive integer');
   }
@@ -645,6 +713,35 @@ export function createVaultStore(options = {}) {
     }
     let retried = false;
 
+    const verifyRepresentation = async (recoveryReason, nullReason = 'etag-verification-failed') => {
+      let current;
+      try {
+        current = await readRaw(path);
+      } catch {
+        return { status: 'unknown', reason: 'etag-verification-failed' };
+      }
+      if (current === null) {
+        return { status: 'unknown', reason: nullReason };
+      }
+      if (bytesEqual(current.bytes, bytes)) {
+        return { status: 'applied', etag: current.etag, recovery: recoveryReason };
+      }
+      return { status: 'unknown', reason: 'superseded' };
+    };
+
+    const verifyAfterRetryRejection = async () => {
+      let current;
+      try {
+        current = await readRaw(path);
+      } catch {
+        return { status: 'unknown', reason: 'retry-precondition' };
+      }
+      if (current !== null && bytesEqual(current.bytes, bytes)) {
+        return { status: 'applied', etag: current.etag, recovery: 'verified-applied-after-retry' };
+      }
+      return { status: 'unknown', reason: 'retry-precondition' };
+    };
+
     const attempt = async () => {
       let response;
       try {
@@ -665,24 +762,16 @@ export function createVaultStore(options = {}) {
       }
 
       if (isSuccess(response.status)) {
-        if (isStrongEtag(response.etag)) {
+        if (isCompletedPutStatus(response.status) && isStrongEtag(response.etag)) {
           return { status: 'applied', etag: response.etag };
         }
-        let current;
-        try {
-          current = await readRaw(path);
-        } catch {
-          return { status: 'unknown', reason: 'etag-verification-failed' };
-        }
-        if (current === null) {
-          return { status: 'unknown', reason: 'etag-verification-failed' };
-        }
-        if (bytesEqual(current.bytes, bytes)) {
-          return { status: 'applied', etag: current.etag, recovery: 'verified-representation' };
-        }
-        return { status: 'unknown', reason: 'superseded' };
+        const nullReason = isCompletedPutStatus(response.status)
+          ? 'etag-verification-failed'
+          : 'not-completed';
+        return verifyRepresentation('verified-representation', nullReason);
       }
       if (response.status === 412) {
+        if (retried) return verifyAfterRetryRejection();
         return { status: 'precondition-failed', etag: response.etag ?? null };
       }
       if (isAmbiguousStatus(response.status)) {
@@ -763,7 +852,12 @@ export function createVaultStore(options = {}) {
     const response = await transport.propfind(path, '1');
     if (response.status === 404) return [];
     await requireSuccess(response, 'PROPFIND', path);
-    return parseMultiStatus(response.bytes.toString('utf8'));
+    const basePrefix = transport.basePath === '/' ? '' : transport.basePath.replace(/\/$/, '');
+    const expectedPath = `${basePrefix}${path}`;
+    return parseMultiStatus(response.bytes.toString('utf8'), {
+      origin: transport.origin,
+      expectedPath,
+    });
   }
 
   async function listRevisions() {
@@ -799,6 +893,11 @@ export function createVaultStore(options = {}) {
         }
         record.bytes = raw.bytes;
         record.etag = raw.etag;
+        if (sha256Hex(raw.bytes) !== id) {
+          record.invalidReason = 'digest-mismatch';
+          records.push(record);
+          continue;
+        }
         const parsed = JSON.parse(raw.bytes.toString('utf8'));
         const reason = validateHeadValue(parsed);
         if (reason === null) record.head = parsed;
@@ -888,32 +987,40 @@ export function createVaultStore(options = {}) {
       }
     };
 
+    const bodies = {
+      create: Buffer.from('probe-1'),
+      duplicate: Buffer.from('probe-2'),
+      wrong: Buffer.from('probe-3'),
+      update: Buffer.from('probe-4'),
+      stale: Buffer.from('probe-5'),
+    };
+
     try {
-      create = await transport.put(probePath, Buffer.from('probe-1'), { 'If-None-Match': '*' });
+      create = await transport.put(probePath, bodies.create, { 'If-None-Match': '*' });
       if (create.status === 401 || create.status === 403) {
         throw davStatusError(create, 'PUT', probePath);
       }
       if (!isSuccess(create.status)) {
         reasons.push(`probe-create-${create.status}`);
       } else {
-        const first = await observe(Buffer.from('probe-1'));
+        const first = await observe(bodies.create);
         const firstEtag = first?.etag ?? null;
         if (firstEtag !== null) etagSource = 'get';
         if (firstEtag === null) {
           // observe() already recorded the reason.
         } else {
-          const duplicate = await transport.put(probePath, Buffer.from('probe-2'), { 'If-None-Match': '*' });
+          const duplicate = await transport.put(probePath, bodies.duplicate, { 'If-None-Match': '*' });
           immutableCreate = duplicate.status === 412;
           if (!immutableCreate) reasons.push(`if-none-match-not-enforced-${duplicate.status}`);
 
-          const wrong = await transport.put(probePath, Buffer.from('probe-3'), { 'If-Match': wrongEtag });
+          const wrong = await transport.put(probePath, bodies.wrong, { 'If-Match': wrongEtag });
           if (wrong.status !== 412) reasons.push(`if-match-not-enforced-${wrong.status}`);
 
-          const update = await transport.put(probePath, Buffer.from('probe-4'), { 'If-Match': firstEtag });
+          const update = await transport.put(probePath, bodies.update, { 'If-Match': firstEtag });
           if (!isSuccess(update.status)) {
             reasons.push(`if-match-update-${update.status}`);
           } else {
-            const second = await observe(Buffer.from('probe-4'));
+            const second = await observe(bodies.update);
             const secondEtag = second?.etag ?? null;
             if (secondEtag === null) {
               // observe() already recorded the reason.
@@ -921,7 +1028,7 @@ export function createVaultStore(options = {}) {
               reasons.push('etag-not-refreshed');
             }
 
-            const stale = await transport.put(probePath, Buffer.from('probe-5'), { 'If-Match': firstEtag });
+            const stale = await transport.put(probePath, bodies.stale, { 'If-Match': firstEtag });
             if (stale.status !== 412) reasons.push(`stale-if-match-not-enforced-${stale.status}`);
 
             strongEtags = isStrongEtag(firstEtag) && isStrongEtag(secondEtag);
@@ -959,6 +1066,15 @@ export function createVaultStore(options = {}) {
       );
     }
     return capability;
+  }
+
+  async function historyMatches(headBytes) {
+    try {
+      const raw = await readRaw(`${paths.history}${sha256Hex(headBytes)}.json`);
+      return raw !== null && bytesEqual(raw.bytes, headBytes);
+    } catch {
+      return false;
+    }
   }
 
   async function recordHistory(headBytes) {
@@ -1035,13 +1151,14 @@ export function createVaultStore(options = {}) {
     const revisionId = sha256Hex(sealedBytes);
     if (current.head !== null && current.head.revision === revisionId) {
       await readRevision(revisionId);
+      const historyRecorded = await historyMatches(current.raw);
       return {
         status: 'unchanged',
         revisionId,
         revision: { status: 'exists' },
         head: current.head,
         etag: current.etag,
-        historyRecorded: true,
+        historyRecorded,
       };
     }
 
@@ -1065,6 +1182,7 @@ export function createVaultStore(options = {}) {
 
     const head = {
       format: HEAD_FORMAT,
+      generation: randomUUID(),
       revision: revisionId,
       parent: current.head === null ? null : current.head.revision,
       deviceId: publisherDeviceId,
@@ -1207,11 +1325,31 @@ export function createVaultStore(options = {}) {
         { reason: current.invalid.reason },
       );
     }
+    if (current.invalid.reason === 'head-too-large') {
+      throw new VaultError(
+        'HEAD_NOT_REPAIRABLE',
+        'refusing to repair an over-limit head whose schema cannot be classified safely',
+        { reason: current.invalid.reason },
+      );
+    }
     if (current.invalid.etag !== invalid.etag || !bytesEqual(current.invalid.bytes, invalid.bytes)) {
       throw new VaultError('INVALID_HEAD_CHANGED', 'the invalid remote head changed since it was read');
     }
 
-    await readRevision(newHead.revision);
+    const targetRevision = await readRevision(newHead.revision);
+    try {
+      const header = inspectSealHeader(targetRevision.bytes);
+      if (header.ciphertextLength !== header.plaintextLength) {
+        throw new SealError('BAD_ENVELOPE', 'repair target has inconsistent seal framing');
+      }
+    } catch (error) {
+      if (error instanceof SealError) {
+        throw new VaultError('INVALID_SEALED_BYTES', 'repair target is not a supported sealed revision', {
+          reason: error.code,
+        });
+      }
+      throw error;
+    }
     if (newHead.parent !== null) await readRevision(newHead.parent);
 
     const quarantinedId = sha256Hex(invalid.bytes);

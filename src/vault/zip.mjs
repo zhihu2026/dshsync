@@ -44,7 +44,7 @@ const CRC_TABLE = (() => {
   return table;
 })();
 
-const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function decodeUtf8(bytes, label) {
   try {
@@ -184,6 +184,9 @@ export function createZip(entries, options = {}) {
       mode = directory ? 0o755 : entry.executable === true ? 0o755 : 0o644;
     }
     const { path, name } = normalizeEntryPath(entry.path, directory, limits.maxPathBytes);
+    if (!allowedByOptions(path, options)) {
+      throw new ZipError('ENTRY_NOT_ALLOWED', `ZIP entry is outside the allowlist: ${path}`);
+    }
     if (seen.has(path)) {
       throw new ZipError('DUPLICATE_ENTRY', `duplicate ZIP entry path: ${path}`);
     }
@@ -211,6 +214,25 @@ export function createZip(entries, options = {}) {
     }
 
     prepared.push({ path, name, directory, data, mode, mtime: entry.mtime });
+  }
+
+  const entryTypes = new Map(prepared.map((entry) => [entry.path, entry.directory ? 'directory' : 'file']));
+  const requiredDirectories = new Set();
+  for (const entry of prepared) {
+    const segments = entry.path.split('/');
+    let prefix = '';
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      prefix = prefix === '' ? segments[index] : `${prefix}/${segments[index]}`;
+      requiredDirectories.add(prefix);
+      if (entryTypes.get(prefix) === 'file') {
+        throw new ZipError('INVALID_ENTRY', `ZIP path tree conflict beneath file ${prefix}`);
+      }
+    }
+  }
+  for (const entry of prepared) {
+    if (!entry.directory && requiredDirectories.has(entry.path)) {
+      throw new ZipError('INVALID_ENTRY', `ZIP path tree conflict: ${entry.path} is both a file and a directory`);
+    }
   }
 
   const localParts = [];
@@ -277,7 +299,7 @@ export function createZip(entries, options = {}) {
 
   const localBlock = Buffer.concat(localParts);
   const centralBlock = Buffer.concat(centralParts);
-  if (prepared.length > 0xffff || localBlock.length > 0xffffffff || centralBlock.length > 0xffffffff) {
+  if (prepared.length >= 0xffff || localBlock.length > 0xffffffff || centralBlock.length > 0xffffffff) {
     throw new ZipError('ARCHIVE_TOO_LARGE', 'ZIP archive exceeds the non-ZIP64 limits');
   }
   const archiveLength = localBlock.length + centralBlock.length + EOCD_MIN_BYTES;

@@ -164,6 +164,9 @@ export function createPeerRegistry(options = {}) {
   }
   const paired = new Set();
   for (const deviceId of pairedDeviceIds) paired.add(validateDeviceId(deviceId));
+  const localDeviceId = store.deviceId === undefined || store.deviceId === null
+    ? null
+    : validateDeviceId(store.deviceId);
   const key = derivePeerAuthKey(passphrase, vaultId);
   const now = typeof options.now === 'function' ? options.now : () => new Date();
 
@@ -173,6 +176,14 @@ export function createPeerRegistry(options = {}) {
       throw new PeerError('INVALID_IDENTITY', 'a device identity with a deviceId is required');
     }
     const deviceId = validateDeviceId(identity.deviceId);
+    if (localDeviceId === null) {
+      throw new PeerError('PEER_LOCAL_DEVICE_REQUIRED', 'the store must be configured with a local deviceId to register peers');
+    }
+    if (deviceId !== localDeviceId) {
+      throw new PeerError('PEER_DEVICE_MISMATCH', 'peer registration must use the store\'s configured local deviceId', {
+        localDeviceId,
+      });
+    }
     if (!paired.has(deviceId)) {
       throw new PeerError('PEER_NOT_PAIRED', 'only a paired local device ID may register a peer record');
     }

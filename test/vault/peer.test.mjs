@@ -187,33 +187,35 @@ test('a structurally valid self-signed-looking record without the vault MAC is r
 });
 
 test('only authenticated, vault-bound, paired device records raise the version floor', async (t) => {
-  const { server, store } = await setup(t);
+  const { server, store, transport } = await setup(t);
   const paired = ['device-local-a', 'device-local-b'];
-  const registry = createPeerRegistry({ store, passphrase: PASSPHRASE, pairedDeviceIds: paired });
+  const registryA = createPeerRegistry({ store, passphrase: PASSPHRASE, pairedDeviceIds: paired });
+  const storeB = createVaultStore({ transport, vaultId: VAULT_A, deviceId: 'device-local-b' });
+  const registryB = createPeerRegistry({ store: storeB, passphrase: PASSPHRASE, pairedDeviceIds: paired });
 
-  await registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-a' }), version: 2 });
-  await registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }), version: 5 });
-  assert.equal(await registry.getVersionFloor(), 5);
+  await registryA.register({ identity: createDeviceIdentity({ deviceId: 'device-local-a' }), version: 2 });
+  await registryB.register({ identity: createDeviceIdentity({ deviceId: 'device-local-b' }), version: 5 });
+  assert.equal(await registryA.getVersionFloor(), 5);
 
   server.seedFile(
     `/dshsync/v1/${VAULT_A}/peers/device-local-c.json`,
     rawPeerRecord(validRecord('device-local-c', 99), PASSPHRASE, VAULT_A),
   );
-  const withUnpaired = await registry.list();
+  const withUnpaired = await registryA.list();
   const unpaired = withUnpaired.records.find((entry) => entry.record.deviceId === 'device-local-c');
   assert.equal(unpaired.trusted, false);
-  assert.equal(await registry.getVersionFloor(), 5);
+  assert.equal(await registryA.getVersionFloor(), 5);
 
   server.seedFile(
     `/dshsync/v1/${VAULT_A}/peers/device-local-d.json`,
     rawPeerRecord(validRecord('device-local-d', 1000), PASSPHRASE, VAULT_A, '00'.repeat(32)),
   );
-  const withForged = await registry.list();
+  const withForged = await registryA.list();
   assert.deepEqual(withForged.rejected, [{ deviceId: 'device-local-d', reason: 'invalid-mac' }]);
-  assert.equal(await registry.getVersionFloor(), 5);
+  assert.equal(await registryA.getVersionFloor(), 5);
 
-  await registry.register({ identity: createDeviceIdentity({ deviceId: 'device-local-a' }), version: 3 });
-  assert.equal(await registry.getVersionFloor(), 5);
+  await registryA.register({ identity: createDeviceIdentity({ deviceId: 'device-local-a' }), version: 3 });
+  assert.equal(await registryA.getVersionFloor(), 5);
 });
 
 test('peer updates are conditional and stale writes conflict', async (t) => {

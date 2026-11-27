@@ -142,13 +142,20 @@ Snapshot (`src/vault/snapshot.mjs`)
 Store methods: `ensureNamespace`, `probeConditionalWrites`, `verifyConnection`,
 `getStatus`, `readHead`, `listRevisions`, `listHistory`, `listPeerIds`,
 `readRevision`, `readPeer`, `putPeer`, `publish`, `repairHead`.
-Store options: `transport`, `vaultId`, `deviceId`, `maxRevisionBytes` (defaults
+Store options: `transport`, `vaultId`, `deviceId`, `maxRevisionBytes` (clamped
 to the transport read limit), `now`.
-`publish` accepts only a valid sealed envelope; history object names are the
-SHA-256 of the head-generation bytes; repeating the current head revision
-returns `{ status: "unchanged" }`.
+`publish` accepts only a valid sealed envelope; a head has
+`format, generation, revision, parent, deviceId, createdAt`, where `generation`
+is a fresh UUID per publication and is stable across write retries. History
+object names are the SHA-256 of head-generation bytes; repeating the current
+head revision returns `{ status: "unchanged" }` with `historyRecorded`
+verified by reading the corresponding history row.
 
 Peer registry methods: `register`, `list`, `getVersionFloor`.
+`register` requires the store's configured local `deviceId`, that identity to
+be paired, and a verified conditional-write server; `list` is read-only. The
+vault-wide HMAC proves vault membership (possession of the passphrase), while
+the paired-ID and local-store binding decide who may write locally.
 
 ## Review round 1 evidence
 
@@ -210,14 +217,59 @@ Round-1 behavior now enforced:
 - `store.publish` validates supported seal framing, so plaintext cannot enter
   the revision namespace.
 
+## Review round 2 evidence
+
+`test/vault/review-round2.test.mjs` (22 tests) was run against 57a8863 before
+these fixes: **1 pass / 21 fail**. The pass was the valid absolute-authority
+control.
+
+Round-2 behavior now enforced:
+
+- Explicit `maxRevisionBytes` is clamped to `transport.maxResponseBytes`, so a
+  publication can never exceed the read path.
+- Writer and reader share path-tree rejection, the ZIP entry-count sentinel is
+  rejected, writer-side allowlist is applied, seal honors `maxEnvelopeBytes`,
+  and leading U+FEFF names survive (TextDecoder `ignoreBOM`).
+- After an ambiguous PUT, a retry 412 re-reads the attempted bytes; equal bytes
+  are `applied` with `verified-applied-after-retry`, otherwise the result stays
+  `unknown` / `retry-precondition`. A late original commit is no longer
+  reported as a conflict.
+- A 2xx PUT is completed only for 200/201/204; 202/207 require verified
+  readback, otherwise `unknown` / `not-completed`. GET/PROPFIND error statuses
+  are classified before body size, so a 401 is `AUTH` even with an oversized
+  body.
+- Head generations are UUIDs stable across retries; `unchanged` verifies the
+  history row; `listHistory` rejects filename/content digest mismatches.
+- Repair refuses over-limit heads (`HEAD_NOT_REPAIRABLE`) and repair targets
+  without supported seal framing (`INVALID_SEALED_BYTES`).
+- DAV multistatus supports numeric character references and validates href
+  authority, requested collection, depth and canonical duplicates.
+- Peer registration is bound to the store's local `deviceId`; the paired-ID
+  test uses separate stores for the two identities.
+
+Full scoped suite after round 2: **125 pass / 0 fail**.
+
 ## Known limits / follow-ups
 
 - ZIP64 and data-descriptor archives are deliberately unsupported.
 - A crash after the head CAS but before the history record leaves the revision
   and head correct but no history record for that generation; diagnostics can
   show the count gap. Revisions are still retained.
-- Ambiguity resolution depends on the server exposing strong ETags; a server
-  without same-response ETag readback is refused during capability probing.
-- `repairHead` refuses newer head schema versions rather than migrating them.
-- Peer records authenticate pairings; they are not a substitute for the M6
-  coordination/version policy, which consumes `getVersionFloor()`.
+- Strong same-response ETags are required. Stock Apache `mod_dav` exposes only
+  weak ETags on GET/PROPFIND and is refused by this transport; Tower keeps a
+  separately qualified LOCK/If-token path out of scope for M2. The current
+  capability probe intentionally uses same-sized bodies and no sleeps, per
+  Tower.
+- Stock WsgiDAV's ETag is inode+mtime-seconds+size, so a same-second,
+  same-size probe update can reuse the ETag; that server is refused rather than
+  weakening CAS. A stock WsgiDAV core with a content-hash ETag passes.
+- WsgiDAV PROPFIND `getetag` is unquoted while GET is quoted; listing ETags are
+  not compared to GET ETags, and callers that need CAS read via GET.
+- `repairHead` refuses newer head schema versions and over-limit heads rather
+  than migrating them.
+- Peer `list()` and head CAS are independent reads: M6 must compare complete
+  paired-device versions and revalidate immediately before application. Making
+  that view atomic across both version writers is outside M2; no unrelated lock
+  system is added here.
+- Peer records authenticate vault membership; they are not a substitute for the
+  M6 coordination/version policy, which consumes `getVersionFloor()`.
