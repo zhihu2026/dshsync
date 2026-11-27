@@ -40,7 +40,7 @@ test('managed wrapper installs from a test-only HTTPS tarball and capture sees t
 
   const snapshot = await loadSnapshotModule(WT4)
   const wrapper = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper') })
-  origin = await startManagedHttpsOrigin({ run, wrapper })
+  origin = await startManagedHttpsOrigin({ run, files: [{ path: '/acceptance-managed.tgz', wrapper }] })
 
   for (const instance of [a, b]) {
     const installed = await installExactTarball({

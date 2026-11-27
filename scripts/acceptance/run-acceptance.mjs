@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
@@ -368,20 +369,26 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   })
   // Managed userspace wrapper around a real default-schema package, installed only
   // through a test-only local HTTPS origin trusted by the temporary CLI process.
-  const wrapper = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper') })
-  const managedOrigin = await startManagedHttpsOrigin({ run, wrapper })
+  const wrapperV1 = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper-v1'), version: '0.1.0' })
+  const wrapperV2 = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper-v2'), version: '0.2.0', value: 8_000_000 })
+  const managedOrigin = await startManagedHttpsOrigin({
+    run,
+    files: [{ path: '/acceptance-managed-v1.tgz', wrapper: wrapperV1 }, { path: '/acceptance-managed-v2.tgz', wrapper: wrapperV2 }],
+  })
   const managedEvidence = []
   for (const instance of instances) {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
     await installExactTarball({
       instance,
-      tarball: managedOrigin.url,
-      packageName: wrapper.name,
+      tarball: managedOrigin.urlFor('/acceptance-managed-v1.tgz'),
+      packageName: wrapperV1.name,
       timeoutMs: 400_000,
       envExtra: { NODE_EXTRA_CA_CERTS: managedOrigin.certPath },
     })
-    managedEvidence.push(managedInstallEvidence({ profileDir: instance.profilePath, wrapper, snapshot: await loadSnapshotModule(snapshotModulePath) }))
+    managedEvidence.push(managedInstallEvidence({ profileDir: instance.profilePath, wrapper: wrapperV1, snapshot: await loadSnapshotModule(snapshotModulePath) }))
+    // The real Host (and its M5 fetch) must trust the ephemeral CA only inside our process tree.
+    instance.envExtra = { NODE_EXTRA_CA_CERTS: managedOrigin.certPath }
     launchInstance(instance)
     await waitReady(instance)
   }
@@ -468,6 +475,9 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       portableSourceVerified,
       hostRollbackAction,
       managedEvidence,
+      managedSource,
+      installManaged,
+      snapshotModule: async () => snapshotModule,
       readFixtureLabel: (instance, name) => readFixtureLabel(instance.profilePath, name),
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })

@@ -71,6 +71,7 @@ export function launchInstance(instance) {
       DSH_HOME: instance.home,
       DSH_AGENTS_HOME: instance.agents,
       DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS: String(24 * 60 * 60 * 1000),
+      ...(instance.envExtra ?? {}),
     },
     stdio: ['ignore', logFd, logFd],
     detached: true,

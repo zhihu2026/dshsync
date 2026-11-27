@@ -136,7 +136,9 @@ acceptance tools only; they are not the product package.
   only from a local HTTPS tarball origin trusted by `NODE_EXTRA_CA_CERTS` for the
   temporary CLI. This gives a managed row (not the M4-excluded built-in), a
   `tarball` source with content verification and an exact version, and lets P20
-  drive `maxBytes` through profile-local overrides. P8 also runs M5's fixed
+  drive `maxBytes` through profile-local overrides; P15 uses the v1/v2 tarballs
+  for a real A→B exact transition (dependency URL, tree fingerprint, order,
+  archive record and untouched target-local credentials). P8 also runs M5's fixed
   `m5hostsmoke/run` Host action as supporting evidence (v1 commit, broken v2
   install-failed, rollback, independent owner inventory).
 - P21 runs last and switches to its own `<baseUrl>-p21` two-device namespace:

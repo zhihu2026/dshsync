@@ -566,31 +566,64 @@ export const PRODUCT_SCENARIO_DRIVERS = [
   },
   {
     id: 'P15',
-    title: 'Exact version reinstall keeps privacy fields out of the snapshot',
+    title: 'Exact source transition installs v2 on both devices and the archive records it',
     requires: ['status', 'preview', 'apply'],
     async run(session) {
-      if (session.portableSourceVerified !== true) {
-        return {
-          status: 'blocked',
-          reason: 'no portable exact-version artifact: acceptance fixtures are file:/local sources, which the shipped M4 policy classifies as nonportable, so an exact-version snapshot claim cannot be made from them. Provide a registry-resolved exact artifact to enable this leg.',
-        }
+      const source = session.managedSource
+      if (source === undefined || source.verified !== true || session.installManaged === undefined) {
+        return { status: 'blocked', reason: 'no verified managed exact tarball source (v1/v2) with a live test-only HTTPS origin' }
       }
+      const credentialDigest = createHash('sha256').update(readFileSync(join(session.a.home, '.credentials.yaml'))).digest('hex')
+      const runtimeBefore = readRuntimeState({ profileDir: session.a.profilePath })
+      const orderBefore = runtimeBefore.rows.map(row => row.id)
+      // A upgrades from v1 to v2 through the real CLI/Host-capable HTTPS origin.
+      const fingerprint = await session.installManaged(session.a, source.v2.url)
+      session.refreshRpcs()
+      assert.equal(fingerprint, source.v2.fingerprint, 'installed v2 tree fingerprint differs from the published tarball')
+      const wrapperManifest = JSON.parse(readFileSync(join(session.a.profilePath, 'node_modules', ...source.name.split('/'), 'package.json'), 'utf8'))
+      assert.equal(wrapperManifest.version, source.v2.version)
+      const dependencySpec = JSON.parse(readFileSync(join(session.a.profilePath, 'package.json'), 'utf8')).dependencies?.[source.name]
+      assert.ok(String(dependencySpec).includes('/acceptance-managed-v2.tgz'), `v2 dependency is ${String(dependencySpec)}`)
+      const runtimeAfter = readRuntimeState({ profileDir: session.a.profilePath })
+      assert.deepEqual(runtimeAfter.rows.map(row => row.id), orderBefore, 'exact transition changed the enabled row order')
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
-      if (vault === null) return { status: 'blocked', reason: 'no vault: publish a snapshot first' }
-      const remote = await session.remoteOf(vault)
-      if (remote.revisionBytes === null) return { status: 'blocked', reason: `no sealed revision at ${String(remote.status)}` }
-      const markers = [
-        session.passphraseMarker,
-        session.passphrase,
-        session.connection.password,
-        readFileSync(join(session.a.home, '.credentials.yaml'), 'utf8').split('\n').find(line => line.includes('secret:'))?.split(':')[1]?.trim() ?? 'no-secret',
-      ]
-      const inspected = inspectSnapshotArchive({ bytes: remote.revisionBytes, passphrase: session.passphrase, markers })
+      const plan = await session.rpcA.preview({})
+      assert(plan?.plan?.revision !== undefined, 'publisher preview produced no plan after the transition')
+      const applied = await session.rpcA.apply({ revision: plan.plan.revision, seed: vault === null || plan?.confirmation?.seedRequired === true })
+      assert(['applied', 'pending', 'noop'].includes(applied?.status), `publisher apply ${String(applied?.status)}`)
+      // Follower starts at v1 and must become active at v2 with the exact source.
+      const followerBefore = readRuntimeState({ profileDir: session.b.profilePath })
+      const followOrderBefore = followerBefore.rows.map(row => row.id)
+      const pull = await session.rpcB.preview({})
+      assert(pull?.plan?.revision !== undefined, 'follower preview produced no plan for the exact transition')
+      const pulled = await session.rpcB.apply({ revision: pull.plan.revision, confirmFirstPull: true })
+      assert(['applied', 'pending', 'noop'].includes(pulled?.status), `follower apply ${String(pulled?.status)}`)
+      const followerWrapper = JSON.parse(readFileSync(join(session.b.profilePath, 'node_modules', ...source.name.split('/'), 'package.json'), 'utf8'))
+      assert.equal(followerWrapper.version, source.v2.version, 'follower is not active at the exact v2 wrapper version')
+      const followerSpec = JSON.parse(readFileSync(join(session.b.profilePath, 'package.json'), 'utf8')).dependencies?.[source.name]
+      assert.ok(String(followerSpec).includes('/acceptance-managed-v2.tgz'), `follower dependency is ${String(followerSpec)}`)
+      const snapshot = await session.snapshotModule?.();
+      const followerFingerprint = snapshot === undefined ? null : await snapshot.stagedPackageFingerprint(join(session.b.profilePath, 'node_modules', source.name))
+      assert.equal(followerFingerprint, source.v2.fingerprint, 'follower package fingerprint differs from the exact tarball')
+      const followerRuntime = readRuntimeState({ profileDir: session.b.profilePath })
+      assert.deepEqual(followerRuntime.rows.map(row => row.id), followOrderBefore, 'follower enabled order changed')
+      // Independent archive inspection: the sealed snapshot must record the exact package version/fingerprint.
+      const remote = await session.remoteOf((await session.deviceIdOf(session.rpcB)).vaultId ?? '')
+      if (remote?.revisionBytes === null || remote?.revisionBytes === undefined) {
+        return { status: 'blocked', reason: `no sealed revision after the transition (${String(remote?.status)})` }
+      }
+      const { plaintext } = unsealEnvelope(remote.revisionBytes, session.passphrase)
+      const text = plaintext.toString('utf8')
+      assert(text.includes(source.v2.version), 'snapshot archive has no exact v2 version record (no planned package effect)')
+      assert(text.includes(source.v2.fingerprint.replace('sha256:', '')), 'snapshot archive has no v2 content fingerprint')
+      const credentialAfter = createHash('sha256').update(readFileSync(join(session.a.home, '.credentials.yaml'))).digest('hex')
+      assert.equal(credentialAfter, credentialDigest, 'transition changed target-local credential bytes')
       return {
         evidence: [
-          { source: 'observed', detail: `independent unseal read ${String(inspected.entryCount)} entries (${String(inspected.plaintextBytes)} bytes)` },
-          { source: 'observed', detail: 'no passphrase, WebDAV password or target-local credential secret appears in any entry' },
-          { source: 'observed', detail: `entry sample ${inspected.entryNames.slice(0, 8).join(', ')}` },
+          { source: 'observed', detail: `A transitioned ${source.v1.version} -> ${source.v2.version} from ${source.v2.url}; fingerprint ${source.v2.fingerprint}` },
+          { source: 'observed', detail: `B pulled and is active at ${source.v2.version} with the same dependency URL/fingerprint; enabled order unchanged on both` },
+          { source: 'observed', detail: 'independently unsealed archive contains the exact version and content fingerprint (planned package effect present)' },
+          { source: 'observed', detail: 'target-local credential bytes unchanged across the transition' },
         ],
       }
     },

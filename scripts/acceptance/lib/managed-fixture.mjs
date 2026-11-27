@@ -11,6 +11,7 @@ import { packFixturePackage } from './fixture-package.mjs'
  */
 export function buildManagedWrapper({
   directory,
+  version = '0.1.0',
   realName = '@deepseek-ai/dsh-agent-instructions',
   realVersion = '0.2.2-rc.5',
   rowId = 'acceptance-agent-instructions',
@@ -20,7 +21,7 @@ export function buildManagedWrapper({
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   writeFileSync(join(directory, 'package.json'), JSON.stringify({
     name: 'acceptance-managed-agent-instructions',
-    version: '0.1.0',
+    version,
     description: 'DSHSYNC acceptance managed wrapper (test-only)',
     type: 'module',
     main: 'index.mjs',
@@ -32,13 +33,19 @@ export function buildManagedWrapper({
   writeFileSync(join(directory, 'cordis.patch.yml'),
     `- insert:\n    - id: ${rowId}\n      name: ${JSON.stringify(realName)}\n      config:\n        ${field}: ${String(value)}\n`, { mode: 0o600 })
   writeFileSync(join(directory, 'index.mjs'), 'export function apply() {}\n', { mode: 0o600 })
-  return { directory, name: 'acceptance-managed-agent-instructions', version: '0.1.0', realName, realVersion, rowId, field, value }
+  return { directory, name: 'acceptance-managed-agent-instructions', version, realName, realVersion, rowId, field, value }
 }
 
 /** Pack the wrapper and serve its tarball over a test-only local HTTPS origin. */
-export async function startManagedHttpsOrigin({ run, wrapper }) {
+/** Serve one or more exact tarballs over a test-only local HTTPS origin. */
+export async function startManagedHttpsOrigin({ run, files }) {
   const destination = join(run.root, 'managed-https')
-  const tarball = packFixturePackage(wrapper, destination)
+  const served = new Map()
+  for (const entry of files) {
+    const tarball = entry.tarball ?? packFixturePackage(entry.wrapper, destination)
+    served.set(entry.path, tarball)
+  }
+  const firstTarball = [...served.values()][0]
   const certDir = join(run.root, 'managed-cert')
   mkdirSync(certDir, { recursive: true, mode: 0o700 })
   const keyPath = join(certDir, 'key.pem')
@@ -46,10 +53,12 @@ export async function startManagedHttpsOrigin({ run, wrapper }) {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-keyout', keyPath, '-out', certPath, '-subj', '/CN=127.0.0.1',
     '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' })
+  void firstTarball
   const key = readFileSync(keyPath)
   const cert = readFileSync(certPath)
   const server = createServer({ key, cert }, (request, response) => {
-    if (!request.url?.startsWith('/acceptance-managed.tgz')) {
+    const tarball = served.get(request.url ?? '')
+    if (tarball === undefined) {
       response.writeHead(404); response.end(); return
     }
     response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(readFileSync(tarball).length) })
@@ -58,9 +67,10 @@ export async function startManagedHttpsOrigin({ run, wrapper }) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   return {
-    tarball,
+    tarballs: served,
     certPath,
-    url: `https://127.0.0.1:${String(port)}/acceptance-managed.tgz`,
+    urlFor: path => `https://127.0.0.1:${String(port)}${path}`,
+    url: `https://127.0.0.1:${String(port)}${[...served.keys()][0]}`,
     stop: () => new Promise(resolve => server.close(resolve)),
   }
 }
