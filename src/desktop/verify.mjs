@@ -111,7 +111,7 @@ export function proofFromInventory(inventory, managedNames) {
   }
 }
 
-export function verifyInventoryProof(proof, inventory) {
+export function verifyInventoryProof(proof, inventory, options = {}) {
   const mismatches = []
   if (proof.dshVersion !== null && (typeof inventory?.dshVersion !== 'string' || inventory.dshVersion !== proof.dshVersion)) {
     mismatches.push({ code: 'version-mismatch', expected: proof.dshVersion, actual: inventory?.dshVersion ?? null, scope: 'dsh' })
@@ -140,7 +140,10 @@ export function verifyInventoryProof(proof, inventory) {
     if (expected.enabled === true && actual.enabled !== true) {
       mismatches.push({ code: 'not-enabled', slot: expected.slot, plugin: expected.name, expected: true, actual: actual.enabled ?? null })
     }
-    if (actual.loadedOriginVerified !== true) {
+    if (options.requireLoadedOrigin === false) {
+      // A disk-only transaction proves selected bytes and versions; it never
+      // claims the running Host's Loader binding.
+    } else if (actual.loadedOriginVerified !== true) {
       mismatches.push({ code: 'loaded-origin-unverified', slot: expected.slot, plugin: expected.name })
     } else if (expected.version !== undefined && actual.loadedVersion === undefined) {
       mismatches.push({ code: 'loaded-version-unavailable', slot: expected.slot, plugin: expected.name, expected: expected.version })

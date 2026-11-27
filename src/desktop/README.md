@@ -60,7 +60,8 @@ const adapter = createDesktopHostAdapter({
   dshVersion,                                                // exact validated runtime fact
   hostProtocolVersion,                                       // validated descriptor (4)
   hmr: ctx.get('hmr') !== undefined,
-  bootId,                                                    // M7 boot generation for restart verification
+  bootId,                                                    // required validated boot generation for restart proof
+  hostCwd, hostHome,                                         // trusted absolute facts for M4 credentials-local
   roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
   fingerprintPackage: stagedPackageFingerprint,              // M4 export
 })
@@ -85,8 +86,21 @@ journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
 `restart-pending` until `recover()` after quit + relaunch.
 
-Build approvals in the live path are limited support: a transaction may proceed
-only when the Host workspace already holds the exact undecided pending build keys
-(`build-approval-not-pending` refuses before mutation otherwise). Recording a new
-pending approval through an installation failure is an M7 integration follow-up;
-the offline staged path parses and requires the exact pending keys instead.
+`facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
+credentials-local resolution when supplied (otherwise the real Host cwd and HOME
+are used when absolute). A live adapter requires a non-empty `bootId` and
+`pluginPackages.packageOf`; a Host that cannot prove both refuses at construction
+before any mutation.
+
+Build approvals are bound to exactly one planned install
+(`build-approval-ambiguous` otherwise). Each install receives only its own keys,
+a key is never resent to a later install, and the consumed keys are journaled so a
+rollback restores them in the profile workspace. The live path still requires the
+target workspace to already hold those exact undecided pending keys
+(`build-approval-not-pending`); recording a brand-new pending approval through a
+failure remains an M7 integration follow-up.
+
+Whole patch-row deletion is not a supported effect: `rows.deletes` or a
+`patch:'delete'|'remove'` change returns `row-deletion-unsupported` before any
+write. Removing approved config leaves with `rows.unset` is the supported
+row-content operation.

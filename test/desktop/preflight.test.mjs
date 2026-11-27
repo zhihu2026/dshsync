@@ -265,3 +265,35 @@ test('keep-local requires the trusted installed record, not only preview target 
   assert.equal(result.ok, false)
   assert.equal(result.code, 'plan-mismatch')
 })
+
+test('R3-1 keep-local resolves only the exact slot, never a canonical name in another slot', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const tx = await createTransaction(fixture)
+  const fingerprint = await fixture.packageFingerprint('dsh-new-bundle', '2.0.0')
+  const result = await tx.preflight(requestWith({
+    packages: [{
+      slot: 'alias-b', name: 'dsh-new-bundle', action: 'keep-local', version: '2.0.0', contentFingerprint: fingerprint,
+    }],
+    target: {
+      installed: [{ slot: 'dsh-new-bundle', name: 'dsh-new-bundle', version: '2.0.0', contentFingerprint: fingerprint, source: { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' } }],
+      localMappings: [{ slot: 'alias-b', name: 'dsh-new-bundle', version: '2.0.0', contentFingerprint: fingerprint }],
+    },
+  }))
+  assert.equal(result.ok, false, JSON.stringify(result.refusals))
+  assert.equal(result.code, 'plan-mismatch')
+})
+
+test('R3-6 whole patch-row deletion is refused before any side effect, and leaf unset remains supported', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture)
+  const deletes = await tx.preflight(requestWith({
+    rows: [rowChange('old-plugin', 'dsh-old-bundle', {}, { patch: 'delete' })],
+  }))
+  assert.equal(deletes.ok, false, JSON.stringify(deletes.refusals))
+  assert.equal(deletes.code, 'row-deletion-unsupported')
+  const deletesField = await tx.preflight({ ...requestWith(), rows: { rows: [], changes: [], applied: [], unset: [], deletes: [{ id: 'old-plugin' }], blocked: false } })
+  assert.equal(deletesField.ok, false, JSON.stringify(deletesField.refusals))
+  assert.equal(deletesField.code, 'row-deletion-unsupported')
+  const unset = await tx.preflight(requestWith({ rowsUnset: [{ rowId: 'llm-pi-ai', field: 'providers.zai.reasoning' }] }))
+  assert.equal(unset.ok, true, JSON.stringify(unset.refusals))
+})

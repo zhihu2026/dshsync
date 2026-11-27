@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, RELEASE, hashPackageTree,
 } from './helpers.mjs'
@@ -38,7 +39,20 @@ function makeAdapterServices(fixture, live) {
       },
     },
     configEditor: live.configEditor,
-    loader: { entries() { return [] } },
+    loader: {
+      entries() {
+        const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
+        const rows = []
+        for (const name of Object.keys(manifest.dependencies ?? {})) {
+          rows.push({
+            id: name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`,
+            options: { name },
+            parent: { tree: { ctx: { baseUrl: pathToFileURL(join(fixture.profileDir, 'package.json')).href } } },
+          })
+        }
+        return rows
+      },
+    },
     pluginPackages: {
       packageOf(moduleName) {
         const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
@@ -109,7 +123,7 @@ function makeAdapter(fixture, live, overrides = {}) {
     },
     dshVersion: RELEASE.version,
     hostProtocolVersion: RELEASE.hostProtocolVersion,
-    hmr: true,
+    hmr: true, bootId: 'boot-live-1',
     roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome },
     fingerprintPackage: hashPackageTree,
     ...overrides,
@@ -145,7 +159,7 @@ test('the Host adapter refuses unvalidated facts and missing services', async ()
   assert.throws(() => createDesktopHostAdapter({
     services: { pluginManager: live.pluginManager, configEditor: live.configEditor },
     profileContext: { dir: fixture.profileDir },
-    dshVersion: RELEASE.version, hostProtocolVersion: 4, hmr: true,
+    dshVersion: RELEASE.version, hostProtocolVersion: 4, hmr: true, bootId: 'boot-live-1',
     roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome },
   }), (error) => error instanceof HostAdapterError && error.code === 'missing-service')
 })
@@ -230,6 +244,7 @@ test('an unresolvable managed row is an explicit omission, never silently droppe
   const live = makeLiveHost(fixture)
   const adapter = makeAdapter(fixture, live, {
     services: {
+      ...makeAdapterServices(fixture, live),
       pluginInventory: {
         async list() {
           return { entries: [{ entryId: 'entry:dsh-old-bundle', moduleName: 'dsh-old-bundle', enabled: true, fiberPhase: 'active' }] }
@@ -264,6 +279,7 @@ test('npm-aliased dependencies map their real module back to the profile depende
   })
   const adapter = makeAdapter(fixture, live, {
     services: {
+      ...makeAdapterServices(fixture, live),
       pluginInventory: {
         async list() { return { entries: [{ entryId: 'entry:alias', moduleName: 'dsh-new-bundle', enabled: true, fiberPhase: 'active' }] } },
       },
@@ -311,7 +327,7 @@ test('raw Cordis disabled conditions are forwarded separately and block projecte
       dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
       installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
     },
-    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true,
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-live-1',
     roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome },
     fingerprintPackage: hashPackageTree,
   })
@@ -358,7 +374,7 @@ test('the context wrapper forwards loader so direct and wrapper adapters agree o
     roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
   })
   const wrapper = hostAdapterFromContext({
-    ctx: { pluginManager: services.pluginManager, configEditor: services.configEditor, pluginInventory: services.pluginInventory, loader: services.loader, profileContext: {
+    ctx: { pluginManager: services.pluginManager, configEditor: services.configEditor, pluginInventory: services.pluginInventory, loader: services.loader, pluginPackages: services.pluginPackages, profileContext: {
       dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'), installAnchor: fixture.descriptorPath,
       packageManager: { command: fixture.pnpmPath, args: [], env: {} },
     }, get(key) { return this[key] } },
@@ -406,4 +422,105 @@ test('Git sources refuse raw whitespace, control characters, auth, query, fragme
   ]) {
     assert.equal(sourceFromDependencySpec(spec, 'repo'), null, spec)
   }
+})
+
+test('R3-1 loaded origin needs a real Loader entry for every required row', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifestWithBundle = JSON.parse(await fixture.file('package.json'))
+  manifestWithBundle.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifestWithBundle, null, 2)}\n`)
+  const live = makeLiveHost(fixture)
+  const services = makeAdapterServices(fixture, live)
+  services.loader = { entries() { return [] } }
+  const adapter = createDesktopHostAdapter({
+    services,
+    profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
+      installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    },
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-live-1',
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
+  })
+  const inventory = await adapter.readInventory()
+  const plugin = inventory.plugins.find((candidate) => candidate.slot === 'dsh-new-bundle')
+  assert.equal(plugin.loadedOriginVerified, false)
+  assert.equal(plugin.loadedVersion, undefined)
+})
+
+test('R3-1 loaded origin rejects a resolver directory outside the installed slot', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifestWithBundle = JSON.parse(await fixture.file('package.json'))
+  manifestWithBundle.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifestWithBundle, null, 2)}\n`)
+  const live = makeLiveHost(fixture)
+  const services = makeAdapterServices(fixture, live)
+  const original = services.pluginPackages.packageOf
+  services.pluginPackages.packageOf = (moduleName) => {
+    const resolved = original(moduleName)
+    return resolved === undefined ? undefined : { ...resolved, dir: fixture.stageRoot }
+  }
+  const adapter = createDesktopHostAdapter({
+    services,
+    profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
+      installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    },
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-live-1',
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
+  })
+  const inventory = await adapter.readInventory()
+  const plugin = inventory.plugins.find((candidate) => candidate.slot === 'dsh-new-bundle')
+  assert.equal(plugin.loadedOriginVerified, false)
+})
+
+test('R3-1 every declared bundle row must resolve to an active Loader fiber', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifestWithBundle = JSON.parse(await fixture.file('package.json'))
+  manifestWithBundle.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifestWithBundle, null, 2)}\n`)
+  const live = makeLiveHost(fixture)
+  const services = makeAdapterServices(fixture, live)
+  const entryIds = ['entry:row-a', 'entry:row-b']
+  services.pluginInventory = {
+    async list() {
+      const manifest = JSON.parse(await fixture.file('package.json'))
+      const entries = []
+      for (const name of Object.keys(manifest.dependencies ?? {})) {
+        if (name === 'dsh-new-bundle') {
+          entries.push({ entryId: entryIds[0], moduleName: name, enabled: true, fiberPhase: 'active' })
+          continue
+        }
+        entries.push({ entryId: name === 'dsh-old-bundle' ? 'entry:old-plugin' : `entry:${name}`, moduleName: name, enabled: true, fiberPhase: 'active' })
+      }
+      return entries
+    },
+  }
+  services.pluginManager = {
+    ...services.pluginManager,
+    async listBundles() {
+      const bundles = await makeAdapterServices(fixture, live).pluginManager.listBundles()
+      return bundles.map((bundle) => bundle.name === 'dsh-new-bundle'
+        ? { ...bundle, rows: [{ rowId: 'a', entryId: entryIds[0] }, { rowId: 'b', entryId: entryIds[1] }] }
+        : bundle)
+    },
+  }
+  services.loader = {
+    entries() {
+      return [{ id: entryIds[0], options: { name: 'dsh-new-bundle' }, parent: { tree: { ctx: { baseUrl: pathToFileURL(join(fixture.profileDir, 'package.json')).href } } } }]
+    },
+  }
+  const adapter = createDesktopHostAdapter({
+    services,
+    profileContext: {
+      dir: fixture.profileDir, home: fixture.dshHome, patchPath: join(fixture.profileDir, 'cordis.patch.yml'),
+      installAnchor: fixture.descriptorPath, packageManager: { command: fixture.pnpmPath, args: [], env: {} },
+    },
+    dshVersion: RELEASE.version, hostProtocolVersion: RELEASE.hostProtocolVersion, hmr: true, bootId: 'boot-live-1',
+    roots: { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome }, fingerprintPackage: hashPackageTree,
+  })
+  const inventory = await adapter.readInventory()
+  const plugin = inventory.plugins.find((candidate) => candidate.slot === 'dsh-new-bundle')
+  assert.equal(plugin.active, false)
+  assert.equal(plugin.enabled, false)
+  assert.equal(plugin.loadedOriginVerified, false)
 })

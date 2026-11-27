@@ -45,7 +45,9 @@ async function inspectPathChain(rootAbs, targetAbs) {
     if (info === undefined) break
     if (info.isSymbolicLink()) {
       linkedAncestors.push({ abs: current, rel: relative(rootAbs, current), target: await readlink(current) })
-      continue
+      // The controlled boundary is the first linked ancestor; nothing below it
+      // is inspected or written as if it were inside the root.
+      break
     }
     if (!info.isDirectory()) return { error: 'path-collision' }
   }
@@ -287,10 +289,13 @@ export async function applyPortableWrites(effects) {
     if (effect.operation === 'delete') {
       if (currentDestination === undefined) throw new Error(`the deletion target disappeared after planning: ${effect.rel}`)
       if (effect.prior.kind === 'file') {
-        if (!currentDestination.isFile() || sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))) {
+        if (!currentDestination.isFile()
+          || sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))
+          || (currentDestination.mode & 0o777) !== effect.prior.mode) {
           throw new Error(`the deletion target changed after planning: ${effect.rel}`)
         }
-      } else if (!currentDestination.isSymbolicLink()) {
+      } else if (!currentDestination.isSymbolicLink()
+        || (await readlink(effect.abs)) !== effect.prior.target) {
         throw new Error(`the deletion target changed after planning: ${effect.rel}`)
       }
       await rm(effect.abs, { force: true })
@@ -302,11 +307,18 @@ export async function applyPortableWrites(effects) {
       if (plannedKind === 'absent' && currentDestination !== undefined) {
         throw new Error(`the portable destination appeared after planning: ${effect.rel}`)
       }
-      if (plannedKind === 'file' && (currentDestination === undefined || !currentDestination.isFile())) {
-        throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+      if (plannedKind === 'file') {
+        if (currentDestination === undefined || !currentDestination.isFile()
+          || (currentDestination.mode & 0o777) !== effect.prior.mode
+          || sha256(await readFile(effect.abs)) !== sha256(Buffer.from(effect.prior.base64 ?? '', 'base64'))) {
+          throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+        }
       }
-      if (plannedKind === 'symlink' && (currentDestination === undefined || !currentDestination.isSymbolicLink())) {
-        throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+      if (plannedKind === 'symlink') {
+        if (currentDestination === undefined || !currentDestination.isSymbolicLink()
+          || (await readlink(effect.abs)) !== effect.prior.target) {
+          throw new Error(`the portable destination changed after planning: ${effect.rel}`)
+        }
       }
     }
     for (const ancestor of effect.materialized ?? []) {
@@ -384,14 +396,8 @@ export async function restorePortableWrites(effects) {
     } else {
       if (info !== undefined) await rm(effect.abs, { force: true })
     }
-    for (const ancestor of [...(effect.materialized ?? [])].reverse()) {
-      await rmdir(ancestor.abs).catch(() => undefined)
-      await rmdir(dirname(ancestor.prior.backupPath)).catch(() => undefined)
-      const backup = await optionalLstat(ancestor.prior.backupPath)
-      if (backup !== undefined && (await optionalLstat(ancestor.abs)) === undefined) {
-        await rename(ancestor.prior.backupPath, ancestor.abs)
-      }
-    }
+    // Materialized ancestors are shared by the whole batch and are restored
+    // only after every file effect has been undone.
   }
   for (const effect of [...effects].reverse()) {
     for (const directory of [...(effect.createdParents ?? [])].reverse()) {
@@ -402,6 +408,27 @@ export async function restorePortableWrites(effects) {
       await rmdir(dirname(effect.prior.backupPath)).catch(() => undefined)
       await rmdir(backupRoot).catch(() => undefined)
     }
+  }
+  const ancestors = new Map()
+  for (const effect of effects) {
+    for (const ancestor of effect.materialized ?? []) ancestors.set(ancestor.abs, ancestor)
+  }
+  const ordered = [...ancestors.values()].sort((left, right) => right.abs.split(sep).length - left.abs.split(sep).length)
+  for (const ancestor of ordered) {
+    const backup = await optionalLstat(ancestor.prior.backupPath)
+    if (backup === undefined) continue
+    if (await optionalLstat(ancestor.abs) !== undefined) {
+      await rmdir(ancestor.abs).catch(() => undefined)
+      if (await optionalLstat(ancestor.abs) !== undefined) {
+        throw new Error(`the linked ancestor ${ancestor.rel} still holds files and cannot be restored`)
+      }
+    }
+    await rename(ancestor.prior.backupPath, ancestor.abs)
+    const restored = await optionalLstat(ancestor.abs)
+    if (restored?.isSymbolicLink() !== true || (await readlink(ancestor.abs)) !== ancestor.prior.target) {
+      throw new Error(`the linked ancestor ${ancestor.rel} was not restored`)
+    }
+    await rmdir(dirname(ancestor.prior.backupPath)).catch(() => undefined)
   }
 }
 

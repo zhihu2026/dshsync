@@ -191,3 +191,40 @@ test('apply, recover and undo share one durable ownership lock and refuse on con
   await rm(lockPath, { force: true })
   assert.equal((await tx.undo()).ok, true)
 })
+
+test('R3-3 offline recovery verifies a compatible later Host read-only before quiescence', async () => {
+  const fixture = await makeFixture()
+  const first = await createTransaction(fixture)
+  const applied = await first.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(applied.status, 'restart-pending')
+  const second = await createTransaction(fixture, {
+    isProcessAlive: () => true,
+    scanProcesses: async () => [{ pid: 4321, command: fixture.profileDir }],
+  })
+  const recovered = await second.recover()
+  assert.equal(recovered.ok, true, JSON.stringify(recovered))
+  assert.equal(recovered.status, 'committed')
+})
+
+test('R3-3 a mutating offline repair validates the pinned toolchain before writing', async () => {
+  const fixture = await makeFixture()
+  const before = withoutJournal(await fixture.snapshot())
+  const tx = await createTransaction(fixture, { testHooks: { interruptAfter: 'files' } })
+  const crashed = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(crashed.code, 'interrupted')
+  fixture.runner.cliVersion = '0.2.2-rc.1'
+  const recovered = await tx.recover()
+  assert.equal(recovered.ok, false, JSON.stringify(recovered))
+  assert.equal(recovered.code, 'toolchain-mismatch')
+  const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+  assert.equal(journal.state, 'applying')
+  assert.notDeepEqual(changedEntries(before, withoutJournal(await fixture.snapshot())), [])
+})

@@ -142,23 +142,20 @@ export function normalizeSource(source, plugin) {
   return { ok: false, code: 'unsupported-source', message: `unsupported package source kind: ${String(source.kind)}` }
 }
 
-function findPlugin(inventory, slot, name) {
-  const plugins = inventory.plugins ?? []
-  return plugins.find((plugin) => (plugin.slot ?? plugin.name) === slot)
-    ?? plugins.find((plugin) => plugin.name === name)
+function findPlugin(inventory, slot) {
+  return (inventory.plugins ?? []).find((plugin) => (plugin.slot ?? plugin.name) === slot)
 }
 
 function findMapping(target, slot) {
   return target?.localMappings?.find((mapping) => (mapping.slot ?? mapping.name) === slot)
 }
 
-function findTargetInstalled(target, slot, name) {
+function findTargetInstalled(target, slot) {
   return target?.installed?.find((record) => (record.slot ?? record.name) === slot)
-    ?? target?.installed?.find((record) => record.name === name)
 }
 
-function previousRecord(action, slot, name, inventory, target) {
-  return findPlugin(inventory, slot, name) ?? findTargetInstalled(target, slot, name)
+function previousRecord(action, slot, inventory, target) {
+  return findPlugin(inventory, slot) ?? findTargetInstalled(target, slot)
 }
 
 /**
@@ -171,8 +168,8 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
   if (typeof slot !== 'string' || slot.length === 0 || typeof name !== 'string' || name.length === 0) {
     return { ok: false, code: 'invalid-request', message: 'a package action must name its slot and package' }
   }
-  const installed = findPlugin(inventory, slot, name)
-  const targetInstalled = findTargetInstalled(target, slot, name)
+  const installed = findPlugin(inventory, slot)
+  const targetInstalled = findTargetInstalled(target, slot)
   const isBuiltIn = installed?.source?.kind === 'built-in'
     || targetInstalled?.origin === 'built-in'
 
@@ -262,7 +259,7 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
   if (action.version !== undefined && normalized.version !== action.version) {
     return { ok: false, code: 'version-mismatch', message: `${slot}@${String(action.version)} does not match ${String(normalized.version)}` }
   }
-  const previous = previousRecord(action, slot, name, inventory, target)
+  const previous = previousRecord(action, slot, inventory, target)
   if (action.replacesVersion !== undefined && previous?.version !== action.replacesVersion) {
     return { ok: false, code: 'plan-mismatch', message: `${slot} was previewed replacing ${action.replacesVersion}, target is ${String(previous?.version)}` }
   }

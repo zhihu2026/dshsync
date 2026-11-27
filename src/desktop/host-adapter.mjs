@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process'
 import { readFile, realpath } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { PINNED_RELEASE } from './constants.mjs'
 import { stagedPackageFingerprint } from './fingerprint.mjs'
@@ -140,8 +140,8 @@ export function createDesktopHostAdapter(options = {}) {
     throw new HostAdapterError('invalid-facts', `hostProtocolVersion must be the validated ${String(PINNED_RELEASE.hostProtocolVersion)}`)
   }
   if (typeof hmr !== 'boolean') throw new HostAdapterError('invalid-facts', 'hmr availability must be a validated boolean fact')
-  if (bootId !== undefined && (typeof bootId !== 'string' || bootId.length === 0)) {
-    throw new HostAdapterError('invalid-facts', 'bootId must be a non-empty string when supplied')
+  if (typeof bootId !== 'string' || bootId.length === 0) {
+    throw new HostAdapterError('invalid-facts', 'the validated Host bootId is required for restart proof')
   }
   if (!isPlainObject(roots) || typeof roots['dsh-home'] !== 'string' || typeof roots['agents-home'] !== 'string') {
     throw new HostAdapterError('invalid-facts', 'roots must supply the Desktop dsh-home and agents-home paths')
@@ -154,6 +154,9 @@ export function createDesktopHostAdapter(options = {}) {
   }
   if (services.pluginInventory === undefined && !Array.isArray(options.inventoryEntries)) {
     throw new HostAdapterError('missing-service', 'pluginInventory or inventoryEntries is required for trusted Loader order')
+  }
+  if (!isPlainObject(services.pluginPackages) || typeof services.pluginPackages.packageOf !== 'function') {
+    throw new HostAdapterError('missing-service', 'pluginPackages.packageOf is required to prove the actual loaded origin')
   }
   const exclusions = options.excludePackages ?? [/dshsync/i]
   const excluded = (name) => exclusions.some((pattern) => (pattern instanceof RegExp ? pattern.test(name) : pattern === name))
@@ -229,26 +232,45 @@ export function createDesktopHostAdapter(options = {}) {
       if (!builtIn) {
         try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', slot))) } catch { contentFingerprint = undefined }
       }
-      const entriesForBundle = (record.rows ?? []).map((row) => entryById.get(row.entryId)).filter((entry) => entry !== undefined)
-      const requiredEntries = entriesForBundle.filter((entry) => entry.enabled === true)
-      const active = requiredEntries.length > 0 && requiredEntries.every((entry) => entry.fiberPhase === 'active')
+      const entriesForBundle = (record.rows ?? []).map((row) => entryById.get(row.entryId))
+      const completeRows = (record.rows ?? []).length > 0 && entriesForBundle.every((entry) => entry !== undefined)
+      const requiredEntries = entriesForBundle.filter((entry) => entry !== undefined && entry.enabled === true)
+      const active = completeRows && requiredEntries.length > 0 && requiredEntries.every((entry) => entry.fiberPhase === 'active')
       const enabled = record.enabled === true && active
       let loaded
-      for (const entry of requiredEntries) {
-        const loaderEntry = [...loaderEntries].find((candidate) => candidate.id === entry.entryId)
-        const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
-          ?? pathToFileURL(join(profileContext.dir, 'package.json')).href
-        const candidate = services.pluginPackages?.packageOf?.(loaderEntry?.options?.name ?? entry.moduleName, baseUrl)
-        if (candidate === undefined) continue
-        loaded = { name: candidate.name, version: candidate.version, dir: candidate.dir }
-        break
+      let loadedEvidenceComplete = completeRows && requiredEntries.length > 0 && !builtIn
+      if (!builtIn) {
+        let installedDir
+        try { installedDir = await realpath(join(profileContext.dir, 'node_modules', slot)) } catch { installedDir = undefined }
+        if (installedDir === undefined) loadedEvidenceComplete = false
+        for (const entry of requiredEntries) {
+          const loaderEntry = loaderEntries.find((candidate) => candidate.id === entry.entryId)
+          const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
+          if (loaderEntry === undefined || typeof baseUrl !== 'string' || baseUrl.length === 0) {
+            loadedEvidenceComplete = false
+            continue
+          }
+          const candidate = services.pluginPackages.packageOf(loaderEntry.options?.name ?? entry.moduleName, baseUrl)
+          if (candidate === undefined || typeof candidate.name !== 'string' || typeof candidate.version !== 'string'
+            || typeof candidate.dir !== 'string') {
+            loadedEvidenceComplete = false
+            continue
+          }
+          let candidateDir
+          try { candidateDir = await realpath(candidate.dir) } catch { candidateDir = undefined }
+          if (candidateDir === undefined || candidateDir !== installedDir
+            || candidate.name !== name
+            || (record.version !== undefined && candidate.version !== record.version)) {
+            loadedEvidenceComplete = false
+            continue
+          }
+          loaded = loaded ?? { name: candidate.name, version: candidate.version, dir: candidateDir }
+        }
       }
-      const loadedOriginVerified = loaded !== undefined
-        && loaded.name === name
-        && typeof loaded.version === 'string'
-        && (record.version === undefined || loaded.version === record.version)
+      const loadedOriginVerified = loadedEvidenceComplete && loaded !== undefined
       const loadedVersion = loaded?.version
-      const rowInfo = [...rowByEntry.values()].find((row) => record.rows?.some((declared) => declared.entryId === row.entryId))
+      const firstEntryId = (record.rows ?? []).find((row) => typeof row?.entryId === 'string')?.entryId
+      const rowInfo = firstEntryId === undefined ? undefined : rowByEntry.get(firstEntryId)
       plugins.push({
         slot, name, version: loadedVersion ?? version ?? null,
         loadedVersion,
@@ -363,9 +385,15 @@ export function createDesktopHostAdapter(options = {}) {
     configEditor: services.configEditor,
   }
 
+  const hostCwd = typeof options.hostCwd === 'string' && isAbsolute(options.hostCwd) ? options.hostCwd
+    : isAbsolute(process.cwd()) ? process.cwd() : undefined
+  const hostHome = typeof options.hostHome === 'string' && isAbsolute(options.hostHome) ? options.hostHome
+    : typeof process.env.HOME === 'string' && isAbsolute(process.env.HOME) ? process.env.HOME : undefined
   const facts = {
     dshVersion, hostProtocolVersion, hmr,
     ...(bootId === undefined ? {} : { bootId }),
+    ...(hostCwd === undefined ? {} : { hostCwd }),
+    ...(hostHome === undefined ? {} : { hostHome }),
     profileDir: profileContext.dir,
     roots: { 'dsh-home': roots['dsh-home'], 'agents-home': roots['agents-home'] },
   }
@@ -417,7 +445,7 @@ export function hostAdapterFromContext({ ctx, dshVersion, hostProtocolVersion, r
     ...rest,
     services: {
       pluginManager: get('pluginManager'), configEditor: get('configEditor'), pluginInventory: get('pluginInventory'),
-      loader: get('loader'),
+      loader: get('loader'), pluginPackages: get('pluginPackages'),
     },
     profileContext: get('profileContext'),
     roots: roots ?? { 'dsh-home': get('profileContext')?.home, 'agents-home': agentsHome },

@@ -47,6 +47,16 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R3 GREEN (after the reviewer-c fixes, the bundled-pnpm driver and the real Host
+rerun):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 111
+# pass 111
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -291,9 +301,18 @@ touched.
 ### P8 acceptance fixture transaction driver (real bundled pnpm)
 
 `test/desktop/fixture-transaction-driver.mjs` runs one real M5 offline transaction
-against an isolated profile with the installed app CLI and bundled pnpm. Against
-a fresh isolated rc.5 profile and two `npm pack` tarballs of the same fixture
-bundle (1.0.0/2.0.0):
+against an isolated profile with the installed app CLI and bundled pnpm. The
+driver declares `runtimeProof:'disk'`: verification still enforces exact
+versions, source, fingerprint, rows and order, but it does not claim a running
+Loader origin (`activeFiberProof:null`, `proofKind:'offline-selected-on-disk'`).
+Against a fresh isolated rc.5 profile and two tarballs of the same fixture
+bundle (1.0.0/2.0.0), the R3 run produced:
+`status:'rolled-back'`, `code:'verify-failed'`, `targetUntouched:true`,
+`previousUsable:true`, `oldVersion:'1.0.0'`, order before/after identical,
+profile digest after == v1 baseline, `remoteWrites:0`, `v1Status:'committed'`,
+journal `recorded:true/rolled-back`, selected-on-disk version 1.0.0 with its
+disk verification ok. Active Host fiber proof comes from the real Host run
+above, not from this driver.
 
 - v1 had no preinstalled fixture; M5 installed it exactly from a verified local
   tarball artifact (source `tarball` + full staged fingerprint) through bundled
@@ -328,11 +347,11 @@ The reproducible fixture is committed at `test/desktop/host-fixture/` and built 
 node test/desktop/host-fixture/build.mjs /tmp/m5-host-smoke
 ```
 
-Build output used for the R2 proof: tarball SHA-256
-`1e163f15ce8983b6baa71d84e0d93456253cec6090d037bbd1d20b684f301a00`
-(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R2 tip including
-`pluginPackages`), fixture package `m5host-fixture` v1 `sha256:014624…`, v2
-broken-patch `sha256:9fe6e4…`. It has exactly one owner-only endpoint, no generic
+Build output used for the R3 proof: tarball SHA-256
+`d9f69916c0ab54707892240ba0d0ebf95c6bc0db7f37ceecf354eab028ebf1d7`
+(`m5hostsmoke-1.0.0-rc.1.tgz`, copied from `src/desktop` at the R3 tip including
+`pluginPackages` and the required boot proof), fixture package
+`m5host-fixture` v1 `sha256:014624…`, v2 broken-patch `sha256:9fe6e4…`. It has exactly one owner-only endpoint, no generic
 input:
 
 - owner cookie `POST /api/m5hostsmoke/run` with payload `{args:{}}`;
@@ -357,11 +376,16 @@ Isolated real rc.5 (fresh `HOME`/`DSH_HOME`/`--user-data-dir`; no user DSH):
   `cordis.patch.yml` unchanged `[]`, bundle order restored; no remote writes.
 - The first real run exposed two genuine M5 defects (duplicate manifest
   dependency effects on live rollback, and requiring removal of an already
-  absent slot); both were fixed. A later R2 rerun exposed a third: the expected
+  absent slot); both were fixed. Later reruns exposed two more: the expected
   full bundle order was derived from raw `package.json`, which still lists the
-  excluded `m5hostsmoke` bundle, while the trusted inventory omits it. The
-  expected order is now stitched from the inventory itself; the rerun above is
-  the fixed result.
+  excluded `m5hostsmoke` bundle (now stitched from the trusted inventory), and
+  the adapter had to prove the loaded origin per required row. The run above is
+  the fixed R3 result.
+- **R3 real rerun:** the same isolated assembly with the R3 tarball returned
+  HTTP 200 `ok:true`; v1 `committed` with `loadedOriginVerified:true`,
+  `loadedVersion:'1.0.0'`, active fiber and order base/web/v1; v2
+  `install-failed` with `status:'rolled-back'`, `previousUsable:true`; the
+  independent owner inventory after the failure still lists v1 active.
 
 Retry/exact-version/undo are covered by the scoped suite: same-version live
 replacement failure with an already-absent slot (`R1-2b`), exact replacement and
@@ -450,7 +474,78 @@ accepts single- and multi-segment repository paths, the alias prefix must name
 the slot, and raw whitespace/control characters, queries, fragments, auth, a
 trailing slash and unsafe subdirectories are refused.
 
+## R3 review fixes (reviewer-c 9 P1 items)
 
+The R3 suite is 111/111.
+
+1. **Runtime proof is the actual loaded module for every required row.**
+   `readInventory` requires a real `loader.entries()` entry and its
+   `parent.tree.ctx.baseUrl` for every enabled declared row, resolves
+   `pluginPackages.packageOf` and compares the candidate directory with the
+   installed slot's real path, name and version. Missing declared rows make the
+   bundle inactive; missing evidence is `loadedOriginVerified:false`. The
+   adapter refuses construction without `pluginPackages` or a validated
+   `bootId`. Tests: `R3-1 loaded origin needs a real Loader entry…`,
+   `…rejects a resolver directory outside the installed slot`, `…every declared
+   bundle row…`. Provenance resolves keep-local/keep/remove/install by exact
+   slot only; a canonical name in another slot is `plan-mismatch`
+   (`R3-1 keep-local resolves only the exact slot…`).
+2. **Live inverses are durable before the Host call.** Config set/unset journal
+   the prior config with `inflight` before `ConfigEditor.edit`, mark
+   `notApplied` when the in-lock check refuses, and keep the journal on a failed
+   prior verification. Live replacement/removal writes a durable byte backup
+   plus prior fingerprint before any destructive Host call; rollback restores
+   exact bytes when reinstall differs, otherwise keeps `rollback-failed`. Tests:
+   `R3-2 a ConfigEditor mutation that throws…`, `…rollback whose prior state
+   does not verify keeps…`, `…failed same-version reinstall restores locally
+   modified prior bytes`.
+3. **Boot and recovery boundaries.** Live preflight/undo require a non-empty
+   boot identity; a live journal without one is `boot-proof-unavailable`; the
+   same boot still cannot commit its own `restart-pending` journal. Offline
+   recovery performs read-only target/portable verification before quiescence,
+   so a compatible later Host with matching state commits; a mutating repair
+   validates the pinned toolchain before any write/rollback. Tests: `R3-3 …no
+   validated boot identity is refused…`, `…no recorded boot identity`,
+   `…offline recovery verifies a compatible later Host read-only…`,
+   `…mutating offline repair validates the pinned toolchain…`.
+4. **Writer-boundary before-image.** Offline re-reads control text and modes
+   under the lock immediately before the control write; a staged chmod is
+   `plan-mismatch` and is never reset. Live validates every approved leaf
+   inside the ConfigEditor transform against the value under its lock and
+   refuses instead of committing over a newer value. Tests: `R3-4 a control-file
+   mode change at the offline writer boundary…`, `…live config leaf changed at
+   the ConfigEditor entry…`.
+5. **Approvals bind to one install and are inverted.** Each approval key maps
+   to exactly one planned install (`build-approval-ambiguous`); each install
+   receives only its keys, is never resent to later installs, and consumed keys
+   are journaled so rollback re-applies them to the profile workspace. Test:
+   `R3-5 build approvals bind…`.
+6. **Inherited rows and typed undo.** Live apply plans no YAML row rewrite, so
+   an addressable inherited row with no local patch edits through ConfigEditor;
+   undo restores only approved typed leaves and verifies a typed proof,
+   preserving a sibling changed after commit. Whole patch-row deletion is
+   refused before mutation (`row-deletion-unsupported`), while `rows.unset`
+   remains supported. Tests: `R3-6 an inherited Host row…`, `R3-6 whole
+   patch-row deletion is refused…`.
+7. **Portable prior state and linked ancestry.** Replacements/deletes require
+   the planned prior bytes/mode/symlink target, not only type; every inverse
+   revalidates the anchored chain; shared materialized links are restored only
+   after the whole batch and then verified. Undo requires
+   `portableWritesRestored` before clearing the journal. Tests: `r3-files`
+   replacement/delete mode probes and the nested linked-skill batch.
+8. **Order inverse uses managed toggles.** The order effect journals
+   `managedSlots` and each performed `setBundleEnabled`; rollback/undo invert
+   only recorded toggles, never built-in or protected bundles. Test: `R3-8
+   order undo and rollback toggle only journaled managed slots`.
+9. **Disk proof is separate from Host activation.** The committed offline
+   driver declares `runtimeProof:'disk'`; it passes again with real bundled
+   pnpm (details above) and is rerun alongside the real rc.5 fixed-action Host.
+
+M4 tip `4377cbf` adds trusted `hostCwd`/`hostHome` for credentials-local; the
+adapter exposes both absolute facts when supplied, falling back to the real
+Host cwd/HOME only when absolute.
+
+## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
   the supported path for automatic follow inside Desktop.

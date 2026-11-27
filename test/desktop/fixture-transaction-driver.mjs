@@ -135,7 +135,7 @@ async function main() {
     release: { appDir: facts.appPath, cliPath: facts.cliPath, pnpmPath: node, descriptorPath: runtimeDescriptor, expected: PINNED_RELEASE },
     stageRoot: facts.stageRoot, runner, readInventory: () => profileInventory(facts), verifyNow,
     fingerprintPackage: stagedPackageFingerprint, isProcessAlive: () => false,
-    scanProcesses: async () => [],
+    scanProcesses: async () => [], runtimeProof: 'disk',
   })
   const transactionSource = (artifact) => ({
     kind: 'tarball', url: `file:${artifact.tarball}`, requiresContentVerification: true,
