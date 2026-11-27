@@ -166,3 +166,63 @@ package (M7) is unmerged the probe answers 404 for every endpoint, so scenarios
 P1–P15 are recorded as **blocked**, never as pass. The catalogue, owner
 transport, byte-level DAV checks and independent archive inspection are ready;
 product scenarios run against the real installed bundle once M7 lands.
+
+## Product drivers (RED then GREEN)
+
+```
+$ node --test test/e2e/product-drivers.unit.test.mjs      # before the modules existed
+# fail 1 (ERR_MODULE_NOT_FOUND)
+
+$ node --test test/e2e/product-drivers.unit.test.mjs      # after
+# pass 6  # fail 0
+```
+
+Covers: contract parsing from the installed package source (no hardcoded method
+list), exact RPC framing `{args:{input}}` / `{args:{}}`, fixture bundle
+generation and CLI arguments, independent profile measurement (manifest
+dependencies, `dsh.profile.bundles`, composed bundle-patch row order, installed
+versions), namespace-safe vault paths, and outcome attribution
+(package-failure / product-failure / harness-defect / blocked).
+
+```
+$ DSH_SYNC_ACCEPTANCE_LIVE=1 node --test test/e2e/install.live.test.mjs
+ok 1 - the bundled CLI installs, reinstalls and rejects a broken bundle without losing the usable one
+# pass 1  # fail 0
+```
+
+Observed on the real rc.5 app with two local fixture bundles:
+`plugin --profile desktop add` installed `dshsync-fixture@0.1.0` into an isolated
+profile, the exact reinstall kept 0.1.0 and the row order unchanged, 0.2.0
+replaced it, an intentionally broken bundle (bundle patch file missing) was
+rejected and the measured profile state was byte-identical to before the
+attempt (0.2.0 still installed), and `plugin remove` removed the dependency,
+bundle entry and installed tree.
+
+```
+$ node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product
+counts: { "pass": 5, "fail": 0, "blocked": 16 }
+acceptanceResult: nonzero
+```
+
+S2 (content-hash WsgiDAV), S3 (stock Apache weak validators + lock session), S1
+(two isolated rc.5 instances), S4 (owner transport) and S5 (user runtime
+untouched) passed; P1–P16 were recorded blocked because no exact tarball was
+supplied, and the run exited nonzero as intended.
+
+## Integration gaps reported to M7 (found by reading the committed seam)
+
+1. `service.mjs apply()` forwards only `{revision, choices, seed}` and
+   `client.js` calls it the same way; M6 requires `confirmFirstPull:true` for a
+   first join against an existing remote snapshot. The second device therefore
+   cannot complete a first pull through this surface (P3 will expose it).
+2. `engines.dsh: ^0.2.2-rc.5` blocks installing the package on the authentic
+   rc.4 lower device; acceptance will use the bundled CLI's exact exemption
+   (`plugin allow-version … --accept-risk`) if M7 confirms API compatibility, or
+   M7 widens the range.
+3. The M7 branch tarball has no `src/sync`, so every action would answer
+   `DSHSYNC_COORDINATOR_UNAVAILABLE`; acceptance treats that as a
+   package-failure, not a product-failure, until the merged tarball is supplied.
+
+M10 R1 (`b55faca`) is the lock-mode contract acceptance will check: P16 reads
+`writeStrategy`/revision-token reporting from status on the live Apache server
+while the server stays up.

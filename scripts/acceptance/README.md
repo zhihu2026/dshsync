@@ -84,3 +84,40 @@ cd /tmp/dsh-rc4 && "$NODE" "$PNPM" install --frozen-lockfile
 gives it its own roots, so a locally built rc.4 app plugs into the same two-
 instance scenario. The build keeps the tag's own version and host runtime; no
 semver injection.
+
+## Product layer (P1–P16)
+
+```bash
+node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
+  --tarball=/path/to/dshsync-0.1.0-rc.1.tgz [--lower-app="/path/to/rc.4/DeepSeek Harness.app"]
+```
+
+- Without `--tarball` every product scenario is recorded **blocked** and the run
+  exits nonzero; nothing is simulated. With a tarball, acceptance stops both
+  instances, installs the exact package through the **bundled CLI**
+  (`plugin --profile desktop add <tgz>` with `DSH_HOME`/`DSH_AGENTS_HOME` on the
+  isolated roots), relaunches on the same roots, reads the installed contract
+  (`REMOTE_ENDPOINTS`, `NO_INPUT`, `src/sync`) from the package itself, and runs
+  drivers against both DAV modes (content-hash WsgiDAV and stock Apache lock
+  mode). Apache stays up until the product layer finishes, so P16 can use it.
+- RPC framing follows the plugin's own client exactly:
+  `{args:{input:{…}}}` for input actions, `{args:{}}` for
+  `status`/`devices`/`forget*`/`clearLastResult`. No argument-shape guessing and
+  no retry of mutating calls; surface discovery touches only
+  `status`/`devices`/`preview`.
+- Outcome attribution: `package-failure` (no coordinator / missing endpoints),
+  `product-failure` (stable `DSHSYNC_*` refusal), `harness-defect` (transport or
+  driver failure), or `blocked`. Any non-pass keeps the acceptance result
+  nonzero.
+- Local measurements never trust the product DTO: profile dependencies,
+  `dsh.profile.bundles` order, composed bundle-patch rows and installed package
+  versions are read from disk; remote bytes are fetched from the test DAV and
+  unsealed with an independent DSHSEAL1 implementation.
+
+### Local artifact fixtures
+
+`test/e2e/install.live.test.mjs` packs two harmless Cordis bundles (0.1.0 and
+0.2.0) plus one intentionally broken bundle, and proves through the real rc.5
+app CLI that exact install, exact reinstall, version replacement, rejection with
+the prior usable profile preserved, and removal all behave. These fixtures are
+acceptance tools only; they are not the product package.

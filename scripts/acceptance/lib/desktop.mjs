@@ -222,6 +222,21 @@ export async function stopIsolatedDesktops(instances) {
   return true
 }
 
+/** Restart one instance on the same roots, optionally with another authentic app bundle. */
+export async function relaunchInstance(instance, { appPath = instance.appPath, timeoutMs = 120_000 } = {}) {
+  await stopInstance(instance)
+  clearSingletonResidue(instance)
+  instance.appPath = appPath
+  instance.binary = join(appPath, 'Contents', 'MacOS', 'DeepSeek Harness')
+  instance.appVersion = readAppVersion(appPath)
+  instance.hostPid = undefined
+  instance.hostPort = undefined
+  instance.profilePath = null
+  instance.credentialsSecret = undefined
+  launchInstance(instance)
+  return await waitReady(instance, { timeoutMs })
+}
+
 /** Remove Electron singleton residue from an instance's own data directory. */
 export function clearSingletonResidue(instance) {
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
