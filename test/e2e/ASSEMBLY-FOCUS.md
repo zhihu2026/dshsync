@@ -84,3 +84,22 @@ Likely integration effect: M7 `projectPreview` keeps only
 `blocked`/fault preview (status/operation/code/message) is projected down to
 just `schemaVersion`; the underlying code is hidden. M6/M7 need to decide who
 preserves the blocked envelope. No pass is claimed for F1/F2/P2.
+
+
+## Third focused run (M6 b9e7103, newer M4/M10)
+
+Pins: M7 `028d628`, M4 `699cbde`, M5 `3cb4dfa`, M6 `b9e7103`, M10 main
+`f727960`, plan `ff10882`; tarball SHA-256
+`a83e5a58444a6a7d18b8ab33f654a993eb78cf2bd44ca286edaa8452e0bac006`.
+Clean namespace absent before connect (PROPFIND 404).
+
+- PASS F0 (default `vaultId:'default'`, namespace created by connect, both
+  owner records trusted, `writeStrategy:'etag'`).
+- FAIL F1: `dshSync/preview` still returns exactly `{"schemaVersion":1}`; F2/P2
+  abort with no further mutations. This is independent of M6 b9e7103, so the
+  M7 preview projection must preserve `status/operation/code/message` (or the
+  blocked envelope) before F1/F2/P2 can be exercised.
+- M5 R3 candidate `f6dc728` (docs `3e84fa5`, 111 pass) reports real isolated
+  rc.5 Host loaded-origin install/rollback and fixture SHA-256
+  `5856dd9aeb2d284efbab3f98fb4e43665a73ec401cc645c445c5ef9570722cca`; use it
+  in the next assembly once M7 preview fixing lands.
