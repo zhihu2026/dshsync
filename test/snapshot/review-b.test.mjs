@@ -438,3 +438,32 @@ test('capture and archive use rc.5 skill eligibility: .system excluded, exact .m
     (error) => error instanceof api.SnapshotError && error.code === 'INVALID_FILE_LAYOUT',
   );
 });
+
+test('adapter-reported row omissions and alias-keyed records stay canonical in capture', async (t) => {
+  const profile = await makeProfile(t);
+  const inventory = trustedInventory({
+    plugins: [{
+      name: '@acme/plugin-alias',
+      version: '1.0.0',
+      source: { kind: 'registry', name: '@acme/core', version: '1.0.0', alias: '@acme/plugin-alias' },
+      enabled: true,
+      entryId: 'loader-alias',
+      patchId: 'row-alias',
+      contentFingerprint: FULL,
+    }],
+    bundleOrder: ['@acme/plugin-alias'],
+    rowOrder: ['row-alias'],
+    rows: [{ id: 'row-alias', entryId: 'loader-alias', name: '@acme/core', disabled: false }],
+    rowOmissions: [{ entryId: 'loader-unresolved', name: '@acme/unresolved', reason: 'row-id-unresolved' }],
+  });
+  const snapshot = await capture(profile, { inventory });
+
+  const item = byKey(snapshot.items, 'plugin:@acme/plugin-alias');
+  assert.equal(item.value.name, '@acme/core');
+  assert.equal(item.value.slot, '@acme/plugin-alias');
+  assert.deepEqual(byKey(snapshot.items, 'order:rows').value, ['row-alias']);
+  assert.deepEqual(byKey(snapshot.items, 'order:bundles').value, ['@acme/plugin-alias']);
+  assert.ok(snapshot.omissions.some((omission) => (
+    omission.scope === '@acme/unresolved' && omission.reason === 'row-id-unresolved'
+  )));
+});

@@ -32,7 +32,7 @@ node --test 'test/snapshot/*.test.mjs'
 
 ## GREEN
 
-Final run: **56 tests, 56 pass, 0 fail** (`/tmp/m4-postrebase.log`).
+Final run: **57 tests, 57 pass, 0 fail** (`/tmp/m4-allb5.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -40,7 +40,7 @@ Final run: **56 tests, 56 pass, 0 fail** (`/tmp/m4-postrebase.log`).
 | `files.test.mjs` | 12 | two AGENTS roots, directory/flat skills, binary resources, modes, bounds, credential/excluded files, outside/loop/duplicate links, roundtrip, chmod-only fingerprint, mode/fingerprint tampering |
 | `restore.test.mjs` | 9 | per-row merge, two instances, disabled, refusal without row creation, local mapping match/mismatch, staged verification, read-only file plan, missing blob, structural rejection |
 | `review.test.mjs` | 18 | round-1 P1/P2: typed default rc.5 schemas, bundle/row separation, Magpie approvals, archive layout, budgets, source validator, staged fingerprint |
-| `review-b.test.mjs` | 10 | round-2 reviewer: endpoint/API device-local, expression-safe leaf merge, marker-first admission, canonical flat containment + root-credential boundary, exact semver/tarball-first/custom-forge sources, slot identity, unified membership, rc.5 defaults/field encoding, `.system`/case eligibility |
+| `review-b.test.mjs` | 11 | round-2 reviewer: endpoint/API device-local, expression-safe leaf merge, marker-first admission, canonical flat containment + root-credential boundary, exact semver/tarball-first/custom-forge sources, slot identity, adapter row omissions, alias-keyed records, unified membership, rc.5 defaults/field encoding, `.system`/case eligibility |
 | `helpers.mjs` | 0 | synthetic fixtures/canaries only |
 
 Evidence highlights:

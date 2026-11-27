@@ -98,9 +98,14 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
         : record.source?.kind === 'registry' && typeof record.source.alias === 'string' && record.source.alias.length > 0
           ? record.source.alias
           : record.name;
-    if (excluded(record.name) || excluded(slot)) {
+    const canonicalName = record.source?.kind === 'registry'
+      && typeof record.source.name === 'string' && record.source.name.length > 0
+      ? record.source.name
+      : record.name;
+    if (excluded(record.name) || excluded(slot) || excluded(canonicalName)) {
       excludedNames.add(record.name);
       excludedNames.add(slot);
+      excludedNames.add(canonicalName);
       continue;
     }
     if (record.source?.kind === 'built-in') {
@@ -115,7 +120,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     const installed = await installedPackage(profileDir, installKey);
     let contentFingerprint = record.contentFingerprint;
     if (installed !== undefined && !installed.unreadable) {
-      if (installed.name !== record.name || installed.version !== record.version) {
+      if (installed.name !== canonicalName || installed.version !== record.version) {
         omissions.push({
           category: SNAPSHOT_CATEGORIES.PLUGIN,
           scope: record.name,
@@ -142,7 +147,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       continue;
     }
     const validation = validatePackageSource({
-      name: record.name,
+      name: canonicalName,
       version: record.version,
       source: record.source,
       contentFingerprint,
@@ -159,7 +164,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     }
     const sanitizedSource = sanitizePackageSource(record.source);
     const value = {
-      name: record.name,
+      name: canonicalName,
       slot,
       version: record.version,
       source: sanitizedSource?.kind === 'registry'
@@ -180,7 +185,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     if (typeof record.patchId === 'string' && record.patchId.length > 0) {
       managed.set(record.patchId, {
         id: record.patchId,
-        name: record.name,
+        name: canonicalName,
         disabled: record.enabled === false,
       });
     } else {
@@ -438,6 +443,15 @@ export async function captureSnapshot(options = {}) {
     eligibleRowIds = new Set(
       [...trusted.managed.keys(), ...orderedManagedIds].filter((id) => !builtInRows.has(id)),
     );
+    for (const omission of Array.isArray(inventory.rowOmissions) ? inventory.rowOmissions : []) {
+      if (omission === null || typeof omission !== 'object') continue;
+      omissions.push({
+        category: SNAPSHOT_CATEGORIES.PLUGIN,
+        scope: typeof omission.name === 'string' ? omission.name : String(omission.entryId ?? '$'),
+        path: typeof omission.entryId === 'string' ? omission.entryId : undefined,
+        reason: typeof omission.reason === 'string' ? omission.reason : 'row-id-unresolved',
+      });
+    }
     for (const row of inventory.rows ?? []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) {
         if (typeof row?.name === 'string') {
