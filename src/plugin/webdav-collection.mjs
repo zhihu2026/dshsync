@@ -136,6 +136,23 @@ export function resolveCollection(input) {
   }
   const collection = normalizeCollectionName(explicit)
   const rootPath = url.pathname.replace(/\/+$/u, '')
+  // An address that already names the collection is used as it is: a saved
+  // connection stores the effective base URL, so appending the name again
+  // would produce a doubled path that names a different resource.
+  const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
+  const last = segments.at(-1)
+  let decodedLast = ''
+  if (last !== undefined) {
+    try {
+      decodedLast = decodeURIComponent(last)
+    } catch {
+      decodedLast = last
+    }
+  }
+  if (decodedLast === collection) {
+    const split = splitCollectionUrl(baseUrl)
+    return { baseUrl: split.collectionUrl, collection: split.collection, collectionUrl: split.collectionUrl, parentUrl: split.parentUrl }
+  }
   const effective = `${url.origin}${rootPath}/${encodeCollectionSegment(collection)}`
   const split = splitCollectionUrl(effective)
   return { baseUrl: effective, collection: split.collection, collectionUrl: split.collectionUrl, parentUrl: split.parentUrl }

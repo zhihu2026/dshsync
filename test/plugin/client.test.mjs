@@ -67,7 +67,8 @@ function responseTable() {
       lastResult: { at: '2026-11-28T00:00:00.000Z', status: 'applied', undoRevision: 'undo-1', replacement: { local: 1, remote: 0 } },
       lastRestore: null,
     },
-    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice' } },
+    // The owner stores the effective base URL, which already names the collection.
+    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice' } },
     coordinator: { available: true, reason: null },
     sync: {
       vaultId: 'vault-1', deviceId: 'device-A', connected: true, paired: true,
@@ -125,6 +126,24 @@ function harness() {
   const table = responseTable()
   const call = async (method, args) => {
     calls.push([method, args])
+    if (method === 'saveWebDav') {
+      // The owner stores the effective base URL: the address with the named
+      // collection as its last segment, and the address itself when it
+      // already names that collection.
+      const raw = String(args?.baseUrl ?? '').trim()
+      const name = String(args?.collection ?? '').trim()
+      let effective = raw
+      if (raw !== '' && name !== '') {
+        const url = new URL(raw)
+        const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
+        const last = segments.at(-1)
+        let decodedLast = ''
+        try { decodedLast = decodeURIComponent(last ?? '') } catch { decodedLast = last ?? '' }
+        const root = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
+        effective = decodedLast === name ? root : `${root}/${encodeURIComponent(name)}`
+      }
+      return { ...table[method], baseUrl: effective, collection: name === '' ? undefined : name }
+    }
     return table[method]
   }
   const controller = plugin.__test.createController({ call })
@@ -218,6 +237,8 @@ test('connection and passphrase saves call the host with typed drafts and clear 
   controller.setDraft('username', 'alice')
   controller.setDraft('password', DAV_PASSWORD)
   await controller.saveConnection()
+  // The owner typed an explicit address, so the collection draft stays as it
+  // is and an explicit edit remains possible.
   assert.deepEqual(calls.at(-1), ['saveWebDav', {
     baseUrl: 'https://dav.example.test/dav',
     collection: 'dsh备份',
@@ -574,4 +595,103 @@ test('the native Connect reports an existing collection as usable rather than ne
   assert.equal(snapshot.collection?.created, false)
   assert.equal(snapshot.notice?.kind, 'ok')
   assert.equal(calls.some(([method]) => method === 'provisionWebDavCollection'), true)
+})
+
+test('the plain-HTTP approval covers the effective child of a private-LAN root', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('collection', 'dsh备份')
+  const before = calls.length
+  await controller.approvePlainHttpEndpoint()
+  const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
+  assert.ok(approved !== undefined, 'the approval must reach the owner')
+  assert.deepEqual(approved[1].allowPlainHttpEndpoints, [
+    'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD',
+  ])
+})
+
+test('the plain-HTTP approval of a saved child URL is the child, not the root', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/owned')
+  controller.setDraft('collection', 'dsh备份')
+  const before = calls.length
+  await controller.approvePlainHttpEndpoint()
+  const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
+  assert.ok(approved !== undefined)
+  assert.deepEqual(approved[1].allowPlainHttpEndpoints, [
+    'http://192.168.1.200:8080/owned/dsh%E5%A4%87%E4%BB%BD',
+  ])
+})
+
+test('the user root plus a Unicode folder approves, saves and provisions one child', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'owner')
+  controller.setDraft('password', DAV_PASSWORD)
+
+  await controller.approvePlainHttpEndpoint()
+  const approved = calls.find(([method]) => method === 'updateSettings')
+  assert.ok(approved !== undefined)
+  assert.deepEqual(approved[1].allowPlainHttpEndpoints, ['http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD'])
+
+  await controller.connectAndProvision()
+  const saved = calls.find(([method]) => method === 'saveWebDav')
+  const provisioned = calls.find(([method]) => method === 'provisionWebDavCollection')
+  assert.ok(saved !== undefined && provisioned !== undefined)
+  assert.equal(saved[1].baseUrl, 'http://192.168.1.200:8080/')
+  assert.equal(saved[1].collection, 'dsh备份')
+  // One derivation: the asserted destination is the same child that was approved.
+  assert.equal(provisioned[1].expectedUrl, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(provisioned[1].collection, 'dsh备份')
+})
+
+test('refreshing a saved binding adopts its collection and never doubles it', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  // The harness stores the effective base URL, exactly as the owner does.
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.drafts.baseUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(snapshot.drafts.collection, 'dsh备份')
+  await controller.connectAndProvision()
+  const saved = calls.find(([method]) => method === 'saveWebDav')
+  const provisioned = calls.find(([method]) => method === 'provisionWebDavCollection')
+  assert.equal(saved[1].baseUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(saved[1].collection, 'dsh备份')
+  assert.equal(provisioned[1].expectedUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(provisioned[1].expectedUrl.includes('dsh备份/dsh备份'), false)
+})
+
+test('a saved custom folder is never silently given a second child', async () => {
+  const { controller, calls, table } = harness()
+  table.status = { ...table.status, secrets: { ...table.status.secrets, webdav: { configured: true, baseUrl: 'https://dav.example.test/my-own-folder', username: 'alice' } } }
+  await controller.load()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.drafts.collection, 'my-own-folder')
+  await controller.saveConnection()
+  const saved = calls.find(([method]) => method === 'saveWebDav')
+  assert.equal(saved[1].baseUrl, 'https://dav.example.test/my-own-folder')
+  assert.equal(saved[1].collection, 'my-own-folder')
+})
+
+test('a combined Connect that changes the binding clears cached receipts and preview consent', async () => {
+  const { controller, calls, table } = harness()
+  await controller.load()
+  // Establish a preview state that the page is holding consent for.
+  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'owner')
+  controller.setDraft('password', DAV_PASSWORD)
+  const before = controller.getSnapshot()
+  assert.ok(before.data?.undoRevision !== undefined)
+  await controller.connectAndProvision()
+  const after = controller.getSnapshot()
+  // The harness saved a different base URL than the one already configured,
+  // so the cached receipts and preview consent are dropped.
+  assert.equal(after.preview, null)
+  assert.equal(after.data?.undoRevision, null)
+  assert.equal(calls.filter(([method]) => method === 'provisionWebDavCollection').length, 1)
 })

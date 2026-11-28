@@ -394,13 +394,40 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The actual server destination for the current draft: the server address
-     * with the named collection as its last path segment.
+     * The collection named by the last path segment of one stored base URL.
+     * Returns null when the URL names no segment.
+     */
+    function collectionNameOf(baseUrl) {
+      const raw = String(baseUrl ?? '').trim()
+      if (raw === '') return null
+      let url
+      try {
+        url = new URL(raw)
+      } catch {
+        return null
+      }
+      const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
+      const last = segments.at(-1)
+      if (last === undefined) return null
+      try {
+        return decodeURIComponent(last)
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * The one derivation of the effective server destination.
      *
-     * The address may already name the collection, because a saved connection
-     * stores the effective base URL. Appending the name again would produce a
-     * doubled path that names a different resource, so an address that
-     * already ends with the collection is used as it is.
+     * The destination is the draft address with the named collection as its
+     * last path segment. The address may already name the collection, because
+     * a saved connection stores the effective base URL: appending the name
+     * again would produce a doubled path that names a different resource, so
+     * an address that already ends with the collection is used as it is.
+     *
+     * The displayed destination, the plain-HTTP approval, the saved binding
+     * and the asserted `expectedUrl` all come from this one function, so they
+     * can never disagree.
      *
      * Returns null when the draft does not form a usable URL, so the page
      * never shows an invented location.
@@ -424,11 +451,20 @@ window.__ModuleLoader__.load({
       } catch {
         decodedLast = last
       }
-      if (decodedLast === name) return `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
       const root = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
+      if (decodedLast === name) return root
       return `${root}/${encodeURIComponent(name)}`
     }
 
+    /**
+     * The canonical plain-HTTP approval key for one URL.
+     *
+     * This must agree with the owner's own normalization
+     * (`normalizePlainHttpEndpoint`): the same origin, and the same path with
+     * its trailing slashes removed. The path is split **after** the leading
+     * slash, so a normal endpoint such as `/dsh%E5%A4%87%E4%BB%BD` yields its
+     * segments rather than one empty leading segment.
+     */
     function plainHttpEndpointOf(value) {
       try {
         const url = new URL(String(value ?? '').trim())
@@ -439,7 +475,10 @@ window.__ModuleLoader__.load({
         const privateLan = parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] === 192 && parts[1] === 168)
         if (!privateLan) return null
         const path = url.pathname.replace(/\/+$/u, '')
-        if (path !== '' && path.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return null
+        if (path !== '' && path !== '/') {
+          const segments = path.slice(1).split('/')
+          if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) return null
+        }
         return `${url.origin}${path === '/' ? '' : path}`
       } catch {
         return null
@@ -506,7 +545,18 @@ window.__ModuleLoader__.load({
       function seedDrafts(data) {
         const webdav = data?.secrets?.webdav
         if (webdav?.configured === true && state.drafts.baseUrl === '' && state.drafts.username === '') {
-          publish({ drafts: { ...state.drafts, baseUrl: webdav.baseUrl ?? '', username: webdav.username ?? '', vaultId: webdav.vaultId ?? 'default' } })
+          // The stored base URL is the effective one, so it already names the
+          // collection. The collection draft is taken from it, otherwise
+          // re-saving would append the default name a second time.
+          publish({
+            drafts: {
+              ...state.drafts,
+              baseUrl: webdav.baseUrl ?? '',
+              username: webdav.username ?? '',
+              vaultId: webdav.vaultId ?? 'default',
+              collection: collectionNameOf(webdav.baseUrl) ?? state.drafts.collection,
+            },
+          })
         }
       }
 
@@ -761,22 +811,34 @@ window.__ModuleLoader__.load({
               password: state.drafts.password,
               vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
             })
+            // The destination comes from the one derivation, applied to the
+            // base URL the owner just stored. It is the same URL the page
+            // showed and the owner approved.
             const expected = effectiveDestination({ drafts: { ...state.drafts, baseUrl: saved.baseUrl } })
+              ?? effectiveDestination(state)
             const result = await call('provisionWebDavCollection', {
               collection: saved.collection ?? undefined,
               expectedUrl: expected ?? undefined,
             })
             const data = state.data
             if (data !== null) {
+              // A changed binding invalidates cached receipts and preview
+              // consent, exactly as the standalone save does.
+              const old = data.secrets?.webdav
+              const bindingChanged = old?.configured === true
+                && (old.baseUrl !== saved.baseUrl || old.username !== saved.username || (old.vaultId ?? 'default') !== (saved.vaultId ?? 'default'))
+              const nextData = bindingChanged ? clearReceipts(data) : data
               publish({
                 data: {
-                  ...data,
-                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(saved.collection === undefined ? {} : { collection: saved.collection }) } },
+                  ...nextData,
+                  secrets: { ...nextData.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(saved.collection === undefined ? {} : { collection: saved.collection }) } },
                 },
                 drafts: { ...state.drafts, password: '' },
                 collection: result,
                 notice: { kind: 'ok', message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable' },
               })
+              clearPreviewConsent()
+              reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' }, collection: result, notice: { kind: 'ok', message: 'The backup folder on the server is ready' } })
             }
@@ -1208,7 +1270,9 @@ window.__ModuleLoader__.load({
 
         async approvePlainHttpEndpoint() {
           await controller.run('approvePlainHttpEndpoint', async () => {
-            const endpoint = plainHttpEndpointOf(state.drafts.baseUrl)
+            // The owner checks the plain-HTTP approval against the effective
+            // child URL, so the page must approve that same URL.
+            const endpoint = plainHttpEndpointOf(effectiveDestination(state) ?? '')
             if (endpoint === null) {
               publish({ notice: { kind: 'error', message: 'Enter a private-LAN http:// IPv4 address before approving it' } })
               return
@@ -1451,7 +1515,7 @@ window.__ModuleLoader__.load({
         const webdav = data?.secrets?.webdav
         const passphrase = data?.secrets?.passphrase
         const allowedPlain = data?.settings?.allowPlainHttpEndpoints ?? []
-        const draftPlain = plainHttpEndpointOf(snapshot.drafts.baseUrl)
+        const draftPlain = plainHttpEndpointOf(effectiveDestination(snapshot) ?? '')
         const needsPlainApproval = draftPlain !== null && !allowedPlain.includes(draftPlain)
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('connHeading')),
