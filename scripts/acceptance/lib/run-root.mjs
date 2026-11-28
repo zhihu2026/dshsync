@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 
@@ -9,13 +9,18 @@ export function namespaceForRun(value) {
   return PREFIX + String(value).toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '')
 }
 
+// Canonical base: macOS /tmp is a /private/tmp symlink, and the snapshot
+// projection refuses any root whose ancestor chain contains a symlink.
+const DEFAULT_BASE = realpathSync('/tmp')
+
 /**
  * Create a disposable run root holding every path the acceptance owns.
  * Nothing here is shared with the installed Desktop, its home, or its workspace.
  */
-export function createRunRoot({ base = '/tmp', clock = Date.now } = {}) {
+export function createRunRoot({ base = DEFAULT_BASE, clock = Date.now } = {}) {
   const token = `${String(clock()).slice(-6)}-${randomBytes(4).toString('hex')}`
-  const root = mkdtempSync(join(base, PREFIX))
+  mkdirSync(base, { recursive: true, mode: 0o700 })
+  const root = realpathSync(mkdtempSync(join(base, PREFIX)))
   const runId = `${basename(root)}-${token}`
   const paths = {
     homeA: join(root, 'instances', 'A', 'home'),

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 
 import {
   createRunRoot,
@@ -61,6 +62,8 @@ test('run roots are unique, private and carry a DAV-safe namespace', () => {
       assert.ok(first.paths[key].startsWith(first.root + '/'), `${key} inside run root`)
     }
     assert.equal(first.paths.homeA, first.paths.homeB.replace('/B/', '/A/'))
+    assert.equal(realpathSync(first.paths.homeA), first.paths.homeA,
+      'run root paths have no symlinked ancestor (snapshot projection refuses root-ancestor-symlink)')
     assert.notEqual(first.paths.homeA, first.paths.homeB)
   } finally {
     removeRunRoot(first)

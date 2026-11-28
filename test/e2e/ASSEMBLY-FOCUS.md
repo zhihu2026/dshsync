@@ -204,3 +204,77 @@ DAV.
   (`agents/AGENTS.md`, `dsh-home/AGENTS.md`, `skills/focused-first-seed/SKILL.md`)
   on B when inspected before cleanup. `refusals` absent for unknown.
 - F2/P2/P21 held; routed to M6.
+
+
+## Ninth focused run (M7 72e9bd4 + M6 c0af466, canonical run root)
+
+Pins: M7 `72e9bd4` (diagnostic projection pin, not reviewer-final), M4 `901fd61`,
+M5 `6a80e4c`, M6 `c0af466`, M10 main `f727960`, plan `ff10882`; tarball SHA-256
+`6aef7f1df77b7b66ee0e73e2e8d762972778e184862ac2e50afc6fcc7b560d7d`
+(`/tmp/dshsync-assembly-72e9/dshsync-0.1.0-rc.1.tgz`). Fresh empty loopback DAV.
+Newer pins were received but deliberately not substituted: M7 `68c8f8e`
+(reviewer-c, tarball `36ac5876…`), M4 `b578fa6` (helper `02614ea6…`) and
+`6f64752` (helper `6d67bc32…`).
+
+Commands:
+
+```
+node scripts/acceptance/assemble-package.mjs --out=/tmp/dshsync-assembly-72e9 \
+  --m7=72e9bd4 --m4=901fd61 --m5=6a80e4c --m6=c0af466 --m10=f727960 --plan=ff10882
+node scripts/acceptance/run-acceptance.mjs --layers=dav,desktop,product \
+  --tarball=/tmp/dshsync-assembly-72e9/dshsync-0.1.0-rc.1.tgz \
+  --drivers=F0,F1,F2,P2,P21 --abort-on-fail --keep \
+  --disclosure='fresh empty loopback DAV under canonical /private/tmp roots; pins …'
+```
+
+Environment blocker, found read-only (run roots under `/tmp`, retained
+`/tmp/dshsync-acc-vaMBby` and `-DvVcuo`):
+
+- B first adoption returned `blocked/projection-incomplete` with
+  `refusals:[{area:"file",reason:"no-file-effects"}]`, `logicalWrites=3`,
+  `desktopOutcome=null`, no B files, `journal={"present":false}`, head
+  unchanged.
+- Pre-apply cross-check rebuilt the same remote snapshot from its sealed
+  revision (3 file items, 2 blobs, roots `agents-home`/`dsh-home`) and ran the
+  packaged M4 `planSnapshotFiles` with B's roots: `plannedWrites=0`, omissions
+  `root-ancestor-symlink` for both instruction roots and the skill root.
+  macOS `/tmp` is a `/private/tmp` symlink and M4 refuses symlinked root
+  ancestors by design, so this was an acceptance-environment defect.
+- Separate M6 diagnosability bug: the unsafe-omission predicate compares
+  `item.value.category` (value objects carry no category, only items do), so a
+  real root omission degraded to the generic `no-file-effects`. Filed as a
+  tower finding with code locations; not fixed here.
+- Harness fix: `createRunRoot` now defaults to `realpathSync('/tmp')` and
+  canonicalizes the root, so every instance home/agents path has no symlinked
+  ancestor. Unit test asserts that property.
+
+Canonical-root results (run root `/private/tmp/dshsync-acc-h74IK1`, kept):
+
+- F0 and F1 PASS. A explicit `mode:bidirectional`, seed applied, archive marker
+  independently unsealed. B stayed follow-server; plain preview `ready` with a
+  real head/tag; wrong generation `stale-preview` without head change.
+- B adoption `applied`: `changed:{local:3,remote:0}`, summary
+  `pull=3, keep=2`, no refusal; `agents/AGENTS.md`, `dsh-home/AGENTS.md` and
+  `skills/focused-first-seed/SKILL.md` materialized with marker bytes and mode
+  `0644`; remote fingerprint unchanged around preview/apply
+  (`053a270f…f6ba8`, head generation `0213323c-…`); journal settled to
+  `last-committed.json`, `pending/operation/localTransaction` all null.
+- F2 and P2 PASS: local instruction effect published and adopted with
+  `remote:0` on the follower; preview left 88 local files and the head
+  fingerprint `9b69ec27…95dd1` unchanged (plan `sha256:dac41e1b…`).
+- P21 PASS after three harness corrections, each verified separately:
+  1. a fresh `-p21` namespace needs both authenticated peer records, so A and
+     B now `connect({pairWith:[A,B]})` there before seeding;
+  2. remote inspection must read the `-p21` `basePrefix`, not the default
+     namespace (otherwise the archive holds only the earlier seed);
+  3. M4 canonical file modes are `0644` (non-executable), so the expected mode
+     is `0644`, not the fixture's source `0600`.
+  Approved-root result: broad/protected roots refused 3 times; sealed archive
+  contains the skill marker and `notes.txt` and no profile/credential bytes;
+  B materialized normal files (no symlink) with mode `0644`.
+- Final full chain F0/F1/F2/P2/P21: 14/14 PASS, `acceptanceResult:"pass"`.
+
+Earlier same-pin non-canonical attempts and their exact DTOs stay recorded
+above in this section; they are environment/observation failures, not product
+passes, and were not retro-credited.
+

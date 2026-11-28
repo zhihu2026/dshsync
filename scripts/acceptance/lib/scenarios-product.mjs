@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { rpcPayload } from './contract.mjs'
 import { digestTree, diffTrees } from './local-state.mjs'
@@ -311,13 +312,10 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       ]
       const skillDir = join(session.a.agents, 'skills', 'focused-first-seed')
       const fileB = join(session.b.agents, 'AGENTS.md')
-      const base = files.map(file => (existsSync(file) ? readFileSync(file, 'utf8') : null))
-      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : null
       const marker = `first-seed ${String(Date.now())}`
       fs.mkdirSync(skillDir, { recursive: true })
       fs.writeFileSync(join(skillDir, 'SKILL.md'), `# focused skill\n\n${marker}\n`)
       for (const file of files) fs.writeFileSync(file, `# focused acceptance\n\n${marker}\n`)
-      try {
         // Variant 1: default follow-server with an empty remote must wait, not
         // offer seed, and must not write even when apply is asked with seed:true.
         const vaultEarly = (await session.deviceIdOf(session.rpcA)).vaultId
@@ -381,6 +379,46 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           'follower preview mutated local bytes')
         const logicalWrites = (adopt.plan.items ?? []).filter(item => item.kind === 'file'
           && ['pull', 'push', 'keep'].includes(item.action)).length
+        // Read-only projection cross-check: rebuild the remote snapshot the
+        // follower apply will see, then run the packaged M4 projection against
+        // the follower's own roots. Nothing is written and no plan is replayed.
+        const projectionDiagnostic = await (async () => {
+          try {
+            const remoteNow = await session.remoteOf(vault)
+            if (!remoteNow?.revisionBytes) return { skipped: 'no-revision' }
+            const entries = listZipEntries(unsealEnvelope(remoteNow.revisionBytes, session.passphrase).plaintext)
+              .map(entry => ({ path: entry.name, data: entry.bytes, mode: entry.mode }))
+            const snapshotModule = await import(pathToFileURL(join(
+              session.b.profilePath, 'node_modules', 'dshsync', 'src', 'snapshot', 'index.mjs')).href)
+            const snapshot = await snapshotModule.snapshotFromEntries(entries)
+            const roots = { 'dsh-home': session.b.home, 'agents-home': session.b.agents }
+            const planned = snapshotModule.planSnapshotFiles({ snapshot, roots })
+            const projected = snapshotModule.projectSnapshot({ snapshot, target: { roots } })
+            return {
+              archiveFiles: snapshot.items.filter(item => item.kind === 'file').length,
+              blobs: snapshot.blobs?.size ?? 0,
+              itemRoots: [...new Set(snapshot.items.filter(item => item.kind === 'file')
+                .map(item => item.value?.root))],
+              plannedWrites: planned.writes.length,
+              plannedOmissions: planned.omissions.slice(0, 10).map(entry => ({
+                category: entry.category, scope: entry.scope, reason: entry.reason,
+              })),
+              projectedWrites: projected.files.writes.length,
+              planItems: (adopt.plan.items ?? []).map(item => ({
+                kind: item.kind, action: item.action,
+                hasItem: item.item !== null && item.item !== undefined,
+                itemRoot: item.item?.value?.root ?? null,
+                category: item.item?.category ?? null,
+              })).slice(0, 10),
+            }
+          } catch (error) {
+            return {
+              skipped: 'diagnostic-failed',
+              code: typeof error?.code === 'string' ? error.code : null,
+              message: String(error?.message ?? '').slice(0, 160),
+            }
+          }
+        })()
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
         const journalPath = join(session.b.profilePath, '.dshsync', 'transaction.json')
         let journal = null
@@ -415,8 +453,13 @@ export const PRODUCT_SCENARIO_DRIVERS = [
             return [label, { present: false }]
           }
         }))
-        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)} logicalWrites=${String(logicalWrites)} local=${JSON.stringify(bState)} journal=${JSON.stringify(journal)} refusals=${JSON.stringify(pulled?.refusals ?? null)} desktopOutcome=${JSON.stringify(pulled?.desktopOutcome ?? null)}: ${JSON.stringify(pulled ?? null).slice(0, 1500)}`)
+        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)} logicalWrites=${String(logicalWrites)} local=${JSON.stringify(bState)} journal=${JSON.stringify(journal)} projection=${JSON.stringify(projectionDiagnostic)} refusals=${JSON.stringify(pulled?.refusals ?? null)} desktopOutcome=${JSON.stringify(pulled?.desktopOutcome ?? null)}: ${JSON.stringify(pulled ?? null).slice(0, 1500)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
+        assert.equal(bState.agents?.mode, 0o644, `follower agents instruction mode ${String(bState.agents?.mode)}`)
+        assert.equal(bState.dshHome?.mode, 0o644, `follower dsh-home instruction mode ${String(bState.dshHome?.mode)}`)
+        assert.equal(bState.skill?.mode, 0o644, `follower skill mode ${String(bState.skill?.mode)}`)
+        const remoteAfterB = session.remoteFingerprint(await session.remoteOf(vault))
+        assert.equal(remoteAfterB, remoteBeforeB, 'follower adoption changed the remote head or sealed bytes')
         const afterA = await session.rpcA.status()
         const afterB = await session.rpcB.status()
         assert.equal(afterA?.settings?.mode ?? afterA?.mode, 'bidirectional', 'publisher mode did not persist after seed')
@@ -424,20 +467,12 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         return {
           evidence: [
             { source: 'observed', detail: `publisher explicit mode bidirectional persisted (${String(modeResult?.settings?.mode)}); status mode ${String(statusA?.settings?.mode ?? statusA?.mode)}; apply ${String(applied.status)}; archive revision ${String(remote.head?.revision).slice(0, 12)}` },
-            { source: 'observed', detail: `follower stayed follow-server (${String(statusB?.settings?.mode ?? statusB?.mode)}); default-follow empty-remote seed offer observed=${String(defaultSeedOffer)} (known M6 defect, separate)` },
-            { source: 'observed', detail: `follower preview ${String(adopt.status)}; adopt ${String(pulled.status)}; local bytes contain the marker` },
+            { source: 'observed', detail: `follower stayed follow-server (${String(statusB?.settings?.mode ?? statusB?.mode)}); default-follow empty-remote seed offer observed=${String(defaultPreview?.confirmation?.seedRequired === true)}; default-follow apply stayed noop without a remote head` },
+            { source: 'observed', detail: `follower preview ${String(adopt.status)}; adopt ${String(pulled.status)} changed.local=${String(pulled?.changed?.local)} remote=${String(pulled?.changed?.remote)} summary.pull=${String(pulled?.summary?.pull)}; journal settled, no pending transaction` },
+            { source: 'observed', detail: `follower bytes and modes present (agents 0644, dsh-home 0644, skill 0644); remote fingerprint unchanged before/after ${String(remoteBeforeB)}; head generation ${String(remote.headGeneration ?? remote.head?.headGeneration ?? adopt?.observation?.headGeneration ?? adopt?.confirmation?.headGeneration)}` },
             { source: 'observed', detail: 'independently unsealed archive contains the first-seed marker' },
           ],
         }
-      } finally {
-        for (const [index, file] of files.entries()) {
-          if (base[index] === null) fs.rmSync(file, { force: true })
-          else fs.writeFileSync(file, base[index])
-        }
-        if (baseB === null) fs.rmSync(fileB, { force: true })
-        else fs.writeFileSync(fileB, baseB)
-        fs.rmSync(skillDir, { recursive: true, force: true })
-      }
     },
   },
   {
@@ -1324,8 +1359,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       assert.equal(mode?.settings?.mode, 'bidirectional', 'P21 publisher mode did not persist as bidirectional')
       const preview = await session.rpcA.preview({})
       const previewText = JSON.stringify(preview)
-      assert(previewText.includes('SKILL.md') || previewText.includes('notes.txt'),
-        'read-only preview did not list the legitimate skill logical paths')
+      assert(previewText.includes('notes.txt'),
+        'read-only preview did not list the approved skill resource logical path')
       assert(!previewText.includes(profileCanary), 'preview exposed protected profile bytes')
       for (const secret of credentialSecrets) assert(!previewText.includes(secret), 'preview exposed a credential value')
       for (const path of privatePaths) assert(!previewText.includes(path), 'preview exposed a protected physical path')
@@ -1339,23 +1374,54 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const passphrase = session.passphrase
       await session.rpcA.saveConnection({ baseUrl, username: session.connection.username, password: session.connection.password })
       await session.rpcA.savePassphrase(passphrase)
+      await session.rpcB.saveConnection({ baseUrl, username: session.connection.username, password: session.connection.password })
+      await session.rpcB.savePassphrase(passphrase)
+      // A fresh namespace needs both authenticated peer records before either
+      // device can preview; connecting both is the supported pairing path.
+      const deviceA = (await session.deviceIdOf(session.rpcA)).deviceId
+      const deviceB = (await session.deviceIdOf(session.rpcB)).deviceId
+      await session.rpcA.connect({ pairWith: [deviceA, deviceB] })
+      await session.rpcB.connect({ pairWith: [deviceA, deviceB] })
       const seed = await session.rpcA.preview({})
-      if (seed?.plan?.revision === undefined) return { status: 'blocked', reason: `seed preview ${String(seed?.status ?? seed?.plan?.status)}` }
+      if (seed?.plan?.revision === undefined) {
+        return {
+          status: 'blocked',
+          reason: `seed preview ${String(seed?.status)} code=${String(seed?.code)} plan=${String(seed?.plan?.status)} guidance=${String(seed?.guidance?.code)} refusals=${JSON.stringify((seed?.refusals ?? []).map(entry => ({ area: entry.area, reason: entry.reason })))}`,
+        }
+      }
       const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: true })
       assert(['applied', 'pending'].includes(applied?.status), `seed apply ${String(applied?.status)}`)
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
-      const remote = await session.remoteOf(vault)
+      const remote = await readRemoteSnapshot({
+        dav: { request: session.request },
+        vaultId: vault,
+        basePrefix: new URL(baseUrl).pathname.replace(/\/+$/u, ''),
+      })
       assert(remote.revisionBytes !== null, 'seed did not produce a sealed remote revision')
       const inspected = inspectSnapshotArchive({ bytes: remote.revisionBytes, passphrase, markers: [profileCanary, ...credentialSecrets] })
       const entries = listZipEntries(unsealEnvelope(remote.revisionBytes, passphrase).plaintext)
-      const skillEntry = entries.find(entry => entry.name.endsWith('SKILL.md'))
-      const notesEntry = entries.find(entry => entry.name.endsWith('notes.txt'))
-      assert(skillEntry?.bytes.includes(fixture.skillMarker), 'sealed archive lacks the skill marker bytes')
-      assert(notesEntry?.bytes.includes('approved resource'), 'sealed archive lacks the skill resource bytes')
+      const skillEntry = entries.find(entry => entry.name.endsWith(`${fixture.skillName}/SKILL.md`))
+      const notesEntry = entries.find(entry => entry.name.endsWith(`${fixture.skillName}/notes.txt`))
+      const entryNames = entries.map(entry => entry.name).slice(0, 24)
+      let manifestAudit = null
+      try {
+        const manifest = JSON.parse(Buffer.from(entries.find(entry => entry.name === 'snapshot.json').bytes).toString('utf8'))
+        manifestAudit = {
+          itemsByCategory: Object.fromEntries(['instruction', 'skill', 'plugin', 'setting', 'order'].map(category => [category,
+            (manifest.items ?? []).filter(item => item.category === category || item.kind === category).length])),
+          omissions: (manifest.omissions ?? []).slice(0, 20).map(entry => ({
+            category: entry.category ?? null, scope: entry.scope ?? null, path: entry.path ?? null, reason: entry.reason ?? null,
+          })),
+        }
+      } catch (error) {
+        manifestAudit = { error: String(error?.message ?? '').slice(0, 120) }
+      }
+      assert(skillEntry?.bytes.includes(fixture.skillMarker),
+        `sealed archive lacks the approved skill marker (entry=${String(skillEntry?.name)} names=${JSON.stringify(entryNames)} audit=${JSON.stringify(manifestAudit)})`)
+      assert(notesEntry?.bytes.includes('approved resource'),
+        `sealed archive lacks the skill resource bytes (entry=${String(notesEntry?.name)} names=${JSON.stringify(entryNames)})`)
       assert(!skillEntry.bytes.includes(profileCanary), 'sealed archive contains protected profile bytes')
 
-      await session.rpcB.saveConnection({ baseUrl, username: session.connection.username, password: session.connection.password })
-      await session.rpcB.savePassphrase(passphrase)
       const pull = await session.rpcB.preview({})
       assert(pull?.plan?.revision !== undefined, 'second-device preview produced no plan for the approved skill')
       const pulled = await session.rpcB.apply({ revision: pull.plan.revision, confirmFirstPull: true })
@@ -1369,7 +1435,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(file !== undefined, `materialized skill lacks ${name}`)
         assert.equal(file.bytes.includes(expected), true, `materialized ${name} bytes differ from the approved root`)
       }
-      assert.equal(materialized.modes.every(mode => (mode & 0o777) === 0o600), true, 'materialized skill modes were not preserved')
+      assert.equal(materialized.modes.every(mode => (mode & 0o777) === 0o644), true,
+        'materialized skill modes were not the canonical non-executable 0644 mode')
       await session.rpcA.updateSettings({ approvedSourceRoots: [] })
       return {
         evidence: [
