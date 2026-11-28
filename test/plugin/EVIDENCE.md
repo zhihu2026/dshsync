@@ -1019,8 +1019,13 @@ projection → M6-shaped coordinator tests plus mount-port/scheduler fixtures.
    `restartRequired:true`; it sends no `expectedTransaction`/journal identity.
    Non-restart recovery calls `recover()` with no input, and a provider failure
    omits `runningHost`. M6 remains the owner of the WAL↔M5 identity proof and
-   reports unverified/mismatch without effect. `c0af466` stays frozen for M8;
-   M6's automaticTick foreground-observation preservation pin remains open.
+   reports unverified/mismatch without effect. `c0af466` stays frozen for M8.
+   M6's next pin `7672aa1` preserves the foreground owner preview for
+   blocked/conflict/stale/confirmation and settled no-op ticks whose head is
+   unchanged, while a tick that writes/consumes makes a later apply stale; two
+   deterministic foreground→tick→apply tests cover conflict and settled noop.
+   M6 still holds completion until M5 separates semantic vs control recovery
+   digests.
 
 Deliverables at `5487b43`:
 - Dependency-free M7 pack: **16 files, 45,633 bytes**, SHA-256
