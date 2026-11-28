@@ -1446,3 +1446,44 @@ foreign/conflict content refuses. M7 owns one timer and calls
 (`BACKUP_BUSY`, `SETTINGS_CONFLICT`, `LOCKED_ARCHIVE`, `FOREIGN_VERSION`,
 `INVALID_CAPTURE_OPTIONS`, `INVALID_SNAPSHOT_SOURCE`). M7 will not wire backup
 reads/writes until the final green pin; the plan is UI/contract complete.
+
+## 30. Actual owner→M6 facade→M2 transport proof for LAN HTTP
+
+Disposable proof at M7 `8fd64bd` (behavior `db1c5be`), M6 `83341ab`, merged
+M4/M2 `33d717e`; synthetic credentials and a controlled `fetchImpl` at the
+network boundary (no real screenshot server, no GUI, global fetch also replaced).
+
+Flow: the actual M7 owner `saveWebDav` and secret provider; a real M6
+`createSyncCoordinator` fed by the M7 secret store and settings port;
+`ports.transportFactory` built the actual M2 `createWebDavTransport` with the
+controlled fetch. Outcomes:
+
+- Unapproved `http://192.168.1.200:8080/`: owner refused
+  `DSHSYNC_INSECURE_HTTP_NOT_ALLOWED`, no credential stored, zero fetches.
+- Public `http://203.0.113.9:8080/`: refused `DSHSYNC_PUBLIC_HTTP_FORBIDDEN`,
+  zero fetches.
+- Approved exact endpoint: owner saved; M6 facade received baseUrl
+  `http://192.168.1.200:8080` and `allowInsecureHttp:true`; actual M2 request
+  went only to that private URL with Basic auth, `redirect:'manual'`; the synthetic
+  302 to `http://198.51.100.9/steal` was not followed (one request, public URL
+  absent).
+- Changed endpoint without its own approval/password: refused before any fetch
+  (one prior approved request only, no new request).
+- HTTPS and loopback: owner saved without approval; M2 requested the exact
+  https/`127.0.0.1` URLs normally.
+- `status`/`describe` JSON contained none of the synthetic password values and
+  no raw secret. Counts/booleans only were recorded.
+
+No upstream M6/M2 edit was needed for the flag: M6 already validates
+`webdav.allowInsecureHttp` and forwards it to the M2 transport factory. The
+earlier caveat remains: M6's engine signature does not include that boolean, so
+live permission revocation relies on reconnect/engine rebuild; M7 refuses
+revoking the in-use endpoint until the connection is removed.
+
+Backup UI seams against the agreed provisional M11 API are planned only: owner
+folder picker (`validateBackupDirectory`), trusted `dshVersion`, capture-only
+`captureAndBackup(captureOptions)` with no caller snapshot, bounded
+`listVersions` statuses, owner-side export bytes, import summary with private
+snapshot withheld, and one M7 backup timer. No M11 module is present, no backup
+data was written, and no final integration is claimed while M11 review-a is
+still in progress.
