@@ -159,9 +159,44 @@ async function canonicalApprovedRoots(paths) {
     }
     if (!info.isDirectory()) throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root is not a directory');
     if (!roots.includes(real)) roots.push(real);
-    bindings.set(real, { anchor: real, identity: identityKey(info) });
+    if (!registerRootBinding(bindings, real, real, identityKey(info))) {
+      throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root changed during capture');
+    }
   }
   return { roots, bindings };
+}
+
+/**
+ * Select the authorization base for one admitted home or skill root. The
+ * production callers use this single selector; a linked root keeps the
+ * explicit ancestor that authorized it, while an ordinary root keeps the
+ * binding of its own admitted home so a broader approval cannot widen it.
+ */
+export function selectAdmissionBase({
+  kind, linked, canonicalPath, ownIdentity, explicitBase, explicitBinding, homeBinding,
+}) {
+  if (kind === 'home') {
+    if (linked && explicitBase !== undefined) {
+      return explicitBinding === undefined
+        ? { reason: 'approved-boundary-unavailable' }
+        : { binding: explicitBinding };
+    }
+    return { binding: { anchor: canonicalPath, identity: ownIdentity } };
+  }
+  if (!linked) {
+    return homeBinding === undefined
+      ? { reason: 'approved-boundary-unavailable' }
+      : { binding: homeBinding };
+  }
+  if (explicitBase !== undefined) {
+    return explicitBinding === undefined
+      ? { reason: 'approved-boundary-unavailable' }
+      : { binding: explicitBinding };
+  }
+  if (homeBinding !== undefined && isWithin(homeBinding.anchor, canonicalPath)) {
+    return { binding: homeBinding };
+  }
+  return { reason: 'root-outside-approved' };
 }
 
 /**
@@ -518,7 +553,7 @@ function rootBoundaryCredentialReason(rootReal) {
 }
 
 async function captureSkillRoot(state, options) {
-  const { rootId, rootDir, homeReal } = options;
+  const { rootId, rootDir, homeAdmission } = options;
   let rootInfo;
   try {
     rootInfo = await lstatOrNull(rootDir);
@@ -534,10 +569,6 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-unreadable');
     return;
   }
-  if (rootInfo.isSymbolicLink() && containingRoot(state.approvedRoots, rootReal) === undefined) {
-    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-outside-approved');
-    return;
-  }
   let info;
   try {
     info = await stat(rootReal, { bigint: true });
@@ -549,15 +580,20 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
-  const approvedBase = containingRoot(state.approvedRoots, rootReal);
-  const homeBase = typeof homeReal === 'string' && isWithin(homeReal, rootReal) ? homeReal : undefined;
-  const base = approvedBase ?? homeBase ?? rootReal;
-  const baseBinding = base === rootReal
-    ? { anchor: rootReal, identity: identityKey(info) }
-    : state.rootBindings.get(base);
-  if (baseBinding === undefined
-    || !registerRootBinding(state.rootBindings, rootReal, baseBinding.anchor, baseBinding.identity)) {
-    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'approved-boundary-unavailable');
+  const explicitBase = containingRoot(state.approvedRoots, rootReal);
+  const explicitBinding = explicitBase === undefined ? undefined : state.rootBindings.get(explicitBase);
+  const selection = selectAdmissionBase({
+    kind: 'skill',
+    linked: rootInfo.isSymbolicLink(),
+    canonicalPath: rootReal,
+    ownIdentity: identityKey(info),
+    explicitBase,
+    explicitBinding,
+    homeBinding: homeAdmission.binding,
+  });
+  if (selection.reason !== undefined
+    || !registerRootBinding(state.rootBindings, rootReal, selection.binding.anchor, selection.binding.identity)) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', selection.reason ?? 'approved-boundary-unavailable');
     return;
   }
   const privateRootReason = privateBoundaryReason(rootReal, state.privateRoots);
@@ -586,7 +622,7 @@ async function captureSkillRoot(state, options) {
       continue;
     }
     if (EXCLUDED_FILES.has(entry.name)) continue;
-    const absolutePath = join(rootDir, entry.name);
+    const absolutePath = join(rootReal, entry.name);
     if (isExcludedDirectory(entry.name)) {
       addOmission(
         state,
@@ -709,7 +745,8 @@ async function captureSkillRoot(state, options) {
 }
 
 async function captureInstruction(state, options) {
-  const { rootId, homeReal } = options;
+  const { rootId, homeAdmission } = options;
+  const homeReal = homeAdmission.canonicalPath;
   const path = join(homeReal, 'AGENTS.md');
   let info;
   try {
@@ -776,8 +813,9 @@ const KNOWN_SYSTEM_ALIASES = new Map([
 ]);
 
 async function homeLinkReason(home, realHome, approvedRoots) {
+  let linked = false;
   if (credentialPathReason(home) !== undefined || credentialPathReason(realHome) !== undefined) {
-    return 'home-credential';
+    return { reason: 'home-credential' };
   }
   const segments = home.split(sep).filter((segment) => segment.length > 0);
   let current = sep;
@@ -787,23 +825,24 @@ async function homeLinkReason(home, realHome, approvedRoots) {
     try {
       info = await lstat(current);
     } catch (error) {
-      if (error?.code === 'ENOENT') return undefined;
-      return 'home-unreadable';
+      if (error?.code === 'ENOENT') return { linked };
+      return { reason: 'home-unreadable' };
     }
     if (!info.isSymbolicLink()) continue;
+    linked = true;
     let aliasTarget;
     try {
       aliasTarget = await realpath(current);
     } catch {
-      return 'home-unreadable';
+      return { reason: 'home-unreadable' };
     }
     const known = KNOWN_SYSTEM_ALIASES.get(current);
     const knownAlias = known !== undefined && resolve(aliasTarget) === resolve(known);
     if (!knownAlias && containingRoot(approvedRoots, realHome) === undefined) {
-      return 'home-outside-approved';
+      return { reason: 'home-outside-approved' };
     }
   }
-  return undefined;
+  return { linked };
 }
 
 /**
@@ -872,9 +911,9 @@ export async function captureGlobalFiles(options) {
       continue;
     }
     const homeReason = await homeLinkReason(home.home, homeReal, approvedRoots);
-    if (homeReason !== undefined) {
-      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', homeReason);
-      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', homeReason);
+    if (homeReason.reason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', homeReason.reason);
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', homeReason.reason);
       continue;
     }
     let homeInfo;
@@ -890,16 +929,28 @@ export async function captureGlobalFiles(options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'home-unreadable');
       continue;
     }
-    if (!registerRootBinding(state.rootBindings, homeReal, homeReal, identityKey(homeInfo))) {
+    const explicitBase = containingRoot(approvedRoots, homeReal);
+    const explicitBinding = explicitBase === undefined ? undefined : state.rootBindings.get(explicitBase);
+    const selection = selectAdmissionBase({
+      kind: 'home',
+      linked: homeReason.linked,
+      canonicalPath: homeReal,
+      ownIdentity: identityKey(homeInfo),
+      explicitBase,
+      explicitBinding,
+    });
+    if (selection.reason !== undefined
+      || !registerRootBinding(state.rootBindings, homeReal, selection.binding.anchor, selection.binding.identity)) {
       addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'approved-boundary-unavailable');
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'approved-boundary-unavailable');
       continue;
     }
-    await captureInstruction(state, { rootId: home.rootId, homeReal });
+    const homeAdmission = { canonicalPath: homeReal, binding: selection.binding };
+    await captureInstruction(state, { rootId: home.rootId, homeAdmission });
     await captureSkillRoot(state, {
       rootId: home.rootId,
       rootDir: join(homeReal, 'skills'),
-      homeReal,
+      homeAdmission,
       skipSystem: home.skipSystem,
     });
   }

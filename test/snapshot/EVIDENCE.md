@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 19)
+# M4 evidence — portable snapshot and privacy boundary (review round 20)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -176,14 +176,22 @@ node --test 'test/snapshot/*.test.mjs'
    a static source property; metadata-failure conversion, field-count guards and the
    aligned field cap are guarded by static/unit/fixed-frame checks rather than a
    baseline attack replay.
-20. Existing tests were updated only for intentional API/reason shifts; failures
+20. After reviewer-s, `test/snapshot/review-s.test.mjs` added 1 inert admission-selection
+   test and was run at the exact reviewed tip **67dd952** through a mechanical selector
+   seam carrying the then-current behavior (`/tmp/m4-review-s-67-red.log`): the ordinary
+   home assertion passed, then the linked-home assertion failed because the seam returned
+   the later home identity instead of the explicit ancestor. The ordinary-skill,
+   linked-skill and unapproved-target assertions were not reached and are separately
+   verified on the fix. Production callers now use this single selector; the helper is
+   not exercised by the inert test itself.
+21. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **136 tests, 136 pass, 0 fail** (`/tmp/m4-reviewr-scoped.log`).
-Combined vault/plan/snapshot suite: **376 tests, 376 pass, 0 fail**
-(`/tmp/m4-reviewr-combined.log`).
+Final run: **137 tests, 137 pass, 0 fail** (`/tmp/m4-review-s-scoped.log`).
+Combined vault/plan/snapshot suite: **377 tests, 377 pass, 0 fail**
+(`/tmp/m4-review-s-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -202,6 +210,7 @@ Combined vault/plan/snapshot suite: **376 tests, 376 pass, 0 fail**
 | `review-p.test.mjs` | 4 | round-16 reviewer: root-level AGENTS plus a valid `..assets` skill directory capture; shipped universal helper reads ordinary anchored bytes; FIFO leaf refused without blocking; launcher refuses anchor identity disagreement; synthetic dirs/ids only |
 | `review-q.test.mjs` | 5 | round-17 reviewer: native anchor is a no-follow canonical-component walk; distinct per-file/total outcomes incl. empty file at limit zero; synchronous launch failure returns the redacted omission; exact final-NUL and short/extra-field-count framing; empty eligible AGENTS file with `maxFileBytes:0`; contained synthetic inputs only |
 | `review-r.test.mjs` | 1 | round-18 reviewer: approved root bindings are immutable and linked descendants keep their authorization-base anchor; inert strings/maps only |
+| `review-s.test.mjs` | 1 | round-19 reviewer: one production admission selector keeps the explicit ancestor for linked homes, the own home for ordinary homes/skills, the explicit grant for linked skills, and rejects unapproved canonical targets; inert strings/maps only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -336,17 +345,21 @@ Evidence highlights:
   `read-failed` omission (no partial bytes, no raw error or absolute path) while other
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
-- Every explicit approved root records its BigInt `dev`/`ino` at approval
-  (`canonicalApprovedRoots`). Each home is resolved once before `homeLinkReason`, then
-  its binding is registered and both instruction/skill capture receive that canonical
-  home instead of re-resolving a new grant. Implicit skill roots never replace authority:
-  a normal `skills` directory maps to its home anchor, a linked target maps to the
-  longest approved ancestor (or to itself only when it is exactly an approved root), and
-  an existing root path with a different identity is refused rather than overwritten.
-  `containingRoot` may select a more specific allowed path, but `observeAnchoredTarget`
-  always uses that path's authorization-base anchor and computes components relative to
-  the base. `registerRootBinding` is immutable for the capture; a conflicting later
-  registration or missing base yields a redacted `approved-boundary-unavailable`.
+- Production admission uses one selector and one record per admitted directory.
+  Explicit roots are registered once through `registerRootBinding` (a repeated canonical
+  path with a different identity is rejected). Each home is resolved once to a
+  `{canonicalPath, binding}` record: linked homes keep the explicit ancestor binding;
+  ordinary homes keep their own admitted identity. `captureInstruction` and
+  `captureSkillRoot` receive that exact record unchanged. An ordinary skill root maps to
+  its home record's binding (never a broader explicit approval); a linked skill root
+  maps to the explicit ancestor when one authorizes the target, otherwise to the home
+  binding only if the canonical target is inside it, otherwise it is rejected
+  (`root-outside-approved`). The admitted canonical root (not the original spelling) is
+  enumerated and used to resolve children. `observeAnchoredTarget` consumes the
+  immutable `{anchor, identity}` binding for the selected allowed path, computes
+  components from that anchor, and the native helper verifies that same anchor. A
+  conflicting registration or missing base yields a redacted
+  `approved-boundary-unavailable`.
 - Missing or unverifiable capture-time metadata is converted to value-free per-scope
   omissions while siblings continue: explicit-root stat failure is an
   `INVALID_APPROVED_ROOT` without a raw path, skill/entry/instruction `lstat`/`realpath`/
