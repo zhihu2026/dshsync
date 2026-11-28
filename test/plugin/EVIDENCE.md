@@ -1662,3 +1662,61 @@ independent reader removed at that point.
 
 **Not done.** No native GUI run, no live DAV access, no real user data. The
 package has not been rebuilt or finalized while M6 review is pending.
+
+## 34. Post-rebase: vault collection proof and merged-M11 cadence proof
+
+At code tip after the rebase onto main `9b9af955`. Full stock
+`node --test 'test/*/*.test.mjs'` → **1236 pass / 0 fail / 3 skipped** (the 3
+skips are the pre-existing stock-Apache tests that need an external
+`DSHSYNC_APACHE_DAV_URL`). Scoped: `test/vault` 293 pass, `test/backup` 72
+pass, `test/plugin` 208 pass.
+
+**Vault collection proof (scope-granted, narrow, read-only).**
+`verifyRequestedCollection` in `src/vault/webdav.mjs`, exported through
+`src/vault/index.mjs`, reuses the existing `parseMultiStatus`. It requires
+**exactly one** usable entry for **exactly** the requested path, proven by a
+`DAV:collection` child of `DAV:resourcetype`; the requested path and the
+response href are compared in canonical form, so a server trailing slash and a
+percent-encoded name both match while a response about another resource or a
+descendant proves nothing. Normal DAV discovery and writes are unchanged —
+`test/vault/webdav-transport.test.mjs` and the whole vault suite pass untouched.
+The plugin's duplicate XML reader was removed (`src/plugin/webdav-provision.mjs`
+231 → 137 lines); it now delegates to the vault.
+
+Behaviours aligned to the vault rather than the reverse: a descendant href and
+a response with no successful property status make the discovery parser
+**throw** `DAV_DISCOVERY_INVALID`, so the tests assert the throw instead of an
+"unknown" result. `test/vault/webdav-collection-proof.test.mjs` covers ordinary
+Apache-shaped directory and file responses, the trailing slash, a percent-encoded
+name, a name containing a literal `%` (encoded exactly once), a sibling, a
+descendant, a failed property status, a childless `resourcetype`, a malformed
+body, and a href outside the base path.
+
+**Merged-M11 cadence proof (`test/plugin/merged-cadence-proof.mjs`, run as
+`merged-cadence-proof.test.mjs`).** Real merged `src/backup` plus the real M7
+owner service over synthetic temporary folders:
+
+- A usable version yields an ISO deadline equal to `cadence.createdAt + one
+  interval`.
+- 201 newer **unreadable** rows are genuinely unresolved: status shows
+  `verificationRequired:true`, `due:false`, `nextDueAt:null`, cadence
+  `inconclusive` with `unresolved:201`; the tick defers with
+  `classification-inconclusive` and publishes nothing.
+- `backupVerifyVersion` returns exactly the requested row.
+- **The decisive deadline case:** with the only usable row behind the fresh
+  classification cap, the classified page holds **no** usable row
+  (`listedOkInFirstPage: 0`), yet the status still reports `due:false` and the
+  correct deadline `cadence.createdAt + one interval`. RED→GREEN verified by
+  reverting the deadline source to the listed row: the proof then fails with
+  "the deadline follows the cadence createdAt, not the (empty) listed page".
+- Another service's persisted settings are reflected per call (disabled/off/30),
+  the disabled tick returns exactly `{ran:false,reason:'disabled'}`, and
+  restoring enabled/1h/14 is observed.
+- The output contains no absolute folder path and no passphrase.
+
+**Merged-M11 semantics recorded honestly.** The cadence makes *bounded progress
+across probes*: a first probe over 201 deterministically-corrupt newer rows is
+inconclusive, a second probe resolves it to `ok`, and a warm service continues
+from the cached identity-checked observation. The proof therefore uses
+**unreadable** rows for the unresolved state, because determined-corrupt rows do
+not keep the result inconclusive in the merged library.
