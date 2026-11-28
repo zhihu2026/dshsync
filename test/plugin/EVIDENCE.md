@@ -1497,3 +1497,49 @@ no snapshot/applyPlan), and run/retention summary
 (`pruned/retained/failures/skipped`, no bytes/passphrase). No M11 module is
 imported and no backup data is written; native controls can bind these
 projections when the final pin lands.
+
+## 31. M11 backup owner/UI integration (provisional)
+
+TDD: backup owner wiring tests were added with a fake M11 module for behavior
+RED→GREEN; client backup-page assertions cover option/version/import controls.
+The real M11 candidate `a2ab7d7` (product `de8f25a`) was exercised in a
+disposable isolated assembly (M7 `637df53`, M4 `33d717e`, M11 `src/backup`) with
+synthetic profile/home/agents/backup/export folders; no real DSH or WebDAV data.
+
+Implemented in M7:
+- Optional `loadBackupModule` (`src/backup/index.mjs`) plus one separate backup
+  poll timer; no timer when backup unavailable/disabled.
+- Device-local backup folder setting and independent backup passphrase record;
+  owner-only endpoints for status, folder selection, passphrase save/forget,
+  settings, list, backup-now, export and import-preview. No renderer snapshot,
+  capture path or raw archive bytes cross RPC.
+- Folder selection uses the tagged rc.5 owner directory picker
+  (`directoryPicker/pick`, `@deepseek-ai/dsh-api-workspace-controller`); the
+  renderer calls it through the owner connection. There is no tagged rc.5 file
+  picker, so import is an explicit owner-entered absolute file path, read and
+  size-bounded by the Host. This limitation is documented in the UI/README.
+- Export writes the sealed envelope owner-side to a user-picked folder and
+  returns only filename/size/hash; import preview reads the file owner-side and
+  returns only source-kind/schema/itemCount/fileCount/entries count. `applyPlan`
+  is never exposed; no automatic application.
+- Trusted capture options: profileDir, dshHome, agentsHome, inventory (when the
+  Host adapter exposes it), approvedSourceRoots, hostCwd/home and
+  excludePackages; M11 adds its trusted dshVersion. Status exposes folder name,
+  never the absolute path; versions/statuses/retention are bounded metadata.
+
+Actual pin proof (synthetic, disposable):
+- Module available; folder configured (`directoryName:'backups'`, absolute path
+  absent from DTO); settings `{enabled:true,frequency:'1h',retain:3}`;
+  `backupNow` produced a durable version (`status:'ok'` in list), retention
+  `pruned:0/retained:1/failures:0/skipped:null`;
+  `exportVersion` wrote an 865-byte sealed file owner-side; import validation
+  returned `source:'dsh-desktop', schema:'dshsync/snapshot@1', itemCount:3,
+  fileCount:1, entriesCount:2`, no apply plan; a timer tick returned
+  `ran:false,reason:'not-due'`. No passphrase or absolute backup path appeared in
+  the proof output.
+- Package allowlist: disposable M7+M4+M11 `npm pack --ignore-scripts` produced
+  66 files, 186,006 bytes, SHA-256
+  `91cb81126dbb2d7d6244641619af7f4119f31332fca98e57a9545afd0dcb083c`,
+  including `package/src/backup/*`; no credentials/tests/archives.
+  M11 review-b still has lock/retention/export blockers, so this is provisional:
+  do not claim merged storage safety or production retention on this pin.
