@@ -21,17 +21,20 @@ function addCreatedRow(host, slot = 'dsh-new-bundle') {
   host.inventory = async () => {
     const result = await inventory()
     const entry = host.entries.find((candidate) => candidate.options.id === 'receipt-row')
-    if (!result.rows.some((row) => row.id === 'receipt-row')) {
-      result.rows.push({ id: 'receipt-row', entryId: entry.entryId, slot, name: entry.options.name, disabled: false, config: structuredClone(entry.options.config) })
+    if (entry !== undefined && !result.rows.some((row) => row.id === 'receipt-row')) {
+      result.rows.push({ id: 'receipt-row', entryId: entry.entryId, slot, name: entry.options.name, disabled: entry.options.disabled === true, config: structuredClone(entry.options.config) })
     }
     return result
   }
 }
 
-async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false, keepLocal = false, aliasInstall = false } = {}) {
-  const git = { kind: 'git', url: 'https://example.test/bundle.git', commit: 'd'.repeat(40) }
+async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false, keepLocal = false, aliasInstall = false, rowConfig = { approved: 'yes' }, disabled, evidenceVariant } = {}) {
+  const canonicalGit = { kind: 'git', url: 'https://example.test/bundle.git', commit: 'd'.repeat(40) }
+  const git = gitSource === 'raw'
+    ? { ...canonicalGit, url: `git+${canonicalGit.url}`, commit: canonicalGit.commit.toUpperCase() }
+    : canonicalGit
   const fixture = await makeFixture(gitSource ? {
-    packages: { 'dsh-new-bundle': { name: 'dsh-new-bundle', version: '2.0.0', bundle: true, gitCommit: git.commit, url: git.url } },
+    packages: { 'dsh-new-bundle': { name: 'dsh-new-bundle', version: '2.0.0', bundle: true, gitCommit: canonicalGit.commit, url: canonicalGit.url } },
   } : {})
   t.after(() => rm(fixture.root, { recursive: true, force: true }))
   const installedSlot = aliasInstall ? 'dsh-alias' : 'dsh-new-bundle'
@@ -58,6 +61,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   const firstHost = makeLiveHost(fixture, { bundleReorder: order !== null })
   const tx = await createTransaction(fixture, { host: firstHost })
   const data = '# deferred receipt fixture\n'
+  const requestedDisabled = disabled ?? (otherProofFields ? false : undefined)
   const extraPackages = otherProofFields ? [
     { name: 'dsh-old-bundle', action: keepLocal ? 'keep-local' : 'keep', version: '1.0.0', contentFingerprint: localMapping?.contentFingerprint ?? await fixture.packageFingerprint('dsh-old-bundle', '1.0.0') },
     { name: 'dsh-other-bundle', action: 'remove' },
@@ -68,7 +72,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
         ...(aliasInstall ? { slot: installedSlot } : {}),
         contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
       }), ...extraPackages],
-      rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: { approved: 'yes' }, ...(otherProofFields ? { disabled: false } : {}) }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
+      rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: rowConfig, ...(requestedDisabled === undefined ? {} : { disabled: requestedDisabled }) }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
       rowsUnset: otherProofFields ? [{ rowId: 'llm-pi-ai', field: 'providers.zai.reasoning' }] : [],
       files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
       target: localMapping === undefined ? undefined : { installed: [], localMappings: [localMapping] },
@@ -84,10 +88,31 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   assert.equal(pending.transaction.reason, 'row-not-yet-addressable')
   assert.equal(pending.transaction.rawAfterDigest, null)
   assert.equal(pending.lastCommitted, null)
+  const pendingJournal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+  assert.equal(pendingJournal.receiptBinding, undefined)
 
   const secondHost = makeLiveHost(fixture, { bundleReorder: order !== null })
   secondHost.bootId = 'boot-after-restart'
   addCreatedRow(secondHost, installedSlot)
+  if (evidenceVariant !== undefined) {
+    const inventory = secondHost.inventory.bind(secondHost)
+    secondHost.inventory = async () => {
+      const result = await inventory()
+      if (evidenceVariant === 'unrelated') {
+        const plugin = result.plugins.find((entry) => entry.slot === 'dsh-old-bundle')
+        for (const field of ['active', 'enabled', 'version', 'source', 'contentFingerprint', 'loadedOriginVerified', 'loadedVersion']) delete plugin[field]
+        const row = result.rows.find((entry) => entry.id === 'old-plugin')
+        delete row.id
+        delete row.config
+      } else if (evidenceVariant === 'selected-name' || evidenceVariant === 'selected-slot') {
+        const plugin = result.plugins.find((entry) => entry.slot === installedSlot)
+        delete plugin[evidenceVariant === 'selected-name' ? 'name' : 'slot']
+      } else if (evidenceVariant === 'empty-order') {
+        result.bundleOrder = result.bundleOrder.filter((entry) => entry !== installedSlot)
+      }
+      return result
+    }
+  }
   const restarted = await createTransaction(fixture, { host: secondHost })
   const recovery = await restarted.recover({ expectedTransaction: pending.transaction })
   assert.equal(recovery.status, 'committed', JSON.stringify(recovery))
@@ -119,6 +144,10 @@ test('deferred recovery exposes its verified committed receipt after the return 
     },
   })
   assert.match(actualLocalDigest, /^sha256:[0-9a-f]{64}$/)
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  assert.deepEqual(Object.keys(record.receiptBinding).sort(), ['digest', 'version'])
+  assert.equal(record.receiptBinding.version, 1)
+  assert.match(record.receiptBinding.digest, /^sha256:[0-9a-f]{64}$/)
 
   await fixture.write('cordis.patch.yml', `${await fixture.file('cordis.patch.yml')}# unrelated later edit\n`)
   const changed = await createTransaction(fixture, { host: makeLiveHost(fixture) })
@@ -140,6 +169,16 @@ function verifiedInstalledProof(record) {
   return proof
 }
 
+function verifiedRowProof(record) {
+  const expected = record.after.inventory.rowConfigs.find((row) => row.id === 'receipt-row')
+  const actual = record.verification.actual.rows.find((row) => row.id === 'receipt-row')
+  const effect = record.effects.rows.find((row) => row.rowId === 'receipt-row' && row.applied === true)
+  assert.deepEqual(expected.config, { approved: 'yes' })
+  assert.equal(actual.config.approved, 'yes')
+  assert.deepEqual(effect.leaves.find((leaf) => leaf.segments.join('.') === 'approved').after, { present: true, value: 'yes' })
+  return expected
+}
+
 test('missing, unverified, malformed and ineligible committed records do not expose a receipt', async (t) => {
   const fixture = await committedDeferredFixture(t)
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
@@ -148,6 +187,14 @@ test('missing, unverified, malformed and ineligible committed records do not exp
   assert.equal((await tx.status()).lastCommitted.receipt.verificationState, 'verified')
 
   const cases = [
+    ['receipt binding missing', (record) => { delete record.receiptBinding }],
+    ['receipt binding version unsupported', (record) => { record.receiptBinding.version = 2 }],
+    ['receipt binding digest malformed', (record) => { record.receiptBinding.digest = 'invalid' }],
+    ['receipt binding digest differs', (record) => { record.receiptBinding.digest = `sha256:${'0'.repeat(64)}` }],
+    ['recorded identity changed', (record) => { record.requestSummary.semanticIdentity.approvedLocalDigest = `sha256:${'e'.repeat(64)}` }],
+    ['recorded row effect loses its leaf', (record) => { verifiedRowProof(record); record.effects.rows.find((row) => row.rowId === 'receipt-row').leaves = [] }],
+    ['recorded observed unrelated field omitted', (record) => { delete record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-old-bundle').loadedVersion }],
+    ['recorded after modes omitted', (record) => { delete record.after.modes }],
     ['missing verification', (record) => { delete record.verification }],
     ['failed verification', (record) => { record.verification.ok = false }],
     ['contradictory verification', (record) => { record.verification.mismatches.push({ code: 'not-verified' }) }],
@@ -192,6 +239,8 @@ test('missing, unverified, malformed and ineligible committed records do not exp
     ['malformed absent-plugin proof', (record) => { record.after.inventory.pluginsAbsent = [{ slot: 1, name: 'bundle' }] }],
     ['malformed row enablement proof', (record) => { record.after.inventory.rowsDisabled = [{ id: 'row', disabled: 'false' }] }],
     ['malformed row config proof', (record) => { record.after.inventory.rowConfigs = [{ id: 'row', config: [] }] }],
+    ['approved row config entry omitted', (record) => { verifiedRowProof(record); record.after.inventory.rowConfigs = [] }],
+    ['approved row config leaf omitted', (record) => { delete verifiedRowProof(record).config.approved }],
     ['malformed row unset proof', (record) => { record.after.inventory.rowUnsets = [{ id: 'row', field: 1 }] }],
     ['verified selected package missing activation', (record) => {
       const expected = record.after.inventory.plugins.find((plugin) => plugin.slot === 'dsh-new-bundle')
@@ -233,6 +282,7 @@ test('missing, unverified, malformed and ineligible committed records do not exp
     ['malformed after digest', (record) => { record.after.digest = 'not-a-digest' }],
     ['inconsistent after digest', (record) => { record.after.digest = `sha256:${'0'.repeat(64)}` }],
     ['malformed after-image', (record) => { record.after.files['package.json'] = 42 }],
+    ['after-image bytes differ', (record) => { record.after.files['package.json'] += ' ' }],
     ['empty after-image', (record) => { record.after.files = {} }],
     ['legacy missing semantic identity', (record) => { delete record.requestSummary.semanticIdentity }],
     ['incomplete semantic identity', (record) => { delete record.requestSummary.semanticIdentity.approvedLocalDigest }],
@@ -266,13 +316,13 @@ test('missing, unverified, malformed and ineligible committed records do not exp
   assert.equal((await tx.status()).lastCommitted, null)
 })
 
-test('well-formed null, empty and populated stored bundle orders remain eligible', async (t) => {
+test('a later change to the stored order cannot reuse the verified receipt', async (t) => {
   const fixture = await committedDeferredFixture(t)
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
   const original = JSON.parse(await readFile(recordPath, 'utf8'))
-  const receipt = (await tx.status()).lastCommitted.receipt
-  assert.equal(receipt.verificationState, 'verified')
+  assert.equal(original.after.inventory.managedBundleOrder, null)
+  assert.equal((await tx.status()).lastCommitted.receipt.verificationState, 'verified')
   const recordedOrder = original.verification.actual.bundleOrder
   for (const [managed, bundles, observed] of [
     [null, null, recordedOrder],
@@ -284,7 +334,9 @@ test('well-formed null, empty and populated stored bundle orders remain eligible
     record.after.inventory.bundleOrder = bundles
     record.verification.actual.bundleOrder = observed
     await writeFile(recordPath, JSON.stringify(record))
-    assert.deepEqual((await tx.status()).lastCommitted.receipt, receipt)
+    assert.deepEqual((await tx.status()).lastCommitted, {
+      state: record.state, transactionId: record.id, committedAt: record.committedAt,
+    })
   }
 })
 
@@ -311,35 +363,24 @@ test('a deferred apply accepts populated package and row proof structures', asyn
   assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })
 
-test('inventory fields not required by the target proof may be absent', async (t) => {
-  const fixture = await committedDeferredFixture(t)
-  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
-  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
-  const original = JSON.parse(await readFile(recordPath, 'utf8'))
-  const receipt = (await tx.status()).lastCommitted.receipt
-  const cases = [
-    ['unrelated package and row fields', (record) => {
-      const plugin = record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-old-bundle')
-      assert.ok(plugin)
-      for (const field of ['active', 'enabled', 'version', 'family', 'fingerprint', 'loadedOriginVerified', 'loadedVersion']) delete plugin[field]
-      const row = record.verification.actual.rows.find((entry) => entry.id === 'old-plugin')
-      assert.ok(row)
-      delete row.id
-      delete row.config
-    }],
-    ['selected package name when the slot is present', (record) => {
-      delete record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-new-bundle').name
-    }],
-    ['selected package slot when its name identifies it', (record) => {
-      delete record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-new-bundle').slot
-    }],
-  ]
-  for (const [name, modify] of cases) {
-    await t.test(name, async () => {
-      const record = structuredClone(original)
-      modify(record)
-      await writeFile(recordPath, JSON.stringify(record))
-      assert.deepEqual((await tx.status()).lastCommitted.receipt, receipt)
+test('genuine verification may omit inventory fields not required by the target', async (t) => {
+  for (const variant of ['unrelated', 'selected-name', 'selected-slot']) {
+    await t.test(variant, async (subtest) => {
+      const fixture = await committedDeferredFixture(subtest, { evidenceVariant: variant })
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      const actual = record.verification.actual
+      if (variant === 'unrelated') {
+        const plugin = actual.plugins.find((entry) => entry.slot === 'dsh-old-bundle')
+        assert.equal(plugin.active, undefined)
+        assert.equal(plugin.family, undefined)
+        assert.ok(actual.rows.some((row) => row.id === undefined && row.name === 'dsh-old-bundle'))
+      } else if (variant === 'selected-name') {
+        assert.equal(actual.plugins.find((entry) => entry.slot === 'dsh-new-bundle').name, undefined)
+      } else {
+        assert.equal(actual.plugins.find((entry) => entry.name === 'dsh-new-bundle').slot, 'dsh-new-bundle')
+      }
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
     })
   }
 })
@@ -423,18 +464,17 @@ test('a genuine keep-local proof may omit source during a deferred install', asy
   assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })
 
-test('equivalent raw Git request source normalizes to the committed source', async (t) => {
-  const fixture = await committedDeferredFixture(t, { gitSource: true })
-  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
-  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
-  const record = JSON.parse(await readFile(recordPath, 'utf8'))
-  const receipt = (await tx.status()).lastCommitted.receipt
-  const target = verifiedInstalledProof(record)
+test('a genuine raw Git request normalizes to the committed source', async (t) => {
+  const fixture = await committedDeferredFixture(t, { gitSource: 'raw' })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
   const action = record.requestSummary.actions.find((entry) => entry.action === 'install')
-  action.source.url = `git+${target.source.url}`
-  action.source.commit = target.source.commit.toUpperCase()
-  await writeFile(recordPath, JSON.stringify(record))
-  assert.deepEqual((await tx.status()).lastCommitted.receipt, receipt)
+  const target = record.after.inventory.plugins.find((entry) => entry.slot === 'dsh-new-bundle')
+  const effect = record.effects.dependencies.find((entry) => entry.slot === target.slot)
+  assert.equal(action.source.url, `git+${target.source.url}`)
+  assert.equal(action.source.commit, target.source.commit.toUpperCase())
+  assert.deepEqual(effect.afterSource, target.source)
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })
 
 test('a genuine deferred registry alias binds source to its installed slot', async (t) => {
@@ -446,6 +486,66 @@ test('a genuine deferred registry alias binds source to its installed slot', asy
   assert.equal(action.name, 'dsh-new-bundle')
   assert.deepEqual(proof.source, { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'dsh-alias' })
   assert.deepEqual(effect.afterSource, proof.source)
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+})
+
+test('a genuine deferred row with no config keeps an empty target proof', async (t) => {
+  const fixture = await committedDeferredFixture(t, { rowConfig: {} })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  assert.deepEqual(record.after.inventory.rowConfigs, [])
+  assert.deepEqual(record.effects.rows.find((row) => row.rowId === 'receipt-row').leaves, [])
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+})
+
+test('explicit disable and unset survive a verified deferred recovery', async (t) => {
+  const fixture = await committedDeferredFixture(t, { otherProofFields: true, disabled: true })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  assert.deepEqual(record.after.inventory.rowsDisabled, [{ id: 'receipt-row', disabled: true }])
+  assert.deepEqual(record.after.inventory.rowUnsets, [{ id: 'llm-pi-ai', field: 'providers.zai.reasoning' }])
+  assert.equal(record.effects.enablement.find((entry) => entry.patchId === 'receipt-row').after, false)
+  const unset = record.effects.rows.find((row) => row.rowId === 'llm-pi-ai' && row.unset?.includes('providers.zai.reasoning'))
+  assert.deepEqual(unset.leaves[0].after, { present: false })
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+})
+
+test('an unmarked legacy commit remains readable and undoable without a receipt', async (t) => {
+  const fixture = await committedDeferredFixture(t)
+  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
+  const record = JSON.parse(await readFile(recordPath, 'utf8'))
+  delete record.receiptBinding
+  await writeFile(recordPath, JSON.stringify(record))
+  const host = makeLiveHost(fixture)
+  host.bootId = 'boot-after-restart'
+  addCreatedRow(host)
+  host.entries.find((entry) => entry.options.id === 'receipt-row').options.config = { approved: 'yes' }
+  const removeBundle = host.pluginManager.removeBundle.bind(host.pluginManager)
+  host.pluginManager.removeBundle = async (slot) => {
+    const result = await removeBundle(slot)
+    if (slot === 'dsh-new-bundle' && result.application === 'applied') {
+      const index = host.entries.findIndex((entry) => entry.options.id === 'receipt-row')
+      if (index !== -1) host.entries.splice(index, 1)
+    }
+    return result
+  }
+  const tx = await createTransaction(fixture, { host })
+  const status = await tx.status()
+  assert.equal(status.undoAvailable, true)
+  assert.deepEqual(status.lastCommitted, {
+    state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+  })
+  const undo = await tx.undo()
+  assert.equal(undo.status, 'undo-committed', JSON.stringify(undo))
+  assert.equal((await tx.status()).undoAvailable, false)
+})
+
+test('a generated empty managed order retains its verified receipt', async (t) => {
+  const fixture = await committedDeferredFixture(t, { order: { bundles: [], rows: [] }, evidenceVariant: 'empty-order' })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  assert.deepEqual(record.after.inventory.managedBundleOrder, [])
+  assert.deepEqual(record.after.inventory.bundleOrder, record.verification.actual.bundleOrder)
   const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })

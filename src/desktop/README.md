@@ -64,10 +64,14 @@ normalized from its recorded request, matching the recorded dependency effect,
 version and fingerprint. Keep and keep-local target proofs may omit their
 source. The projection retains the source kind but not the full source
 descriptor, so the original successful verification remains the proof that the
-full descriptor matched. The transaction ID, plan revision and
-DSH version must be non-empty strings, and
+full descriptor matched. A versioned, unkeyed consistency digest is written in
+the same verified committed record and binds its identity, target proof,
+verification, after digest and modes, request summary and effects. `status()`
+checks that binding before issuing a receipt. Older records without it retain
+their existing commit summary and undo behavior but omit `receipt`. The
+transaction ID, plan revision and DSH version must be non-empty strings, and
 all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
-Older, incomplete, unverified or malformed records omit `receipt`. The semantic
+Incomplete, unverified or malformed records omit `receipt`. The semantic
 digests are the caller's persisted identity, not a semantic snapshot verified
 by M5. The raw digest describes the verified committed image and is not updated
 when local controls subsequently change. A caller confirming a lost recovery

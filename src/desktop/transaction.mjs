@@ -1004,7 +1004,7 @@ function receiptVerifiedInventory(inventory, dshVersion, proof) {
   } catch { return false }
 }
 
-function committedReceipt(record) {
+function receiptCandidate(record) {
   if (!isPlainObject(record) || record.state !== 'committed' || record.direction !== 'apply'
     || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
     || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
@@ -1035,6 +1035,42 @@ function committedReceipt(record) {
     rawAfterDigest: identity.rawAfterDigest,
     verificationState: 'verified',
   }
+}
+
+function receiptBindingDigest(record) {
+  const material = {
+    format: 'dshsync/desktop-receipt-binding@1',
+    schema: record.schema,
+    identity: journalIdentity(record),
+    committedAt: record.committedAt ?? null,
+    bootId: record.bootId ?? null,
+    release: record.release ?? null,
+    requestSummary: record.requestSummary,
+    effects: record.effects,
+    targetProof: record.after?.inventory,
+    afterDigest: record.after?.digest,
+    afterModes: record.after?.modes,
+    verification: record.verification,
+  }
+  return sha256(JSON.stringify(material, (_key, value) => isPlainObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+    : value))
+}
+
+function verifiedReceiptBinding(record) {
+  try {
+    if (receiptCandidate(record) === undefined) return undefined
+    return { version: 1, digest: receiptBindingDigest(record) }
+  } catch { return undefined }
+}
+
+function committedReceipt(record) {
+  const binding = record?.receiptBinding
+  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return undefined
+  try {
+    if (binding.digest !== receiptBindingDigest(record)) return undefined
+    return receiptCandidate(record)
+  } catch { return undefined }
 }
 
 function expectedTransactionRefusal(journal, expected) {
@@ -2980,6 +3016,8 @@ export function createDesktopTransaction(options = {}) {
     if (journal.state !== 'applying' && completeState.complete && input.rollbackAfterQuit !== true) {
       if (journal.direction === 'apply') {
         const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory }
+        const binding = verifiedReceiptBinding(committed)
+        if (binding !== undefined) committed.receiptBinding = binding
         await writeRecord(profileDir, 'committed', committed)
         await deleteJournal(profileDir)
         await clearCommittedBackups(journal.id)
