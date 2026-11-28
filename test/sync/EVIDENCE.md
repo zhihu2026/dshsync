@@ -414,11 +414,14 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - 当前 M7 安装路径由内部 Host adapter 构造已解析的 `runningHost`，包含进程、启动、profile 和 inventory；该结论来自源码检查，并非真实重启验证。M5 在写锁内验证观察。真实 Desktop 重启、已完成控制映像的身份绑定回读以及最终打包验收仍待验证。
 
 
-## M12 延迟恢复回执集成（候选）
+## M12 延迟恢复回执集成
 
-- 候选 M5/M12 `da46b81bf05645a7f2568cb736143bcf5cb8f37c` 尚未合并；M4 `33d717e`，M10 `f727960`。候选隔离 harness 为 112 项通过、0 项失败、0 项跳过；当前已重基线工作树直接运行 `node --test test/sync/*.test.mjs` 为 82 项通过、0 项失败、0 项跳过。此节不代表合并后验收。
+- 隔离 harness 使用已合并 M5/M12 `9b9af955384043df9c877a823d09fcc67b8be503`（已评审 M12 tip `084c5f6db4ad4e3a902c80d1f0b818e69747528f`）、M4 `33d717e` 和 M10 `f727960`：113 项通过、0 项失败、0 项跳过。已重基线工作树直接运行 `node --test test/sync/*.test.mjs` 为 82 项通过、0 项失败、0 项跳过。打包后的双 Desktop 验收另行进行。
 - M6 仅在原操作已绑定 `apply/live/restart-pending/row-not-yet-addressable` 且原 `rawAfterDigest` 为 null 时消费回执。要求 `lastCommitted.state=committed`，回执版本、事务 ID、方向、计划、DSH 版本及三个语义摘要均匹配持久化操作；回执提供已验证的控制映像摘要。M6 再读取实际 `localDigest()` 和新本机快照，分别匹配控制摘要及预期语义快照。缺少回执、其他事务、控制文件变化、语义状态变化或读取失败均保持待核对，不重放 apply；公共结果不包含内部摘要。
 - RED：加入完整回执但尚无消费逻辑时，M6 返回 `desktop-after-image-unverified`，未完成操作。GREEN：相同回执与实际证明匹配后返回 `desktop-receipt-verified`。另一个 RED 显示服务器快照读取失败时仍可完成回执；修复后，M6 在 Desktop 恢复或消费回执前读取、解密并解码已批准的修订。普通读取失败和口令不匹配均保留待处理操作，不调用 Desktop mutator 或写远端。缺少 Desktop `status()` 时也保持 `desktop-transaction-unverified`。
 - `m12-receipt.harness.mjs` 使用 M12 候选的真实 M5 deferred writer 和 `status()/localDigest()` 产生已提交回执，恢复后由真实 M4 捕获可移植 `watch` 字段，再由新 M6 engine 消费真实 M5 回执；控制文件后来变化时保持待核对，恢复原值后完成，未再次调用 apply/recover，也未写远端。M5 使用 synthetic Host；M6 的待恢复 WAL 和语义快照来自单独 synthetic Desktop，测试不是同一次 M4→M6→M5 deferred apply。
 - 另一个单流程测试使用实际 M4 捕获与投影，由 M6 预览、确认并持久化操作，再调用真实 M5 writer。该操作安装可移植插件并因新行尚不可寻址而进入 deferred；M5 pending 日志中的事务 ID 和三个语义摘要均与 M6 操作一致，`rawAfterDigest` 为 null。测试创建新的 synthetic Host 后，真实 M5 完成恢复；包装层模拟成功响应丢失，随后新 M6 engine 从真实 `status()` 读取回执并完成。两端快照均包含 `watch:true`，插件只安装一次，恢复期间无远端写入。该 Host 为测试替身，不代表打包 Desktop 的真实重启。
-- 仍需在 M12 评审、合并后重跑精确兼容版本，并验证打包 Desktop 的真实重启和 Host 观察。M7/M8 的最终验收另行进行。
+- 合并版回执的 `rawAfterDigest` 覆盖控制文件是否存在及文本内容，不覆盖权限位；M5 从已保存的 after-image 验证存储的权限证明。M6 同时核对新读取的控制内容摘要和语义快照；当前权限位不会被额外纳入该回执摘要。测试确认仅改变控制文件权限时 `localDigest()` 和原回执保持不变。
+- 打包 Desktop 的真实重启和 Host 观察尚未验证。M7/M8 的最终验收另行进行。
+
+- 包顺序契约：实际 M4 捕获与投影经 M6 端口把非末位受管槽位替换交给真实 M5 时，请求带完整有效 bundle 序列与 `managedSlots`，M5 不以 `bundle-order-unrecoverable` 拒绝；该请求在第二个 fixture 上由真实 M5 再次执行，受管槽位成员保持不变。精确数组顺序的保留由 M5 自身的 `R6-7b` 用例覆盖。

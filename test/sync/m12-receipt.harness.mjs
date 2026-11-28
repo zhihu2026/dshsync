@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, rm } from 'node:fs/promises';
+import { chmod, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createTransaction, digestFile, installAction, makeFixture, makeLiveHost, requestWith } from '../desktop/helpers.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
@@ -69,6 +69,12 @@ test('M6 consumes a genuine M5 deferred receipt after a lost response without re
   const committed = await restarted.status();
   assert.equal(committed.lastCommitted.receipt?.id, pending.id);
   assert.equal(committed.lastCommitted.receipt?.rawAfterDigest, await restarted.localDigest());
+  const controlPath = join(fixture.profileDir, 'cordis.patch.yml');
+  const controlMode = (await stat(controlPath)).mode & 0o777;
+  await chmod(controlPath, controlMode === 0o600 ? 0o644 : 0o600);
+  assert.equal(await restarted.localDigest(), committed.lastCommitted.receipt.rawAfterDigest);
+  assert.deepEqual((await restarted.status()).lastCommitted.receipt, committed.lastCommitted.receipt);
+  await chmod(controlPath, controlMode);
 
   w.desktops[B].setItem(settingItem(key, 'green'));
   let repeated = false;
@@ -177,4 +183,64 @@ test('M4 projection through M6 produces and recovers one genuine M5 deferred tra
   assert.equal(firstHost.calls.filter((call) => call.method === 'installBundle').length, 1);
   assert.equal(host.calls.filter((call) => call.method === 'installBundle').length, 0);
   assert.equal(w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']), writesBefore);
+});
+
+test('M4 projection and M6 port preserve managed order for a real M5 non-last package replacement', async (t) => {
+  const name = 'dsh-old-bundle';
+  const fixture = await makeFixture({
+    initialDependencies: { [name]: '1.0.0', 'dsh-other-bundle': '1.0.0' },
+    packages: { [name]: { name, version: '1.0.0', bundle: true, versions: { '1.0.1': { version: '1.0.1', bundle: true } } } },
+  });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const manifest = JSON.parse(await fixture.file('package.json'));
+  manifest.dsh.profile.bundles.push('dsh-other-bundle');
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`);
+  const beforeOrder = [...manifest.dsh.profile.bundles];
+  const host = makeLiveHost(fixture, { bundleReorder: true });
+  const tx = await createTransaction(fixture, { host });
+  const roots = { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome };
+  const m4 = await import('../../src/snapshot/index.mjs');
+  const snapshotCapture = async () => {
+    const inventory = await host.inventory();
+    const portable = inventory.plugins.filter((entry) => [name, 'dsh-other-bundle'].includes(entry.slot));
+    inventory.plugins = portable.map((entry) => ({ ...entry, patchId: entry.slot === name ? 'old-plugin' : 'other-plugin' }));
+    inventory.rows = inventory.plugins.map((entry) => ({ id: entry.patchId, name: entry.name, slot: entry.slot, managed: true, disabled: false }));
+    inventory.rowOrder = inventory.rows.map((entry) => entry.id);
+    return captureSnapshot({ profileDir: fixture.profileDir, dshHome: fixture.dshHome, agentsHome: fixture.agentsHome, dshVersion: '0.2.2-rc.5', inventory, pluginConfigs: [] });
+  };
+  const target = async () => {
+    const inventory = await host.inventory();
+    return { roots, installed: inventory.plugins, rows: inventory.rows, localMappings: [], bundleOrder: inventory.bundleOrder };
+  };
+  const port = buildDesktopPort({ profileDir: fixture.profileDir, dshVersion: '0.2.2-rc.5', captureSnapshot: snapshotCapture, projectSnapshot: m4.projectSnapshot, transaction: tx, target });
+  const current = await port.capture();
+  const before = current.items.find((entry) => entry.key === `plugin:${name}`);
+  assert.ok(before, JSON.stringify(current.omissions));
+  const desiredValue = { ...before.value, version: '1.0.1', source: { kind: 'registry', name, version: '1.0.1' }, contentFingerprint: await fixture.packageFingerprint(name, '1.0.1') };
+  const desired = { ...before, value: desiredValue, fingerprint: itemFingerprint('plugin', desiredValue) };
+  let capturedRequest = null;
+  const capturingTx = { ...tx, async apply(request) { capturedRequest = request; return tx.apply(request); } };
+  const capturingPort = buildDesktopPort({ profileDir: fixture.profileDir, dshVersion: '0.2.2-rc.5', captureSnapshot: snapshotCapture, projectSnapshot: m4.projectSnapshot, transaction: capturingTx, target });
+  const result = await capturingPort.apply({ planRevision: 'non-last-replacement', expectedLocalDigest: await capturingPort.localDigest(), actions: [{ key: before.key, kind: 'plugin', action: 'restore', item: desired }], affected: [{ key: before.key, kind: 'plugin', beforeFingerprint: before.fingerprint, afterFingerprint: desired.fingerprint, action: 'restore' }] });
+  assert.ok(['committed', 'activation-deferred'].includes(result.status), JSON.stringify(result));
+  assert.ok(capturedRequest, 'the port must reach M5 with a request');
+  assert.deepEqual(capturedRequest.order.bundles, beforeOrder);
+  assert.ok(capturedRequest.order.managedSlots.includes(name), JSON.stringify(capturedRequest.order));
+  assert.deepEqual(capturedRequest.packages.actions.filter((entry) => entry.slot === name).map((entry) => entry.action), ['install']);
+  assert.notEqual(result.code, 'bundle-order-unrecoverable');
+  const replayFixture = await makeFixture({
+    initialDependencies: { [name]: '1.0.0', 'dsh-other-bundle': '1.0.0' },
+    packages: { [name]: { name, version: '1.0.0', bundle: true, versions: { '1.0.1': { version: '1.0.1', bundle: true } } } },
+  });
+  t.after(() => rm(replayFixture.root, { recursive: true, force: true }));
+  const replayManifest = JSON.parse(await replayFixture.file('package.json'));
+  replayManifest.dsh.profile.bundles.push('dsh-other-bundle');
+  await replayFixture.write('package.json', `${JSON.stringify(replayManifest, null, 2)}\n`);
+  const replayHost = makeLiveHost(replayFixture, { bundleReorder: true });
+  const replayTx = await createTransaction(replayFixture, { host: replayHost });
+  const replay = await replayTx.apply(capturedRequest);
+  assert.notEqual(replay.code, 'bundle-order-unrecoverable', JSON.stringify(replay));
+  assert.ok(replay.ok === true || replay.status === 'activation-deferred', JSON.stringify(replay));
+  const replayOrder = JSON.parse(await replayFixture.file('package.json')).dsh.profile.bundles;
+  assert.deepEqual(replayOrder.filter((entry) => [name, 'dsh-other-bundle'].includes(entry)).sort(), ['dsh-old-bundle', 'dsh-other-bundle']);
 });
