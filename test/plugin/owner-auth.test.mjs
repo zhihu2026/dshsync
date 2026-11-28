@@ -59,6 +59,15 @@ test('every public action is a declared Remote endpoint with an owner-only surfa
     'forgetWebDav',
     'updateSettings',
     'clearLastResult',
+    'backupStatus',
+    'backupSetDirectory',
+    'backupSavePassphrase',
+    'backupForgetPassphrase',
+    'backupUpdateSettings',
+    'backupNow',
+    'backupList',
+    'backupExport',
+    'backupImportPreview',
   ])
   for (const marker of descriptor.methods) {
     assert.deepEqual(marker.invocation, { kind: 'direct' })

@@ -8,6 +8,8 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
+import { readFile, writeFile, stat } from 'node:fs/promises'
+import { basename, isAbsolute, join } from 'node:path'
 import { firstSeedOf } from './first-seed.mjs'
 import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
@@ -68,6 +70,15 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'forgetWebDav',
   'updateSettings',
   'clearLastResult',
+  'backupStatus',
+  'backupSetDirectory',
+  'backupSavePassphrase',
+  'backupForgetPassphrase',
+  'backupUpdateSettings',
+  'backupNow',
+  'backupList',
+  'backupExport',
+  'backupImportPreview',
 ])
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -142,6 +153,12 @@ export class DshSyncService extends ServiceBase {
     this.scheduler = options.scheduler ?? null
     this.runningHost = options.runningHost ?? null
     this.runningHostProvider = options.runningHostProvider ?? null
+    this.backupModule = options.backupModule ?? { available: false, reason: 'not-installed' }
+    this.backupCaptureOptions = options.backupCaptureOptions ?? null
+    this.backupScheduler = options.backupScheduler ?? null
+    this.dshVersion = options.dshVersion ?? null
+    this.backupService = null
+    this.backupServiceKey = ''
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
@@ -684,6 +701,262 @@ export class DshSyncService extends ServiceBase {
       }
       return await coordinator.resumeFollow(request.key === undefined ? { keys: keys.map(key => key.trim()) } : { key: request.key.trim() })
     })
+  }
+
+  backupModuleOrThrow() {
+    if (this.backupModule?.available !== true || this.backupModule.module === undefined) {
+      throw new RemoteError('DSHSYNC_BACKUP_UNAVAILABLE', 'The local backup library is not installed in this package', { reason: this.backupModule?.reason ?? 'not-installed' })
+    }
+    return this.backupModule.module
+  }
+
+  async backupServiceOrThrow() {
+    const module = this.backupModuleOrThrow()
+    const directory = this.settings.get().backupDirectory
+    if (typeof directory !== 'string' || directory.length === 0) throw new RemoteError('DSHSYNC_BACKUP_DIRECTORY_REQUIRED', 'Choose a local backup folder first', {})
+    const passphrase = await this.secrets.readBackupPassphrase()
+    if (typeof passphrase !== 'string' || passphrase.length === 0) throw new RemoteError('DSHSYNC_BACKUP_PASSPHRASE_REQUIRED', 'Save the independent backup passphrase first', {})
+    if (typeof this.dshVersion !== 'string' || this.dshVersion.length === 0) throw new RemoteError('DSHSYNC_BACKUP_VERSION_REQUIRED', 'The Desktop version is unavailable for backups', {})
+    const key = `${directory}\u0000${passphrase}\u0000${this.dshVersion}`
+    if (this.backupService !== null && this.backupServiceKey === key) return this.backupService
+    try {
+      this.backupService = await module.createLocalBackupService({ directory, passphrase, dshVersion: this.dshVersion })
+      this.backupServiceKey = key
+      return this.backupService
+    } catch (error) {
+      this.backupService = null
+      this.backupServiceKey = ''
+      throw error
+    }
+  }
+
+  resetBackupService() {
+    this.backupService = null
+    this.backupServiceKey = ''
+  }
+
+  projectVersions(versions) {
+    if (!Array.isArray(versions)) return []
+    return versions.slice(0, 200).filter(entry => entry !== null && typeof entry === 'object').map(entry => ({
+      id: typeof entry.id === 'string' ? entry.id : null,
+      createdAtIso: typeof entry.createdAtIso === 'string' ? entry.createdAtIso : null,
+      sizeBytes: Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes >= 0 ? entry.sizeBytes : 0,
+      status: ['ok', 'locked', 'foreign', 'corrupt', 'unclassified'].includes(entry.status) ? entry.status : 'unclassified',
+      ...(typeof entry.dshVersion === 'string' && entry.dshVersion.length <= 32 ? { dshVersion: entry.dshVersion } : {}),
+    }))
+  }
+
+  async backupStatusValue() {
+    const settings = this.settings.get()
+    const directory = typeof settings.backupDirectory === 'string' ? settings.backupDirectory : ''
+    const base = {
+      available: this.backupModule?.available === true,
+      reason: this.backupModule?.reason ?? null,
+      directoryConfigured: directory.length > 0,
+      directoryName: directory.length > 0 ? basename(directory) : null,
+      passphraseConfigured: (await this.secrets.describe()).backupPassphrase?.configured === true,
+      versions: [],
+      schedule: null,
+      run: null,
+    }
+    if (this.backupModule?.available !== true) return base
+    const module = this.backupModule.module
+    let backupSettings = null
+    if (directory.length > 0) {
+      try {
+        backupSettings = await module.readBackupSettings(directory)
+      } catch (error) {
+        return { ...base, error: { code: typeof error?.code === 'string' ? error.code : 'backup-settings-unavailable', message: 'Backup settings cannot be read from this folder' } }
+      }
+    }
+    base.settings = backupSettings
+    if (!base.passphraseConfigured || directory.length === 0) return base
+    try {
+      const service = await this.backupServiceOrThrow()
+      const versions = await service.listVersions()
+      const safeVersions = this.projectVersions(versions)
+      const lastOk = safeVersions.find(entry => entry.status === 'ok')
+      const schedule = typeof service.planSchedule === 'function'
+        ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ?? null })
+        : null
+      return {
+        ...base,
+        versions: safeVersions,
+        schedule: schedule === null ? null : {
+          enabled: schedule.enabled === true,
+          frequency: typeof schedule.frequency === 'string' ? schedule.frequency : null,
+          intervalMs: Number.isSafeInteger(schedule.intervalMs) ? schedule.intervalMs : null,
+          due: schedule.due === true,
+          nextDueAt: typeof schedule.nextDueAt === 'string' ? schedule.nextDueAt : null,
+        },
+      }
+    } catch (error) {
+      return { ...base, error: { code: typeof error?.code === 'string' ? error.code : 'backup-unavailable', message: 'Backup folder or credentials are unavailable' } }
+    }
+  }
+
+  async armBackupTimer() {
+    if (this.backupScheduler === null || typeof this.backupScheduler.configure !== 'function') return
+    try {
+      const status = await this.backupStatusValue()
+      this.backupScheduler.configure({
+        enabled: status.available === true && status.directoryConfigured === true
+          && status.passphraseConfigured === true && status.settings?.enabled === true,
+      })
+    } catch {
+      this.backupScheduler.configure({ enabled: false })
+    }
+  }
+
+  async backupStatus() {
+    this.owner()
+    return await this.run('backupStatus', async () => this.backupStatusValue())
+  }
+
+  async backupSetDirectory(input) {
+    this.owner()
+    return await this.run('backupSetDirectory', async () => {
+      const module = this.backupModuleOrThrow()
+      if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
+        throw new RemoteError('DSHSYNC_BACKUP_DIRECTORY_REQUIRED', 'Choose an absolute existing backup folder', {})
+      }
+      let directory
+      try { directory = await module.validateBackupDirectory(input.path) } catch (error) {
+        throw new RemoteError(error?.code ?? 'DSHSYNC_BACKUP_DIRECTORY_INVALID', 'The backup folder is not usable', {})
+      }
+      await this.settings.update({ backupDirectory: directory })
+      this.resetBackupService()
+      await this.armBackupTimer()
+      return await this.backupStatusValue()
+    })
+  }
+
+  async backupSavePassphrase(input) {
+    this.owner()
+    return await this.run('backupSavePassphrase', async () => {
+      await this.secrets.saveBackupPassphrase(input)
+      this.resetBackupService()
+      await this.armBackupTimer()
+      return await this.backupStatusValue()
+    }, [input?.passphrase])
+  }
+
+  async backupForgetPassphrase() {
+    this.owner()
+    return await this.run('backupForgetPassphrase', async () => {
+      await this.secrets.forgetBackupPassphrase()
+      this.resetBackupService()
+      await this.armBackupTimer()
+      return await this.backupStatusValue()
+    })
+  }
+
+  async backupUpdateSettings(input) {
+    this.owner()
+    return await this.run('backupUpdateSettings', async () => {
+      const service = await this.backupServiceOrThrow()
+      if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_BACKUP_SETTINGS_INVALID', 'backup settings must be an object', {})
+      const patch = {}
+      for (const key of ['enabled', 'frequency', 'retain']) if (input[key] !== undefined) patch[key] = input[key]
+      await service.updateSettings(patch)
+      await this.armBackupTimer()
+      return await this.backupStatusValue()
+    })
+  }
+
+  async backupNow() {
+    this.owner()
+    return await this.run('backupNow', async () => {
+      const service = await this.backupServiceOrThrow()
+      if (typeof this.backupCaptureOptions !== 'function') throw new RemoteError('DSHSYNC_BACKUP_CAPTURE_UNAVAILABLE', 'Trusted local capture facts are unavailable', {})
+      const captureOptions = await this.backupCaptureOptions()
+      const version = await service.captureAndBackup(captureOptions)
+      const summary = {
+        id: typeof version?.id === 'string' ? version.id : null,
+        createdAtIso: typeof version?.createdAtIso === 'string' ? version.createdAtIso : null,
+        durable: version?.durable === true,
+        retention: isPlainObject(version?.retention)
+          ? { pruned: version.retention.pruned ?? 0, retained: version.retention.retained ?? 0, failures: version.retention.failures ?? 0, skipped: version.retention.skipped ?? null }
+          : null,
+      }
+      const status = await this.backupStatusValue()
+      return { ...status, run: summary }
+    })
+  }
+
+  async backupList() {
+    this.owner()
+    return await this.run('backupList', async () => {
+      const status = await this.backupStatusValue()
+      return { versions: status.versions ?? [], error: status.error ?? null }
+    })
+  }
+
+  async backupExport(input) {
+    this.owner()
+    return await this.run('backupExport', async () => {
+      const service = await this.backupServiceOrThrow()
+      if (!isPlainObject(input) || typeof input.id !== 'string' || typeof input.destinationDir !== 'string' || !isAbsolute(input.destinationDir)) {
+        throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'Choose an export version and an absolute destination folder', {})
+      }
+      let destination
+      try { destination = await stat(input.destinationDir) } catch { throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'The export destination folder is unavailable', {}) }
+      if (!destination.isDirectory()) throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'The export destination is not a directory', {})
+      const exported = await service.exportVersion(input.id)
+      const filename = basename(exported.filename)
+      const target = join(input.destinationDir, filename)
+      try {
+        await writeFile(target, exported.bytes, { flag: 'wx', mode: 0o600 })
+      } catch (error) {
+        if (error?.code === 'EEXIST') throw new RemoteError('DSHSYNC_BACKUP_EXPORT_EXISTS', 'The export file already exists', {})
+        throw error
+      }
+      return { filename, sizeBytes: exported.bytes.length, envelopeSha256: exported.envelopeSha256 }
+    })
+  }
+
+  async backupImportPreview(input) {
+    this.owner()
+    return await this.run('backupImportPreview', async () => {
+      const service = await this.backupServiceOrThrow()
+      if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
+        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'Enter the absolute path of an encrypted .dshbackup file', {})
+      }
+      let info
+      try { info = await stat(input.path) } catch { throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file is unavailable', {}) }
+      if (!info.isFile()) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup path is not a file', {})
+      if (info.size > 536_870_981) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_TOO_LARGE', 'The backup file exceeds the sealed envelope bound', {})
+      const bytes = await readFile(input.path)
+      const result = await service.validateImport(bytes)
+      const preview = isPlainObject(result?.preview)
+        ? { source: result.preview.source ?? null, schema: result.preview.schema ?? null, itemCount: result.preview.itemCount ?? 0, fileCount: result.preview.fileCount ?? 0, entriesCount: Array.isArray(result.preview.entries) ? result.preview.entries.length : 0 }
+        : null
+      return {
+        ok: result?.ok === true,
+        code: typeof result?.code === 'string' ? result.code : null,
+        issues: Array.isArray(result?.issues) ? result.issues.filter(issue => typeof issue === 'string').slice(0, 20) : [],
+        preview,
+        applyPlan: null,
+      }
+    })
+  }
+
+  async backupTick() {
+    if (this.backupModule?.available !== true) return { ran: false, reason: 'backup-unavailable' }
+    try {
+      const service = await this.backupServiceOrThrow()
+      const settings = await this.backupStatusValue()
+      if (settings.settings?.enabled !== true) return { ran: false, reason: 'disabled' }
+      if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
+      const captureOptions = await this.backupCaptureOptions()
+      const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
+      if (result?.ran !== true) return { ran: false, reason: typeof result?.reason === 'string' ? result.reason : 'not-due' }
+      return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: typeof result.nextDueAt === 'string' ? result.nextDueAt : null }
+    } catch {
+      return { ran: false, reason: 'backup-failed' }
+    } finally {
+      await this.armBackupTimer()
+    }
   }
 
   async devices() {

@@ -78,6 +78,38 @@ window.__ModuleLoader__.load({
       categoryInstructions: '指令（AGENTS.md）',
       categorySkills: '技能',
       categoriesHint: '关闭的分类不会同步，各设备保留自己的数据；预览中仍会标出。',
+      backupHeading: '本地加密备份',
+      backupIntro: '独立于 WebDAV 的本机备份；使用单独的备份口令，不会上传服务器。',
+      backupUnavailable: '此安装包未包含本地备份模块。',
+      backupFolder: '备份文件夹',
+      backupChooseFolder: '选择文件夹',
+      backupNotConfigured: '尚未选择备份文件夹',
+      backupPassphrase: '备份口令',
+      backupPassphraseSaved: '备份口令已保存在本机；留空表示沿用。',
+      backupSavePassphrase: '保存备份口令',
+      backupForgetPassphrase: '移除备份口令',
+      backupFrequency: '自动备份',
+      backupRetain: '保留份数',
+      backupNow: '立即备份',
+      backupVersions: '版本',
+      backupEmpty: '还没有备份版本。',
+      backupExport: '导出',
+      backupExportChoose: '选择导出文件夹',
+      backupImportPath: '导入文件（绝对路径）',
+      backupPreview: '校验导入',
+      backupPreviewHint: '只读取并校验文件，不写入；应用导入仍需后续明确确认的 Desktop 事务。',
+      backupNoApply: '导入只做校验预览，不会自动应用。',
+      backupStatusOk: '可用',
+      backupStatusLocked: '其他备份口令',
+      backupStatusForeign: '其他 DSH 版本',
+      backupStatusCorrupt: '损坏',
+      backupStatusUnclassified: '未分类',
+      backupSaved: '备份设置已保存。',
+      backupRunDone: '备份完成：{id}',
+      backupExportDone: '已导出 {filename}（{size} 字节）',
+      backupPreviewDone: '校验完成：{items} 项 / {files} 文件',
+      backupNextDue: '下次自动备份：{time}',
+      backupFolderName: '当前文件夹：{name}',
       localOnlyHeading: '仅本机保留',
       sourceRootsHeading: '已批准的技能来源',
       sourceRootsIntro: '为 Magpie 式外链技能库选择本机目录；仅批准该窄目录，不批准 home、Profile 或凭据目录。',
@@ -204,6 +236,38 @@ window.__ModuleLoader__.load({
       categoryInstructions: 'Instructions (AGENTS.md)',
       categorySkills: 'Skills',
       categoriesHint: 'A disabled category is not synced; each device keeps its own data and the preview still marks it.',
+      backupHeading: 'Local encrypted backup',
+      backupIntro: 'Device-local backup, independent of WebDAV; it uses a separate backup passphrase and never uploads.',
+      backupUnavailable: 'This package does not include the local backup module.',
+      backupFolder: 'Backup folder',
+      backupChooseFolder: 'Choose folder',
+      backupNotConfigured: 'No backup folder chosen',
+      backupPassphrase: 'Backup passphrase',
+      backupPassphraseSaved: 'Backup passphrase saved on this device; leave empty to reuse.',
+      backupSavePassphrase: 'Save backup passphrase',
+      backupForgetPassphrase: 'Remove backup passphrase',
+      backupFrequency: 'Automatic backup',
+      backupRetain: 'Retention',
+      backupNow: 'Back up now',
+      backupVersions: 'Versions',
+      backupEmpty: 'No backup versions yet.',
+      backupExport: 'Export',
+      backupExportChoose: 'Choose export folder',
+      backupImportPath: 'Import file (absolute path)',
+      backupPreview: 'Validate import',
+      backupPreviewHint: 'Read-only validation; applying an import still needs a later explicit Desktop transaction.',
+      backupNoApply: 'Import is validation-only and never applied automatically.',
+      backupStatusOk: 'Usable',
+      backupStatusLocked: 'Other passphrase',
+      backupStatusForeign: 'Other DSH build',
+      backupStatusCorrupt: 'Corrupt',
+      backupStatusUnclassified: 'Unclassified',
+      backupSaved: 'Backup settings saved.',
+      backupRunDone: 'Backup complete: {id}',
+      backupExportDone: 'Exported {filename} ({size} bytes)',
+      backupPreviewDone: 'Validation: {items} items / {files} files',
+      backupNextDue: 'Next automatic backup: {time}',
+      backupFolderName: 'Folder: {name}',
       localOnlyHeading: 'Kept only on this device',
       sourceRootsHeading: 'Approved skill sources',
       sourceRootsIntro: 'Approve one narrow local library directory for Magpie-style linked skills; never a home, Profile or credential directory.',
@@ -324,7 +388,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover'])
+    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupList', 'backupForgetPassphrase'])
 
     function rpcCall(ctx, method, args) {
       const payload = NO_INPUT.has(method) ? { args: {} } : { args: { input: args ?? {} } }
@@ -357,7 +421,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function createController({ call }) {
+    function createController({ call, pickDirectory = null }) {
       let state = {
         phase: 'loading',
         data: null,
@@ -365,7 +429,9 @@ window.__ModuleLoader__.load({
         error: null,
         busy: null,
         notice: null,
-        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '' },
+        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupImportPath: '' },
+        backup: null,
+        backupPreview: null,
         conflicts: {},
         resolvedChoices: null,
         seed: false,
@@ -551,6 +617,7 @@ window.__ModuleLoader__.load({
             reconcilePreviewValidity(data)
             reconcileConsent()
             seedDrafts(data)
+            try { publish({ backup: await call('backupStatus') }) } catch { publish({ backup: { available: false, reason: 'backup-unavailable' } }) }
           } catch (error) {
             publish({ phase: 'error', error: error?.message ?? String(error) })
             return
@@ -571,6 +638,7 @@ window.__ModuleLoader__.load({
             reconcilePreviewValidity(data)
             reconcileConsent()
             seedDrafts(data)
+            try { publish({ backup: await call('backupStatus') }) } catch { /* keep previous bounded state */ }
           }, { preserveNotice: true })
         },
 
@@ -1060,6 +1128,98 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async refreshBackup() {
+          await controller.run('refreshBackup', async () => {
+            const result = await call('backupStatus')
+            publish({ backup: result })
+          }, { preserveNotice: true })
+        },
+
+        async chooseBackupFolder() {
+          await controller.run('chooseBackupFolder', async () => {
+            if (typeof pickDirectory !== 'function') {
+              publish({ notice: { kind: 'error', message: 'The Desktop directory picker is unavailable; enter no path is not supported' } })
+              return
+            }
+            const path = await pickDirectory()
+            if (typeof path !== 'string' || path.length === 0) return
+            const result = await call('backupSetDirectory', { path })
+            publish({ backup: result, notice: { kind: 'ok', message: 'Backup folder saved' } })
+          })
+        },
+
+        async saveBackupPassphrase() {
+          await controller.run('saveBackupPassphrase', async () => {
+            const result = await call('backupSavePassphrase', { passphrase: state.drafts.backupPassphrase })
+            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', message: 'Backup passphrase saved' } })
+          })
+        },
+
+        async forgetBackupPassphrase() {
+          await controller.run('forgetBackupPassphrase', async () => {
+            const result = await call('backupForgetPassphrase')
+            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', message: 'Backup passphrase removed' } })
+          })
+        },
+
+        async setBackupFrequency(frequency) {
+          await controller.run('setBackupFrequency', async () => {
+            const current = state.backup?.settings ?? {}
+            const result = await call('backupUpdateSettings', {
+              enabled: frequency !== 'off',
+              frequency,
+              retain: current.retain ?? 7,
+            })
+            publish({ backup: result, notice: { kind: 'ok', message: 'Backup settings saved' } })
+          })
+        },
+
+        async setBackupRetain(retain) {
+          await controller.run('setBackupRetain', async () => {
+            const current = state.backup?.settings ?? {}
+            const result = await call('backupUpdateSettings', {
+              enabled: current.enabled === true,
+              frequency: current.frequency ?? 'off',
+              retain,
+            })
+            publish({ backup: result, notice: { kind: 'ok', message: 'Backup settings saved' } })
+          })
+        },
+
+        async backupNow() {
+          await controller.run('backupNow', async () => {
+            const result = await call('backupNow')
+            publish({ backup: result, notice: { kind: 'ok', message: `Backup complete (${result?.run?.id ?? 'new version'})` } })
+          })
+        },
+
+        async exportBackupVersion(id) {
+          await controller.run('exportBackupVersion', async () => {
+            if (typeof pickDirectory !== 'function') {
+              publish({ notice: { kind: 'error', message: 'The Desktop directory picker is unavailable for export' } })
+              return
+            }
+            const destinationDir = await pickDirectory()
+            if (typeof destinationDir !== 'string' || destinationDir.length === 0) return
+            const result = await call('backupExport', { id, destinationDir })
+            publish({ notice: { kind: 'ok', message: `Exported ${result.filename} (${result.sizeBytes} bytes)` } })
+          })
+        },
+
+        async previewBackupImport() {
+          await controller.run('previewBackupImport', async () => {
+            const path = state.drafts.backupImportPath.trim()
+            if (path.length === 0) {
+              publish({ notice: { kind: 'error', message: 'Enter the absolute path of an encrypted backup file' } })
+              return
+            }
+            const result = await call('backupImportPreview', { path })
+            publish({ backupPreview: result, notice: result.ok === true
+              ? { kind: 'ok', message: `Validation: ${result.preview?.itemCount ?? 0} items / ${result.preview?.fileCount ?? 0} files` }
+              : { kind: 'error', message: result.code ?? 'Import validation failed' } })
+          })
+        },
+
         async pairDevice() {
           await controller.run('pairDevice', async () => {
             const own = state.data?.sync?.deviceId
@@ -1438,6 +1598,74 @@ window.__ModuleLoader__.load({
           repairPanel)
       }
 
+      function renderBackup(snapshot, t, controller) {
+        const backup = snapshot.backup
+        if (backup === null || backup === undefined) return null
+        if (backup.available !== true) {
+          return h('section', { className: 'dshsync-section' },
+            h('h3', null, t('backupHeading')),
+            h('p', { className: 'dshsync-hint' }, t('backupUnavailable') + (backup.reason !== null ? ` (${String(backup.reason)})` : '')))
+        }
+        const settings = backup.settings ?? { enabled: false, frequency: 'off', retain: 7 }
+        const versions = backup.versions ?? []
+        const statusLabels = {
+          ok: t('backupStatusOk'), locked: t('backupStatusLocked'), foreign: t('backupStatusForeign'),
+          corrupt: t('backupStatusCorrupt'), unclassified: t('backupStatusUnclassified'),
+        }
+        return h('section', { className: 'dshsync-section' },
+          h('h3', null, t('backupHeading')),
+          h('p', { className: 'dshsync-hint' }, t('backupIntro')),
+          h('div', { className: 'dshsync-row' },
+            h('span', null, backup.directoryConfigured === true ? `${t('backupFolder')}: ${backup.directoryName ?? ''}` : t('backupNotConfigured')),
+            h(Button, { variant: 'outline', onClick: () => { void controller.chooseBackupFolder() } }, t('backupChooseFolder'))),
+          h('div', { className: 'dshsync-row' },
+            h(Field, { label: t('backupPassphrase') }, h(Input, {
+              value: snapshot.drafts.backupPassphrase, type: 'password', 'aria-label': t('backupPassphrase'), autoComplete: 'new-password',
+              placeholder: backup.passphraseConfigured === true ? '••••••••' : '',
+              onChange: event => controller.setDraft('backupPassphrase', event.target.value),
+            })),
+            backup.passphraseConfigured === true && snapshot.drafts.backupPassphrase === '' ? h('p', { className: 'dshsync-hint' }, t('backupPassphraseSaved')) : null,
+            h(Button, { variant: 'primary', onClick: () => { void controller.saveBackupPassphrase() } }, t('backupSavePassphrase')),
+            h(Button, { variant: 'outline', onClick: () => { void controller.forgetBackupPassphrase() } }, t('backupForgetPassphrase'))),
+          h('div', { className: 'dshsync-row' },
+            h('span', null, t('backupFrequency')),
+            h(SegmentedControl, {
+              id: 'dshsync-backup-frequency', value: settings.frequency ?? 'off', label: t('backupFrequency'),
+              options: [{ value: 'off', label: t('intervalOff') }, { value: '1h', label: '1h' }, { value: '6h', label: '6h' }, { value: '1d', label: '1d' }, { value: '1w', label: '1w' }],
+              onChange: value => { void controller.setBackupFrequency(value) },
+            })),
+          h('div', { className: 'dshsync-row' },
+            h('span', null, t('backupRetain')),
+            h(SegmentedControl, {
+              id: 'dshsync-backup-retain', value: String(settings.retain ?? 7), label: t('backupRetain'),
+              options: [3, 7, 14, 30].map(value => ({ value: String(value), label: String(value) })),
+              onChange: value => { void controller.setBackupRetain(Number(value)) },
+            }),
+            h(Button, { variant: 'outline', disabled: backup.directoryConfigured !== true || backup.passphraseConfigured !== true, onClick: () => { void controller.backupNow() } }, t('backupNow'))),
+          backup.schedule?.nextDueAt !== undefined && backup.schedule?.nextDueAt !== null
+            ? h('p', { className: 'dshsync-hint' }, tr(t, 'backupNextDue', { time: backup.schedule.nextDueAt }))
+            : null,
+          h('h4', null, t('backupVersions')),
+          versions.length === 0
+            ? h('p', { className: 'dshsync-hint' }, t('backupEmpty'))
+            : h('ul', { className: 'dshsync-list' }, ...versions.map(entry => h('li', { key: entry.id ?? 'unknown' },
+              h('div', { className: 'dshsync-item' },
+                h('span', { className: 'dshsync-mono' }, `${entry.createdAtIso ?? ''} · ${String(entry.sizeBytes ?? 0)} · ${statusLabels[entry.status] ?? entry.status}`),
+                h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport')))))),
+          h('h4', null, t('backupImportPath')),
+          h('div', { className: 'dshsync-row' },
+            h(Field, { label: t('backupImportPath') }, h(Input, {
+              value: snapshot.drafts.backupImportPath, 'aria-label': t('backupImportPath'),
+              placeholder: '/absolute/path/to/file.dshbackup',
+              onChange: event => controller.setDraft('backupImportPath', event.target.value),
+            })),
+            h(Button, { variant: 'outline', onClick: () => { void controller.previewBackupImport() } }, t('backupPreview'))),
+          h('p', { className: 'dshsync-hint' }, t('backupPreviewHint')),
+          h('p', { className: 'dshsync-hint' }, t('backupNoApply')),
+          snapshot.backupPreview === null || snapshot.backupPreview === undefined ? null : h('p', { className: 'dshsync-hint' },
+            `${snapshot.backupPreview.ok === true ? 'OK' : snapshot.backupPreview.code ?? 'FAILED'} · ${snapshot.backupPreview.preview?.itemCount ?? 0} items · ${snapshot.backupPreview.preview?.fileCount ?? 0} files`))
+      }
+
       function renderDevices(snapshot, t, controller) {
         const sync = snapshot.data?.sync
         if (sync === null || sync === undefined) return null
@@ -1516,6 +1744,7 @@ window.__ModuleLoader__.load({
           renderNotice(snapshot, t),
           renderStatus(snapshot, t, controller),
           renderConnection(snapshot, t, controller),
+          renderBackup(snapshot, t, controller),
           renderSync(snapshot, t, controller),
           renderPreview(snapshot, t, controller),
           renderActions(snapshot, t, controller),
@@ -1535,7 +1764,17 @@ window.__ModuleLoader__.load({
         const t = ctx.locale.bind(NS)
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'dshsync: dictionaries')
         ctx.slots.inject('settings.plugins.tab', () => {
-          const controller = createController({ call: (method, args) => rpcCall(ctx, method, args) })
+          const controller = createController({
+            call: (method, args) => rpcCall(ctx, method, args),
+            pickDirectory: async () => {
+              const response = await ctx.connection.rpc.call('/api', 'directoryPicker/pick', { args: {} })
+              if (response !== null && typeof response === 'object' && 'ok' in response) {
+                if (response.ok !== true) throw Object.assign(new Error(response.error?.message ?? 'Directory picker failed'), { code: response.error?.code })
+                return typeof response.value === 'string' ? response.value : null
+              }
+              return typeof response === 'string' ? response : null
+            },
+          })
           return ctx.slots.register({
             name: 'settings.plugins.tab',
             id: 'dshsync',

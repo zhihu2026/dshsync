@@ -111,6 +111,7 @@ function responseTable() {
     devices: [],
     clearLastResult: { lastResult: null },
     connect: { vaultId: 'vault-1', deviceId: 'device-A', paired: true, devices: [] },
+    backupStatus: { available: false, reason: 'not-installed', directoryConfigured: false, passphraseConfigured: false, versions: [], settings: { enabled: false, frequency: 'off', retain: 7 } },
     follow: { enabled: true, intervalMinutes: 15, nextPollAt: null, mode: 'follow-server' },
   }
 }
@@ -175,7 +176,7 @@ test('the wire wrapper sends one named input argument per Host method', async ()
   plugin.apply(ctx)
   await injectedController.load()
   assert.deepEqual(payloads[0], ['/api', 'dshSync/status', { args: {} }])
-  assert.deepEqual(payloads[1], ['/api', 'dshSync/preview', {
+  assert.deepEqual(payloads.find(([, endpoint]) => endpoint === 'dshSync/preview'), ['/api', 'dshSync/preview', {
     args: { input: {
       silent: true,
       categories: { plugins: true, instructions: true, skills: true },
@@ -195,8 +196,8 @@ test('the wire wrapper sends one named input argument per Host method', async ()
 test('opening the page loads status and a silent read-only preview', async () => {
   const { controller, calls } = harness()
   await controller.load()
-  assert.deepEqual(calls.map(([method]) => method), ['status', 'preview'])
-  assert.deepEqual(calls[1][1], {
+  assert.deepEqual(calls.map(([method]) => method), ['status', 'backupStatus', 'preview'])
+  assert.deepEqual(calls.find(([method]) => method === 'preview')[1], {
     silent: true,
     categories: { plugins: true, instructions: true, skills: true },
     mode: 'follow-server',
@@ -447,4 +448,38 @@ test('the connection page shows LAN HTTP approval, namespace help and saved-secr
   const needing = Page({ t: key => key, controller })
   assert.ok(JSON.stringify(needing).includes('allowPrivateEndpoint'), 'an unapproved private-LAN endpoint offers explicit approval')
   assert.equal(calls.some(([method]) => method === 'saveWebDav'), false)
+})
+
+test('the backup section renders image-1 options, bounded statuses and import preview without apply', async () => {
+  const { plugin, controller, table } = harness()
+  table.backupStatus = {
+    available: true,
+    directoryConfigured: true,
+    directoryName: 'DSHSYNC-Backups',
+    passphraseConfigured: true,
+    settings: { enabled: true, frequency: '6h', retain: 14 },
+    schedule: { enabled: true, frequency: '6h', nextDueAt: '2026-01-01T06:00:00.000Z', due: false },
+    versions: [
+      { id: 'ok-1', createdAtIso: '2026-01-01T00:00:00.000Z', sizeBytes: 100, status: 'ok' },
+      { id: 'locked-1', createdAtIso: '2025-12-01T00:00:00.000Z', sizeBytes: 50, status: 'locked' },
+    ],
+  }
+  await controller.load()
+  const { Page } = plugin.__test
+  const tree = Page({ t: key => key, controller })
+  const text = JSON.stringify(tree)
+  for (const key of ['backupHeading', 'backupChooseFolder', 'backupPassphraseSaved', 'backupFrequency', 'backupRetain', 'backupNow', 'backupVersions', 'backupImportPath', 'backupPreview', 'backupNoApply']) {
+    assert.ok(text.includes(key), `${key} is visible`)
+  }
+  const nodes = []
+  const walk = node => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node === 'object' && node.props) { nodes.push(node); walk(node.props.children) }
+  }
+  walk(tree)
+  const exportButtons = nodes.filter(node => node.type === 'Button' && node.props.children === 'backupExport')
+  assert.equal(exportButtons.length, 2)
+  assert.equal(exportButtons[0].props.disabled, false)
+  assert.equal(exportButtons[1].props.disabled, true, 'locked versions are preserved but not exportable')
 })

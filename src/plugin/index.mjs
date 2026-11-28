@@ -19,6 +19,8 @@ import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
 import { loadDesktopPort } from './ports.mjs'
 import { createFollowScheduler } from './scheduler.mjs'
+import { loadBackupModule } from './backup.mjs'
+import { createBackupScheduler } from './backup-scheduler.mjs'
 import { DshSyncService, SERVICE_KEY, typertProtocolAvailable } from './service.mjs'
 
 /** Cordis plugin name. */
@@ -122,8 +124,30 @@ export async function apply(ctx, config = {}) {
     ctx.logger?.warn?.(`dshsync: sync coordinator unavailable (${coordinator.reason}: ${coordinator.error?.message ?? coordinator.error ?? 'no detail'}); ports=${ports.reason}:${ports.error?.message ?? 'no detail'}`)
   }
 
+  const backupModule = await loadBackupModule()
+  const backupCaptureOptions = async () => {
+    const facts = {
+      profileDir: profile.dir,
+      dshHome: profile.home,
+      agentsHome: process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents'),
+      approvedSourceRoots: [...settings.get().approvedSourceRoots],
+      hostCwd: process.cwd(),
+      hostHome: homedir(),
+      excludePackages: [/dshsync/i],
+    }
+    if (typeof ports.hostAdapter?.readInventory === 'function') {
+      try { facts.inventory = await ports.hostAdapter.readInventory() } catch { /* inventory stays unavailable */ }
+    }
+    if (typeof ports.hostAdapter?.pluginConfigs === 'function') {
+      try { facts.pluginConfigs = await ports.hostAdapter.pluginConfigs() } catch { /* portable configs stay unavailable */ }
+    }
+    return facts
+  }
   const service = new DshSyncService(ctx, {
     settings, secrets, desktop, coordinator, stateDir, scheduler: null,
+    backupModule,
+    backupCaptureOptions,
+    dshVersion: desktop.version,
     runningHostProvider: ports.available && typeof ports.hostAdapter?.readInventory === 'function'
       ? async () => ({ pid: process.pid, bootId: hostBootId(), profileDir: profile.dir, inventory: await ports.hostAdapter.readInventory() })
       : null,
@@ -142,13 +166,17 @@ export async function apply(ctx, config = {}) {
     },
   })
   service.scheduler = scheduler
+  const backupScheduler = createBackupScheduler({ tick: () => service.backupTick() })
+  service.backupScheduler = backupScheduler
   service.configureScheduler(settings.get())
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => async () => {
       await scheduler.dispose()
+      backupScheduler.dispose()
       await coordinator.coordinator?.dispose?.()
     }, 'dshsync: coordinator and follow scheduler disposal')
   }
+  await service.armBackupTimer()
   // An async Cordis plugin must return void; the Service registers itself in its constructor.
   return undefined
 }

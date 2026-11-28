@@ -267,6 +267,25 @@ export function projectPreview(preview, secrets = []) {
   return out
 }
 
+/** Safe backup owner projection: versions/settings/retention/import summary only. */
+export function projectBackupPayload(value, secrets = []) {
+  if (!isPlainObject(value)) return null
+  const out = pickKeys(value, ['available', 'reason', 'directoryConfigured', 'directoryName', 'passphraseConfigured', 'filename', 'sizeBytes', 'envelopeSha256', 'ok', 'code'], secrets, 1)
+  if (isPlainObject(value.settings)) out.settings = pickKeys(value.settings, ['enabled', 'frequency', 'retain'], secrets, 2)
+  if (Array.isArray(value.versions)) {
+    out.versions = value.versions.slice(0, 200).filter(isPlainObject).map(entry => pickKeys(entry, ['id', 'createdAtIso', 'sizeBytes', 'status', 'dshVersion'], secrets, 2))
+  }
+  if (isPlainObject(value.schedule)) out.schedule = pickKeys(value.schedule, ['enabled', 'frequency', 'nextDueAt', 'due'], secrets, 2)
+  if (isPlainObject(value.run)) {
+    out.run = pickKeys(value.run, ['id', 'createdAtIso', 'durable'], secrets, 2)
+    if (isPlainObject(value.run.retention)) out.run.retention = pickKeys(value.run.retention, ['pruned', 'retained', 'failures', 'skipped'], secrets, 2)
+  }
+  if (isPlainObject(value.error)) out.error = pickKeys(value.error, ['code', 'message'], secrets, 2)
+  if (Array.isArray(value.issues)) out.issues = value.issues.slice(0, 20).filter(issue => typeof issue === 'string').map(issue => redactText(issue, secrets))
+  if (isPlainObject(value.preview)) out.preview = pickKeys(value.preview, ['source', 'schema', 'itemCount', 'fileCount', 'entriesCount'], secrets, 2)
+  return out
+}
+
 export function projectAction(value, secrets = []) {
   if (Array.isArray(value)) return value.map(entry => projectAction(entry, secrets))
   if (!isPlainObject(value)) return sanitizeValue(value, secrets)
@@ -317,6 +336,15 @@ export function projectForAction(action, value, secrets = []) {
       configured: true,
       ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'allowInsecureHttp'], secrets, 1),
     }
+    case 'backupStatus':
+    case 'backupSetDirectory':
+    case 'backupSavePassphrase':
+    case 'backupForgetPassphrase':
+    case 'backupUpdateSettings':
+    case 'backupNow':
+    case 'backupList':
+    case 'backupExport':
+    case 'backupImportPreview': return projectBackupPayload(value, secrets)
     case 'updateSettings': return projectSettingsResponse(value, secrets)
     case 'clearLastResult': return projectAction(value, secrets)
     default: return projectAction(value, secrets)

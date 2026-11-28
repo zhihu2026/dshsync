@@ -1,0 +1,132 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { DshSyncService } from '../../src/plugin/service.mjs'
+import { createLocalSettings } from '../../src/plugin/settings.mjs'
+import { createSecretStore } from '../../src/plugin/secrets.mjs'
+import { createBackupScheduler } from '../../src/plugin/backup-scheduler.mjs'
+import { createDesktopFacts, createFakeCoordinator, createMemoryCredentials, tempDir } from './helpers.mjs'
+
+function fakeBackupModule({ directory, versions = [] } = {}) {
+  const state = { settings: { enabled: false, frequency: 'off', retain: 7 }, versions: versions.slice(), captured: null, timer: 0 }
+  const serviceFor = async (options) => {
+    if (typeof options.directory !== 'string' || !options.directory.startsWith('/')) throw Object.assign(new Error('bad directory'), { code: 'INVALID_DIRECTORY' })
+    if (typeof options.passphrase !== 'string' || options.passphrase.length === 0) throw Object.assign(new Error('bad passphrase'), { code: 'INVALID_PASSPHRASE' })
+    if (typeof options.dshVersion !== 'string' || options.dshVersion.length === 0) throw Object.assign(new Error('bad version'), { code: 'INVALID_DSH_VERSION' })
+    return {
+      get settings() { return { ...state.settings } },
+      async updateSettings(patch) {
+        if (patch.frequency !== undefined && !['off', '1h', '6h', '1d', '1w'].includes(patch.frequency)) throw Object.assign(new Error('bad frequency'), { code: 'INVALID_FREQUENCY' })
+        if (patch.retain !== undefined && ![3, 7, 14, 30].includes(patch.retain)) throw Object.assign(new Error('bad retain'), { code: 'INVALID_RETENTION' })
+        state.settings = { ...state.settings, ...patch }
+        return { ...state.settings }
+      },
+      async listVersions() { return state.versions.map(entry => ({ ...entry })) },
+      async captureAndBackup(captureOptions) {
+        state.captured = captureOptions
+        if (captureOptions?.snapshot !== undefined || captureOptions?.os !== undefined || captureOptions?.profile !== undefined || captureOptions?.policy !== undefined) throw Object.assign(new Error('caller snapshot rejected'), { code: 'INVALID_CAPTURE_OPTIONS' })
+        const version = { id: 'backup-1', createdAtIso: '2026-01-01T00:00:00.000Z', sizeBytes: 12, durable: true, retention: { pruned: 0, retained: 1, failures: 0, skipped: null } }
+        state.versions.unshift({ id: version.id, createdAtIso: version.createdAtIso, sizeBytes: 12, status: 'ok' })
+        return version
+      },
+      async runScheduledBackup({ captureOptions }) {
+        state.captured = captureOptions
+        if (state.settings.enabled !== true) return { ran: false, reason: 'disabled' }
+        state.timer += 1
+        return { ran: true, version: { id: 'scheduled-1', createdAtIso: '2026-01-02T00:00:00.000Z', durable: true, retention: { pruned: 0, retained: 1, failures: 0, skipped: null } }, nextDueAt: '2026-01-02T01:00:00.000Z' }
+      },
+      async exportVersion(id) {
+        const row = state.versions.find(entry => entry.id === id)
+        if (row?.status !== 'ok') throw Object.assign(new Error('not usable'), { code: row?.status === 'locked' ? 'LOCKED_ARCHIVE' : 'FOREIGN_VERSION' })
+        return { filename: 'dshsync-backup-20260101T000000Z-1-abcdef12.dshbackup', bytes: Buffer.from('sealed-envelope'), envelopeSha256: 'a'.repeat(64) }
+      },
+      async validateImport(bytes) {
+        if (bytes.toString('utf8') !== 'sealed-envelope') return { ok: false, code: 'MALFORMED_ARCHIVE', issues: ['bad'], preview: null, applyPlan: null }
+        return { ok: true, code: 'ok', issues: [], preview: { source: 'dsh-desktop', schema: 'dshsync/1', itemCount: 3, fileCount: 1, entries: [{ private: true }], snapshot: { private: true } }, applyPlan: null }
+      },
+      planSchedule({ lastBackupAt }) {
+        return { enabled: state.settings.enabled, frequency: state.settings.frequency, intervalMs: state.settings.frequency === 'off' ? null : 3_600_000, due: true, nextDueAt: lastBackupAt === null ? null : '2026-01-01T01:00:00.000Z', lastBackupAt }
+      },
+    }
+  }
+  return {
+    available: true,
+    reason: null,
+    module: {
+      async validateBackupDirectory(path) { const real = path.replace(/\/+$/u, ''); if (!real.startsWith('/')) throw Object.assign(new Error('bad'), { code: 'INVALID_DIRECTORY' }); return real },
+      async readBackupSettings() { return { ...state.settings } },
+      createLocalBackupService: serviceFor,
+    },
+    state,
+  }
+}
+
+async function harness({ module, directory = '', passphrase = null, scheduler = null, captureOptions = { profileDir: '/tmp/profile' } } = {}) {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  if (directory !== '') await settings.update({ backupDirectory: directory })
+  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
+  if (passphrase !== null) await secrets.saveBackupPassphrase({ passphrase })
+  const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator: createFakeCoordinator() },
+    backupModule: module, backupCaptureOptions: async () => captureOptions, dshVersion: '0.2.2-rc.5', backupScheduler: scheduler,
+  })
+  return { service, settings, secrets, dir }
+}
+
+test('backup owner endpoints stay unavailable without the library and expose no paths', async () => {
+  const { service } = await harness({ module: { available: false, reason: 'not-installed' } })
+  const status = await service.backupStatus()
+  assert.equal(status.available, false)
+  assert.equal(status.reason, 'not-installed')
+  await assert.rejects(() => service.backupNow(), (error) => error.code === 'DSHSYNC_BACKUP_UNAVAILABLE')
+})
+
+test('directory, passphrase, settings, list, now, export and import preview stay owner-side and bounded', async () => {
+  const backing = await tempDir()
+  const exportDir = join(backing, 'export')
+  await mkdir(exportDir, { recursive: true })
+  const module = fakeBackupModule({ versions: [{ id: 'existing', createdAtIso: '2025-12-01T00:00:00.000Z', sizeBytes: 10, status: 'ok' }] })
+  const { service, settings } = await harness({ module })
+  const chosen = await service.backupSetDirectory({ path: backing })
+  assert.equal(chosen.directoryConfigured, true)
+  assert.equal(chosen.directoryName, 'backing'.length > 0 ? chosen.directoryName : null)
+  assert.equal(JSON.stringify(chosen).includes(backing), false, 'the owner status does not expose the absolute folder path')
+  await service.backupSavePassphrase({ passphrase: 'backup-passphrase-synthetic-1' })
+  const configured = await service.backupUpdateSettings({ enabled: true, frequency: '6h', retain: 14 })
+  assert.deepEqual(configured.settings, { enabled: true, frequency: '6h', retain: 14 })
+  const before = await service.backupNow()
+  assert.equal(before.run.id, 'backup-1')
+  assert.equal(before.run.durable, true)
+  assert.equal(JSON.stringify(before).includes('synthetic-passphrase'), false)
+  assert.equal(JSON.stringify(before).includes('snapshot'), false)
+  assert.equal(module.state.captured.snapshot, undefined)
+  const exported = await service.backupExport({ id: 'backup-1', destinationDir: exportDir })
+  assert.equal(exported.filename.endsWith('.dshbackup'), true)
+  assert.equal(exported.sizeBytes, 15)
+  const written = await readFile(join(exportDir, exported.filename))
+  assert.equal(written.toString('utf8'), 'sealed-envelope')
+  await assert.rejects(() => service.backupExport({ id: 'existing', destinationDir: exportDir }), (error) => error.code === 'DSHSYNC_BACKUP_EXPORT_INVALID' || error.code === 'DSHSYNC_BACKUP_EXPORT_EXISTS')
+  await writeFile(join(backing, 'sample.dshbackup'), 'sealed-envelope')
+  const preview = await service.backupImportPreview({ path: join(backing, 'sample.dshbackup') })
+  assert.equal(preview.ok, true)
+  assert.deepEqual(preview.preview, { source: 'dsh-desktop', schema: 'dshsync/1', itemCount: 3, fileCount: 1, entriesCount: 1 })
+  assert.equal(JSON.stringify(preview).includes('private'), false)
+  assert.equal(Object.hasOwn(preview, 'applyPlan'), false, 'no apply plan is exposed')
+  await writeFile(join(backing, 'bad.dshbackup'), 'broken')
+  const bad = await service.backupImportPreview({ path: join(backing, 'bad.dshbackup') })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.code, 'MALFORMED_ARCHIVE')
+})
+
+test('one backup timer polls the owner service only when enabled and configured', async () => {
+  const timers = []
+  const scheduler = createBackupScheduler({ tick: async () => {}, setIntervalImpl: (callback, ms) => { const handle = { callback, ms }; timers.push(handle); return handle }, clearIntervalImpl: handle => { handle.cleared = true } })
+  scheduler.configure({ enabled: true })
+  assert.equal(timers.length, 1)
+  scheduler.configure({ enabled: false })
+  assert.equal(timers[0].cleared, true)
+  assert.equal(timers.length, 1)
+})

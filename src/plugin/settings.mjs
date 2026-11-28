@@ -64,6 +64,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   undoRevision: null,
   approvedSourceRoots: Object.freeze([]),
   allowPlainHttpEndpoints: Object.freeze([]),
+  backupDirectory: '',
 })
 
 /** A refused device-local settings operation. */
@@ -80,7 +81,7 @@ export class SettingsError extends Error {
 }
 
 const SECRET_FIELD = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
-const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'allowPlainHttpEndpoints'])
+const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'allowPlainHttpEndpoints', 'backupDirectory'])
 const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction', 'code', 'message'])
 const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision', 'restoreRevision'])
 
@@ -233,6 +234,7 @@ function normalizeLoaded(input) {
     allowPlainHttpEndpoints: Array.isArray(input.allowPlainHttpEndpoints)
       ? normalizePlainHttpEndpoints(input.allowPlainHttpEndpoints)
       : [],
+    backupDirectory: typeof input.backupDirectory === 'string' && input.backupDirectory.length <= 4096 ? input.backupDirectory : '',
   }
 }
 
@@ -274,6 +276,12 @@ function applyPatch(base, patch) {
     } catch (error) {
       throw new SettingsError(error?.code ?? 'DSHSYNC_INVALID_PLAIN_HTTP_ENDPOINT', error?.message ?? 'invalid plain-HTTP endpoint')
     }
+  }
+  if (patch.backupDirectory !== undefined) {
+    if (typeof patch.backupDirectory !== 'string' || patch.backupDirectory.length > 4096) {
+      throw new SettingsError('DSHSYNC_INVALID_BACKUP_DIRECTORY', 'backupDirectory must be a bounded string')
+    }
+    candidate.backupDirectory = patch.backupDirectory
   }
   if (candidate.follow && candidate.autoIntervalMinutes === 0) {
     throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')

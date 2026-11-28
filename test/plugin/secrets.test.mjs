@@ -41,6 +41,7 @@ test('describe returns only configured flags and non-secret binding fields', asy
   const described = await secrets.describe()
   assert.deepEqual(described, {
     passphrase: { configured: true },
+    backupPassphrase: { configured: false },
     webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
   })
   const serialized = JSON.stringify(described)
@@ -100,6 +101,7 @@ test('forget removes records and secretValues feeds redaction', async () => {
   assert.equal(await secrets.readWebDav(), undefined)
   assert.deepEqual(await secrets.describe(), {
     passphrase: { configured: false },
+    backupPassphrase: { configured: false },
     webdav: { configured: false },
   })
   assert.deepEqual(await secrets.secretValues(), [])

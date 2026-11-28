@@ -18,6 +18,9 @@ export const PASS_KEY = 'dshsync/passphrase'
 /** Record key of the WebDAV connection, including its password. */
 export const WEBDAV_KEY = 'dshsync/webdav'
 
+/** Record key of the independent local backup passphrase. */
+export const BACKUP_PASS_KEY = 'dshsync/backup-passphrase'
+
 /** Shared default vault identifier; never device-unique. */
 export const DEFAULT_VAULT_ID = 'default'
 
@@ -113,6 +116,21 @@ export function createSecretStore({ credentials }) {
       await credentials.deleteRecord(PASS_KEY)
     },
 
+    async saveBackupPassphrase(input) {
+      const secret = nonEmptyString(input?.passphrase, 'backup passphrase')
+      await write(BACKUP_PASS_KEY, { secret })
+      return { configured: true }
+    },
+
+    async readBackupPassphrase() {
+      const payload = await readPayload(BACKUP_PASS_KEY)
+      return typeof payload?.secret === 'string' && payload.secret.length > 0 ? payload.secret : undefined
+    },
+
+    async forgetBackupPassphrase() {
+      await credentials.deleteRecord(BACKUP_PASS_KEY)
+    },
+
     async saveWebDav(input) {
       const baseUrl = normalizeBaseUrl(input?.baseUrl)
       const username = nonEmptyString(input?.username, 'username')
@@ -169,9 +187,11 @@ export function createSecretStore({ credentials }) {
 
     async describe() {
       const passphrase = await readPayload(PASS_KEY)
+      const backupPassphrase = await readPayload(BACKUP_PASS_KEY)
       const webdav = await readPayload(WEBDAV_KEY)
       const described = {
         passphrase: { configured: typeof passphrase?.secret === 'string' && passphrase.secret.length > 0 },
+        backupPassphrase: { configured: typeof backupPassphrase?.secret === 'string' && backupPassphrase.secret.length > 0 },
         webdav: webdav === undefined || typeof webdav.baseUrl !== 'string' || typeof webdav.username !== 'string'
           ? { configured: false }
           : {
@@ -189,8 +209,9 @@ export function createSecretStore({ credentials }) {
     /** Values a diagnostic must redact. */
     async secretValues() {
       const passphrase = await readPayload(PASS_KEY)
+      const backupPassphrase = await readPayload(BACKUP_PASS_KEY)
       const webdav = await readPayload(WEBDAV_KEY)
-      return [passphrase?.secret, webdav?.password].filter(value => typeof value === 'string' && value.length > 0)
+      return [passphrase?.secret, backupPassphrase?.secret, webdav?.password].filter(value => typeof value === 'string' && value.length > 0)
     },
   }
 }
