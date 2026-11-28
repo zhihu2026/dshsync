@@ -57,6 +57,7 @@ test('every public action is a declared Remote endpoint with an owner-only surfa
     'forgetPassphrase',
     'saveWebDav',
     'forgetWebDav',
+    'provisionWebDavCollection',
     'updateSettings',
     'clearLastResult',
     'backupStatus',

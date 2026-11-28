@@ -341,6 +341,10 @@ export function projectForAction(action, value, secrets = []) {
       configured: true,
       ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'allowInsecureHttp'], secrets, 1),
     }
+    case 'provisionWebDavCollection': return {
+      configured: true,
+      ...pickKeys(value, ['collection', 'collectionUrl', 'parentUrl', 'created', 'alreadyExisted'], secrets, 1),
+    }
     case 'backupStatus':
     case 'backupSetDirectory':
     case 'backupSavePassphrase':

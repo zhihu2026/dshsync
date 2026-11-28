@@ -13,6 +13,8 @@ import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { firstSeedOf } from './first-seed.mjs'
 import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
+import { resolveCollection } from './webdav-collection.mjs'
+import { provisionCollection } from './webdav-provision.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
 
@@ -69,6 +71,7 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'forgetPassphrase',
   'saveWebDav',
   'forgetWebDav',
+  'provisionWebDavCollection',
   'updateSettings',
   'clearLastResult',
   'backupStatus',
@@ -156,6 +159,7 @@ export class DshSyncService extends ServiceBase {
     this.runningHost = options.runningHost ?? null
     this.runningHostProvider = options.runningHostProvider ?? null
     this.backupModule = options.backupModule ?? { available: false, reason: 'not-installed' }
+    this.vaultModule = options.vaultModule ?? { available: false, reason: 'not-installed' }
     this.backupCaptureOptions = options.backupCaptureOptions ?? null
     this.backupScheduler = options.backupScheduler ?? null
     this.dshVersion = options.dshVersion ?? null
@@ -1306,6 +1310,66 @@ export class DshSyncService extends ServiceBase {
       await this.secrets.forgetWebDav()
       await this.invalidateBindingState()
       return await this.secrets.describe()
+    })
+  }
+
+  /**
+   * Provision exactly one WebDAV backup collection for the owner.
+   *
+   * The collection is the last segment of the effective base URL. The call
+   * issues a MKCOL and a depth-0 PROPFIND against that child only; the parent
+   * and any sibling are never touched. The credentials stay device-local and
+   * are used for this call alone.
+   */
+  async provisionWebDavCollection(input) {
+    this.owner()
+    return await this.run('provisionWebDavCollection', async () => {
+      if (this.vaultModule?.available !== true) {
+        throw new RemoteError('DSHSYNC_WEBDAV_UNAVAILABLE', 'The WebDAV library is not installed', {})
+      }
+      if (!isPlainObject(input)) {
+        throw new RemoteError('DSHSYNC_INVALID_COLLECTION', 'A WebDAV collection is required', {})
+      }
+      let resolved
+      try {
+        resolved = resolveCollection({ baseUrl: input.baseUrl, collection: input.collection })
+      } catch (error) {
+        throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_COLLECTION', error instanceof Error ? error.message : 'The WebDAV collection is not usable', {})
+      }
+      const binding = await this.secrets.readWebDav()
+      if (binding === undefined || typeof binding.baseUrl !== 'string') {
+        throw new RemoteError('DSHSYNC_WEBDAV_NOT_CONFIGURED', 'Save the WebDAV connection before provisioning a collection', {})
+      }
+      // The effective endpoint must be the approved one: plain HTTP needs a
+      // device-local approval for this exact URL.
+      const policy = plainHttpPolicy(resolved.collectionUrl, this.settings.get().allowPlainHttpEndpoints)
+      if (policy.code !== undefined) {
+        throw new RemoteError(policy.code, policy.message ?? 'this plain-HTTP endpoint is not allowed', {})
+      }
+      let transport
+      try {
+        transport = this.vaultModule.module.createWebDavTransport({
+          baseUrl: resolved.parentUrl,
+          username: binding.username,
+          password: binding.password,
+          allowInsecureHttp: policy.allowInsecureHttp === true,
+        })
+      } catch (error) {
+        throw new RemoteError('DSHSYNC_WEBDAV_UNAVAILABLE', error instanceof Error ? error.message : 'The WebDAV connection could not be opened', {})
+      }
+      let outcome
+      try {
+        outcome = await provisionCollection({ transport, collectionPath: `/${resolved.collection}` })
+      } catch (error) {
+        throw new RemoteError(error?.code ?? 'DSHSYNC_WEBDAV_REQUEST_FAILED', error instanceof Error ? error.message : 'The WebDAV collection could not be provisioned', {})
+      }
+      return {
+        collection: resolved.collection,
+        collectionUrl: resolved.collectionUrl,
+        parentUrl: resolved.parentUrl,
+        created: outcome.created === true,
+        alreadyExisted: outcome.alreadyExisted === true,
+      }
     })
   }
 }
