@@ -406,7 +406,10 @@ export function createSyncEngine(ports = {}) {
     if (typeof journal.planRevision === 'string' && journal.planRevision !== planRevision) return;
     op.desktopTransactionId = journal.id;
     if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
-    if (typeof journal.mode === 'string') op.desktopMode = journal.mode;
+    if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
+    if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
+    if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
+    if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
     if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
   }
 
@@ -3332,10 +3335,18 @@ export function createSyncEngine(ports = {}) {
           }
         }
         let recoveryExpectedTransaction = null;
-        if (options.runningHost && typeof op.localDshVersion === 'string') {
-          const runningVersion = options.runningHost.inventory?.dshVersion;
-          if (typeof runningVersion !== 'string' || tryIdentity(runningVersion) !== tryIdentity(op.localDshVersion)) {
-            return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-version-mismatch', message: '运行中的 Host 版本与操作记录不一致。', pending: sanitizePending(op) };
+        if (options.runningHost !== undefined) {
+          const running = options.runningHost;
+          if (!running || typeof running !== 'object' || !Number.isInteger(running.pid) || running.pid <= 0
+            || typeof running.bootId !== 'string' || running.bootId.length === 0
+            || !running.inventory || typeof running.inventory !== 'object') {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-invalid', message: '运行中的 Host 证据不完整，拒绝恢复。', pending: sanitizePending(op) };
+          }
+          if (typeof op.localDshVersion === 'string') {
+            const runningVersion = running.inventory.dshVersion;
+            if (typeof runningVersion !== 'string' || tryIdentity(runningVersion) !== tryIdentity(op.localDshVersion)) {
+              return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-version-mismatch', message: '运行中的 Host 版本与操作记录不一致。', pending: sanitizePending(op) };
+            }
           }
         }
         if (typeof desktop.status === 'function' && op.kind !== 'repairRemote') {
@@ -3349,14 +3360,20 @@ export function createSyncEngine(ports = {}) {
             }
             const journal = desktopStatus.transaction;
             if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string'
-              || typeof op.desktopTransactionId !== 'string') {
+              || typeof journal.state !== 'string' || typeof journal.startedAt !== 'string'
+              || typeof journal.envelopeDigest !== 'string'
+              || typeof op.desktopTransactionId !== 'string'
+              || typeof op.desktopStartedAt !== 'string' || typeof op.desktopEnvelopeDigest !== 'string') {
               return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '本机事务日志缺少可信身份，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
             }
             const identityMismatch = journal.id !== op.desktopTransactionId
               || journal.direction !== 'apply'
               || journal.planRevision !== op.planRevision
               || (typeof journal.dshVersion === 'string' && typeof op.localDshVersion === 'string' && journal.dshVersion !== op.localDshVersion)
-              || (typeof journal.mode === 'string' && typeof op.mode === 'string' && journal.mode !== op.mode);
+              || (typeof journal.mode === 'string' && typeof op.desktopTransactionMode === 'string' && journal.mode !== op.desktopTransactionMode)
+              || (typeof journal.state === 'string' && typeof op.desktopJournalState === 'string' && journal.state !== op.desktopJournalState)
+              || (typeof journal.startedAt === 'string' && typeof op.desktopStartedAt === 'string' && journal.startedAt !== op.desktopStartedAt)
+              || (typeof journal.envelopeDigest === 'string' && typeof op.desktopEnvelopeDigest === 'string' && journal.envelopeDigest !== op.desktopEnvelopeDigest);
             if (identityMismatch) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的身份不一致。', pending: sanitizePending(op) };
             }
@@ -3369,8 +3386,10 @@ export function createSyncEngine(ports = {}) {
               id: journal.id,
               direction: 'apply',
               planRevision: journal.planRevision,
-              ...(typeof journal.dshVersion === 'string' ? { dshVersion: journal.dshVersion } : {}),
-              ...(typeof journal.mode === 'string' ? { mode: journal.mode } : {}),
+              dshVersion: journal.dshVersion,
+              state: journal.state,
+              startedAt: journal.startedAt,
+              envelopeDigest: journal.envelopeDigest,
               approvedSnapshotDigest: journal.approvedSnapshotDigest,
               approvedLocalDigest: journal.approvedLocalDigest,
               expectedAfterSnapshotDigest: journal.expectedAfterSnapshotDigest,
@@ -3380,9 +3399,11 @@ export function createSyncEngine(ports = {}) {
         if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote') {
           let recovered;
           try {
-            recovered = await desktop.recover(recoveryExpectedTransaction === null
-              ? undefined
-              : { expectedTransaction: recoveryExpectedTransaction, ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }) });
+            const recoverInput = {
+              ...(recoveryExpectedTransaction === null ? {} : { expectedTransaction: recoveryExpectedTransaction }),
+              ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }),
+            };
+            recovered = await desktop.recover(Object.keys(recoverInput).length === 0 ? undefined : recoverInput);
           } catch (error) {
             return { status: 'unknown', operation: 'recover', code: 'desktop-recovery-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-recovery-failed', restartRequired: false } };
           }
@@ -3794,8 +3815,10 @@ export function createSyncEngine(ports = {}) {
       const newlyEnabled = settings.categories.filter((category) => !beforeCategories.includes(category));
       state.rejoinCategories = [...(state.rejoinCategories ?? []), ...newlyEnabled]
         .filter((category) => settings.categories.includes(category));
+      const effectiveChanged = JSON.stringify(normalizeSettings(state.settings)) !== JSON.stringify(settings)
+        || newlyEnabled.length > 0;
       state.settings = settings;
-      lastPreview = null;
+      if (effectiveChanged) lastPreview = null;
       await writeState(state);
       const interval = settings.follow && settings.intervalMinutes > 0 ? settings.intervalMinutes : 0;
       return {

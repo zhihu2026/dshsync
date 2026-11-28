@@ -386,6 +386,16 @@ export function buildDesktopPort(options = {}) {
     }
     const m5Request = {
       planRevision: request.planRevision,
+      ...(typeof request.approvedSnapshotDigest === 'string' && typeof request.approvedLocalDigest === 'string'
+        && typeof request.expectedAfterSnapshotDigest === 'string'
+        ? {
+          semanticIdentity: {
+            approvedSnapshotDigest: request.approvedSnapshotDigest,
+            approvedLocalDigest: request.approvedLocalDigest,
+            expectedAfterSnapshotDigest: request.expectedAfterSnapshotDigest,
+          },
+        }
+        : {}),
       expectedLocalDigest: request.expectedLocalDigest,
       dshVersion: request.dshVersion ?? dshVersion,
       packages,

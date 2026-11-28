@@ -9,7 +9,7 @@
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
 | M4 snapshot | wt-4 工作树 | `901fd61` |
-| M5 desktop transaction | wt-5 工作树 | `880f589`（R6 契约提交；文档 tip `c86e73b`） |
+| M5 desktop transaction | wt-5 工作树 | `2284bfc`（R7 契约提交；文档 tip `2bb6610`） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 106
-# pass 106
+# tests 107
+# pass 107
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 80 total, pass 12, fail 0, skipped 68
+# tests 81 total, pass 12, fail 0, skipped 69
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 106/106 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 107/107 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R6 `880f589`、M10 `f727960` → **106 tests / 106 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R7 `2284bfc`、M10 `f727960` → **107 tests / 107 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -378,8 +378,18 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ## R9（M5 R6 identity binding / omission selector / automaticTick）证据
 
-- M5 R6 `880f589` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
+- M5 R7 `2284bfc` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
 - `desktop-port` recover 接受 `{expectedTransaction, runningHost}`；engine `recover(options)` 校验 runningHost inventory dshVersion 与 operation pinned version 后才传给 M5。
 - 文件 omission 选择器改为使用 item 顶层 category（修复 `item.value.category` 误读）；真实 root-ancestor-symlink omission 仍阻断并返回 bounded `{area,reason,category,name}`，无 path/值。
 - automaticTick 在 blocked/conflict/stale/confirmation 时不覆盖 foreground `lastPreview`；settled no-op tick（head 未变）在 apply 返回 noop 后恢复 foreground preview，因此 owner 的后续 apply 仍绑定；真正写数据的 tick 正常 consume。新增 conflict 与 settled-noop 两个 foreground→tick→apply 测试。
 - 未完成：M5 semantic/control digest 分离（reviewer-g finding 8）未落地；真实 M5 join 的 recovery 仍 fail closed。Apache/live Host/M7/M8 packaged F1/F2 未运行。
+
+
+## R10（M7 review-e interface seams / M5 R7 semanticIdentity）证据
+
+- M5 R7 `2284bfc`；`desktop-port` apply 发送 `semanticIdentity:{approvedSnapshotDigest,approvedLocalDigest,expectedAfterSnapshotDigest}`；engine 从 M5 result/status 持久化 transactionId、journal state/startedAt/envelopeDigest/desktop mode。
+- recovery 只读 `status()` 并要求 id/direction/planRevision/dshVersion/desktop mode/state/startedAt/envelopeDigest 与持久化 operation 一致；semantic approved* 必须来自 M5 semanticIdentity（不得为 raw control digest）。缺失或不等 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不 mutate。匹配后传完整 `expectedTransaction`（id,direction,planRevision,dshVersion,state,startedAt,envelopeDigest,approved*）。
+- facade `recover(options)` 不再丢弃 M7 trusted `runningHost:{pid,bootId,inventory}`；M6 校验 pid 正整数/bootId/loaded inventory/dshVersion pinned 后透传。M7 不接收 raw journal identity。
+- sync mode（planner `mode`）与 M5 `live|offline` transaction mode 分离：只比较持久化 desktop mode，不与 planner mode 混用。
+- `configure` 仅在 effective settings/newly-enabled 变化时清 foreground preview；未变化 mirror 保留，随后 blocked/settled-noop tick 也保留；changed intent 后 owner apply 返回 stale。实际 facade 回归覆盖 preview→unchanged configure→blocked tick→apply、recover runningHost 透传、intent change stale。
+- M5 reviewer-h：restart-pending evidence 仍 provisional，M6 只透传 trusted Host 证据并 fail closed；真实 M4→M6→M5 expected-journal recovery 与 M7/M8 packaged F1/F2 尚未运行。

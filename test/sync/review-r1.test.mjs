@@ -271,13 +271,16 @@ test('recovery binds the exact M5 journal identity and passes expectedTransactio
   const pending = await stateStore.read();
   pending.operation.desktopTransactionId = 'tx-bound';
   pending.operation.localDshVersion = world.versions[DEVICE_B];
+  pending.operation.desktopJournalState = 'applying';
+  pending.operation.desktopStartedAt = '2026-01-01T00:00:00.000Z';
+  pending.operation.desktopEnvelopeDigest = 'env-bound';
   await stateStore.write(pending);
   const op = (await stateStore.read()).operation;
   let recoverOptions = null;
   const desktop = {
     ...world.desktops[DEVICE_B],
     async status() {
-      return { transaction: { state: 'applying', direction: 'apply', id: 'tx-bound', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: op.mode, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } };
+      return { transaction: { state: 'applying', direction: 'apply', id: 'tx-bound', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: op.desktopTransactionMode, startedAt: op.desktopStartedAt, envelopeDigest: op.desktopEnvelopeDigest, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } };
     },
     async recover(options) { recoverOptions = options; return { status: 'committed', transactionId: 'tx-bound' }; },
   };
@@ -411,6 +414,72 @@ test('a refused apply restores the connection record and local base after an unb
   const result = await coordinator.apply({ revision: 'sha256:unapproved' });
   assert.deepEqual({ status: result.status, code: result.code }, { status: 'blocked', code: 'connection-changed' });
   assert.equal(JSON.stringify(stateStore.snapshot()), before, 'a refused apply must retain the previous connection/base record');
+});
+
+test('the real facade preserves a preview across an unchanged settings mirror and forwards runningHost', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  seed(world);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  assert.equal((await world.engines[DEVICE_A].syncNow({ seed: true })).status, 'applied');
+  const stateStore = createMemoryStateStore(createInitialState({ deviceId: DEVICE_B }));
+  const ports = {
+    plan: PLAN_PORT,
+    store: world.stores[DEVICE_B],
+    peers: world.peerRegistries[DEVICE_B],
+    snapshots: SNAPSHOT_PORT,
+    documents: DOCUMENTS_PORT,
+    desktop: world.desktops[DEVICE_B],
+    state: stateStore,
+  };
+  let mirrored = null;
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'] }), update: async (patch) => { mirrored = patch; } },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: world.server.url, vaultId: world.vaultId }) },
+    ports,
+  });
+  const initial = createInitialState({ deviceId: DEVICE_B });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  await stateStore.write(initial);
+  const preview = await coordinator.preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  await coordinator.updateSettings({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'] });
+  assert.ok(mirrored);
+  const tick = await coordinator.automaticTick();
+  assert.equal(['blocked', 'stale-preview', 'conflict'].includes(tick.status), true, JSON.stringify(tick));
+  const applied = await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const pull = await coordinator.preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  assert.equal((await coordinator.apply({ revision: pull.observation.planRevision })).status, 'unknown');
+  const pending = await stateStore.read();
+  pending.operation.desktopTransactionId = 'tx-facade';
+  pending.operation.desktopJournalState = 'applying';
+  pending.operation.desktopStartedAt = '2026-01-01T00:00:00.000Z';
+  pending.operation.desktopEnvelopeDigest = 'env-facade';
+  pending.operation.localDshVersion = world.versions[DEVICE_B];
+  await stateStore.write(pending);
+  const op = (await stateStore.read()).operation;
+  let recoverInput = null;
+  world.desktops[DEVICE_B].status = async () => ({ transaction: { state: 'applying', direction: 'apply', id: 'tx-facade', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: 'offline', startedAt: '2026-01-01T00:00:00.000Z', envelopeDigest: 'env-facade', approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } });
+  world.desktops[DEVICE_B].recover = async (options) => { recoverInput = options; return { status: 'committed', transactionId: 'tx-facade' }; };
+  const recovered = await coordinator.recover({ runningHost: { pid: 4242, bootId: 'boot-test', inventory: { dshVersion: world.versions[DEVICE_B] } } });
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recoverInput.expectedTransaction.id, 'tx-facade');
+  assert.equal(recoverInput.expectedTransaction.state, 'applying');
+  assert.equal(recoverInput.expectedTransaction.startedAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(recoverInput.expectedTransaction.envelopeDigest, 'env-facade');
+  assert.equal(recoverInput.runningHost.pid, 4242);
+  const replacement = await coordinator.preview({});
+  await coordinator.updateSettings({ categories: ['plugin', 'skill'] });
+  const stale = await coordinator.apply({ revision: replacement.observation.planRevision });
+  assert.equal(stale.status, 'stale-preview', JSON.stringify(stale));
 });
 
 test('a pending write fences automatic ticks and recovery does not duplicate the publish', { skip: SKIP }, async (t) => {

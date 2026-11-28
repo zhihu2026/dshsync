@@ -631,8 +631,8 @@ export async function createSyncCoordinator(input = {}) {
     }
   }
 
-  async function recover() {
-    return getEngine().then((active) => active.recover()).then(stamp);
+  async function recover(options = {}) {
+    return getEngine().then((active) => active.recover(options)).then(stamp);
   }
 
   async function clearLastResult() {
