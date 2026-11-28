@@ -95,6 +95,7 @@ function makeCoordinator() {
     async apply(input) { state.calls.push(['apply', input]); return state.apply },
     async restore(input) { state.calls.push(['restore', input]); return state.restore },
     async restoreUndo(input) { state.calls.push(['restoreUndo', input]); return state.restoreUndo },
+    async undo(input) { state.calls.push(['undo', input]); return { status: 'undone' } },
     async recover() { state.calls.push(['recover']); return state.recover },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
     async follow(input) { state.calls.push(['follow', input]); return input },
@@ -274,7 +275,7 @@ test('resolving a category conflict returns a second confirmation bound to the r
     localOnly: [],
   }
   const resolvedPlan = { status: 'ready', mode: 'follow-server', revision: 'rev-resolved', firstJoin: true, items: [{ key: 'file:AGENTS.md', kind: 'instruction', action: 'pull' }], conflicts: [], resolved: [{ key: 'file:other.md', choice: 'remote' }], summary: { total: 1 }, digests: { base: 'b', local: 'l', remote: 'r' } }
-  coordinator.state.apply = {
+  const blockedResult = {
     status: 'blocked',
     code: 'confirmation-required',
     message: 'category rejoin needs confirmation',
@@ -283,6 +284,16 @@ test('resolving a category conflict returns a second confirmation bound to the r
     observation: { planRevision: 'rev-conflict', headGeneration: 'hg-1', confirmationTag: 'tag-1' },
     confirmation: { required: true, kind: 'category-rejoin', firstJoin: true, firstPullConfirmationRequired: true, requiredInput: 'confirmFirstPull' },
     localOnly: [],
+  }
+  let applyCount = 0
+  coordinator.apply = async input => {
+    coordinator.state.calls.push(['apply', input])
+    if (input.revision !== 'rev-conflict') {
+      return { status: 'stale-preview', operation: 'apply', code: 'revision-mismatch' }
+    }
+    applyCount += 1
+    if (applyCount === 1) return blockedResult
+    return { status: 'applied', transaction: null, planRevision: 'rev-resolved', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
   }
   const { service } = await makeService(coordinator)
   const controller = makeController(service)
@@ -294,10 +305,11 @@ test('resolving a category conflict returns a second confirmation bound to the r
   assert.equal(preview.confirmation.firstPullConfirmationRequired, true, 'the resolved confirmation replaces the unresolved preview')
   assert.equal(preview.plan.status, 'ready')
   assert.equal(controller.getSnapshot().resolvedChoices.length, 1)
-  coordinator.state.apply = { status: 'applied', transaction: null, planRevision: 'rev-resolved', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
   controller.setSeed(true)
   await controller.apply()
   const second = coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)
+  assert.equal(second[1].revision, 'rev-conflict', 'the coordinator boundary stays the original observation revision')
+  assert.notEqual(second[1].revision, 'rev-resolved', 'the resolved display plan revision is never sent')
   assert.equal(second[1].confirmFirstPull, true)
   assert.deepEqual(second[1].choices, [{ key: 'file:other.md', choice: 'remote' }])
 })
@@ -346,6 +358,44 @@ test('verified recovery clears consumed receipts and does not resurrect fallback
   assert.equal(buttons.find(node => node.props.children === 'undo').props.disabled, true)
   assert.equal(buttons.find(node => node.props.children === 'restoreUndo').props.disabled, true)
   assert.equal(settings.get().lastResult.status, 'applied', 'changed:null does not discard the recovery result')
+})
+
+test('first Apply exposes ordinary undo immediately even when old status said unavailable', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: false, undoRevision: null })
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  coordinator.state.apply = { status: 'applied', transaction: null, undoRevision: 'undo-first', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
+  controller.setSeed(true)
+  await controller.apply()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.data.undoRevision, 'undo-first')
+  assert.equal(snapshot.data.sync.undoAvailable, true, 'the fresh ordinary receipt is authoritative')
+  const { Page } = loadPlugin().__test
+  const undoButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'undo')
+  assert.equal(undoButton.props.disabled, false)
+  await controller.undo()
+  assert.deepEqual(coordinator.state.calls.filter(([method]) => method === 'undo').at(-1), ['undo', { revision: 'undo-first' }])
+})
+
+test('restore keeps the ordinary undo receipt independent from the restore receipt', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'undo-prior' })
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  coordinator.state.restore = { status: 'restored', revision: 'server-head-restore', restoreRevision: 'receipt-restore', undoRevision: 'receipt-restore', replacement: { local: 1 } }
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'undo-prior', restoreAvailable: true, restoreRevision: 'receipt-restore' })
+  await controller.restore()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.data.sync.undoRevision, 'undo-prior', 'restore must not overwrite the ordinary undo receipt')
+  assert.equal(snapshot.data.sync.restoreRevision, 'receipt-restore')
+  assert.notEqual(snapshot.data.undoRevision, 'receipt-restore')
+  await controller.undo()
+  assert.deepEqual(coordinator.state.calls.filter(([method]) => method === 'undo').at(-1), ['undo', { revision: 'undo-prior' }])
+  await controller.restoreUndo()
+  assert.deepEqual(coordinator.state.calls.filter(([method]) => method === 'restoreUndo').at(-1), ['restoreUndo', { restoreRevision: 'receipt-restore' }])
 })
 
 test('the page names the lower version peer instead of this device', async () => {

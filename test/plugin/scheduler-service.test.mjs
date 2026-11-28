@@ -178,14 +178,21 @@ test('settings edits and automatic ticks are serialized, including a restart', a
   await persisted.load()
   const stored = settings.get()
   await persisted.update({ mode: stored.mode, follow: stored.follow, autoIntervalMinutes: stored.autoIntervalMinutes, categories: stored.categories, approvedSourceRoots: stored.approvedSourceRoots })
+  const restartCalls = []
+  const restartCoordinator = {
+    async updateSettings(input) { restartCalls.push(['updateSettings', input]); return input },
+    async automaticTick() { restartCalls.push(['automaticTick', {}]); return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
   const restarted = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
     settings: persisted,
     secrets: createSecretStore({ credentials: createMemoryCredentials() }),
     desktop: createDesktopFacts(),
-    coordinator: { available: true, reason: null, coordinator },
+    coordinator: { available: true, reason: null, coordinator: restartCoordinator },
   })
   await restarted.pollScheduled()
-  assert.deepEqual(calls.filter(([method]) => method === 'updateSettings').at(-1), ['updateSettings', {
-    mode: 'bidirectional', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'],
-  }], 'a restarted Host reconciles the persisted mode before its first tick')
+  assert.deepEqual(restartCalls, [
+    ['updateSettings', { mode: 'bidirectional', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'] }],
+    ['automaticTick', {}],
+  ], 'a fresh Host log proves a full mirror before the first enabled restart tick')
 })

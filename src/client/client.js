@@ -361,7 +361,7 @@ window.__ModuleLoader__.load({
         const confirmationTag = observation?.confirmationTag ?? confirmation?.tag ?? null
         const webdav = data?.secrets?.webdav
         return JSON.stringify({
-          planRevision: plan?.revision ?? observation?.planRevision ?? null,
+          planRevision: observation?.planRevision ?? plan?.revision ?? null,
           mode: plan?.mode ?? data?.settings?.mode ?? null,
           headGeneration,
           confirmationTag,
@@ -614,7 +614,8 @@ window.__ModuleLoader__.load({
               : planConflicts.map(conflict => ({ key: conflict.key, choice: state.conflicts[conflict.key] }))
             const seed = seedRequired && state.seed === true
             const confirmFirstPull = firstPull && state.seed === true
-            const result = await call('apply', { revision: plan.revision, choices, seed, confirmFirstPull })
+            const applyRevision = state.preview?.observation?.planRevision ?? plan.revision
+            const result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull })
             publish({ notice: noticeForStatus(result?.status, result) })
             if (result?.status === 'applied' || result?.status === 'noop') {
               const data = state.data
@@ -625,6 +626,9 @@ window.__ModuleLoader__.load({
                     ...data,
                     lastResult: { at: new Date().toISOString(), status: result.status, undoRevision: result.undoRevision, replacement: result.replacement },
                     undoRevision: result.status === 'applied' ? (result.undoRevision ?? data.undoRevision) : data.undoRevision,
+                    sync: result.status === 'applied' && typeof result.undoRevision === 'string' && data.sync !== null && data.sync !== undefined
+                      ? { ...data.sync, undoAvailable: true, undoRevision: result.undoRevision }
+                      : data.sync,
                     transaction: result.transaction ?? data.transaction,
                     lastRestore: data.lastRestore,
                   },
@@ -664,7 +668,10 @@ window.__ModuleLoader__.load({
 
         async undo() {
           await controller.run('undo', async () => {
-            const revision = state.data?.undoRevision ?? state.data?.lastResult?.undoRevision
+            const data = state.data
+            const revision = typeof data?.undoRevision === 'string'
+              ? data.undoRevision
+              : (data?.sync?.undoAvailable === false ? undefined : (data?.sync?.undoRevision ?? data?.lastResult?.undoRevision))
             if (typeof revision !== 'string' || revision.length === 0) {
               publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
               return
@@ -706,7 +713,6 @@ window.__ModuleLoader__.load({
                   ...data,
                   lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision, restoreRevision: receipt },
                   sync: data.sync === null || data.sync === undefined ? data.sync : { ...data.sync, restoreAvailable: true, restoreRevision: receipt },
-                  undoRevision: result.undoRevision ?? data.undoRevision,
                 } })
               }
             } else {
@@ -1198,9 +1204,11 @@ window.__ModuleLoader__.load({
         const confirmableNoop = plan?.status === 'noop' && firstPull
         const applyDisabled = plan === undefined || plan === null || conflictsUnresolved
           || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
-        const undoRevision = snapshot.data?.sync?.undoAvailable === false
-          ? undefined
-          : (snapshot.data?.undoRevision ?? snapshot.data?.sync?.undoRevision ?? snapshot.data?.lastResult?.undoRevision)
+        const undoRevision = typeof snapshot.data?.undoRevision === 'string'
+          ? snapshot.data.undoRevision
+          : (snapshot.data?.sync?.undoAvailable === false
+            ? undefined
+            : (snapshot.data?.sync?.undoRevision ?? snapshot.data?.lastResult?.undoRevision))
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
         const restoreUndoAvailable = snapshot.data?.sync?.restoreAvailable === false

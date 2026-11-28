@@ -147,11 +147,6 @@ export class DshSyncService extends ServiceBase {
     this.queue = Promise.resolve()
     this.settingsEpoch = 0
     this.reconciled = null
-    try {
-      this.reconciled = this.reconcileSignature()
-    } catch {
-      this.reconciled = null
-    }
   }
 
   /** Signature of everything M6 must mirror before an automatic effect. */
@@ -379,9 +374,7 @@ export class DshSyncService extends ServiceBase {
       this.stateEpoch += 1
       this.lastPreview = null
       this.configureScheduler(settings)
-      const result = await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
-      this.reconciled = this.reconcileSignature()
-      return result
+      return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
     }))
   }
 
@@ -593,7 +586,6 @@ export class DshSyncService extends ServiceBase {
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null && typeof this.coordinator.coordinator.updateSettings === 'function') {
         try {
           await this.coordinator.coordinator.updateSettings(coordinatorSettingsOf(settings))
-          this.reconciled = this.reconcileSignature()
         } catch (error) {
           followError = typeof error?.code === 'string' ? error.code : 'settings-not-configured'
         }
