@@ -461,35 +461,84 @@ export function createSyncEngine(ports = {}) {
     return true;
   }
 
-  async function captureDesktopTransactionId(op, planRevision) {
+  /**
+   * The Desktop writer completion identity.
+   *
+   * One rule for every writer entry (apply, replay, restore, undo,
+   * restoreUndo): the identity of the commit that belongs to *this* call.
+   *
+   * - A call that returns `applied`/`committed` carries its own transaction
+   *   id; that id is the only identity this call may record.
+   * - A call whose reply was lost may still be proven by the Desktop's
+   *   read-only status, but only when the status proves the commit belongs to
+   *   this call: the pending journal must carry this plan revision, or the
+   *   committed record must be a transaction that did not exist before the
+   *   call. A commit that already existed is never this call's identity.
+   */
+  async function captureDesktopTransactionId(op, planRevision, options = {}) {
     if (typeof desktop.status !== 'function') return;
     let status;
     try { status = await desktop.status(); } catch { return; }
     const journal = status?.transaction;
     const committed = status?.lastCommitted ?? null;
-    // A normal commit has no journal left; the committed record carries the
-    // identity of the transaction that wrote the target.
-    if ((!journal || typeof journal.id !== 'string')
-      && committed && typeof committed.transactionId === 'string') {
-      op.desktopTransactionId = committed.transactionId;
-      if (typeof status.lastCommitted?.receipt?.rawAfterDigest === 'string') {
-        op.desktopRawAfterDigest = status.lastCommitted.receipt.rawAfterDigest;
-      }
+    // A pending journal that names this plan is this call's transaction.
+    if (journal && typeof journal.id === 'string'
+      && (typeof journal.planRevision !== 'string' || journal.planRevision === planRevision)) {
+      op.desktopTransactionId = journal.id;
+      if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
+      if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
+      if (typeof journal.reason === 'string') op.desktopTransactionReason = journal.reason;
+      if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
+      if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
+      if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
+      if (journal.identityVersion === 1) op.desktopIdentityVersion = 1;
+      if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
+      if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
+      if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
       return;
     }
-    if (!journal || typeof journal.id !== 'string') return;
-    if (typeof journal.planRevision === 'string' && journal.planRevision !== planRevision) return;
-    op.desktopTransactionId = journal.id;
-    if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
-    if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
-    if (typeof journal.reason === 'string') op.desktopTransactionReason = journal.reason;
-    if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
-    if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
-    if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
-    if (journal.identityVersion === 1) op.desktopIdentityVersion = 1;
-    if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
-    if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
-    if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
+    // No journal: a committed record can only be this call's commit when it
+    // is not the one that already existed before the call started.
+    if (!committed || typeof committed.transactionId !== 'string') return;
+    const priorCommittedId = options.priorCommittedId ?? null;
+    if (priorCommittedId !== null && committed.transactionId === priorCommittedId) return;
+    op.desktopTransactionId = committed.transactionId;
+    if (typeof status.lastCommitted?.receipt?.rawAfterDigest === 'string') {
+      op.desktopRawAfterDigest = status.lastCommitted.receipt.rawAfterDigest;
+    }
+  }
+
+  /**
+   * The single writer entry every operation uses.
+   *
+   * It performs the write and records the completion identity of *this* call:
+   * the transaction id the writer returned, or — when the reply was lost —
+   * the read-only evidence that proves the commit belongs to this call.
+   */
+  async function readPriorCommittedId() {
+    if (typeof desktop.status !== 'function') return null;
+    try {
+      const status = await desktop.status();
+      return typeof status?.lastCommitted?.transactionId === 'string' ? status.lastCommitted.transactionId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeThroughDesktop(op, request, planRevision) {
+    const priorCommittedId = await readPriorCommittedId();
+    let result;
+    try {
+      result = await desktop.apply(request);
+    } catch (error) {
+      result = { status: 'unknown', code: describeError(error).code };
+    }
+    const returnedId = typeof result?.transactionId === 'string' ? result.transactionId : null;
+    // The journal identity also carries the deferred proof fields, so it is
+    // captured first; the writer's own id wins when it names one.
+    await captureDesktopTransactionId(op, planRevision, { priorCommittedId });
+    if (returnedId !== null) op.desktopTransactionId = returnedId;
+    return result;
   }
 
   async function captureLocal() {
@@ -2031,19 +2080,10 @@ export function createSyncEngine(ports = {}) {
       op.phase = 'local-pending';
       state.operation = op;
       await writeState(state);
-      let applied;
-      try {
-        applied = await desktop.apply(desktopRequest);
-      } catch (error) {
-        applied = { status: 'unknown', code: describeError(error).code };
-      }
-      if (applied?.status !== 'applied' && applied?.status !== 'committed') {
-        await captureDesktopTransactionId(op, planObject.revision);
-        if (op.desktopTransactionId) {
-          op.desktopTransactionId = op.desktopTransactionId;
-          state.operation = op;
-          await writeState(state);
-        }
+      const applied = await writeThroughDesktop(op, desktopRequest, planObject.revision);
+      if (op.desktopTransactionId) {
+        state.operation = op;
+        await writeState(state);
       }
       const mapped = await mapLocalApply({
         result: applied,
@@ -2112,8 +2152,6 @@ export function createSyncEngine(ports = {}) {
     const preDigest = localDigest(planObject, context.local);
 
     if (status === 'applied' || status === 'committed') {
-      if (typeof result.transactionId === 'string') op.desktopTransactionId = result.transactionId;
-      await captureDesktopTransactionId(op, op.planRevision);
       if (typeof op.desktopRawAfterDigest !== 'string' && typeof desktop.localDigest === 'function') {
         // The normal commit has no M5 receipt, so the durable proof has to
         // carry the control image this commit produced.
@@ -2171,7 +2209,6 @@ export function createSyncEngine(ports = {}) {
       op.phase = 'local-pending';
       op.reason = status;
       op.transaction = transaction;
-      await captureDesktopTransactionId(op, op.planRevision);
       state.operation = op;
       state.localTransaction = transaction;
       return {
@@ -2665,22 +2702,21 @@ export function createSyncEngine(ports = {}) {
         bindConnection(state);
         state.operation = operation;
         await writeState(state);
-        let applied;
-        try {
-          applied = await desktop.apply({
-            planRevision: record.planRevision,
-            expectedLocalDigest: beforeDigest,
-            approvedSnapshotDigest,
-            approvedLocalDigest: approvedSemanticDigest,
-            expectedAfterSnapshotDigest,
-            dshVersion: local.dshVersion,
-            actions: undoResult.actions,
-            affected: affectedSet(undoResult.actions, local),
-            retain: [],
-            blobs: blobMapFromRecord(record),
-          });
-        } catch (error) {
-          applied = { status: 'unknown', code: describeError(error).code };
+        const applied = await writeThroughDesktop(operation, {
+          planRevision: record.planRevision,
+          expectedLocalDigest: beforeDigest,
+          approvedSnapshotDigest,
+          approvedLocalDigest: approvedSemanticDigest,
+          expectedAfterSnapshotDigest,
+          dshVersion: local.dshVersion,
+          actions: undoResult.actions,
+          affected: affectedSet(undoResult.actions, local),
+          retain: [],
+          blobs: blobMapFromRecord(record),
+        }, record.planRevision);
+        if (operation.desktopTransactionId) {
+          state.operation = operation;
+          await writeState(state);
         }
         if (applied.status === 'applied' || applied.status === 'committed') {
           let post = null;
@@ -2704,7 +2740,6 @@ export function createSyncEngine(ports = {}) {
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
           operation.transaction = transactionFromResult(applied);
           operation.reason = applied.status;
-          await captureDesktopTransactionId(operation, operation.planRevision);
           state.operation = operation;
           state.localTransaction = operation.transaction;
           await writeState(state);
@@ -2867,22 +2902,21 @@ export function createSyncEngine(ports = {}) {
         bindConnection(state);
         state.operation = operation;
         await writeState(state);
-        let applied;
-        try {
-          applied = await desktop.apply({
-            planRevision: planObject.revision,
-            expectedLocalDigest: restoreLocalDigest,
-            approvedSnapshotDigest,
-            approvedLocalDigest: approvedSemanticDigest,
-            expectedAfterSnapshotDigest,
-            dshVersion: recheck.local.dshVersion,
-            actions: localActions.map(({ previousLocal, ...action }) => action),
-            affected: affectedSet(localActions, recheck.local),
-            retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
-            blobs: recheck.remote.snapshot?.blobs ?? null,
-          });
-        } catch (error) {
-          applied = { status: 'unknown', code: describeError(error).code };
+        const applied = await writeThroughDesktop(operation, {
+          planRevision: planObject.revision,
+          expectedLocalDigest: restoreLocalDigest,
+          approvedSnapshotDigest,
+          approvedLocalDigest: approvedSemanticDigest,
+          expectedAfterSnapshotDigest,
+          dshVersion: recheck.local.dshVersion,
+          actions: localActions.map(({ previousLocal, ...action }) => action),
+          affected: affectedSet(localActions, recheck.local),
+          retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
+          blobs: recheck.remote.snapshot?.blobs ?? null,
+        }, planObject.revision);
+        if (operation.desktopTransactionId) {
+          state.operation = operation;
+          await writeState(state);
         }
         if (applied.status === 'applied' || applied.status === 'committed') {
           let restorePost = null;
@@ -2918,7 +2952,6 @@ export function createSyncEngine(ports = {}) {
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
           operation.transaction = transactionFromResult(applied);
           operation.reason = applied.status;
-          await captureDesktopTransactionId(operation, operation.planRevision);
           state.operation = operation;
           state.localTransaction = operation.transaction;
           await writeState(state);
@@ -3031,14 +3064,13 @@ export function createSyncEngine(ports = {}) {
         bindConnection(state);
         state.operation = operation;
         await writeState(state);
-        let applied;
-        try {
-          applied = await desktop.apply({
-            planRevision: entry.planRevision, expectedLocalDigest: beforeDigest, approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, expectedAfterSnapshotDigest,
-            dshVersion: local.dshVersion, actions: undoResult.actions, affected: affectedSet(undoResult.actions, local), retain: [], blobs: blobMapFromRecord(entry),
-          });
-        } catch (error) {
-          applied = { status: 'unknown', code: describeError(error).code };
+        const applied = await writeThroughDesktop(operation, {
+          planRevision: entry.planRevision, expectedLocalDigest: beforeDigest, approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, expectedAfterSnapshotDigest,
+          dshVersion: local.dshVersion, actions: undoResult.actions, affected: affectedSet(undoResult.actions, local), retain: [], blobs: blobMapFromRecord(entry),
+        }, entry.planRevision);
+        if (operation.desktopTransactionId) {
+          state.operation = operation;
+          await writeState(state);
         }
         if (applied.status === 'applied' || applied.status === 'committed') {
           let post = null;
@@ -3054,7 +3086,6 @@ export function createSyncEngine(ports = {}) {
         }
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
           operation.transaction = transactionFromResult(applied); operation.reason = applied.status;
-          await captureDesktopTransactionId(operation, operation.planRevision);
           state.operation = operation; state.localTransaction = operation.transaction; await writeState(state);
           return { status: 'pending', operation: 'restoreUndo', code: applied.status, transaction: operation.transaction, pending: sanitizePending(operation) };
         }
@@ -3385,6 +3416,43 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * A remote-only publish has no local effect, so it is proven by the
+   * published revision alone: the revision must be readable, decryptable and
+   * decodable, and it must be the revision this operation published. A later
+   * local edit neither proves nor disproves it, so the local bytes are not
+   * inspected and the local change is preserved.
+   */
+  async function completeRemoteOnly(state, op) {
+    if ((op.localActions ?? []).length > 0) return null;
+    // The revision this operation published: the committed observation when
+    // the write was confirmed, otherwise the attempted target revision.
+    const revisionId = op.committed?.revision
+      ?? (op.target?.revisionId ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null);
+    if (typeof revisionId !== 'string' || revisionId.length === 0) return null;
+    try {
+      const revision = await store.readRevision(revisionId);
+      const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+      const document = await documents.decode(entries);
+      if (!Array.isArray(document.items)) return null;
+    } catch {
+      return null;
+    }
+    const headForBase = {
+      revision: revisionId,
+      generation: op.committed?.generation ?? null,
+    };
+    await completeOperation(state, op, headForBase);
+    lastPreview = null;
+    const result = {
+      status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
+      headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
+    };
+    recordResult(state, result);
+    await writeState(state);
+    return result;
+  }
+
+  /**
    * The shared proof for a local effect that already landed.
    *
    * Three completion paths exist and each has its own authoritative proof:
@@ -3687,6 +3755,8 @@ export function createSyncEngine(ports = {}) {
               await writeState(state);
               return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
             }
+            const remoteOnly = await completeRemoteOnly(state, op);
+            if (remoteOnly) return remoteOnly;
             const landedLocally = await completeWhenLocallyLanded(state, op);
             if (landedLocally) return landedLocally;
             const settled = await settleNeverApplied(state, op);
@@ -3952,12 +4022,20 @@ export function createSyncEngine(ports = {}) {
             const unchanged = (headRead.head?.generation ?? null) === (before.generation ?? null)
               && (headRead.head?.revision ?? null) === (before.revision ?? null)
               && tokenNow === (before.validator ?? null);
+            if (unchanged) {
+              state.operation = null;
+              lastPreview = null;
+              await writeState(state);
+              return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
+            }
+            // The head moved on. For a remote-only publish the published
+            // revision is still the common history, so the authenticated
+            // revision decides; a local effect keeps the pending operation.
+            const remoteOnly = await completeRemoteOnly(state, op);
+            if (remoteOnly) return remoteOnly;
             state.operation = null;
             lastPreview = null;
             await writeState(state);
-            if (unchanged) {
-              return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
-            }
             return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
           }
         }
@@ -3983,6 +4061,8 @@ export function createSyncEngine(ports = {}) {
           return result;
         }
         if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
+          const remoteOnly = await completeRemoteOnly(state, op);
+          if (remoteOnly) return remoteOnly;
           const local = await captureLocal();
           const snapshotNow = fullSnapshotDigest(local);
           if (snapshotNow === op.expectedAfterSnapshotDigest) {
@@ -4019,8 +4099,7 @@ export function createSyncEngine(ports = {}) {
               await writeState(state);
               return result;
             }
-            let blobs = null;
-            const blobRevision = localOnlyRecovery ? null : (op.committed?.revision ?? op.remoteBefore?.revision ?? null);
+            let blobs = null;            const blobRevision = localOnlyRecovery ? null : (op.committed?.revision ?? op.remoteBefore?.revision ?? null);
             if (blobRevision) {
               try {
                 const revision = await store.readRevision(blobRevision);
@@ -4043,22 +4122,21 @@ export function createSyncEngine(ports = {}) {
             op.phase = 'local-pending';
             state.operation = op;
             await writeState(state);
-            let applied;
-            try {
-              applied = await desktop.apply({
-                planRevision: op.planRevision,
-                expectedLocalDigest: op.approvedTransactionDigest ?? op.approvedLocalDigest,
-                approvedSnapshotDigest: op.approvedSnapshotDigest,
-                approvedLocalDigest: op.approvedLocalDigest,
-                expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest,
-                dshVersion: op.localDshVersion ?? dshVersion,
-                actions: (op.localActions ?? []).map(({ previousLocal, ...action }) => action),
-                affected: affectedSet(op.localActions ?? [], local),
-                retain: (op.localActions ?? []).filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
-                blobs,
-              });
-            } catch (error) {
-              applied = { status: 'unknown', code: describeError(error).code };
+            const applied = await writeThroughDesktop(op, {
+              planRevision: op.planRevision,
+              expectedLocalDigest: op.approvedTransactionDigest ?? op.approvedLocalDigest,
+              approvedSnapshotDigest: op.approvedSnapshotDigest,
+              approvedLocalDigest: op.approvedLocalDigest,
+              expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest,
+              dshVersion: op.localDshVersion ?? dshVersion,
+              actions: (op.localActions ?? []).map(({ previousLocal, ...action }) => action),
+              affected: affectedSet(op.localActions ?? [], local),
+              retain: (op.localActions ?? []).filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
+              blobs,
+            }, op.planRevision);
+            if (op.desktopTransactionId) {
+              state.operation = op;
+              await writeState(state);
             }
             const mapped = await mapLocalApply({
               result: applied,

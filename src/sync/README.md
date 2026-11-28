@@ -239,6 +239,12 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - **插件行键**：行停用与叶字段按 M4 键契约解析，交给 M5 的行效果与 `rows.unset` 只包含已批准的键。
 - **发布观察**：普通成功发布从同一次完整 head 读取取得 revision、generation、validator 与 raw digest。
 
+## R16 补充（reviewer-k）
+
+- **写入身份**：apply、重放、restore、undo、restoreUndo 共用一份写入身份协议。成功时只记录 writer 返回的本次事务 ID；回执丢失时只接纳能归属本次调用的证据（挂起日志带本次 plan revision，或已提交记录是调用前不存在的事务）。延迟事务仍由 M5 收据与其 raw after-image 证明。
+- **纯远端恢复**：纯远端发布凭已认证的原修订完成，不读取也不改写本机字节；指针稳定或推进都把已发布的原修订记为共同基线。
+- **不误认旧提交**：调用前已存在的提交不会被记作本次写入。
+
 ## 测试
 
 ```bash

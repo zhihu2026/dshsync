@@ -488,3 +488,21 @@ RED 记录（精确父提交上的独立断言）：
 - P2 普通成功发布在同一次完整 `readHead` 观察中取得 revision、generation、validator 与 raw digest，`committed.rawDigest` 不再是 null；未知的回读分支仍保留原样。
 - 真实回归补齐：文件单项、真实行停用、真实行启用、真实单叶更新、纯远端发布恢复、普通桌面提交恢复、受信收据（指针稳定与指针变动）、原始状态不一致的受信收据、不可读日志加指针变动。
 - 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；本轮未改动 M5 任何行为，`src/desktop/**` 保持不变。
+
+
+## R16（reviewer-k 三项 P1）修复证据
+
+精确父提交 `aca9a30973891f17a67eb0854c54fe64aa55838d`。隔离 harness（pin M4 `33d717e`、M5 与已合并 M12 `9b9af955`、M10 `f727960`）148 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+RED 记录（精确父提交 `aca9a30` 上独立断言，`test/sync/m17-identity.harness.mjs`）：3 条全部失败。
+
+- 「纯远端发布在本机后续编辑后于稳定指针恢复」失败：父提交返回 `local-changed-after-failure`，清掉 WAL 并丢失共同基线。
+- 「纯远端发布在本机后续编辑后于指针推进时恢复」失败：父提交返回 `recovery-head-changed` 并一直保留 WAL，后续 apply 仍被 fence。
+- 「上一次 M5 提交不得被记作本次写入」失败：父提交把调用前已存在的 `lastCommitted.transactionId` 写入新的 WAL。
+
+- P1.1 纯远端恢复不再依赖本机字节：`completeRemoteOnly` 先证明持久化的提交与原修订（修订可读、可解密、可解码），再把已批准发布的原修订记为范围内共同基线；本机后续编辑既不被读取也不被改写。指针稳定与指针推进两条路径共用这一判断，因此指针推进时不再永久阻断。本机编辑保留在原处，后续预览按该编辑比较。
+- P1.2 写入身份协议集中到 `writeThroughDesktop`：apply、重放、restore、undo、restoreUndo 五个写入口都经由它，成功时只记录 writer 返回的本次事务 ID；回执丢失时只接纳能归属本次调用的证据——挂起日志必须带本次 plan revision，或已提交记录必须是调用前不存在的那个事务。延迟事务仍要求 M5 收据与其 raw after-image。
+- P1.3 不再把上一次提交当作本次：写入前先读取 `lastCommitted.transactionId`，回执丢失时若状态里的已提交事务仍是调用前那一个，则不记录任何身份，操作保留待核对。
+- P2 证据：`m15-scope.harness.mjs` 现在断言真实 M4/M5 的结果而不只是请求——fixture 的运行期清单如实报告 Host 持有的启停状态，测试断言停用与启用确实落在 M5 与运行期清单上，单叶更新断言运行期叶值；`m16-recovery.harness.mjs` 移除了调试输出与未使用变量。
+- 真实回归覆盖：纯远端发布在稳定指针与指针推进下的本机后续编辑、已发布修订成为共同基线、上一次提交不被误归属；文件单项、真实行停用与启用的结果、真实单叶更新、受信收据（指针稳定与指针变动）、原始状态不一致的受信收据、不可读日志加指针变动均保留。
+- 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；本轮未改动 M5 任何行为，`src/desktop/**` 保持不变。

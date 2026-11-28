@@ -22,10 +22,31 @@ async function fixtureWithRow(t, options = {}) {
   const host = makeLiveHost(fixture);
   // The running Host knows the row, so M5 can apply a row enablement.
   host.entries.push({ options: { id: rowId, name: portable, config: { watch: options.localWatch ?? true } }, entryId: `entry:${rowId}`, fiber: {} });
+  if (options.disabled === true) {
+    host.state.disabledRows.set(rowId, true);
+    host.entries[host.entries.length - 1].options.disabled = true;
+  }
+  // The fixture Host reads the row enablement from the static patch file, so
+  // the runtime inventory reports the state the Host really holds.
+  const rawInventory = host.inventory.bind(host);
+  host.inventory = async () => {
+    const inventory = await rawInventory();
+    inventory.rows = inventory.rows.map((row) => ({
+      ...row,
+      disabled: host.state.disabledRows.has(row.id) ? host.state.disabledRows.get(row.id) : row.disabled,
+    }));
+    return inventory;
+  };
   const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
   const captureFor = (activeHost) => async () => {
     const inventory = await activeHost.inventory();
-    const rows = inventory.rows.filter((entry) => entry.id === rowId).map((entry) => ({ ...entry, managed: true }));
+    // The runtime enablement is what the Host really holds, so the capture
+    // reports it instead of the static patch file.
+    const rows = inventory.rows.filter((entry) => entry.id === rowId).map((entry) => ({
+      ...entry,
+      managed: true,
+      disabled: activeHost.state?.disabledRows?.get(rowId) === true,
+    }));
     const plugins = inventory.plugins.filter((entry) => entry.slot === portable).map((entry) => ({ ...entry, ...(rows.length ? { patchId: rowId } : {}) }));
     return captureSnapshot({
       profileDir: fixture.profileDir,
@@ -91,6 +112,11 @@ test('a real M4 row disable reaches M5 with the approved row effect', async (t) 
   assert.equal(requests[0].rows.applied[0].value, true);
   assert.equal(requests[0].rows.rows.length, 1, 'the approved row must be sent to M5');
   assert.equal(requests[0].rows.changes.length, 1, 'the approved row change must be sent to M5');
+  assert.ok(['applied', 'pending'].includes(applied.status), JSON.stringify(applied));
+  // The Host really holds the disabled row after the transaction.
+  assert.equal(host.state.disabledRows.get(rowId), true, 'the row must be disabled in the runtime inventory');
+  const runtimeRow = (await host.inventory()).rows.find((entry) => entry.id === rowId);
+  assert.equal(runtimeRow?.disabled, true, 'the runtime inventory must report the disabled row');
 });
 
 test('a real M4 row enable reaches M5 with the approved row effect', async (t) => {
@@ -123,6 +149,11 @@ test('a real M4 row enable reaches M5 with the approved row effect', async (t) =
   assert.equal(requests[0].rows.applied.length, 1, 'the approved row enable must reach M5');
   assert.equal(requests[0].rows.applied[0].field, 'disabled');
   assert.equal(requests[0].rows.applied[0].value, false);
+  assert.ok(['applied', 'pending'].includes(applied.status), JSON.stringify(applied));
+  // The Host really holds the enabled row after the transaction.
+  assert.equal(host.state.disabledRows.get(rowId), false, 'the row must be enabled in the runtime inventory');
+  const runtimeRow = (await host.inventory()).rows.find((entry) => entry.id === rowId);
+  assert.equal(runtimeRow?.disabled, false, 'the runtime inventory must report the enabled row');
 });
 
 test('a real M4 leaf update reaches M5 with only the approved leaf', async (t) => {
@@ -160,6 +191,9 @@ test('a real M4 leaf update reaches M5 with only the approved leaf', async (t) =
   assert.equal(requests.length, 1, JSON.stringify(applied));
   const fields = requests[0].rows.applied.map((entry) => entry.field).sort();
   assert.deepEqual(fields, ['watch'], 'only the approved leaf may be written');
+  assert.ok(['applied', 'pending'].includes(applied.status), JSON.stringify(applied));
+  const runtimeRow = (await host.inventory()).rows.find((entry) => entry.id === rowId);
+  assert.equal(runtimeRow?.config?.watch, false, 'the runtime inventory must report the new leaf value');
 });
 
 test('a normal publish records the raw digest of the same head read', async (t) => {

@@ -150,7 +150,6 @@ test('a normal desktop commit completes the recovery from the committed identity
   const preview = await engine.preview({});
   assert.ok(['ready', 'noop'].includes(preview.status), JSON.stringify(preview));
   // The write is committed; the coordinator only loses the reply.
-  let replied = false;
   const lossy = {
     ...desktop,
     async apply(request) {
@@ -161,7 +160,6 @@ test('a normal desktop commit completes the recovery from the committed identity
   const lossyEngine = engineFor(world, lossy);
   const lossyPreview = await lossyEngine.preview({});
   const applied = await lossyEngine.apply({ revision: lossyPreview.observation.planRevision, seed: true, confirmFirstPull: true });
-  console.log('APPLIED', JSON.stringify(applied).slice(0, 300));
   assert.equal(applied.status, 'unknown', JSON.stringify(applied));
   const operation = (await world.states[B].read()).operation;
   assert.ok(operation !== null, 'a failed capture must keep the operation');

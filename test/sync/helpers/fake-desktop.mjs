@@ -29,6 +29,8 @@ export function createFakeDesktop(options = {}) {
   let lastCaptureDigest = null;
   let failNext = null;
   let coverage = options.coverage ?? null;
+  let lastCommitted = null;
+  let transactionSeq = 0;
 
   function ensureItem(item) {
     if (item && item.kind === 'file') {
@@ -114,12 +116,27 @@ export function createFakeDesktop(options = {}) {
       retained.push({ planRevision: request.planRevision, items: clone(request.retain) });
     }
     lastCaptureDigest = stateDigest();
-    return Promise.resolve({ status: 'committed', verification: { localDigest: stateDigest() } });
+    transactionSeq += 1;
+    const transactionId = `tx-fake-${transactionSeq}`;
+    lastCommitted = { state: 'committed', transactionId, committedAt: new Date().toISOString() };
+    return Promise.resolve({ status: 'committed', transactionId, verification: { localDigest: stateDigest() } });
   }
 
   return {
     capture,
     apply,
+    lastCommitted() {
+      return clone(lastCommitted);
+    },
+    ...(options.status === true
+      ? {
+        status: async () => ({
+          transaction: null,
+          invalidJournal: false,
+          lastCommitted: clone(lastCommitted),
+        }),
+      }
+      : {}),
     readBlob(ref) {
       const digest = typeof ref === 'string' && ref.startsWith('blob:') ? ref.slice('blob:'.length) : ref;
       const bytes = archive.get(digest) ?? blobs.get(digest);
