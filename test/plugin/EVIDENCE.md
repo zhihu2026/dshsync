@@ -793,3 +793,14 @@ loopback WsgiDAV, no user profile/credential/workspace):
 Limits: this is a focused two-device capture/seed proof, not full product
 acceptance (F2/P2/P21 and full merged acceptance remain M8). The disposable run
 root was removed; no user DSH/DAV/profile was read or written.
+
+### 19.5 Apply refusals stay auditable without paths or values
+
+M8's B first adoption returned `blocked/projection-incomplete` after the apply
+projection dropped M6's `refusals`, leaving no reason codes. `projectResult`
+now carries a bounded `refusals` array with only `area`, `reason`, logical
+`key`/`name`/`category`; `path`, `value` and any other member are dropped and
+strings are secret-redacted. The page's apply notice appends the refusal codes
+(`area:reason`), so the owner sees why the plan was blocked without physical
+paths or values. Regression: a blocked apply preserves safe identifiers, drops
+path/value, and the client notice shows the codes only. Suite **107/107**.
