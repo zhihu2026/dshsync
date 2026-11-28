@@ -221,3 +221,87 @@ test('a pre-existing M5 commit is never attributed to this operation', { skip: f
   assert.ok(secondOperation !== null, 'the lost reply must keep the operation');
   assert.notEqual(secondOperation.desktopTransactionId, priorCommittedId, 'a pre-existing commit must not be recorded as this operation');
 });
+
+/**
+ * When the pre-call status cannot be observed, nothing proves the current
+ * committed record was created by this call, so it must stay unbound.
+ */
+test('an unobservable pre-call status never attributes the committed record', { skip: false }, async (t) => {
+  const world = await setupWorld(t);
+  await world.engines[A].configure({ mode: 'bidirectional' });
+  const server = localFileItem('server side\n');
+  await world.publishDirect({ items: [{ ...server.item }], blobs: new Map([[server.item.value.contentDigest, server.body]]) });
+
+  // A first adoption commits locally, so a committed record already exists.
+  const first = engineFor(world, world.desktops[B]);
+  const firstPreview = await first.preview({});
+  assert.ok(['ready', 'noop'].includes(firstPreview.status), JSON.stringify(firstPreview));
+  const firstApplied = await first.apply({ revision: firstPreview.observation.planRevision, confirmFirstPull: true });
+  assert.ok(['applied', 'noop'].includes(firstApplied.status), JSON.stringify(firstApplied));
+  const priorCommittedId = world.desktops[B].lastCommitted()?.transactionId;
+  assert.equal(typeof priorCommittedId, 'string', 'the fixture must have a pre-existing commit');
+
+  // The pre-call status read fails; the post-call read would succeed.
+  let phase = 'before';
+  const desktop = {
+    ...world.desktops[B],
+    async status() {
+      if (phase === 'before') throw new Error('pre-call status unavailable');
+      return { transaction: null, invalidJournal: false, lastCommitted: world.desktops[B].lastCommitted() };
+    },
+    async apply(request) {
+      phase = 'after';
+      return world.desktops[B].apply(request);
+    },
+  };
+
+  const remote = await world.readRemoteItems();
+  const later = localFileItem('later server side\n');
+  const blobs = new Map(remote.snapshot?.blobs ?? []);
+  blobs.set(later.item.value.contentDigest, later.body);
+  await world.publishDirect({ items: [...remote.items.filter((entry) => entry.key !== later.item.key), later.item], blobs });
+
+  const second = engineFor(world, desktop);
+  const secondPreview = await second.preview({});
+  assert.equal(secondPreview.status, 'ready', JSON.stringify(secondPreview));
+  world.desktops[B].failNextApply({ status: 'unknown', mutate: false });
+  const secondApplied = await second.apply({ revision: secondPreview.observation.planRevision });
+  assert.equal(secondApplied.status, 'unknown', JSON.stringify(secondApplied));
+
+  const operation = (await world.stateOf(B)).operation;
+  assert.ok(operation !== null, 'the lost reply must keep the operation');
+  assert.notEqual(operation.desktopTransactionId, priorCommittedId, 'an unobservable pre-call status must not adopt a pre-existing commit');
+  assert.equal(operation.desktopTransactionId, undefined, 'no evidence may bind a transaction identity');
+});
+
+/**
+ * A pending journal that cannot name this plan revision cannot be tied to
+ * this call, so it must not become the operation's identity.
+ */
+test('a journal without this plan revision never attributes its transaction', { skip: false }, async (t) => {
+  const world = await setupWorld(t);
+  await world.engines[A].configure({ mode: 'bidirectional' });
+  const server = localFileItem('server side\n');
+  await world.publishDirect({ items: [{ ...server.item }], blobs: new Map([[server.item.value.contentDigest, server.body]]) });
+
+  const desktop = {
+    ...world.desktops[B],
+    async status() {
+      return {
+        transaction: { id: 'tx-unrelated-journal', direction: 'apply', state: 'applying' },
+        invalidJournal: false,
+        lastCommitted: null,
+      };
+    },
+  };
+  const engine = engineFor(world, desktop);
+  const preview = await engine.preview({});
+  assert.ok(['ready', 'noop'].includes(preview.status), JSON.stringify(preview));
+  world.desktops[B].failNextApply({ status: 'unknown', mutate: false });
+  const applied = await engine.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'unknown', JSON.stringify(applied));
+
+  const operation = (await world.stateOf(B)).operation;
+  assert.ok(operation !== null, 'the lost reply must keep the operation');
+  assert.equal(operation.desktopTransactionId, undefined, 'a journal that does not name this plan must not be adopted');
+});

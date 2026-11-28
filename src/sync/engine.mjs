@@ -472,8 +472,10 @@ export function createSyncEngine(ports = {}) {
    * - A call whose reply was lost may still be proven by the Desktop's
    *   read-only status, but only when the status proves the commit belongs to
    *   this call: the pending journal must carry this plan revision, or the
-   *   committed record must be a transaction that did not exist before the
-   *   call. A commit that already existed is never this call's identity.
+   *   committed record must be a transaction that provably did not exist
+   *   before the call. A commit that already existed is never this call's
+   *   identity, and an unobservable pre-call status proves nothing, so it
+   *   never licenses adopting the current committed record.
    */
   async function captureDesktopTransactionId(op, planRevision, options = {}) {
     if (typeof desktop.status !== 'function') return;
@@ -481,9 +483,11 @@ export function createSyncEngine(ports = {}) {
     try { status = await desktop.status(); } catch { return; }
     const journal = status?.transaction;
     const committed = status?.lastCommitted ?? null;
-    // A pending journal that names this plan is this call's transaction.
+    // A pending journal that names this plan is this call's transaction; a
+    // journal that cannot name a plan revision cannot be tied to this call.
     if (journal && typeof journal.id === 'string'
-      && (typeof journal.planRevision !== 'string' || journal.planRevision === planRevision)) {
+      && typeof planRevision === 'string'
+      && journal.planRevision === planRevision) {
       op.desktopTransactionId = journal.id;
       if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
       if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
@@ -497,11 +501,12 @@ export function createSyncEngine(ports = {}) {
       if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
       return;
     }
-    // No journal: a committed record can only be this call's commit when it
-    // is not the one that already existed before the call started.
+    // No journal: a committed record can only be this call's commit when the
+    // pre-call status was observed and shows a different transaction. A
+    // pre-call read that failed proves nothing, so it stays unbound.
     if (!committed || typeof committed.transactionId !== 'string') return;
-    const priorCommittedId = options.priorCommittedId ?? null;
-    if (priorCommittedId !== null && committed.transactionId === priorCommittedId) return;
+    if (options.priorCommittedId === undefined) return;
+    if (committed.transactionId === options.priorCommittedId) return;
     op.desktopTransactionId = committed.transactionId;
     if (typeof status.lastCommitted?.receipt?.rawAfterDigest === 'string') {
       op.desktopRawAfterDigest = status.lastCommitted.receipt.rawAfterDigest;
@@ -516,12 +521,14 @@ export function createSyncEngine(ports = {}) {
    * the read-only evidence that proves the commit belongs to this call.
    */
   async function readPriorCommittedId() {
-    if (typeof desktop.status !== 'function') return null;
+    if (typeof desktop.status !== 'function') return undefined;
     try {
       const status = await desktop.status();
-      return typeof status?.lastCommitted?.transactionId === 'string' ? status.lastCommitted.transactionId : null;
+      if (!status || typeof status !== 'object') return undefined;
+      if (status.invalidJournal === true) return undefined;
+      return typeof status.lastCommitted?.transactionId === 'string' ? status.lastCommitted.transactionId : null;
     } catch {
-      return null;
+      return undefined;
     }
   }
 

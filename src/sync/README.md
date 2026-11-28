@@ -241,9 +241,9 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 
 ## R16 补充（reviewer-k）
 
-- **写入身份**：apply、重放、restore、undo、restoreUndo 共用一份写入身份协议。成功时只记录 writer 返回的本次事务 ID；回执丢失时只接纳能归属本次调用的证据（挂起日志带本次 plan revision，或已提交记录是调用前不存在的事务）。延迟事务仍由 M5 收据与其 raw after-image 证明。
+- **写入身份**：apply、重放、restore、undo、restoreUndo 共用一份写入身份协议。成功时只记录 writer 返回的本次事务 ID；回执丢失时只接纳能归属本次调用的证据：挂起日志必须带本次 plan revision（缺失即不认领），或已提交记录必须与写入前观测到的提交不同。写入前状态不可观测（读取失败、`invalidJournal`、无 `status()`）时证明不了归属，一律保持不绑定。延迟事务仍由 M5 收据与其 raw after-image 证明。
 - **纯远端恢复**：纯远端发布凭已认证的原修订完成，不读取也不改写本机字节；指针稳定或推进都把已发布的原修订记为共同基线。
-- **不误认旧提交**：调用前已存在的提交不会被记作本次写入。
+- **不误认旧提交**：调用前已存在的提交不会被记作本次写入；调用前状态读不到时同样不认领。
 
 ## 测试
 

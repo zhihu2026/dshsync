@@ -506,3 +506,24 @@ RED 记录（精确父提交 `aca9a30` 上独立断言，`test/sync/m17-identity
 - P2 证据：`m15-scope.harness.mjs` 现在断言真实 M4/M5 的结果而不只是请求——fixture 的运行期清单如实报告 Host 持有的启停状态，测试断言停用与启用确实落在 M5 与运行期清单上，单叶更新断言运行期叶值；`m16-recovery.harness.mjs` 移除了调试输出与未使用变量。
 - 真实回归覆盖：纯远端发布在稳定指针与指针推进下的本机后续编辑、已发布修订成为共同基线、上一次提交不被误归属；文件单项、真实行停用与启用的结果、真实单叶更新、受信收据（指针稳定与指针变动）、原始状态不一致的受信收据、不可读日志加指针变动均保留。
 - 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；本轮未改动 M5 任何行为，`src/desktop/**` 保持不变。
+
+## R17（tower 源码核对：写入前状态不可观测）修复证据
+
+精确父提交 `6273be5914e240cef04bc7112245e3911d609c16`（本轮改动之前的 tip）。Tower 在源码层指出两处与既定绑定规则不符，均确认为真实缺陷：
+
+- `readPriorCommittedId()` 把「读取失败/无 `status()`」与「确实没有提交」都返回 `null`，而 `captureDesktopTransactionId` 只在 prior 非 `null` 时拦截，于是写入前状态读不到时会无条件认领当前 `lastCommitted`。
+- 挂起日志谓词 `typeof journal.planRevision !== 'string' || journal.planRevision === planRevision` 允许日志缺失 plan revision 时仍被认领。
+
+RED 记录（精确父提交 `6273be5`，`test/sync/m17-identity.harness.mjs` 新增两条）：2 条失败、其余 3 条通过。
+
+- 「写入前状态不可观测时不得认领已提交记录」失败：父提交把调用前的 `tx-fake-1` 记为本次写入身份。
+- 「挂起日志未带本次 plan revision 时不得认领」失败：父提交把 `tx-unrelated-journal` 记为本次写入身份。
+
+修复：
+
+- `readPriorCommittedId()` 改为三态：`undefined` 表示不可观测（`status()` 抛错、返回非对象、`invalidJournal === true`、或根本没有 `status()`），`null` 表示观测到确实没有提交，字符串表示观测到的既有提交。
+- `captureDesktopTransactionId` 在 prior 为 `undefined` 时直接返回，不认领当前 `lastCommitted`；只有 prior 为 `null`（证明调用前无提交）或与当前记录不同（证明这是新提交）才绑定。
+- 挂起日志必须带本次 plan revision 才认领；`planRevision` 缺失或与本次不符一律不认领。
+- 这两条只收紧归属证据，不改变已绑定身份后的验证路径：`verifyReceiptProof`、`verifyLandedProof`、延迟收据的 raw after-image 门禁均未改动。
+
+结果：隔离 harness 150 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
