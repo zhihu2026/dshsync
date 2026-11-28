@@ -151,3 +151,18 @@ test('R8-8b a not-yet-addressable created row defers durably and completes after
   assert.equal(recovered.status, 'committed', JSON.stringify(recovered))
   assert.equal(host.entries.find((entry) => entry.options.id === 'new-row').options.config.approved, 'yes')
 })
+
+test('R8-9 rollbackAfterQuit rolls a pending offline activation back without a running Host', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture)
+  const data = 'x\n'
+  const applied = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+  }))
+  assert.equal(applied.status, 'restart-pending')
+  const recovered = await tx.recover({ rollbackAfterQuit: true })
+  assert.equal(recovered.ok, true, JSON.stringify(recovered))
+  assert.equal(recovered.status, 'rolled-back')
+  await assert.rejects(readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'))
+  await assert.rejects(readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+})

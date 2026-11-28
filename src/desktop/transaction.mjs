@@ -2476,7 +2476,7 @@ export function createDesktopTransaction(options = {}) {
       ? allFilesApplied && await portableWritesApplied(hydrateFileEffects(journal.effects.files ?? []))
       : await portableWritesRestored(hydrateFileEffects(journal.effects.files ?? []))
     const completeState = await journalTargetState(journal, inventory)
-    if (journal.state !== 'applying' && completeState.complete) {
+    if (journal.state !== 'applying' && completeState.complete && input.rollbackAfterQuit !== true) {
       if (journal.direction === 'apply') {
         const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory }
         await writeRecord(profileDir, 'committed', committed)
@@ -2516,7 +2516,7 @@ export function createDesktopTransaction(options = {}) {
     })
     const incompleteTransaction = journal.state === 'applying'
     return {
-      ok: rolled.previousUsable === true && incompleteTransaction,
+      ok: rolled.previousUsable === true && (incompleteTransaction || input.rollbackAfterQuit === true),
       status: rolled.ok === false ? 'rollback-failed' : 'rolled-back',
       ...(rolled.code === undefined ? {} : { code: rolled.code }),
       verification: incompleteTransaction
