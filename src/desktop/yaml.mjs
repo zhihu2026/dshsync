@@ -519,6 +519,19 @@ function splitYamlKeyValue(line) {
   return { key: line.trim(), value: '' }
 }
 
+/** A `#` outside quotes comments out the rest of the line; the pinned pnpm reader ignores it. */
+function stripLineComment(line) {
+  let inSingle = false
+  let inDouble = false
+  for (let position = 0; position < line.length; position++) {
+    const character = line[position]
+    if (character === "'" && !inDouble) inSingle = !inSingle
+    else if (character === '"' && !inSingle) inDouble = !inDouble
+    else if (character === '#' && !inSingle && !inDouble) return line.slice(0, position)
+  }
+  return line
+}
+
 /** Parse `allowBuilds` with the pinned Host's YAML semantics: block/flow map, quoted scalars, comments, duplicate detection. */
 export function parseAllowBuildsPolicy(text) {
   const lines = text.split('\n')
@@ -528,18 +541,43 @@ export function parseAllowBuildsPolicy(text) {
     const rest = lines[index].slice(lines[index].indexOf(':') + 1).trim()
     if (rest.startsWith('{') && !rest.includes('}')) {
       // A flow map may be wrapped over several lines; the pinned pnpm accepts
-      // it, so the parser must too. Join lines until the closing brace.
-      let joined = rest
+      // it, so the parser must too. Join lines until the closing brace,
+      // stripping each line's comment (outside quotes) as it is folded in.
+      const stripLineComment = (line) => {
+        let inSingle = false
+        let inDouble = false
+        for (let position = 0; position < line.length; position++) {
+          const character = line[position]
+          if (character === "'" && !inDouble) inSingle = !inSingle
+          else if (character === '"' && !inSingle) inDouble = !inDouble
+          else if (character === '#' && !inSingle && !inDouble) return line.slice(0, position)
+        }
+        return line
+      }
+      let joined = stripLineComment(rest)
       let look = index
       while (!joined.includes('}') && look + 1 < lines.length) {
         look += 1
-        joined += ` ${lines[look].trim()}`
+        joined += ` ${stripLineComment(lines[look]).trim()}`
       }
       const close = joined.indexOf('}', 1)
       const body = joined.slice(1, close === -1 ? undefined : close)
-      const items = body.split(',')
+      const items = []
+      {
+        let current = ''
+        let inSingle = false
+        let inDouble = false
+        for (const character of body) {
+          if (character === "'" && !inDouble) inSingle = !inSingle
+          else if (character === '"' && !inSingle) inDouble = !inDouble
+          else if (character === ',' && !inSingle && !inDouble) { items.push(current.trim()); current = ''; continue }
+          current += character
+        }
+        if (current.trim().length > 0) items.push(current.trim())
+      }
       for (const item of items) {
-        const match = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']*)'|[^:]+?)\s*:\s*(.*?)\s*$/.exec(item)
+        if (item.length === 0) continue
+        const match = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']*)'|[^:]+?)\s*:\s*([\s\S]*)$/.exec(item)
         if (match === null) continue
         const parsed = yamlScalarValue(match[2])
         entries.push({ key: yamlPolicyKey(match[1]), keyToken: match[1].trim(), value: parsed?.value, valueRaw: parsed?.raw, style: 'flow', index, rawItem: item.trim(), wrappedEnd: look })
@@ -604,7 +642,7 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
         if (entry.wrappedEnd !== undefined) {
           const lines = working.split('\n')
           const span = lines.slice(entry.index, entry.wrappedEnd + 1)
-          const body = span.join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
+          const body = span.map(stripLineComment).join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
           const inner = body.slice(1, body.lastIndexOf('}'))
           const items = []
           let current = ''
@@ -649,12 +687,17 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
     const flowLine = working.split('\n').findIndex((line) => /^["']?allowBuilds["']?\s*:\s*\{/.test(line))
     const parsedNow = parseAllowBuildsPolicy(working)
     const wrappedFlow = parsedNow.entries.find((entry) => entry.style === 'flow' && entry.wrappedEnd !== undefined)
-    if (wrappedFlow !== undefined) {
+    if (wrappedFlow !== undefined || parsedNow.entries.length === 0 && flowLine !== -1) {
       // A wrapped flow map cannot be edited by line regex: rewrite the whole
-      // span, preserving each entry's own formatting.
+      // span, preserving each entry's own formatting. An empty wrapped flow
+      // has no parsed entries; the span runs from the header to the line
+      // holding the closing brace.
       const lines = working.split('\n')
-      const span = lines.slice(wrappedFlow.index, wrappedFlow.wrappedEnd + 1)
-      const body = span.join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
+      const spanEnd = wrappedFlow !== undefined
+        ? wrappedFlow.wrappedEnd
+        : lines.findIndex((line, position) => position >= flowLine && line.includes('}'))
+      const span = lines.slice(flowLine, spanEnd + 1)
+      const body = span.map(stripLineComment).join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
       const inner = body.startsWith('{') ? body.slice(1, body.lastIndexOf('}')) : body
       // Split on commas that sit outside quotes; entries may span lines and
       // quoted values may themselves contain commas.
@@ -677,10 +720,13 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
         const match = /^\s*(.+?)\s*:\s*([\s\S]*)$/.exec(item)
         return match !== null && yamlPolicyKey(match[1]) === key ? `${match[1]}: true` : item
       })
+      if (!next.some((item) => /^\s*(.+?)\s*:/.test(item) && yamlPolicyKey(/^\s*(.+?)\s*:/.exec(item)[1]) === key)) {
+        next.push(`${yamlKey(key)}: true`)
+      }
       working = [
-        ...lines.slice(0, wrappedFlow.index),
+        ...lines.slice(0, flowLine),
         `allowBuilds: {${next.join(', ')}}`,
-        ...lines.slice(wrappedFlow.wrappedEnd + 1),
+        ...lines.slice(spanEnd + 1),
       ].join('\n')
     } else if (flowLine !== -1) {
       working = working.split('\n').map((line, index) => {

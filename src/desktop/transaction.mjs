@@ -890,7 +890,9 @@ function journalIdentity(journal) {
     before: journal.before?.digest ?? null,
     after: journal.after?.digest ?? null,
   }
+  const digest = sha256(JSON.stringify(envelope))
   return {
+    identityVersion: 1,
     id: journal.id ?? null,
     direction: journal.direction ?? null,
     state: journal.state ?? null,
@@ -904,7 +906,8 @@ function journalIdentity(journal) {
     rawBeforeDigest: journal.before?.digest ?? null,
     rawAfterDigest: journal.after?.digest ?? null,
     startedAt: journal.createdAt ?? null,
-    envelopeDigest: sha256(JSON.stringify(envelope)),
+    envelopeDigest: digest,
+    legacyEnvelopeDigest: `sha256:${digest}`,
   }
 }
 
@@ -917,6 +920,13 @@ function expectedTransactionRefusal(journal, expected) {
     if (expected[field] === undefined) continue
     if (current[field] === null && expected[field] !== null) {
       return refusal('desktop-transaction-unverified', `the journal has no ${field}; an older unbound record cannot be recovered under a caller identity`)
+    }
+    if (field === 'envelopeDigest') {
+      // Identity version 0 callers persisted the legacy double-prefix digest;
+      // both representations of the same journal keep their binding valid.
+      if (expected[field] === current[field]
+        || expected[field] === current.legacyEnvelopeDigest) continue
+      return refusal('desktop-transaction-mismatch', "the pending transaction envelopeDigest does not match the caller's expected identity")
     }
     if (expected[field] !== current[field]) {
       return refusal('desktop-transaction-mismatch', `the pending transaction ${field} does not match the caller's expected identity`)
@@ -969,19 +979,19 @@ async function writeProfileFiles(profileDir, files, modes = {}) {
  * expected absence must also be physically absent, not merely missing from the
  * inventory, so an untracked occupant under the slot path refuses the inverse.
  */
-async function slotMatchesEffect(slot, expected, { inventory, profileDir, fingerprintPackage, effectHasByteBackup = false }) {
+async function slotMatchesEffect(slot, expected, { inventory, profileDir, fingerprintPackage }) {
   const slotPath = join(profileDir, 'node_modules', slot)
   let manifest
   try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch {
     // Physically absent only when the whole slot path is gone; a manifest-less
-    // directory is an occupant the inventory may not report. A recorded
-    // presence with a byte backup is a mid-repair state the inverse can
-    // rebuild, not a third state.
+    // directory is an occupant the inventory may not report. A historical
+    // byte backup is NOT evidence of current ownership: an unexpected
+    // manifest-less occupant refuses the inverse.
     try {
       await stat(slotPath)
-      return effectHasByteBackup && expected !== undefined
+      return false
     } catch {
-      return expected === undefined || (effectHasByteBackup && expected.version !== undefined)
+      return expected === undefined
     }
   }
   if (expected === undefined) return false
@@ -993,10 +1003,7 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
     fingerprint,
     ...(plugin?.version === manifest.version && plugin?.source !== undefined ? { source: plugin.source } : {}),
   }
-  if (identityMatches(actual, expected)) return true
-  // The bytes moved but the slot is still present: keep the recorded byte
-  // backup as the last trusted proof of the prior state.
-  return expected.fingerprint !== undefined && effectHasByteBackup
+  return identityMatches(actual, expected)
 }
 
 /**
@@ -1016,7 +1023,7 @@ async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDi
   return true
 }
 
-async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, readInventory, reason, requireLoadedOrigin = true, guardPackageState = false, fingerprintPackage = undefined }) {
+async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, readInventory, reason, requireLoadedOrigin = true, fingerprintPackage = undefined }) {
   const loadedOriginRequired = journal.mode === 'live' ? requireLoadedOrigin : false
   try {
     const packageInventory = await readInventory()
@@ -1027,11 +1034,10 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
           : { version: effect.afterVersion, fingerprint: effect.afterFingerprint, source: effect.afterSource }
         const beforeExpected = effect.beforeVersion === undefined ? undefined
           : { version: effect.beforeVersion, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
-        const proof = { inventory: packageInventory, profileDir, fingerprintPackage, effectHasByteBackup: effect.byteBackup !== undefined }
+        const proof = { inventory: packageInventory, profileDir, fingerprintPackage }
         const afterOk = await slotMatchesEffect(slot, afterExpected, proof)
-        const beforeOk = afterExpected !== undefined && effect.byteBackup !== undefined
-          || journal.state === 'applying' && effect.beforeAbsent === true
-            && await slotMatchesOwnResidue(slot, afterExpected, { inventory: packageInventory, profileDir, fingerprintPackage })
+        const beforeOk = journal.state === 'applying'
+          && await slotMatchesOwnResidue(slot, afterExpected ?? beforeExpected, { inventory: packageInventory, profileDir, fingerprintPackage })
           || await slotMatchesEffect(slot, beforeExpected, proof)
         if (!afterOk && !beforeOk) {
           return {
@@ -2376,13 +2382,16 @@ export function createDesktopTransaction(options = {}) {
           const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.patchId === change.id || candidate.entryId === change.id)
           if (plugin !== undefined && plugin.enabled !== !change.disabled) {
             appliedJournal.effects.enablement.push({ entryId: plugin.entryId, patchId: plugin.patchId ?? change.id, before: plugin.enabled, after: !change.disabled })
-            await writeJournal(profileDir, appliedJournal)
+            await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
             const result = await host.pluginManager.setPluginEnabled(plugin.entryId, !change.disabled)
-            if (result?.application === 'failed' || result?.application === 'cancelled') throw new Error(`deferred enablement of ${change.id} failed`)
+            if (result?.application === 'failed' || result?.application === 'cancelled') {
+              await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
+              return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'enablement', rel: change.id, message: `deferred enablement of ${change.id} failed`, transaction: { state: journal.state } }
+            }
           }
         }
         deferred.progress.enablementDone = true
-        await writeJournal(profileDir, appliedJournal)
+        await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
       }
       if (deferred.files.length > 0) {
         const fileEffects = hydrateFileEffects(deferred.files)
@@ -2391,13 +2400,21 @@ export function createDesktopTransaction(options = {}) {
           appliedJournal.effects.files = serializeFileEffects(fileEffects.map((candidate, position) => ({
             ...candidate, inflight: position === index, applied: position < index,
           })))
-          await writeJournal(profileDir, { ...appliedJournal, state: 'applying' })
-          await applyPortableWrites([effect])
+          await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
+          try {
+            await applyPortableWrites([effect])
+          } catch (error) {
+            // A legitimate local change at a planned destination is a resume
+            // conflict, not an apply failure: the journal keeps its pending
+            // identity and progress, and the caller gets a structured result.
+            await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
+            return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'files', rel: effect.rel, message: String(error.message ?? error), transaction: { state: journal.state } }
+          }
           deferred.progress.fileIndex = index + 1
           appliedJournal.effects.files = serializeFileEffects(fileEffects.map((candidate, position) => ({
             ...candidate, inflight: false, applied: position <= index,
           })))
-          await writeJournal(profileDir, appliedJournal)
+          await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
         }
       }
       if (deferred.expectedOrder !== null && !deferred.progress.orderDone) {
@@ -2412,23 +2429,36 @@ export function createDesktopTransaction(options = {}) {
             onBeforeToggle: async (toggle) => {
               journal.effects.order ??= { before: currentOrder, after: desired, managedSlots, performedToggles: [] }
               journal.effects.order.performedToggles.push({ ...toggle, inflight: true })
-              await writeJournal(profileDir, appliedJournal)
+              await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
             },
             onToggle: async (toggle) => {
               const recorded = [...(journal.effects.order?.performedToggles ?? [])].reverse().find((entry) => entry.name === toggle.name && entry.after === toggle.after)
               if (recorded !== undefined) recorded.inflight = false
-              await writeJournal(profileDir, appliedJournal)
+              await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
             },
           })
-          if (reordered.ok !== true) throw new Error('the deferred managed order could not be restored')
+          if (reordered.ok !== true) {
+            await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
+            return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'order', rel: null, message: 'the deferred managed order could not be restored', transaction: { state: journal.state } }
+          }
         }
         deferred.progress.orderDone = true
         await writeJournal(profileDir, appliedJournal)
       }
       delete appliedJournal.effects.deferredPlan
+      // The replayed units are durable now: persist the verified control image
+      // so the committed record carries a real raw digest for M6's binding.
+      const verifiedControl = await readStateFiles(profileDir)
+      appliedJournal.after = {
+        files: verifiedControl.files,
+        digest: filesDigest(verifiedControl.files),
+        modes: verifiedControl.modes,
+        inventory: appliedJournal.after.inventory,
+      }
       appliedJournal.state = 'applied'
       await writeJournal(profileDir, appliedJournal)
       journal.effects = appliedJournal.effects
+      journal.after = appliedJournal.after
       journal.state = 'applied'
       inventory = await inventoryNow()
     }
@@ -2438,8 +2468,16 @@ export function createDesktopTransaction(options = {}) {
       : true
     let targetModes = true
     if (journal.after.modes !== undefined) {
-      const currentModes = (await readStateFiles(profileDir)).modes ?? {}
-      targetModes = PROFILE_FILES.every((name) => currentModes[name] === journal.after.modes[name])
+      const current = await readStateFiles(profileDir)
+      const currentModes = current.modes ?? {}
+      targetModes = PROFILE_FILES.every((name) => {
+        // A control file the after image does not carry must be locally
+        // absent as well (an undo that removed a created patch file).
+        if (currentModes[name] === undefined && current.files[name] === undefined) {
+          return journal.after.files?.[name] === undefined
+        }
+        return currentModes[name] === journal.after.modes[name]
+      })
     }
     const allFilesApplied = (journal.effects.files ?? []).every((effect) => effect.applied === true)
     const portableOk = journal.direction === 'apply'
@@ -2451,7 +2489,7 @@ export function createDesktopTransaction(options = {}) {
     }
   }
 
-  async function commitVerifiedJournal(journal, targetInventory) {
+  async function commitVerifiedJournal(journal, targetInventory, inventory) {
     if (journal.direction === 'apply') {
       const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory }
       await writeRecord(profileDir, 'committed', committed)
@@ -2459,13 +2497,32 @@ export function createDesktopTransaction(options = {}) {
       await clearCommittedBackups(journal.id)
       return { ok: true, status: 'committed', verification: targetInventory }
     }
-    const undone = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory }
+    // A pending undo must re-prove what the immediate undo proved, including
+    // whole-row absence for transaction-created rows. The proof is the undo
+    // target image: the committed after-state for packages the undo keeps,
+    // and absence for packages the undo removes (they were clean installs).
+    const undoTarget = journal.effects?.undoTarget
+    const record = undoTarget !== undefined
+      ? { ...journal, before: undoTarget.before, after: undoTarget.after, effects: { ...journal.effects } }
+      : { ...journal, effects: { ...journal.effects } }
+    const undoInventoryProof = cloneJson(record.before.inventory ?? journal.after.inventory)
+    undoInventoryProof.plugins = (undoInventoryProof.plugins ?? []).filter((plugin) => {
+      // The undo removed clean-install slots; they must stay absent.
+      const effect = (journal.effects?.dependencies ?? []).find((candidate) => (candidate.slot ?? candidate.name) === (plugin.slot ?? plugin.name))
+      return effect === undefined || effect.beforeVersion !== undefined
+    })
+    const undoProof = typedUndoProof(record, undoInventoryProof, 'before')
+    const undoVerification = verifyInventoryProof(undoProof, inventory, { requireLoadedOrigin: requireLoadedOrigin })
+    if (undoVerification.ok === false) {
+      return { ok: false, status: 'blocked', code: 'undo-verify-failed', verification: undoVerification }
+    }
+    const undone = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: undoVerification }
     const priorCommitted = await readRecord(profileDir, 'committed')
     await writeRecord(profileDir, 'undo', undone)
     await deleteJournal(profileDir)
     await clearTransactionBackups(profileDir, priorCommitted?.id ?? journal.id)
     await removeRecord(profileDir, 'committed')
-    return { ok: true, status: 'committed', verification: targetInventory }
+    return { ok: true, status: 'committed', verification: undoVerification }
   }
 
   async function recoverUnlocked(input = {}) {
@@ -2515,10 +2572,15 @@ export function createDesktopTransaction(options = {}) {
             if (target.deferredRefused === true) {
               return { ok: false, status: 'needs-attention', code: target.code, refusals: target.refusals, transaction: journalIdentity(fresh.journal) }
             }
+            if (target.deferredConflict === true) {
+              return { ok: false, status: 'needs-attention', code: target.code, phase: target.phase, rel: target.rel, message: target.message, transaction: journalIdentity(fresh.journal) }
+            }
             if (target.complete !== true) {
               return { ok: false, status: 'needs-attention', code: 'transaction-changed', message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved', transaction: journalIdentity(fresh.journal) }
             }
-            return await commitVerifiedJournal(fresh.journal, target.targetInventory)
+            const undoCommit = await commitVerifiedJournal(fresh.journal, target.targetInventory, validated.observed.inventory)
+            if (undoCommit.ok === false) return undoCommit
+            return undoCommit
           })
         } catch (error) {
           return { ok: false, status: 'needs-attention', code: 'lock-timeout', message: String(error.message ?? error), transaction: { state: journal.state } }
@@ -2673,6 +2735,13 @@ export function createDesktopTransaction(options = {}) {
         refusals: completeState.refusals, transaction: completeState.transaction,
       }
     }
+    if (completeState.deferredConflict === true) {
+      return {
+        ok: false, status: 'needs-attention', code: completeState.code,
+        phase: completeState.phase, rel: completeState.rel, message: completeState.message,
+        transaction: completeState.transaction,
+      }
+    }
     if (completeState.deferredPending === true) {
       return {
         ok: true, status: 'restart-pending', code: completeState.code,
@@ -2716,7 +2785,6 @@ export function createDesktopTransaction(options = {}) {
     }
     const rolled = await rollbackTo({
       journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin,
-      guardPackageState: journal.direction === 'apply' && journal.state === 'restart-pending',
       fingerprintPackage,
       reason: 'recovery-mismatch',
     })
@@ -2753,10 +2821,14 @@ export function createDesktopTransaction(options = {}) {
       const current = await readStateFiles(profileDir)
       const inventory = await inventoryNow()
       for (const effect of record.effects.dependencies ?? []) {
-        if (effect.afterVersion === undefined || effect.afterFingerprint === undefined) continue
         const slot = effect.slot ?? effect.name
-        const plugin = (inventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
-        if (plugin === undefined || plugin.version !== effect.afterVersion || plugin.contentFingerprint !== effect.afterFingerprint) {
+        const afterExpected = effect.afterVersion === undefined ? undefined
+          : { version: effect.afterVersion, fingerprint: effect.afterFingerprint, source: effect.afterSource }
+        const actual = await diskSlotIdentity(slot, inventory)
+        const matchesAfter = afterExpected === undefined
+          ? actual === undefined
+          : actual !== undefined && identityMatches(actual, afterExpected)
+        if (!matchesAfter) {
           return { ok: false, status: 'blocked', code: 'package-third-state', message: `${slot} changed after the transaction and cannot be undone`, targetUntouched: true }
         }
       }
@@ -3157,9 +3229,10 @@ export function createDesktopTransaction(options = {}) {
       if (read.ok === false || read.text !== row.afterRow) return `row ${row.rowId} changed after the transaction`
     }
     const workspaceText = await optionalText(join(profileDir, 'pnpm-workspace.yaml')) ?? ''
+    const policy = parseAllowBuildsPolicy(workspaceText)
     for (const key of record.effects.builds ?? []) {
-      const pattern = new RegExp(`^\\s{2}${escapeRegExp(key)}:\\s*true\\s*$`, 'm')
-      if (!pattern.test(workspaceText)) return `build approval ${key} changed after the transaction`
+      const entry = policy.entries.find((candidate) => candidate.key === key)
+      if (entry === undefined || entry.value !== 'true') return `build approval ${key} changed after the transaction`
     }
     for (const effect of record.effects.files ?? []) {
       if (!(await portableWriteUnchanged(hydrateFileEffects([effect])[0]))) return `${effect.rel} changed after the transaction`

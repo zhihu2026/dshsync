@@ -44,17 +44,17 @@ export function installSpecs(installPlans) {
 }
 
 function yamlFlowScalar(value) {
-  // A flow scalar containing a flow indicator or space must be quoted, or the
-  // frozen install reads a truncated path.
-  if (/^[A-Za-z0-9_@/.-]+$/.test(value)) return value
-  return JSON.stringify(value)
+  // A flow scalar containing a flow indicator (,[]{}) must be quoted; the
+  // pinned pnpm single-quotes exactly those. Spaces stay unquoted.
+  if (/^[^\s"'\[\]{}*,]*$/.test(value) && !value.includes(',')) return value
+  return `'${value.replace(/'/g, "''")}'`
 }
 
 function yamlKeyScalar(value) {
-  // A mapping key that is not a plain scalar must be quoted; an unquoted key
-  // holding a colon reads as a nested mapping and breaks the lockfile.
-  if (/^[A-Za-z0-9_@/.-]+$/.test(value)) return value
-  return JSON.stringify(value)
+  // The pinned pnpm emits keys as unquoted plain scalars even with spaces or
+  // commas; only the `file:` prefix keeps the key from reading as a nested
+  // mapping, and that is already part of the key text.
+  return value
 }
 
 /**
