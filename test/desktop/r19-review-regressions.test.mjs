@@ -49,7 +49,7 @@ await corrupt('missing target order fails closed', (record) => { delete record.a
 await corrupt('changed DSH identity fails closed', (record) => { record.dshVersion = '0.0.0' })
 await corrupt('changed exact registry source fails closed', (record) => { record.after.inventory.plugins.find((entry) => entry.slot === 'dsh-new-bundle').source.version = '2.0.1' })
 await corrupt('empty target and actual fail closed', (record) => { record.after.inventory = { dshVersion: null, plugins: [], managedBundleOrder: null }; record.verification.actual = {} })
-await corrupt('array image bytes fail closed', (record) => { record.after.files['package.json'] = [...record.after.files['package.json']] })
+await corrupt('array image bytes fail closed', (record) => { record.after.files['package.json'] = Buffer.from(record.after.files['package.json']).toJSON().data })
 
 test('guarded offline requires loaded activation evidence', async () => {
   const fixture = await makeFixture()
@@ -113,39 +113,48 @@ test('deferred traces never fall through as ordinary proof', async () => {
 test('successful live order retry persists final controls and current raw digest', async () => {
   const fixture = await makeFixture()
   const host = makeLiveHost(fixture, { bundleReorder: true })
-  let orderPasses = 0
+  let toggles = 0
   const setBundleEnabled = host.pluginManager.setBundleEnabled.bind(host.pluginManager)
   host.pluginManager.setBundleEnabled = async (name, enabled) => {
-    if (enabled && name === 'dsh-new-bundle' && orderPasses === 0) {
-      orderPasses += 1
-      fixture.runner.failAdd.push({ message: 'first order pass intentionally leaves prior order\n' })
-      return setBundleEnabled(name, enabled)
-    }
-    if (!enabled && name === 'dsh-new-bundle' && orderPasses === 1) orderPasses = 2
+    toggles += 1
     return setBundleEnabled(name, enabled)
   }
+  const desiredManaged = ['dsh-other-bundle', 'dsh-new-bundle']
   const originalInventory = host.inventory.bind(host)
-  let inventoryCalls = 0
   let forcedVerificationFailure = false
   let retryObserved = false
   host.inventory = async () => {
-    inventoryCalls += 1
-    if (!forcedVerificationFailure && inventoryCalls >= 3) {
+    const result = await originalInventory()
+    const managed = result.bundleOrder.filter((name) => desiredManaged.includes(name))
+    if (!forcedVerificationFailure && JSON.stringify(managed) === JSON.stringify(desiredManaged)) {
       forcedVerificationFailure = true
-      retryObserved = true
-      const result = await originalInventory()
-      return { ...result, bundleOrder: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-new-bundle'] }
+      return {
+        ...result,
+        bundleOrder: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-new-bundle', 'dsh-other-bundle'],
+      }
     }
-    return originalInventory()
+    if (forcedVerificationFailure) retryObserved = true
+    return result
   }
+  const request = await requestFor(fixture, 'order-retry', {
+    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', ...desiredManaged],
+    rows: [],
+    managedSlots: desiredManaged,
+  })
+  request.packages.actions.push(installAction('dsh-other-bundle', '1.0.0', { kind: 'registry', name: 'dsh-other-bundle', version: '1.0.0' }, {
+    contentFingerprint: await fixture.packageFingerprint('dsh-other-bundle', '1.0.0'),
+  }))
   const tx = await createTransaction(fixture, { host })
-  const applied = await tx.apply(await requestFor(fixture, 'order-retry', { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-new-bundle'], rows: [], managedSlots: ['dsh-new-bundle'] }))
+  const applied = await tx.apply(request)
   assert.equal(applied.status, 'committed', JSON.stringify(applied))
   assert.equal(retryObserved, true)
+  assert.ok(toggles >= 4, `expected a reorder retry, saw ${String(toggles)} toggles`)
   const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  const finalManifest = JSON.parse(await fixture.file('package.json'))
+  assert.deepEqual(finalManifest.dsh.profile.bundles.slice(-2), desiredManaged)
   const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   const status = await fresh.status()
   assert.equal(status.lastCommitted.proof.verificationState, 'verified')
   assert.equal(status.lastCommitted.proof.rawAfterDigest, await fresh.localDigest())
-  assert.match(record.after.files['package.json'], /"dsh-new-bundle"/)
+  assert.deepEqual(JSON.parse(record.after.files['package.json']).dsh.profile.bundles.slice(-2), desiredManaged)
 })

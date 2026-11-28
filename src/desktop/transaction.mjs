@@ -247,6 +247,20 @@ function refusal(code, message, extra = {}) {
   return { code, message, ...extra }
 }
 
+async function committedCompletionEvidence(profileDir, journal, afterFiles) {
+  const currentControl = await readStateFiles(profileDir)
+  const filesOk = filesDigest(currentControl.files) === filesDigest(afterFiles)
+  const modesOk = PROFILE_FILES.every((name) => currentControl.modes[name] === journal.after?.modes?.[name])
+  const portableOk = await portableWritesApplied(hydrateFileEffects(journal.effects.files ?? []))
+  return { filesOk, modesOk, portableOk, ok: filesOk && modesOk && portableOk }
+}
+
+function failedCompletionVerification(verification, code) {
+  verification.ok = false
+  verification.mismatches.push({ code })
+  return verification
+}
+
 function filesDigest(files) {
   const hash = createHash('sha256')
   hash.update('dshsync-desktop-profile@1')
@@ -1226,6 +1240,15 @@ function ordinaryProofDigest(record) {
   return receiptDigest(ordinaryProofMaterial(record))
 }
 
+function ordinaryPlanBinding(record) {
+  try {
+    if (record.reason === 'row-not-yet-addressable'
+      || record.receiptApproval !== undefined || record.receiptReplay !== undefined
+      || record.effects?.deferredPlan !== undefined) return undefined
+    return { version: 1, digest: ordinaryProofDigest(record) }
+  } catch { return undefined }
+}
+
 function ordinaryProofBinding(record) {
   try {
     if (record.state !== 'committed' || record.direction !== 'apply'
@@ -1236,6 +1259,25 @@ function ordinaryProofBinding(record) {
       || record.verification?.ok !== true) return undefined
     return { version: 1, digest: ordinaryProofDigest(record) }
   } catch { return undefined }
+}
+
+function ordinaryPlanContinuous(journal) {
+  if (journal?.ordinaryPlanBinding === undefined) return true
+  const binding = journal.ordinaryPlanBinding
+  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return false
+  try { return binding.digest === ordinaryProofDigest(journal) } catch { return false }
+}
+
+function withoutOrdinaryProof(journal) {
+  if (ordinaryPlanContinuous(journal)) return journal
+  const { requestSummary, ordinaryPlanBinding, ...rest } = journal
+  const { semanticIdentity, ...summary } = requestSummary ?? {}
+  return { ...rest, requestSummary: summary }
+}
+
+function withOrdinaryPlanBinding(journal) {
+  const binding = ordinaryPlanBinding(journal)
+  return binding === undefined ? journal : { ...journal, ordinaryPlanBinding: binding }
 }
 
 function withOrdinaryProofBinding(committed) {
@@ -1966,7 +2008,7 @@ export function createDesktopTransaction(options = {}) {
         }
       }
       try {
-        await beginJournal(profileDir, journal)
+        await beginJournal(profileDir, withOrdinaryPlanBinding(journal))
       } catch (error) {
         if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
         throw error
@@ -2070,9 +2112,15 @@ export function createDesktopTransaction(options = {}) {
       if (typeof options.verifyNow === 'function') {
         const inventoryNowValue = await options.verifyNow()
         const verification = verifyProof(plan.expectedProof, inventoryNowValue)
-        const filesOk = filesDigest((await readStateFiles(profileDir)).files) === filesDigest(afterFiles)
-        verification.filesOk = filesOk
-        if (!filesOk) { verification.ok = false; verification.mismatches.push({ code: 'control-files-mismatch' }) }
+        const completion = await committedCompletionEvidence(profileDir, journal, afterFiles)
+        verification.filesOk = completion.filesOk
+        verification.modesOk = completion.modesOk
+        verification.portableOk = completion.portableOk
+        if (!completion.ok) {
+          if (!completion.filesOk) failedCompletionVerification(verification, 'control-files-mismatch')
+          if (!completion.modesOk) failedCompletionVerification(verification, 'control-modes-mismatch')
+          if (!completion.portableOk) failedCompletionVerification(verification, 'portable-file-mismatch')
+        }
         if (verification.ok === false) {
           const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'verify-failed' })
           return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
@@ -2082,7 +2130,7 @@ export function createDesktopTransaction(options = {}) {
         await deleteJournal(profileDir)
         return { ok: true, status: 'committed', transactionId, verification, application: { application: 'applied' }, evidence }
       }
-      const pending = { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'packaged-no-restart' }
+      const pending = withOrdinaryPlanBinding({ ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'packaged-no-restart' })
       await writeJournal(profileDir, pending)
       return {
         ok: true, status: 'restart-pending', transactionId,
@@ -2204,7 +2252,7 @@ export function createDesktopTransaction(options = {}) {
     journal.effects.order = null
     journal.bootId = currentBootId()
     try {
-      await beginJournal(profileDir, journal)
+      await beginJournal(profileDir, withOrdinaryPlanBinding(journal))
     } catch (error) {
       if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
       throw error
@@ -2534,10 +2582,10 @@ export function createDesktopTransaction(options = {}) {
     const afterControl = await readStateFiles(profileDir)
     journal.after = { files: afterControl.files, digest: afterControl.digest, modes: afterControl.modes, inventory: plan.expectedProof }
     if (restarted.length > 0) {
-      const pending = {
+      const pending = withOrdinaryPlanBinding({
         ...journal, state: 'restart-pending', pendingAt: nowStamp(now),
         reason: restarted[0].reason,
-      }
+      })
       await writeJournal(profileDir, pending)
       return {
         ok: true, status: 'restart-pending', transactionId,
@@ -2567,12 +2615,16 @@ export function createDesktopTransaction(options = {}) {
           const afterReorderInventory = await host.inventory()
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
-            const finalControl = await readStateFiles(profileDir)
-            const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification, after: { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof } })
-            await writeRecord(profileDir, 'committed', committed)
-            await deleteJournal(profileDir)
-            await clearCommittedBackups(transactionId)
-            return { ok: true, status: 'committed', transactionId, verification: reorderedVerification, application: { application: 'applied' }, evidence }
+            const completion = await committedCompletionEvidence(profileDir, journal, journal.after?.files)
+            if (completion.ok) {
+              const finalControl = await readStateFiles(profileDir)
+              const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification, after: { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof } })
+              await writeRecord(profileDir, 'committed', committed)
+              await deleteJournal(profileDir)
+              await clearCommittedBackups(transactionId)
+              return { ok: true, status: 'committed', transactionId, verification: reorderedVerification, application: { application: 'applied' }, evidence }
+            }
+            failedCompletionVerification(reorderedVerification, completion.filesOk ? completion.modesOk ? 'portable-file-mismatch' : 'control-modes-mismatch' : 'control-files-mismatch')
           }
         }
         const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'bundle-order-requires-restart' })
@@ -2588,6 +2640,12 @@ export function createDesktopTransaction(options = {}) {
         effect.afterFingerprint = plugin.contentFingerprint
         effect.afterSource = plugin.source ?? null
       }
+    }
+    const completion = await committedCompletionEvidence(profileDir, journal, journal.after?.files)
+    if (!completion.ok) {
+      failedCompletionVerification(verification, completion.filesOk ? completion.modesOk ? 'portable-file-mismatch' : 'control-modes-mismatch' : 'control-files-mismatch')
+      const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'verify-failed' })
+      return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
     }
     await writeJournal(profileDir, { ...journal, state: 'applied', verification })
     const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification })
@@ -2985,7 +3043,8 @@ export function createDesktopTransaction(options = {}) {
 
   async function commitVerifiedJournal(journal, targetInventory, inventory) {
     if (journal.direction === 'apply') {
-      const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory })
+      const proofJournal = withoutOrdinaryProof(journal)
+      const committed = withOrdinaryProofBinding({ ...proofJournal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory })
       await writeRecord(profileDir, 'committed', committed)
       await deleteJournal(profileDir)
       await clearCommittedBackups(journal.id)
@@ -3269,7 +3328,8 @@ export function createDesktopTransaction(options = {}) {
     }
     if (journal.state !== 'applying' && completeState.complete && input.rollbackAfterQuit !== true) {
       if (journal.direction === 'apply') {
-        const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory })
+        const proofJournal = withoutOrdinaryProof(journal)
+        const committed = withOrdinaryProofBinding({ ...proofJournal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory })
         const binding = verifiedReceiptBinding(committed)
         if (binding !== undefined) committed.receiptBinding = binding
         await writeRecord(profileDir, 'committed', committed)
@@ -3432,7 +3492,7 @@ export function createDesktopTransaction(options = {}) {
         requestSummary: { undoOf: record.id },
       }
       try {
-        await beginJournal(profileDir, journal)
+        await beginJournal(profileDir, withOrdinaryPlanBinding(journal))
       } catch (error) {
         if (error.code === 'EEXIST') return { ok: false, status: 'blocked', code: 'transaction-pending', message: 'another transaction journal exists' }
         throw error
@@ -3475,7 +3535,7 @@ export function createDesktopTransaction(options = {}) {
         await removeRecord(profileDir, 'committed')
         return { ok: true, status: 'undo-committed', verification }
       }
-      await writeJournal(profileDir, { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'packaged-no-restart' })
+      await writeJournal(profileDir, withOrdinaryPlanBinding({ ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'packaged-no-restart' }))
       return { ok: true, status: 'undo-pending', application: { application: 'restart-required', restartReason: 'packaged-no-restart' } }
     })
   }
