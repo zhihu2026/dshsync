@@ -465,3 +465,25 @@ instances exited normally (0 test processes remained, user PID 14056 alive).
   `稍后再试`); no exit confirmation was present for the disposable instance,
   so the user-supplied “退出 first” step had nothing to accept. Actual steps
   are recorded in the thirteenth checkpoint; no ordinary app was touched.
+
+## Fifteenth preparation: external first publish, folder binding, rollback measurement
+
+Preparation only — no live server, package, or Desktop was used; the
+`dsh备份` named collection on the user's Docker WebDAV was neither touched nor
+planned for test cleanup.
+
+- `scripts/acceptance/lib/external-publish.mjs` adds the external first-publish
+  driver: the publisher writes a local marker, publishes through the real owner
+  RPC, the published head and sealed revision are read back from the server and
+  unsealed independently, a second device adopts them, and the published bytes
+  must stay identical while the follower publishes nothing.
+- The product's WebDAV base URL is always `<owned collection>[/<folder>]`; a
+  folder is one safe path segment, and the plain-HTTP approval key is the
+  percent-encoded canonical path the product stores.
+- External P14 now rotates credentials onto a child of the owned collection
+  and approves that exact endpoint on its own owner.
+- External P8 runs the test-only host fixture transaction, restarts the
+  isolated instance and re-reads the owner inventory, then stays blocked with
+  the measurement: the final package still has to exercise its own in-product
+  transaction.
+- Tests use a deterministic in-memory DAV and synthetic sealed archives only.

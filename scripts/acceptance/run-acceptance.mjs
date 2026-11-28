@@ -9,6 +9,7 @@ import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
 import { externalPrivacyScenario, externalRestoreScenario, externalUnsupportedScenario } from './lib/external-scenarios.mjs'
+import { externalCredentialRotationScenario, externalFirstPublishScenario, externalRollbackMeasurementScenario, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
@@ -46,6 +47,7 @@ function parseArguments(argv) {
     if (argument.startsWith('--layers=')) options.layers = argument.slice('--layers='.length).split(',').filter(Boolean)
     else if (argument === '--keep') options.keep = true
     else if (argument === '--external-dav') options.externalDav = true
+    else if (argument.startsWith('--external-folder=')) options.externalFolder = argument.slice('--external-folder='.length)
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
     else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
@@ -57,7 +59,14 @@ function parseArguments(argv) {
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
   if (options.externalDav) {
-    const safeDrivers = new Set(['F0', 'F1', 'F2', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21', 'N0'])
+    const safeDrivers = new Set(['F0', 'F1', 'F2', 'F3', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21', 'N0'])
+    if (options.externalFolder !== undefined) {
+      const folder = options.externalFolder
+      if (folder.length === 0 || folder.length > 64 || /[/?#\\]/u.test(folder) || folder === '.' || folder === '..'
+          || /[\u0000-\u001f\u007f]/u.test(folder)) {
+        throw new Error('external folder must be one safe path segment')
+      }
+    }
     if (options.keep || options.preinitVault || options.layers.includes('apache') || !options.layers.includes('desktop')
         || !options.layers.includes('product') || !options.tarball || !options.drivers?.length
         || options.drivers.some(id => !safeDrivers.has(id))) {
@@ -525,12 +534,17 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     .sort((left, right) => orderFor(left.id) - orderFor(right.id))
     .map(scenario => dav?.mode !== 'external' ? scenario
       : scenario.id === 'P12' ? externalRestoreScenario
-        : scenario.id === 'P21' ? externalPrivacyScenario(scenario)
-          : externalUnsupportedScenario(scenario.id) ?? scenario)
+        : scenario.id === 'P14' ? externalCredentialRotationScenario
+          : scenario.id === 'P21' ? externalPrivacyScenario(scenario)
+            : scenario.id === 'F3' ? externalFirstPublishScenario
+              : scenario.id === 'P8' ? externalRollbackMeasurementScenario
+                : externalUnsupportedScenario(scenario.id) ?? scenario)
   for (const target of davTargets({ run, dav, apache })) {
     const request = target.mode === 'external' || target.mode === 'strong' ? dav.request : apache.request
     if (target.mode !== 'external') await mkcolIfNeeded(request, `/${target.namespace}`)
     const vaultBaseUrl = `${target.origin}/${target.namespace}`
+    const folder = target.mode === 'external' ? options.externalFolder : null
+    const productBaseUrl = productBaseUrlFor({ origin: target.origin, namespace: target.namespace, folder })
     if (preinitVault) {
       await preinitVaultNamespace({ request, baseUrl: vaultBaseUrl, vaultId: 'default' })
       report.notes.push(`preinitialized synthetic DAV collections under ${vaultBaseUrl}/dshsync/v1/default (no product records)`)
@@ -544,7 +558,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       readOwnerInventory,
       dav: { ...target, mode: target.mode },
       passphrase, wrongPassphrase, passphraseMarker,
-      connection: { baseUrl: vaultBaseUrl, username: target.username, password: target.password },
+      connection: { baseUrl: productBaseUrl, username: target.username, password: target.password },
+      externalFolder: folder,
       lowerApp,
       restartInstance: instance => relaunchInstance(instance),
       upgradeInstance: instance => relaunchInstance(instance, { appPath: DEFAULT_APP }),
@@ -570,7 +585,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
     if (target.mode === 'external') {
-      await approveExternalHttp([session.rpcA, session.rpcB], vaultBaseUrl)
+      await approveExternalHttp([session.rpcA, session.rpcB], plainHttpEndpointFor(productBaseUrl))
       await dav.acquire()
       recordScenario(report, { id: 'S2', title: 'External DAV test collection', status: 'pass', evidence: [{ source: 'observed', detail: 'Unique collection created and ownership marker independently verified' }] })
     }

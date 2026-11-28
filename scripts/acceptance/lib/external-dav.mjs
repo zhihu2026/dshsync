@@ -26,9 +26,10 @@ export async function createExternalDav({ origin, username, password, fetchImpl 
         || /[?#\\]/u.test(path) || path.split('/').some(part => part === '.' || part === '..' || /%/u.test(part))) {
       throw new Error('external DAV request is outside owned scope')
     }
+    const encoded = path.split('/').map(part => encodeURIComponent(part)).join('/')
     let response
     try {
-      response = await fetchImpl(base + path, {
+      response = await fetchImpl(base + encoded, {
         method, body, headers: { ...headers, authorization }, redirect: 'manual', signal: AbortSignal.timeout(30_000),
       })
     } catch { throw new Error('external DAV request failed') }
