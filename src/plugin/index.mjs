@@ -11,6 +11,7 @@
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { hostBootId } from './boot.mjs'
 import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
 import { createLocalSettings, coordinatorSettingsOf, localSettingsPatchFromCoordinator } from './settings.mjs'
 import { createSecretStore } from './secrets.mjs'
@@ -113,6 +114,9 @@ export async function apply(ctx, config = {}) {
 
   const service = new DshSyncService(ctx, {
     settings, secrets, desktop, coordinator, stateDir, scheduler: null,
+    runningHost: ports.available && typeof ports.hostAdapter?.readInventory === 'function'
+      ? async () => ({ bootId: hostBootId(), inventory: await ports.hostAdapter.readInventory() })
+      : null,
     roots: { 'dsh-home': profile.home, 'agents-home': process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents') },
     profileDir: profile.dir,
   })

@@ -139,6 +139,7 @@ export class DshSyncService extends ServiceBase {
     this.coordinator = options.coordinator
     this.stateDir = options.stateDir
     this.scheduler = options.scheduler ?? null
+    this.runningHost = options.runningHost ?? null
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
@@ -511,7 +512,22 @@ export class DshSyncService extends ServiceBase {
       if (state === 'confirmed' || state === undefined) {
         return { status: 'noop', operation: 'recover', code: 'nothing-to-recover', transaction: before?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false } }
       }
-      const result = await coordinator.recover()
+      let recoverOptions = {}
+      if (before?.transaction?.restartRequired === true && typeof this.runningHost === 'function') {
+        try {
+          const runningHost = await this.runningHost()
+          if (isPlainObject(runningHost)
+            && typeof runningHost.bootId === 'string' && runningHost.bootId.length > 0
+            && isPlainObject(runningHost.inventory)) {
+            recoverOptions = { runningHost }
+          }
+        } catch {
+          recoverOptions = {}
+        }
+      }
+      const result = Object.keys(recoverOptions).length > 0
+        ? await coordinator.recover(recoverOptions)
+        : await coordinator.recover()
       let status = null
       try {
         status = await coordinator.status()

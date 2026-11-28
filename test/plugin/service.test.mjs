@@ -429,3 +429,35 @@ test('a submitted draft secret stays local to its own request during concurrent 
     },
   )
 })
+
+test('recover forwards only trusted runningHost for restart-pending and never a journal identity', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
+  const recoverInputs = []
+  const coordinator = createFakeCoordinator({
+    async status() { return { transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true }, devices: [] } },
+    async recover(input) { recoverInputs.push(input); return { status: 'applied', code: 'local-verified-applied', undoRevision: 'undo-recover' } },
+  })
+  const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator },
+    runningHost: async () => ({ bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } }),
+  })
+  await service.recover()
+  assert.equal(recoverInputs.length, 1)
+  assert.deepEqual(recoverInputs[0], { runningHost: { bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } } })
+  assert.equal(Object.hasOwn(recoverInputs[0], 'expectedTransaction'), false, 'no raw journal identity crosses from the owner')
+
+  const plainCalls = []
+  const plainCoordinator = createFakeCoordinator({
+    async status() { return { transaction: { state: 'pending', reason: 'remote-pending', restartRequired: false }, devices: [] } },
+    async recover(input) { plainCalls.push(input); return { status: 'noop' } },
+  })
+  const plain = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator: plainCoordinator },
+    runningHost: async () => { throw new Error('must not be called') },
+  })
+  await plain.recover()
+  assert.deepEqual(plainCalls, [undefined], 'non-restart recovery omits runningHost and calls recover() without input')
+})
