@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 24)
+# M4 evidence — portable snapshot and privacy boundary (review round 25)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -227,14 +227,21 @@ node --test 'test/snapshot/*.test.mjs'
    recorded as a post-fix guard rather than a baseline replay. The nested-chain and
    ordinary nested-capture tests are ordinary synthetic guards. No exploit/race/
    disclosure reproduction.
-25. Existing tests were updated only for intentional API/reason shifts; failures
+25. After reviewer-x, `test/snapshot/review-x.test.mjs` added 3 tests. This finding is
+   static: the first-read gap is only observable if the canonical path changes between
+   admission and read, so no baseline race/disclosure reproduction was attempted. The
+   new checks are production ordinary fixtures (a top-level linked marker whose target
+   is allowed under a different explicit grant, and an AGENTS read in a linked home
+   under an explicit ancestor) plus an inert admission-map case. All 3 pass on the fix;
+   they are post-fix guards, not a baseline RED replay.
+26. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **153 tests, 153 pass, 0 fail** (`/tmp/m4-review-w-scoped.log`).
-Combined vault/plan/snapshot suite: **393 tests, 393 pass, 0 fail**
-(`/tmp/m4-review-w-combined.log`).
+Final run: **156 tests, 156 pass, 0 fail** (`/tmp/m4-review-x-scoped.log`).
+Combined vault/plan/snapshot suite: **396 tests, 396 pass, 0 fail**
+(`/tmp/m4-review-x-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -258,6 +265,7 @@ Combined vault/plan/snapshot suite: **393 tests, 393 pass, 0 fail**
 | `review-u.test.mjs` | 4 | round-21 reviewer: native descriptor-relative bounded directory listing (successful entries, entry-budget failure with no names, anchor mismatch with no names), wrapper buffering after success, and ordinary overlapping home/skill logical scopes retained independently |
 | `review-v.test.mjs` | 5 | round-22 reviewer: narrower explicit grant priority, zero-hop anchor identity refusal with no names, per-directory `name-bytes-limit` distinct from shared `work-limit`, byte-limited nested directory leaves sibling skill and second AGENTS root, locale-independent alias order; ordinary synthetic files/inert maps |
 | `review-w.test.mjs` | 4 | round-23 reviewer: the byte-cap crossing entry is counted as inspected, a wrong nested chain emits no names, admitted parent identity is immutable in the capture map, and ordinary nested marker/resource/dual-AGENTS capture stays deterministic |
+| `review-x.test.mjs` | 3 | round-24 reviewer: top-level skill origin is admitted/list-verified before a cross-grant linked marker, linked-home AGENTS uses the admitted canonical home identity under its explicit ancestor, and inert admission ids keep a parent while recording a child |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -413,14 +421,22 @@ Evidence highlights:
   the earlier explicit `{anchor, identity}` is reused instead of creating a conflicting
   admission.
 - Canonical directory identities are cumulative and immutable for the capture.
-  Explicit roots are seeded at approval; each home/skill anchor and each accepted or
-  newly observed directory component is recorded once in `state.directoryIdentities`.
-  A later observation with a different admitted identity fails closed instead of
-  replacing the stored parent. Top-level, nested listing and marker/resource read
-  requests all build their chain from this map (the final directory uses the identity
-  observed at entry acceptance), so the same logical skill's listing, marker, bytes and
-  omissions cannot come from different directory objects. The zero-hop case also
-  verifies the admitted identity equals the anchor binding.
+  Explicit roots are seeded at approval. Initial admission is the sole place that
+  records each canonical home's **own** observed identity separately from the selected
+  grant, and each top-level skill root's own observed identity; top-level skill directory
+  entries record their own identity on acceptance before any marker read. A later
+  observation with a different admitted identity fails closed instead of replacing the
+  stored parent. Top-level, nested listing and marker/resource read requests build their
+  chain from this map (the final directory uses the identity observed at entry
+  acceptance), so the same logical skill's listing, marker, bytes and omissions cannot
+  come from different directory objects. The zero-hop case also verifies the admitted
+  identity equals the anchor binding.
+- A directory-skill marker is resolved (metadata only), the originating directory is
+  listed and verified under its logical grant, and only then is the marker read
+  accepted. If the marker target is a stable link allowed under a different explicit
+  grant, the origin proof completes first; no item or blob is accepted from that skill
+  scope before that proof. Top-level listing then reuses the verified entries instead
+  of listing the directory a second time.
 - Listings call the same native helper's bounded `list` operation. The anchor is
   resolved through the no-follow canonical component walk; every intermediate and final
   chain identity is verified before `fdopendir` returns names. Entry count exhaustion

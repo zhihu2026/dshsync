@@ -548,6 +548,7 @@ async function captureSkillTree(state, options) {
   const {
     directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker, scopeKey, admittedIdentity,
   } = options;
+  const prelistedEntries = options.entries;
   if (state.outputExhausted || state.workExhausted) return;
   if (depth > state.limits.maxDepth) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, 'too-deep');
@@ -563,13 +564,16 @@ async function captureSkillTree(state, options) {
   }
   state.activeDirectories.add(directoryReal);
   state.traversedDirectories.add(directoryReal);
-  const listing = await listDirectoryVerified(state, directoryReal, state.allowedRoots, scopeKey, admittedIdentity);
-  if (listing.reason !== undefined) {
-    state.activeDirectories.delete(directoryReal);
-    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, listing.reason);
-    return;
+  let entries = prelistedEntries;
+  if (entries === undefined) {
+    const listing = await listDirectoryVerified(state, directoryReal, state.allowedRoots, scopeKey, admittedIdentity);
+    if (listing.reason !== undefined) {
+      state.activeDirectories.delete(directoryReal);
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, listing.reason);
+      return;
+    }
+    entries = listing.entries;
   }
-  const entries = listing.entries;
 
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
@@ -797,6 +801,15 @@ async function captureSkillRoot(state, options) {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'duplicate-target');
         continue;
       }
+      const originIdentity = await rememberDirectoryIdentity(
+        state,
+        resolved.realPath,
+        identityKey(resolved.info),
+      );
+      if (originIdentity.reason !== undefined) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, originIdentity.reason);
+        continue;
+      }
       const skillFile = join(resolved.realPath, 'SKILL.md');
       const skillResolved = await resolveEntry(skillFile, scopedRoots, state.privateRoots).catch((error) => ({
         kind: error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? 'missing' : 'unreadable',
@@ -834,6 +847,17 @@ async function captureSkillRoot(state, options) {
         continue;
       }
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath)) continue;
+      const skillListing = await listDirectoryVerified(
+        state,
+        resolved.realPath,
+        scopedRoots,
+        scopeKey,
+        identityKey(resolved.info),
+      );
+      if (skillListing.reason !== undefined) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, skillListing.reason);
+        continue;
+      }
       const markerCaptured = await captureFile(state, {
         realPath: skillResolved.realPath,
         logicalPath: markerLogicalPath,
@@ -853,6 +877,7 @@ async function captureSkillRoot(state, options) {
         skipMarker: true,
         scopeKey,
         admittedIdentity: identityKey(resolved.info),
+        entries: skillListing.entries,
       });
     } else if (entry.name.endsWith('.md')) {
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
@@ -1061,6 +1086,12 @@ export async function captureGlobalFiles(options) {
     if (!homeInfo.isDirectory()) {
       addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'home-unreadable');
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'home-unreadable');
+      continue;
+    }
+    const homeIdentity = await rememberDirectoryIdentity(state, homeReal, identityKey(homeInfo));
+    if (homeIdentity.reason !== undefined) {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', homeIdentity.reason);
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', homeIdentity.reason);
       continue;
     }
     const explicitBase = containingRoot(approvedRoots, homeReal);
