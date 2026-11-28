@@ -270,16 +270,16 @@ export function buildDesktopPort(options = {}) {
     const unsafeOmission = projectedOmissions.some((entry) => {
       if (entry.category === 'global') return true;
       if (entry.category !== undefined && entry.category !== 'instruction' && entry.category !== 'skill') return false;
-      const overlaps = (file) => {
-        if (entry.category !== undefined && file.category !== entry.category) return false;
-        if (entry.scope !== undefined && entry.scope !== file.root) return false;
+      const overlapsFile = (category, root, path) => {
+        if (entry.category !== undefined && category !== entry.category) return false;
+        if (entry.scope !== undefined && entry.scope !== root) return false;
         if (!entry.path) return true;
-        return file.path === entry.path || file.path.startsWith(`${entry.path}/`);
+        return path === entry.path || (typeof path === 'string' && path.startsWith(`${entry.path}/`));
       };
-      if (deletedFiles.some(overlaps)) return true;
+      if (deletedFiles.some((file) => overlapsFile(file.category, file.root, file.path))) return true;
       return [...changedFiles].some((key) => {
         const item = resultByKey.get(key) ?? currentByKey.get(key);
-        return item?.kind === 'file' && overlaps(item.value);
+        return item?.kind === 'file' && overlapsFile(item.category, item.value?.root, item.value?.path);
       });
     });
     if (unsafeOmission) {
@@ -426,7 +426,7 @@ export function buildDesktopPort(options = {}) {
     apply,
     ...(typeof transaction.localDigest === 'function' ? { localDigest: () => transaction.localDigest() } : {}),
     ...(typeof transaction.status === 'function' ? { status: () => transaction.status() } : {}),
-    ...(typeof transaction.recover === 'function' ? { recover: () => transaction.recover() } : {}),
+    ...(typeof transaction.recover === 'function' ? { recover: (options) => transaction.recover(options) } : {}),
   };
 }
 

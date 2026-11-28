@@ -9,7 +9,7 @@
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
 | M4 snapshot | wt-4 工作树 | `901fd61` |
-| M5 desktop transaction | wt-5 工作树 | `6a80e4c`（R5 契约提交；文档 tip `da29e32`） |
+| M5 desktop transaction | wt-5 工作树 | `880f589`（R6 契约提交；文档 tip `c86e73b`） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 102
-# pass 102
+# tests 105
+# pass 105
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 76 total, pass 11, fail 0, skipped 65
+# tests 79 total, pass 12, fail 0, skipped 67
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 102/102 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 105/105 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **102 tests / 102 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R6 `880f589`、M10 `f727960` → **105 tests / 105 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -374,3 +374,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - 类别基线：持久化 subset（如关闭 instruction）在 subset 内正常 preview/apply，不因 partial 被 generic 拒绝；完成时不再推进全局 base（fullCategoryScope 才推进），因此后续重开分类会 pull 服务器未采用变更而不是误判本地编辑。新增 persisted-subset→rejoin 测试（P19/F2 形态）。ad-hoc 覆盖 categories 且无 rejoin/release 的 ready 仍 `scoped-base-unsupported`（safe override）。
 - 连接 ownership：mutating 调用遇到已绑定连接变化时不再 reset+restore，而是返回 `blocked/connection-changed` 并要求显式 `connect`；connect 只在成功验证/注册后持久化新连接，失败保留旧 state。未绑定 WAL 仍拒绝。旧的“refused apply 保留 state”测试改为断言零写入的 `connection-changed`。
 - M5 绑定：recovery 读取只读 `desktop.status()`；journal 缺 `id`/`planRevision` 时返回 `unknown/desktop-transaction-unverified` 且 pending 保留、`recover()` 不调用（新增测试）；direction/planRevision/可用 digest 不匹配返回 `desktop-transaction-mismatch`。M5 的 id/digest 字段仍等待 owner 契约。
+
+
+## R9（M5 R6 identity binding / omission selector / automaticTick）证据
+
+- M5 R6 `880f589` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
+- `desktop-port` recover 接受 `{expectedTransaction, runningHost}`；engine `recover(options)` 校验 runningHost inventory dshVersion 与 operation pinned version 后才传给 M5。
+- 文件 omission 选择器改为使用 item 顶层 category（修复 `item.value.category` 误读）；真实 root-ancestor-symlink omission 仍阻断并返回 bounded `{area,reason,category,name}`，无 path/值。
+- automaticTick 在 blocked/conflict/stale/confirmation 时不覆盖 foreground `lastPreview`；ready/noop 仍由 tick 正常 apply/consume。新增 conflict foreground→tick→apply 测试。
+- 未完成：M5 semantic/control digest 分离（reviewer-g finding 8）未落地；真实 M5 join 的 recovery 仍 fail closed。Apache/live Host/M7/M8 packaged F1/F2 未运行。

@@ -397,6 +397,19 @@ export function createSyncEngine(ports = {}) {
     return true;
   }
 
+  async function captureDesktopTransactionId(op, planRevision) {
+    if (typeof desktop.status !== 'function') return;
+    let status;
+    try { status = await desktop.status(); } catch { return; }
+    const journal = status?.transaction;
+    if (!journal || typeof journal.id !== 'string') return;
+    if (typeof journal.planRevision === 'string' && journal.planRevision !== planRevision) return;
+    op.desktopTransactionId = journal.id;
+    if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
+    if (typeof journal.mode === 'string') op.desktopMode = journal.mode;
+    if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
+  }
+
   async function captureLocal() {
     const capture = await desktop.capture({ categories: null });
     if (!isPlainObject(capture) || !Array.isArray(capture.items)) {
@@ -1882,6 +1895,14 @@ export function createSyncEngine(ports = {}) {
       } catch (error) {
         applied = { status: 'unknown', code: describeError(error).code };
       }
+      if (applied?.status !== 'applied' && applied?.status !== 'committed') {
+        await captureDesktopTransactionId(op, planObject.revision);
+        if (op.desktopTransactionId) {
+          op.desktopTransactionId = op.desktopTransactionId;
+          state.operation = op;
+          await writeState(state);
+        }
+      }
       const mapped = await mapLocalApply({
         result: applied,
         state,
@@ -1948,6 +1969,12 @@ export function createSyncEngine(ports = {}) {
     const preDigest = localDigest(planObject, context.local);
 
     if (status === 'applied' || status === 'committed') {
+      if (typeof result.transactionId === 'string') op.desktopTransactionId = result.transactionId;
+      await captureDesktopTransactionId(op, op.planRevision);
+      if (op.desktopTransactionId) {
+        state.operation = op;
+        await writeState(state);
+      }
       let post;
       try {
         post = await captureLocal();
@@ -2143,12 +2170,14 @@ export function createSyncEngine(ports = {}) {
       if (!settings.follow || settings.intervalMinutes === 0) {
         return { status: 'noop', operation: 'auto', code: 'schedule-disabled', changed: { local: 0, remote: 0 } };
       }
+      const savedPreview = lastPreview;
       const previewed = await preview({
         mode: settings.mode,
         categories: options.categories ?? settings.categories,
         choices: [],
         firstJoinAuthority: 'server',
       });
+      if (!['ready', 'noop'].includes(previewed.status) || previewed.confirmation?.required) lastPreview = savedPreview;
       const note = (result) => exclusive(async () => {
         if (['noop', 'blocked', 'conflict', 'stale-preview'].includes(result.status)) {
           const current = await readState();
@@ -3160,7 +3189,7 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
-  async function recover() {
+  async function recover(options = {}) {
     return exclusive(async () => {
       const state = await readState();
       try {
@@ -3299,6 +3328,13 @@ export function createSyncEngine(ports = {}) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
           }
         }
+        let recoveryExpectedTransaction = null;
+        if (options.runningHost && typeof op.localDshVersion === 'string') {
+          const runningVersion = options.runningHost.inventory?.dshVersion;
+          if (typeof runningVersion !== 'string' || tryIdentity(runningVersion) !== tryIdentity(op.localDshVersion)) {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-version-mismatch', message: '运行中的 Host 版本与操作记录不一致。', pending: sanitizePending(op) };
+          }
+        }
         if (typeof desktop.status === 'function' && op.kind !== 'repairRemote') {
           let desktopStatus;
           try { desktopStatus = await desktop.status(); } catch {
@@ -3309,26 +3345,41 @@ export function createSyncEngine(ports = {}) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
             }
             const journal = desktopStatus.transaction;
-            if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string') {
+            if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string'
+              || typeof op.desktopTransactionId !== 'string') {
               return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '本机事务日志缺少可信身份，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
             }
-            if (journal.direction !== 'apply') {
-              return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务方向与待恢复操作不一致。', pending: sanitizePending(op) };
+            const identityMismatch = journal.id !== op.desktopTransactionId
+              || journal.direction !== 'apply'
+              || journal.planRevision !== op.planRevision
+              || (typeof journal.dshVersion === 'string' && typeof op.localDshVersion === 'string' && journal.dshVersion !== op.localDshVersion)
+              || (typeof journal.mode === 'string' && typeof op.mode === 'string' && journal.mode !== op.mode);
+            if (identityMismatch) {
+              return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的身份不一致。', pending: sanitizePending(op) };
             }
-            if (journal.planRevision !== op.planRevision) {
-              return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的计划不一致。', pending: sanitizePending(op) };
+            const semanticFields = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
+            const semanticUnverified = semanticFields.some((field) => typeof journal[field] !== 'string' || typeof op[field] !== 'string' || journal[field] !== op[field]);
+            if (semanticUnverified) {
+              return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: 'M5 日志尚未提供与本次调用一致的可信语义摘要，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
             }
-            for (const field of ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest']) {
-              if (typeof journal[field] === 'string' && typeof op[field] === 'string' && journal[field] !== op[field]) {
-                return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志的证明与待恢复操作不一致。', pending: sanitizePending(op) };
-              }
-            }
+            recoveryExpectedTransaction = {
+              id: journal.id,
+              direction: 'apply',
+              planRevision: journal.planRevision,
+              ...(typeof journal.dshVersion === 'string' ? { dshVersion: journal.dshVersion } : {}),
+              ...(typeof journal.mode === 'string' ? { mode: journal.mode } : {}),
+              approvedSnapshotDigest: journal.approvedSnapshotDigest,
+              approvedLocalDigest: journal.approvedLocalDigest,
+              expectedAfterSnapshotDigest: journal.expectedAfterSnapshotDigest,
+            };
           }
         }
         if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote') {
           let recovered;
           try {
-            recovered = await desktop.recover();
+            recovered = await desktop.recover(recoveryExpectedTransaction === null
+              ? undefined
+              : { expectedTransaction: recoveryExpectedTransaction, ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }) });
           } catch (error) {
             return { status: 'unknown', operation: 'recover', code: 'desktop-recovery-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-recovery-failed', restartRequired: false } };
           }

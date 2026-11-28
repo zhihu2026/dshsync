@@ -258,6 +258,37 @@ test('a pending M5 journal without trusted identity stays unverified and is not 
   assert.deepEqual({ status: result.status, code: result.code ?? null, recovered, pending: Boolean((await stateStore.read()).operation) }, { status: 'unknown', code: 'desktop-transaction-unverified', recovered: false, pending: true });
 });
 
+test('recovery binds the exact M5 journal identity and passes expectedTransaction to the writer', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision })).status, 'unknown');
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const pending = await stateStore.read();
+  pending.operation.desktopTransactionId = 'tx-bound';
+  pending.operation.localDshVersion = world.versions[DEVICE_B];
+  await stateStore.write(pending);
+  const op = (await stateStore.read()).operation;
+  let recoverOptions = null;
+  const desktop = {
+    ...world.desktops[DEVICE_B],
+    async status() {
+      return { transaction: { state: 'applying', direction: 'apply', id: 'tx-bound', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: op.mode, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } };
+    },
+    async recover(options) { recoverOptions = options; return { status: 'committed', transactionId: 'tx-bound' }; },
+  };
+  const fresh = engineFor(world, DEVICE_B, { desktop, stateStore });
+  const result = await fresh.recover();
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  assert.equal(recoverOptions.expectedTransaction.id, 'tx-bound');
+  assert.equal(recoverOptions.expectedTransaction.planRevision, op.planRevision);
+  assert.equal(recoverOptions.expectedTransaction.direction, 'apply');
+});
+
 test('a replayed pure pull records the verified remote revision as its base', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
@@ -275,6 +306,23 @@ test('a replayed pure pull records the verified remote revision as its base', { 
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'green');
   const head = await world.stores[DEVICE_A].readHead();
   assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
+});
+
+test('a blocked automatic tick preserves the foreground choice preview for a later apply', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  world.desktops[DEVICE_B].setItem(settingItem(key, 'red'));
+  const foreground = await world.engines[DEVICE_B].preview({});
+  assert.equal(foreground.status, 'conflict', JSON.stringify(foreground));
+  const tick = await world.engines[DEVICE_B].automaticTick();
+  assert.equal(['blocked', 'conflict', 'stale-preview'].includes(tick.status), true, JSON.stringify(tick));
+  const applied = await world.engines[DEVICE_B].apply({ revision: foreground.observation.planRevision, choices: [{ key, choice: 'remote' }] });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'green');
 });
 
 test('a partial-category no-op does not advance the global common base', { skip: SKIP }, async (t) => {

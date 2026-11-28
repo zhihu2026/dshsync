@@ -429,6 +429,29 @@ test('M4 protected target rows are refused by the bridge before M5', { skip: sna
   assert.equal(m5Called, false);
 });
 
+test('a file-root omission matches the item category, not item.value.category', async () => {
+  let committed = false;
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => fakeSnapshot(),
+    projectSnapshot: ({ snapshot }) => ({
+      files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: Buffer.from('v2\n'), mode: 0o644 }], omissions: [{ category: 'instruction', scope: 'agents-home', reason: 'root-ancestor-symlink' }] },
+      plugins: { actions: [], blocked: false },
+      configs: { rows: [], changes: [], applied: [], blocked: false },
+      blocked: false,
+      snapshot,
+    }),
+    transaction: { async apply() { committed = true; return { status: 'committed' }; } },
+  });
+  const current = await port.capture();
+  const item = structuredClone(current.items.find((entry) => entry.key.startsWith('file:instruction')));
+  item.value.contentDigest = 'sha256:v2';
+  item.fingerprint = 'sha256:changed';
+  const out = await port.apply({ actions: [{ key: item.key, kind: 'file', action: 'restore', item }], blobs: new Map([['sha256:v2', Buffer.from('v2\n')]]) });
+  assert.deepEqual({ status: out.status, code: out.code, committed, refusals: out.refusals }, { status: 'rejected', code: 'projection-incomplete', committed: false, refusals: [{ area: 'file', reason: 'root-ancestor-symlink', category: 'instruction', name: 'agents-home' }] });
+});
+
 test('plugin provenance omissions do not block file effects; global omissions do with safe refusals', async () => {
   const make = (omissions) => {
     let committed = false;
