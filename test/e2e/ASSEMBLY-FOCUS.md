@@ -169,3 +169,5 @@ Fresh empty DAV, managed wrapper omitted from focused runs.
   blocked; F2/P2 aborted, no further mutations.
 
 `
+
+B adoption retest additions (pending fixed pin): plain preview must be read-only with real head/confirmation, a supplied wrong `expectedHeadGeneration` stays stale, adoption updates local bytes with no remote revision change.

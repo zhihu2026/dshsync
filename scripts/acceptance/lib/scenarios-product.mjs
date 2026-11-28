@@ -363,9 +363,22 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(remote.revisionBytes !== null, 'seed did not produce a sealed revision')
         const { plaintext } = unsealEnvelope(remote.revisionBytes, session.passphrase)
         assert(plaintext.includes(marker), 'sealed archive does not contain the first-seed instruction marker')
+        const remoteBeforeB = session.remoteFingerprint(await session.remoteOf(vault))
+        const stale = await session.rpcB.preview({ expectedHeadGeneration: 'wrong-generation' })
+        assert.equal(stale?.status, 'stale-preview', `wrong expected generation preview ${String(stale?.status)}`)
+        assert.equal(stale?.code, 'head-generation-mismatch')
+        assert.equal(session.remoteFingerprint(await session.remoteOf(vault)), remoteBeforeB,
+          'stale-preview check changed the remote head')
+        const localBeforeB = session.stateOf(session.b)
         const adopt = await session.rpcB.preview({})
         assert(['ready', 'conflict'].includes(adopt?.status), `follower preview ${String(adopt?.status)} code=${String(adopt?.code)}`)
         assert(adopt?.plan?.revision !== undefined, 'follower preview produced no plan for adoption')
+        assert(typeof (adopt?.observation?.headGeneration ?? adopt?.confirmation?.headGeneration) === 'string',
+          'follower preview has no actual head generation')
+        assert(typeof (adopt?.observation?.confirmationTag ?? adopt?.confirmation?.confirmationTag) === 'string',
+          'follower preview has no confirmation tag')
+        assert(compareScopes(localBeforeB.scopes, session.stateOf(session.b).scopes).equal,
+          'follower preview mutated local bytes')
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
         assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
