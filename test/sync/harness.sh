@@ -34,4 +34,4 @@ git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mj
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
-node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs
+node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs

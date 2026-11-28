@@ -2153,6 +2153,33 @@ export function createSyncEngine(ports = {}) {
     state.resumeFollow = null;
   }
 
+  /**
+   * The pending Desktop journal that belongs to this operation, if any.
+   *
+   * A writer that answered "unknown" may still have parked a transaction for
+   * a later activation. Such a transaction is not done: the local bytes it
+   * wrote are not a completion proof. The journal is tied to this operation
+   * by the bound transaction identity, or — when no identity was bound — by
+   * naming this exact plan revision.
+   */
+  async function matchedPendingJournal(op) {
+    if (typeof desktop.status !== 'function') return null;
+    let status;
+    try { status = await desktop.status(); } catch { return null; }
+    if (!status || typeof status !== 'object') return null;
+    if (status.invalidJournal === true) return null;
+    const journal = status.transaction ?? null;
+    if (!journal || typeof journal !== 'object') return null;
+    const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
+    if (bound) {
+      if (journal.id !== op.desktopTransactionId) return null;
+    } else {
+      if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return null;
+    }
+    if (journal.state === 'committed') return null;
+    return journal;
+  }
+
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
     const status = result?.status;
     const transaction = transactionFromResult(result);
@@ -2260,6 +2287,28 @@ export function createSyncEngine(ports = {}) {
     if (post) {
       const afterSnapshotDigest = fullSnapshotDigest(post);
       if (afterSnapshotDigest === op.expectedAfterSnapshotDigest) {
+        // A parked Desktop transaction is not completion: the local bytes may
+        // already match while M5 still has to activate the write. Keep the
+        // durable identity and make no undo or base claim.
+        const pendingJournal = await matchedPendingJournal(op);
+        if (pendingJournal) {
+          op.phase = 'local-pending';
+          op.reason = 'desktop-transaction-pending';
+          op.transaction = {
+            state: 'pending',
+            reason: typeof pendingJournal.state === 'string' ? pendingJournal.state : 'pending',
+            restartRequired: pendingJournal.state === 'restart-pending',
+          };
+          state.operation = op;
+          state.localTransaction = op.transaction;
+          return {
+            status: 'pending',
+            code: 'desktop-transaction-pending',
+            message: '本机写入已排队，尚需 Desktop 完成激活，尚未视为完成。',
+            pending: sanitizePending(op),
+            transaction: op.transaction,
+          };
+        }
         await completeOperation(state, op, headForBase);
         return null;
       }
@@ -3423,30 +3472,100 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * A remote-only publish has no local effect, so it is proven by the
-   * published revision alone: the revision must be readable, decryptable and
-   * decodable, and it must be the revision this operation published. A later
-   * local edit neither proves nor disproves it, so the local bytes are not
-   * inspected and the local change is preserved.
+   * A remote-only publish has no local effect, so it is proven only by the
+   * authenticated head.
+   *
+   * Landed evidence is one of:
+   * - the four-field committed observation this coordinator recorded from its
+   *   own successful publish (a 200/unchanged response plus a verified
+   *   revision read);
+   * - the current head being exactly the published revision;
+   * - the current head's own parent being the published revision, which means
+   *   the next committed snapshot was built on it.
+   *
+   * An uploaded immutable revision body, or a history record, is never proof
+   * of commitment by itself: this vault writes the revision before the head,
+   * so a body can exist without the pointer ever moving. A head that is
+   * provably unrelated (a root head, or a child of the pre-attempt head) is
+   * definite non-landing. Everything else stays unknown.
    */
-  async function completeRemoteOnly(state, op) {
-    if ((op.localActions ?? []).length > 0) return null;
-    // The revision this operation published: the committed observation when
-    // the write was confirmed, otherwise the attempted target revision.
-    const revisionId = op.committed?.revision
-      ?? (op.target?.revisionId ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null);
-    if (typeof revisionId !== 'string' || revisionId.length === 0) return null;
-    try {
-      const revision = await store.readRevision(revisionId);
-      const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
-      const document = await documents.decode(entries);
-      if (!Array.isArray(document.items)) return null;
-    } catch {
-      return null;
+  async function classifyRemoteCommit(op, headRead) {
+    const committed = op.committed && typeof op.committed.revision === 'string' ? op.committed : null;
+    if (committed) {
+      return { status: 'landed', revision: committed.revision, generation: committed.generation ?? null, evidence: 'committed-observation' };
+    }
+    const candidate = typeof op.target?.revisionId === 'string' ? op.target.revisionId : null;
+    if (candidate === null) return { status: 'unknown', reason: 'no-attempted-revision' };
+    if (!headRead || headRead.invalid) return { status: 'unknown', reason: 'head-unavailable' };
+    const head = headRead.head ?? null;
+    if (head === null) return { status: 'not-landed', reason: 'no-head' };
+    if (head.revision === candidate) {
+      return { status: 'landed', revision: candidate, generation: head.generation ?? null, evidence: 'current-head' };
+    }
+    if (typeof head.parent === 'string' && head.parent === candidate) {
+      return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-descendant' };
+    }
+    const before = op.remoteBefore ?? null;
+    if (before && sameHeadObservation(before, headObservation(headRead))) {
+      return { status: 'not-landed', reason: 'head-unchanged' };
+    }
+    if (head.parent === null) return { status: 'not-landed', reason: 'root-head-created-from-no-head' };
+    if (before && typeof before.revision === 'string' && before.revision !== candidate
+      && head.parent === before.revision) {
+      return { status: 'not-landed', reason: 'child-built-on-pre-attempt-head' };
+    }
+    return { status: 'unknown', reason: 'ancestry-unverified' };
+  }
+
+  function isRemoteOnlyPublish(op) {
+    return Boolean(op) && (op.kind === 'apply' || op.kind === 'follow')
+      && (op.localActions ?? []).length === 0;
+  }
+
+  /**
+   * Finalizes a remote-only publish from the authenticated head alone. It
+   * never reads local bytes and never calls the Desktop writer, so a later
+   * local edit or an unavailable local capture cannot change the outcome.
+   * The common base advances to the original published revision in the
+   * operation's own scope.
+   */
+  async function completeRemoteOnly(state, op, headRead = null) {
+    if (!isRemoteOnlyPublish(op)) return null;
+    let observed = headRead;
+    if (observed === null) {
+      try { observed = await store.readHead({ allowMissingEtag: true }); } catch { observed = null; }
+    }
+    const classified = await classifyRemoteCommit(op, observed);
+    if (classified.status === 'unknown') return null;
+    if (classified.status === 'not-landed') {
+      state.operation = null;
+      state.pending = null;
+      lastPreview = null;
+      await writeState(state);
+      // A head that never moved (or no head at all) means this publish was
+      // simply not applied. A head that moved to an unrelated revision was
+      // superseded by another device, so the user must preview again.
+      if (classified.reason === 'no-head' || classified.reason === 'head-unchanged') {
+        return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
+      }
+      return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'not-applied' };
+    }
+    // Pointer evidence says this revision was committed; the base revision
+    // must still be readable and decodable before it becomes the common base.
+    // A committed observation was already read successfully at publish time.
+    if (classified.evidence !== 'committed-observation') {
+      try {
+        const revision = await store.readRevision(classified.revision);
+        const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+        const document = await documents.decode(entries);
+        if (!Array.isArray(document.items)) return null;
+      } catch {
+        return null;
+      }
     }
     const headForBase = {
-      revision: revisionId,
-      generation: op.committed?.generation ?? null,
+      revision: classified.revision,
+      generation: classified.generation ?? null,
     };
     await completeOperation(state, op, headForBase);
     lastPreview = null;
@@ -3464,12 +3583,17 @@ export function createSyncEngine(ports = {}) {
    *
    * Three completion paths exist and each has its own authoritative proof:
    *
-   * - a remote-only publish needs no local receipt, only the authenticated
-   *   original revision;
+   * - a remote-only publish is decided by the authenticated head, never by
+   *   the local bytes;
    * - a normal Desktop commit is proven by the committed transaction identity
    *   together with the semantic and raw values it recorded;
    * - a bound deferred transaction needs the M5 receipt, because only M5 knows
    *   the after-image of a deferred replay.
+   *
+   * A local-only operation (undo, restoreUndo) changes nothing on the server,
+   * so its proof is entirely local: the trusted local after-image plus the
+   * committed transaction identity. It must not require the server, because
+   * the server may be offline while the local undo is already committed.
    */
   async function verifyLandedProof(state, op) {
     if (typeof op.expectedAfterSnapshotDigest !== 'string') {
@@ -3480,7 +3604,10 @@ export function createSyncEngine(ports = {}) {
     if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest) {
       return { ok: false, code: 'local-after-image-unverified', landed: false };
     }
-    const revisionId = op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null;
+    const localOnly = op.kind === 'undo' || op.kind === 'restoreUndo';
+    const revisionId = localOnly
+      ? null
+      : (op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null);
     if (revisionId) {
       try {
         const revision = await store.readRevision(revisionId);
@@ -3733,6 +3860,21 @@ export function createSyncEngine(ports = {}) {
         }
         if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
+        }
+        // A remote-only publish has no local effect, so it is decided from
+        // the authenticated head alone — before any local capture and without
+        // touching the Desktop writer. Unknown evidence keeps the operation
+        // pending instead of guessing.
+        if (!localOnlyRecovery && (op.localActions ?? []).length === 0
+          && (op.kind === 'apply' || op.kind === 'follow')) {
+          const remoteOnly = await completeRemoteOnly(state, op, recoveryHead);
+          if (remoteOnly) return remoteOnly;
+          return {
+            status: 'unknown', operation: 'recover', code: 'remote-commit-unverified',
+            message: '服务器指针不足以证明本次发布是否落地，保持待核对。',
+            pending: sanitizePending(op),
+            transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
+          };
         }
         let localIdentityNow = null;
         try {
@@ -4035,10 +4177,11 @@ export function createSyncEngine(ports = {}) {
               await writeState(state);
               return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
             }
-            // The head moved on. For a remote-only publish the published
-            // revision is still the common history, so the authenticated
-            // revision decides; a local effect keeps the pending operation.
-            const remoteOnly = await completeRemoteOnly(state, op);
+            // The head moved on. A remote-only publish is decided by the
+            // authenticated head: the published revision may still be the
+            // committed history even when another device already appended to
+            // it, so the classifier decides rather than the movement alone.
+            const remoteOnly = await completeRemoteOnly(state, op, headRead);
             if (remoteOnly) return remoteOnly;
             state.operation = null;
             lastPreview = null;
@@ -4068,8 +4211,19 @@ export function createSyncEngine(ports = {}) {
           return result;
         }
         if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
-          const remoteOnly = await completeRemoteOnly(state, op);
-          if (remoteOnly) return remoteOnly;
+          // A remote-only publish is settled by the head classifier, never by
+          // the local snapshot: a later local edit must neither block nor
+          // change the outcome, and the local capture may be unavailable.
+          if (isRemoteOnlyPublish(op)) {
+            const remoteOnly = await completeRemoteOnly(state, op, recoveryHead);
+            if (remoteOnly) return remoteOnly;
+            return {
+              status: 'unknown', operation: 'recover', code: 'remote-commit-unverified',
+              message: '服务器指针不足以证明本次发布是否落地，保持待核对。',
+              pending: sanitizePending(op),
+              transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
+            };
+          }
           const local = await captureLocal();
           const snapshotNow = fullSnapshotDigest(local);
           if (snapshotNow === op.expectedAfterSnapshotDigest) {
@@ -4095,17 +4249,6 @@ export function createSyncEngine(ports = {}) {
             return { status: 'blocked', operation: 'recover', code: 'local-changed-after-failure', message: '本机在失败后又发生变化，请重新预览后再同步。' };
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
-            if ((op.localActions ?? []).length === 0) {
-              const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
-              await completeOperation(state, op, headForBase);
-              const result = {
-                status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
-                headGeneration: op.committed?.generation ?? null, changed: null, undoRevision: op.undo?.revision ?? null,
-              };
-              recordResult(state, result);
-              await writeState(state);
-              return result;
-            }
             let blobs = null;            const blobRevision = localOnlyRecovery ? null : (op.committed?.revision ?? op.remoteBefore?.revision ?? null);
             if (blobRevision) {
               try {

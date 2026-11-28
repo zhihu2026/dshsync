@@ -527,3 +527,33 @@ RED 记录（精确父提交 `6273be5`，`test/sync/m17-identity.harness.mjs` �
 - 这两条只收紧归属证据，不改变已绑定身份后的验证路径：`verifyReceiptProof`、`verifyLandedProof`、延迟收据的 raw after-image 门禁均未改动。
 
 结果：隔离 harness 150 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R18（reviewer-l 三条 P1 与 P2 证据）修复证据
+
+精确父提交 `8cfde649cd983814fc200b002115f4c8a11ea3fe`。用 reviewer-l 留下的 ordinary fixture（`test/sync/reviewer-l-ordinary.mjs`，纯顺序的 loopback DAV + 真实 M4/M5 端口）复现：父提交 **16/21**，5 条失败，与评审报告逐条一致。
+
+RED 记录（精确父提交 `8cfde64`；目录 `/tmp/m6-r18-parent`，用 `git show 8cfde64:src/sync/engine.mjs`，校验和 `015a29c…` 与父提交一致）：
+
+- `local-unavailable`：指针已确认上传落地，但本机捕获暂不可用 → 父提交 `recovery-capture-failed`。
+- `pointer-not-written`：修订体已上传、`head.json` 写 503 未生效，另一设备首发（`parent` 为 null）→ 父提交仍 `applied/remote-only-recovered` 并把尝试修订当基线。
+- `advanced-after-lost-commit`：上传已落地、另一设备在其上追加 → 父提交 `stale-preview/remote-superseded` 并清 WAL。
+- 离线 M5 写出 `restart-pending` 日志、仅回复丢失 → 父提交 `applied`，推进基线并暴露 undo。
+- 本机 undo 已提交、随后 DAV 离线 → 父提交 `recovery-snapshot-unverified` 保留 WAL。
+
+修复：
+
+- **统一的纯远端分类器** `classifyRemoteCommit`：落地证据只有三种 —— 持久化的四字段 committed 观察、当前指针正是该修订、当前指针的 `parent` 正是该修订。修订体与历史记录本身不是落地证据（vault 先 PUT 修订、后提交指针）。指针明确无关时判未落地（无指针或未动 → `write-not-applied`；被其他设备推进到无关修订 → `remote-superseded`）；其余 unknown，保留待核对，不猜测。
+- **纯远端结案前移**：在 `captureLocal` 与任何 Desktop 调用之前完成，保留本机后续编辑，共同基线取原始已发布修订，范围取操作自己的分类。
+- **P1.2 共用规则** `matchedPendingJournal`：命中本次事务身份（未绑定时按本次 plan revision）的挂起 Desktop 日志一律保持 pending；同一次调用与恢复重放共用同一规则，不推进基线、不暴露 undo。
+- **P1.3 本机撤销**：`verifyLandedProof` 对 undo/restoreUndo 不再读取远端修订，只用可信本机 after-image 与已提交事务身份；共同基线不变。
+- 既有语义保持不变：未落地且指针未动返回 `noop/write-not-applied`，被其他设备推进返回 `stale-preview/remote-superseded`（`review-r1.test.mjs:1208`）。
+
+GREEN：`test/sync/reviewer-l-ordinary.mjs` 21/21。
+
+### P2 错口令独立 RED
+
+评审指出原任务一指定的错口令行为缺少独立 RED（只有回溯弱化基线）。新增 `test/sync/m18-passphrase-bytes.harness.mjs`：错口令时预览与应用都必须返回 `passphrase`，本机字节与服务器文件集合逐字节不变，并在同一环境下确认正确口令仍能预览（证明拒绝来自口令而非坏环境）。
+
+RED：在精确父提交 `8cfde64` 的临时副本 `/tmp/m6-pass-red2` 里只弱化口令门禁（`readRemote` 把解密失败当作空的可用快照、peer 的 `invalid-mac`/`rejected` 门禁关闭），该用例失败：期望 `passphrase`，实际得到 `unexpected`。GREEN 在未弱化的代码上通过。
+
+结果：隔离 harness 151 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
