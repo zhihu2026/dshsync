@@ -421,3 +421,31 @@ P8/P12/P13/P15, and the final P1–P21 matrix on a final merged package.
   detail view did not render the connect/preview/apply controls, so this is
   renderer reachability, not a native sync-page pass. No token or cookie was
   recorded; no user profile was used.
+
+
+## Thirteenth checkpoint: real native first adoption
+
+Package `a3a9923a…` (M7 `ebe1ab8`, M4 `33d717e`, M5 `2284bfc`,
+M6 `83341ab`), run root `/private/tmp/dshsync-acc-56aZZy`, driver `N0`.
+A dedicated test instance was held after an A-side seed while B remained
+unadopted; `N0` wrote the exact B `mainPid`/root and waited for a release file.
+
+Native actions actually completed with KimiCU targeted by that test PID (never
+the user app or shared bundle id):
+
+1. Welcome `添加 API Key` → `稍后配置` (no key entered; the user-confirmed
+   title was rendered as `稍后配置` in rc.5).
+2. Account menu (`账号菜单`) → `设置` → `内置插件` → tab `DSHSYNC 同步`.
+3. The page rendered the real owner state: WebDAV/passphrase configured,
+   mode follow-server, interval off, all three categories on, device IDs,
+   and an automatic first-join preview `可应用` / `first-join-server-authority`
+   with summary `total=5, keep=2, pull=3`.
+4. `采用服务器快照` checkbox observed 0 → clicked → AX value 1.
+5. `立即同步` clicked; it became disabled afterwards while `撤销上次同步`
+   became enabled.
+
+The N0 hold then verified B materialized `agents/AGENTS.md`,
+`dsh-home/AGENTS.md` and `skills/native-first-seed/SKILL.md` with the seed
+marker and mode `0644`, and the remote fingerprint stayed
+`ec09da17…48c4` (zero follower publication). N0 PASS, 11/11; the test
+instances exited normally (0 test processes remained, user PID 14056 alive).

@@ -1600,6 +1600,76 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       }
     },
   },
+  {
+    id: 'N0',
+    title: 'Hold a real first-adoption desktop for native owner UI',
+    requires: ['status', 'preview', 'apply', 'updateSettings'],
+    async run(session) {
+      const fs = process.getBuiltinModule('node:fs')
+      const path = process.getBuiltinModule('node:path')
+      const runRoot = path.resolve(session.a.profilePath, '../../../../..')
+      const readyPath = path.join(runRoot, 'native-ready.json')
+      const releasePath = path.join(runRoot, 'native-release')
+      const files = [
+        path.join(session.a.agents, 'AGENTS.md'),
+        path.join(session.a.home, 'AGENTS.md'),
+      ]
+      const skillDir = path.join(session.a.agents, 'skills', 'native-first-seed')
+      const marker = `native-first-seed ${String(Date.now())}`
+      fs.mkdirSync(skillDir, { recursive: true })
+      fs.writeFileSync(path.join(skillDir, 'SKILL.md'), `# native skill\n\n${marker}\n`)
+      for (const file of files) fs.writeFileSync(file, `# native acceptance\n\n${marker}\n`)
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      const preview = await session.rpcA.preview({})
+      assert(preview?.confirmation?.seedRequired === true,
+        `native seed preview ${String(preview?.status)} code=${String(preview?.code)}`)
+      const applied = await session.rpcA.apply({ revision: preview.plan.revision, seed: true })
+      assert(['applied', 'pending'].includes(applied?.status), `native seed apply ${String(applied?.status)}`)
+      const vault = (await session.deviceIdOf(session.rpcA)).vaultId
+      const remoteBefore = session.remoteFingerprint(await session.remoteOf(vault))
+      fs.writeFileSync(readyPath, JSON.stringify({
+        marker,
+        bPid: session.b.mainPid ?? null,
+        bHostPid: session.b.hostPid ?? null,
+        bProfile: session.b.profilePath,
+        bHome: session.b.home,
+        bAgents: session.b.agents,
+        bUserData: session.b.userData,
+        runRoot,
+        remoteBefore,
+        at: new Date().toISOString(),
+      }, null, 2))
+      const deadline = Date.now() + 600_000
+      while (Date.now() < deadline && !fs.existsSync(releasePath)) {
+        await new Promise(resolve => setTimeout(resolve, 2000))
+      }
+      const released = fs.existsSync(releasePath)
+      const materialized = Object.fromEntries(Object.entries({
+        agents: path.join(session.b.agents, 'AGENTS.md'),
+        dshHome: path.join(session.b.home, 'AGENTS.md'),
+        skill: path.join(session.b.agents, 'skills', 'native-first-seed', 'SKILL.md'),
+      }).map(([label, file]) => {
+        try {
+          const stat = fs.lstatSync(file)
+          return [label, { present: true, size: stat.size, mode: stat.mode & 0o777, marker: fs.readFileSync(file, 'utf8').includes(marker) }]
+        } catch {
+          return [label, { present: false }]
+        }
+      }))
+      const remoteAfter = session.remoteFingerprint(await session.remoteOf(vault))
+      assert(released, `native UI did not release the held desktop (B files ${JSON.stringify(materialized)})`)
+      assert(materialized.agents.present && materialized.agents.marker, 'native adoption did not materialize the agents instruction')
+      assert(materialized.dshHome.present && materialized.dshHome.marker, 'native adoption did not materialize the dsh-home instruction')
+      assert(materialized.skill.present && materialized.skill.marker, 'native adoption did not materialize the skill')
+      assert(remoteAfter === remoteBefore, 'native follower adoption published to the remote')
+      return {
+        evidence: [
+          { source: 'observed', detail: `native UI materialized all three files (${JSON.stringify(materialized)})` },
+          { source: 'observed', detail: `remote fingerprint unchanged through native adoption ${String(remoteBefore)}` },
+        ],
+      }
+    },
+  },
 ]
 
 /** Scenarios whose driver needs the live coordinator/tarball and is not yet executed. */
