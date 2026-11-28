@@ -298,7 +298,32 @@ export function resolveScopedBinding(scopedBindings, explicitBindings, scopeKey,
   return exact;
 }
 
+export async function rememberDirectoryIdentity(state, path, admittedIdentity) {
+  const existing = state.directoryIdentities.get(path);
+  if (existing !== undefined) {
+    if (admittedIdentity !== undefined && admittedIdentity !== existing) {
+      return { reason: 'approved-directory-changed' };
+    }
+    return { identity: existing };
+  }
+  if (admittedIdentity !== undefined) {
+    state.directoryIdentities.set(path, admittedIdentity);
+    return { identity: admittedIdentity };
+  }
+  let info;
+  try {
+    info = await stat(path, { bigint: true });
+  } catch {
+    return { reason: 'approved-directory-unavailable' };
+  }
+  if (!info.isDirectory()) return { reason: 'approved-directory-changed' };
+  const identity = identityKey(info);
+  state.directoryIdentities.set(path, identity);
+  return { identity };
+}
+
 async function observeAnchoredDirectory(
+  state,
   roots,
   scopedBindings,
   explicitBindings,
@@ -323,29 +348,27 @@ async function observeAnchoredDirectory(
   if (components.some((name) => !validComponentName(name))) {
     return { reason: 'approved-boundary-unavailable' };
   }
+  const anchorCheck = await rememberDirectoryIdentity(state, binding.anchor, binding.identity);
+  if (anchorCheck.reason !== undefined) return { reason: 'approved-directory-changed' };
+  const anchorIdentity = anchorCheck.identity;
   if (components.length === 0) {
-    return admittedIdentity === binding.identity
-      ? { anchor: binding.anchor, anchorIdentity: binding.identity, directories: [] }
-      : { reason: 'approved-directory-changed' };
+    const zeroHop = await rememberDirectoryIdentity(state, realPath, admittedIdentity);
+    if (zeroHop.reason !== undefined) return { reason: 'approved-directory-changed' };
+    return { anchor: binding.anchor, anchorIdentity, directories: [] };
   }
   const directories = [];
   let current = binding.anchor;
   for (const [index, name] of components.entries()) {
     current = join(current, name);
-    if (index === components.length - 1) {
-      directories.push({ name, identity: admittedIdentity });
-      continue;
-    }
-    let info;
-    try {
-      info = await stat(current, { bigint: true });
-    } catch {
-      return { reason: 'approved-directory-unavailable' };
-    }
-    if (!info.isDirectory()) return { reason: 'approved-directory-changed' };
-    directories.push({ name, identity: identityKey(info) });
+    const observed = await rememberDirectoryIdentity(
+      state,
+      current,
+      index === components.length - 1 ? admittedIdentity : undefined,
+    );
+    if (observed.reason !== undefined) return { reason: observed.reason };
+    directories.push({ name, identity: observed.identity });
   }
-  return { anchor: binding.anchor, anchorIdentity: binding.identity, directories };
+  return { anchor: binding.anchor, anchorIdentity, directories };
 }
 
 async function listDirectoryVerified(state, directoryReal, roots, scopeKey, admittedIdentity) {
@@ -355,6 +378,7 @@ async function listDirectoryVerified(state, directoryReal, roots, scopeKey, admi
     return { reason: 'work-limit' };
   }
   const observed = await observeAnchoredDirectory(
+    state,
     roots,
     state.rootBindings,
     state.explicitBindings,
@@ -393,7 +417,7 @@ async function listDirectoryVerified(state, directoryReal, roots, scopeKey, admi
  * native helper must re-establish through descriptor-relative opens. A missing
  * or non-directory observation fails closed before a subprocess is started.
  */
-async function observeAnchoredTarget(roots, scopedBindings, explicitBindings, scopeKey, realPath, expectedInfo) {
+async function observeAnchoredTarget(state, roots, scopedBindings, explicitBindings, scopeKey, realPath, expectedInfo) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
   const binding = resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath);
@@ -404,6 +428,9 @@ async function observeAnchoredTarget(roots, scopedBindings, explicitBindings, sc
   if (!isWithin(binding.anchor, realPath) || !isWithin(binding.anchor, rootReal)) {
     return { reason: 'approved-boundary-unavailable' };
   }
+  const anchorCheck = await rememberDirectoryIdentity(state, binding.anchor, binding.identity);
+  if (anchorCheck.reason !== undefined) return { reason: 'approved-directory-changed' };
+  const anchorIdentity = anchorCheck.identity;
   const relativePath = relative(binding.anchor, realPath);
   if (relativePath.length === 0 || isAbsolute(relativePath)) {
     return { reason: 'approved-boundary-unavailable' };
@@ -417,14 +444,9 @@ async function observeAnchoredTarget(roots, scopedBindings, explicitBindings, sc
   let current = binding.anchor;
   for (const name of components.slice(0, -1)) {
     current = join(current, name);
-    let info;
-    try {
-      info = await stat(current, { bigint: true });
-    } catch {
-      return { reason: 'approved-directory-unavailable' };
-    }
-    if (!info.isDirectory()) return { reason: 'approved-directory-changed' };
-    directories.push({ name, identity: identityKey(info) });
+    const observed = await rememberDirectoryIdentity(state, current, undefined);
+    if (observed.reason !== undefined) return { reason: observed.reason };
+    directories.push({ name, identity: observed.identity });
   }
 
   if (expectedInfo === undefined || expectedInfo === null) {
@@ -432,7 +454,7 @@ async function observeAnchoredTarget(roots, scopedBindings, explicitBindings, sc
   }
   return {
     anchor: binding.anchor,
-    anchorIdentity: binding.identity,
+    anchorIdentity,
     directories,
     leaf: { name: components[components.length - 1], identity: identityKey(expectedInfo) },
   };
@@ -467,6 +489,7 @@ async function captureFile(state, options) {
   }
   const roots = Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots;
   const observed = await observeAnchoredTarget(
+    state,
     roots,
     state.rootBindings,
     state.explicitBindings,
@@ -980,6 +1003,8 @@ export async function captureGlobalFiles(options) {
   const approved = await canonicalApprovedRoots(options.approvedSourceRoots);
   const approvedRoots = approved.roots;
   const explicitBindings = approved.bindings;
+  const directoryIdentities = new Map();
+  for (const [path, binding] of explicitBindings) directoryIdentities.set(path, binding.identity);
   const privateRoots = await canonicalPrivateRoots(options.privateRoots);
   const privateIdentities = await privateIdentityState(privateRoots);
   const state = {
@@ -993,6 +1018,7 @@ export async function captureGlobalFiles(options) {
     approvedRoots,
     rootBindings: new Map(),
     explicitBindings,
+    directoryIdentities,
     privateRoots,
     privateIdentities,
     limits,

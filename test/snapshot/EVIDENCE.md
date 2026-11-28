@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 23)
+# M4 evidence — portable snapshot and privacy boundary (review round 24)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -208,21 +208,33 @@ node --test 'test/snapshot/*.test.mjs'
    disclosure reproduction.
 23. After reviewer-v, `test/snapshot/review-v.test.mjs` added 5 tests and was run at the
    exact reviewed tip **c77029b** (`/tmp/m4-review-v-c77-red.log`): **1 pass, 4 fail**.
-   The zero-hop wrapper identity-disagreement control passed. The actual first failures
-   were: the narrower exact explicit binding lost to the broad scoped binding; the
-   name-byte fixture returned the old shared `work-limit` instead of a distinct
-   `name-bytes-limit`; the nested byte-limited capture stopped at its zeta sibling
-   assertion before the second AGENTS check; and default `localeCompare` selected
-   `älias` instead of the locale-independent `zeta`. Ordinary synthetic files and inert
-   maps only.
-24. Existing tests were updated only for intentional API/reason shifts; failures
+   The zero-hop wrapper identity-disagreement control passed. The test imports
+   `resolveScopedBinding`, which that parent declared without an export, so the
+   assertion-level RED used a mechanical export-only seam with unchanged behavior
+   before running; a verbatim-parent replay fails earlier at import. The actual first
+   failures in that adapted run were: the narrower exact explicit binding lost to the
+   broad scoped binding; the name-byte fixture returned the old shared `work-limit`
+   instead of a distinct `name-bytes-limit`; the nested byte-limited capture stopped at
+   its zeta sibling assertion before the second AGENTS check; and the locale assertion
+   established missing `zeta` (the separate observation that `älias` won under the
+   default locale). Ordinary synthetic files and inert maps only.
+24. After reviewer-w, `test/snapshot/review-w.test.mjs` added 4 tests. The byte-count
+   test was run against the exact **b578fa6** helper artifact with the current test
+   (`/tmp/m4-review-w-b578-red.log`): expected `entries=3 bytes=12`, actual
+   `entries=2 bytes=12` — the entry crossing the cap was inspected but uncharged. The
+   directory-identity test imports a newly exported internal helper; an assertion-level
+   baseline would require the same kind of export seam, so its identity disagreement is
+   recorded as a post-fix guard rather than a baseline replay. The nested-chain and
+   ordinary nested-capture tests are ordinary synthetic guards. No exploit/race/
+   disclosure reproduction.
+25. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **149 tests, 149 pass, 0 fail** (`/tmp/m4-review-v-scoped.log`).
-Combined vault/plan/snapshot suite: **389 tests, 389 pass, 0 fail**
-(`/tmp/m4-review-v-combined.log`).
+Final run: **153 tests, 153 pass, 0 fail** (`/tmp/m4-review-w-scoped.log`).
+Combined vault/plan/snapshot suite: **393 tests, 393 pass, 0 fail**
+(`/tmp/m4-review-w-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -245,6 +257,7 @@ Combined vault/plan/snapshot suite: **389 tests, 389 pass, 0 fail**
 | `review-t.test.mjs` | 3 | round-20 reviewer: ordinary-skill containment in admitted canonical home + anchor, trusted-alias-only home retains own binding under broad approval, exact explicit `skills` directory stays usable; inert selector values plus ordinary synthetic paths |
 | `review-u.test.mjs` | 4 | round-21 reviewer: native descriptor-relative bounded directory listing (successful entries, entry-budget failure with no names, anchor mismatch with no names), wrapper buffering after success, and ordinary overlapping home/skill logical scopes retained independently |
 | `review-v.test.mjs` | 5 | round-22 reviewer: narrower explicit grant priority, zero-hop anchor identity refusal with no names, per-directory `name-bytes-limit` distinct from shared `work-limit`, byte-limited nested directory leaves sibling skill and second AGENTS root, locale-independent alias order; ordinary synthetic files/inert maps |
+| `review-w.test.mjs` | 4 | round-23 reviewer: the byte-cap crossing entry is counted as inspected, a wrong nested chain emits no names, admitted parent identity is immutable in the capture map, and ordinary nested marker/resource/dual-AGENTS capture stays deterministic |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -399,20 +412,25 @@ Evidence highlights:
   otherwise it is rejected. When the canonical root exactly matches an explicit root,
   the earlier explicit `{anchor, identity}` is reused instead of creating a conflicting
   admission.
-- The admitted canonical root (not the original spelling) is enumerated and used to
-  resolve children. Top-level and nested listings call the same native helper's
-  bounded `list` operation, and the directory `dev`/`ino` observed when the entry was
-  accepted is carried into the listing for both root and nested directories, including
-  the zero-hop case where the directory equals the anchor. The anchor is resolved
-  through the no-follow canonical component walk, intermediate directory components
-  are verified against the listing-time observation, and the final (admitted) identity
-  must match the descriptor enumerated with `fdopendir`. Entry count exhaustion
+- Canonical directory identities are cumulative and immutable for the capture.
+  Explicit roots are seeded at approval; each home/skill anchor and each accepted or
+  newly observed directory component is recorded once in `state.directoryIdentities`.
+  A later observation with a different admitted identity fails closed instead of
+  replacing the stored parent. Top-level, nested listing and marker/resource read
+  requests all build their chain from this map (the final directory uses the identity
+  observed at entry acceptance), so the same logical skill's listing, marker, bytes and
+  omissions cannot come from different directory objects. The zero-hop case also
+  verifies the admitted identity equals the anchor binding.
+- Listings call the same native helper's bounded `list` operation. The anchor is
+  resolved through the no-follow canonical component walk; every intermediate and final
+  chain identity is verified before `fdopendir` returns names. Entry count exhaustion
   (`work-limit`) is the shared traversal budget and stops later work; a per-directory
-  name-byte overflow (`name-bytes-limit`) reports the scanned entry count, charges only
-  that bounded scan, and lets unrelated sibling skills and the second AGENTS root
-  continue. Both failures emit one root/prefix-scoped redacted omission with no child
-  names consumed; successful entries are buffered until `OK entries=… bytes=…` is
-  parsed. The launcher caps stdout and kills over-budget/timed-out children.
+  name-byte overflow (`name-bytes-limit`) reports the entry actually inspected when the
+  cap was crossed, charges only that bounded scan, and lets unrelated sibling skills and
+  the second AGENTS root continue. Both failures emit one root/prefix-scoped redacted
+  omission with no child names consumed; successful entries are buffered until
+  `OK entries=… bytes=…` is parsed. The launcher caps stdout and kills
+  over-budget/timed-out children.
 - Entry ordering uses the locale-independent codepoint comparator, not `localeCompare`,
   so alias ties select the same logical skill regardless of locale. When a narrower
   exact explicit root exists inside a broader scoped anchor, its immutable binding is
@@ -420,12 +438,13 @@ Evidence highlights:
 - Scoped home/skill admissions are keyed by their logical context
   (`instruction:<rootId>` / `skill:<rootId>`), not by canonical pathname, so ordinary
   overlapping directories (for example an agents home that is the same canonical
-  directory as the DSH skills root) retain both logical grants. `observeAnchoredTarget`
-  and directory observation choose the context binding when it contains the read
-  target, else fall back to the immutable explicit binding for the selected allowed
-  root. Ordinary skill admission checks canonical containment in both the admitted
-  home and its binding anchor before any listing and before exact-grant reuse; a
-  conflicting registration or missing/inconsistent base yields a redacted
+  directory as the DSH skills root) retain both logical grants. Both file and directory
+  observation use `resolveScopedBinding` with one consistent precedence: an exact
+  explicit binding for the selected allowed root wins when it contains the target; only
+  then is the logical-context binding used if it contains the target; otherwise the
+  read fails closed. Ordinary skill admission checks canonical containment in both the
+  admitted home and its binding anchor before any listing and before exact-grant reuse;
+  a conflicting registration or missing/inconsistent base yields a redacted
   `approved-boundary-unavailable`.
 - Missing or unverifiable capture-time metadata is converted to value-free per-scope
   omissions while siblings continue: explicit-root stat failure is an

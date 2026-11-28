@@ -256,7 +256,7 @@ static int run_list(const char *fields[], int count) {
     }
     if (bytes + name_length + 1 > max_bytes) {
       closedir(directory);
-      fail_counts("name-bytes-limit", entries, bytes);
+      fail_counts("name-bytes-limit", entries + 1, bytes);
     }
     memcpy(buffer + bytes, entry->d_name, name_length);
     bytes += name_length;
