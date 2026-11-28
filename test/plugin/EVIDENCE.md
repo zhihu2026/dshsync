@@ -1081,16 +1081,16 @@ fixtures; GREEN is the service/controller suite plus mount/scheduler tests.
    restart recovery still calls `recover()` with no input. M6 `2fc6ce9` owns
    inventory validation and the journal proof; renderer never supplies raw IDs.
 
-Deliverables at `d940958`:
-- Dependency-free M7 pack: **16 files, 46,303 bytes**, SHA-256
-  `7b038669f342112cfd488c5a99d39a4152e48210e5cb3bc98852d9f363d6d530`.
-- Full diagnostic assembly (M7 `d940958`, M4 `a8d8aa1`, M5 `2284bfc`, M6
-  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 286,708 bytes**,
-  SHA-256 `df7310d916a711850ca557c47c5335647f780e015873d8ffbcdd8af2717f7f38`.
+Deliverables at final behavior tip `4fd5fa2`:
+- Dependency-free M7 pack: **16 files, 46,447 bytes**, SHA-256
+  `7a67ec2be0f7a59a6c0aff648563a58e85394812f513a150c7e6021fdcf517ba`.
+- Full diagnostic assembly (M7 `4fd5fa2`, M4 `a8d8aa1`, M5 `2284bfc`, M6
+  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 286,855 bytes**,
+  SHA-256 `202d2d716f8dcd790fab45c21c4a1bb59b38f53571a22f4ac66b94f4861979db`.
   `anchor-read` unchanged: 0755, 69,448 bytes, sha `6d67bc32…a5`, source
   `85b5285d…21`, both slices minos 12.0, arm64 signed/x86_64 unsigned.
 - The isolated rc.5 install/read/list proof at the identical helper artifact
   (`6f64752`/`a8d8aa1`) carries over; M5 R7 and M7 changes are not in the
   native artifact.
-- Exact suite **137/137**. M4/M5/M6 remain unmerged; M8 owns merged product
+- Exact suite **141/141**. M4/M5/M6 remain unmerged; M8 owns merged product
   acceptance, the M6 `7672aa1` merged pin, and Intel runtime.
