@@ -186,3 +186,21 @@ Pins: M7 `db0ce91`, M4 `fd049de`, M5 `c377b5f`, M6 `cfd7a88`, M10 main
   headGeneration:'ff224b84-…'}`. M6 `desktop-port.mjs` rejects when projected file
   omissions overlap changed/deleted files; the DTO does not expose the refusal
   reasons, so the exact omission is hidden. F2/P2 held; no further mutations.
+
+
+## Eighth focused run (M6 f5745bf, M4 901fd61, M7 4682289)
+
+Pins: M7 `4682289`, M4 `901fd61`, M5 `6a80e4c`, M6 `f5745bf`, M10 main
+`f727960`, plan `ff10882`; assembled tarball SHA-256
+`7d220cf7540b78a3c269334944bf7a179a7c2afccc59f93994cb84e8e81c55ff`. Fresh empty
+DAV.
+
+- S11 PASS: native helper `017b8b56…` mode 0755.
+- F0 PASS; default follow waits; A explicit bidirectional seed applied and
+  independently unsealed markers verified.
+- B follow-server plain preview works (wrong supplied generation stale).
+- B adoption `apply{confirmFirstPull}` → `unknown/local-apply-unknown`
+  `local-state-mismatch-after-apply`, replacement 0, and **no expected files**
+  (`agents/AGENTS.md`, `dsh-home/AGENTS.md`, `skills/focused-first-seed/SKILL.md`)
+  on B when inspected before cleanup. `refusals` absent for unknown.
+- F2/P2/P21 held; routed to M6.

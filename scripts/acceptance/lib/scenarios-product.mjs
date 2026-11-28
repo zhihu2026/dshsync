@@ -380,7 +380,20 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(compareScopes(localBeforeB.scopes, session.stateOf(session.b).scopes).equal,
           'follower preview mutated local bytes')
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
-        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}: ${JSON.stringify(pulled ?? null).slice(0, 1200)}`)
+        const materialized = {
+          agents: join(session.b.agents, 'AGENTS.md'),
+          dshHome: join(session.b.home, 'AGENTS.md'),
+          skill: join(session.b.agents, 'skills', 'focused-first-seed', 'SKILL.md'),
+        }
+        const bState = Object.fromEntries(Object.entries(materialized).map(([label, path]) => {
+          try {
+            const stat = process.getBuiltinModule('node:fs').lstatSync(path)
+            return [label, { present: true, symlink: stat.isSymbolicLink(), size: stat.size, mode: stat.mode & 0o777 }]
+          } catch {
+            return [label, { present: false }]
+          }
+        }))
+        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)} local=${JSON.stringify(bState)}: ${JSON.stringify(pulled ?? null).slice(0, 1200)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
         const afterA = await session.rpcA.status()
         const afterB = await session.rpcB.status()
@@ -395,8 +408,12 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           ],
         }
       } finally {
-        for (const [index, file] of files.entries()) fs.writeFileSync(file, base[index] ?? '')
-        fs.writeFileSync(fileB, baseB ?? '')
+        for (const [index, file] of files.entries()) {
+          if (base[index] === null) fs.rmSync(file, { force: true })
+          else fs.writeFileSync(file, base[index])
+        }
+        if (baseB === null) fs.rmSync(fileB, { force: true })
+        else fs.writeFileSync(fileB, baseB)
         fs.rmSync(skillDir, { recursive: true, force: true })
       }
     },

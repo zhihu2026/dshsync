@@ -276,7 +276,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     const stat = statSync(nativePath)
     const sha256 = createHash('sha256').update(readFileSync(nativePath)).digest('hex')
     const expected = process.env.DSH_SYNC_ACCEPTANCE_NATIVE_SHA256
-      ?? '3e981e68f4db012d3f878c16acb0bc6567c38c07c74088931a06e72c7fb526df'
+      ?? '017b8b5616fefa16c14ca05b62c0a3616aea8e9bfca26e70ffb7915c4962b0ad'
     nativeEvidence = { present: true, mode: stat.mode & 0o777, sha256, expected, ok: (stat.mode & 0o777) === 0o755 && sha256 === expected }
   } catch (error) {
     nativeEvidence = { present: false, reason: error instanceof Error ? error.message : String(error), ok: false }
