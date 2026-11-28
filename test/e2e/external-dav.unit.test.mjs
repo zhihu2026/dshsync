@@ -70,7 +70,7 @@ test('external runner refuses unsafe settings before contacting the server and d
   const env = { ...process.env, DSH_ACCEPTANCE_DAV_ORIGIN: 'http://example.test:8080', DSH_ACCEPTANCE_DAV_USERNAME: 'fake-user', DSH_ACCEPTANCE_DAV_PASSWORD: '{{SECRET_5n84xyax}}' }
   for (const args of [
     ['--layers=desktop,product', '--drivers=F0', '--keep'],
-    ['--layers=desktop,product', '--drivers=P13'],
+    ['--layers=desktop,product', '--drivers=unknown'],
     ['--layers=desktop,product,apache', '--drivers=F0'],
   ]) {
     const result = spawnSync(process.execPath, ['scripts/acceptance/run-acceptance.mjs', '--external-dav', '--tarball=synthetic.tgz', ...args], { env, encoding: 'utf8' })
@@ -161,4 +161,14 @@ test('external report removes raw, encoded and basic-auth forms of transient inp
   const report = { notes: ['http://example.test/a fake one word one%20word ZmFrZTpvbmUgd29yZA=='] }
   const text = JSON.stringify(sanitizeExternalReport(report, input))
   for (const value of ['http://example.test', 'fake', 'one word', 'one%20word', 'ZmFrZTpvbmUgd29yZA==']) assert.equal(text.includes(value), false)
+})
+
+test('external privacy scenario rejects unsafe order before accessing package or server', () => {
+  const env = { ...process.env, DSH_ACCEPTANCE_DAV_ORIGIN: 'http://example.test', DSH_ACCEPTANCE_DAV_USERNAME: 'fake', DSH_ACCEPTANCE_DAV_PASSWORD: 'dummy', DSH_ACCEPTANCE_PACKAGE_SHA256: 'a'.repeat(64) }
+  for (const drivers of ['F0,F1,P21,P2', 'F0,P21']) {
+    const result = spawnSync(process.execPath, ['scripts/acceptance/run-acceptance.mjs', '--external-dav', '--layers=desktop,product', '--tarball=absent.tgz', `--drivers=${drivers}`], { env, encoding: 'utf8' })
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /external P(12 and P21|21)/)
+    assert.doesNotMatch(result.stderr, /ENOENT/)
+  }
 })

@@ -8,6 +8,7 @@ import { createRunRoot, removeRunRoot } from './lib/run-root.mjs'
 import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/report.mjs'
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
+import { externalPrivacyScenario, externalRestoreScenario, externalUnsupportedScenario } from './lib/external-scenarios.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
@@ -56,12 +57,14 @@ function parseArguments(argv) {
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
   if (options.externalDav) {
-    const safeDrivers = new Set(['F0', 'F1', 'F2', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P9', 'P10', 'P11', 'P17', 'P18', 'P19'])
+    const safeDrivers = new Set(['F0', 'F1', 'F2', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21', 'N0'])
     if (options.keep || options.preinitVault || options.layers.includes('apache') || !options.layers.includes('desktop')
         || !options.layers.includes('product') || !options.tarball || !options.drivers?.length
         || options.drivers.some(id => !safeDrivers.has(id))) {
       throw new Error('external DAV requires disposable desktop/product execution with an explicit supported driver list and tarball')
     }
+    if (options.drivers.includes('P21') && options.drivers.at(-1) !== 'P21') throw new Error('external P21 must be the last selected scenario')
+    if (options.drivers.some(id => ['P12', 'P21'].includes(id)) && (options.drivers.indexOf('F0') !== 0 || options.drivers.indexOf('F1') !== 1)) throw new Error('external P12 and P21 require F0,F1 as the first scenarios')
     if (!process.env.DSH_ACCEPTANCE_DAV_ORIGIN || !process.env.DSH_ACCEPTANCE_DAV_USERNAME || !process.env.DSH_ACCEPTANCE_DAV_PASSWORD) {
       throw new Error('external DAV requires transient origin, username and password environment inputs')
     }
@@ -400,7 +403,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   })
   // Managed userspace wrapper is only needed for P20/P15; focused F0-F2/P2 runs
   // skip it so its provenance omission cannot perturb capture diagnostics.
-  const needManaged = drivers === null || drivers.includes('P20') || drivers.includes('P15')
+  const needManaged = dav?.mode !== 'external' && (drivers === null || drivers.includes('P20') || drivers.includes('P15'))
   let managedLeaf
   let portableSourceVerified = false
   let managedOrigin
@@ -520,6 +523,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     ? DRIVER_ORDER.includes(scenario.id)
     : requested.includes(scenario.id)))
     .sort((left, right) => orderFor(left.id) - orderFor(right.id))
+    .map(scenario => dav?.mode !== 'external' ? scenario
+      : scenario.id === 'P12' ? externalRestoreScenario
+        : scenario.id === 'P21' ? externalPrivacyScenario(scenario)
+          : externalUnsupportedScenario(scenario.id) ?? scenario)
   for (const target of davTargets({ run, dav, apache })) {
     const request = target.mode === 'external' || target.mode === 'strong' ? dav.request : apache.request
     if (target.mode !== 'external') await mkcolIfNeeded(request, `/${target.namespace}`)
