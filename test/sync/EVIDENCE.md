@@ -584,3 +584,27 @@ RED 记录（精确父提交 `2a5761f`，目录 `/tmp/m6-r19-parent`，engine �
 另外 3 条（兼容记录经当前指针落地、兼容记录经后代落地、兼容记录在无指针证据时保持待核对）在父提交上已通过，说明兼容读取路径本身未被破坏。
 
 结果：隔离 harness 178 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R20（reviewer-m 三条 P1）修复证据
+
+精确父提交 `928adbc`。先用 reviewer-m 的 ordinary fixture 复现：其 `independent.mjs` 在该父提交上 **2/6**，四条失败与报告一一对应（`/tmp/m6-r20-parent`，`src/sync/engine.mjs` 校验和 `6e1594d…` 与父提交一致）。
+
+RED 记录：把同一套顺序 fixture 写成 `test/sync/m20-recovery-gates.harness.mjs`，在精确父提交上 **4 条失败、3 条通过**：
+
+- 「M5 在回执丢失且状态读取抛错时保持 pending」（两种时序：调用后状态读即失败、已绑定后第二次读失败）→ 父提交返回 `applied`，推进基线并生成 undo。
+- 「纯远端发布在两次后续已提交指针之后仍可结案」→ 父提交返回 `remote-commit-unverified`，后续 `apply` 被 `operation-pending` 围栏锁死。
+- 「两端升级到同一完整版本后可结案已证明的纯远端发布」→ 父提交持续返回 `recovery-peer-changed`。
+
+通过的 3 条（说明既有正路径未被破坏）：歧义链保持待核对（父提交本就不解析链）、本机撤销离线零 DAV、普通 M5 重放一次成功结案。
+
+修复：
+
+- **`matchedPendingJournal` 三态**：`journal` / `none` / `unobservable`。`unobservable`（`status()` 抛错、返回非对象、`invalidJournal === true`）不再等同于「没有挂起事务」，一律保持 pending、保留已绑定身份、不推进基线、不生成 undo。可观测的普通提交、延迟收据与回执恢复不受影响。
+- **`committedHeadChain`**：从本次读到的当前指针出发，沿 `parent` 回溯 vault 已提交历史记录，链长有界（32），每一环必须唯一命中；歧义或断链返回 `null`（保持待核对）。`classifyRemoteCommit` 新增 `verified-ancestor` 证据，只在链中出现原修订时成立。孤立修订体与链外历史记录不参与。
+- **纯远端结案前移**：移到 peer 指纹比较之前，但仍保留运行版本一致性检查与 `readPeers` 的认证/两端版本一致性门禁。指纹比较只保留给可能执行写入或本机应用的路径。
+
+Vault 契约：祖先关系由既有 `readHead()` 的 `head.parent` 与 `store.listHistory()` 提供，`src/vault/**` 未改动，未发现契约缺口。
+
+关于 reviewer-m fixture 的说明：其第 3 条在成功时会因断言消息 `nextSync.code`（`nextSync` 为 `null`）抛 `TypeError`，所以该用例从未在成功路径上通过；这是 fixture 的急切求值缺陷，不是产品行为。仓库内 `m20` 用例用同样的顺序场景与等价断言覆盖了该行为。
+
+结果：隔离 harness 185 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。

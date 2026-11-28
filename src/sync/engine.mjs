@@ -2161,23 +2161,32 @@ export function createSyncEngine(ports = {}) {
    * wrote are not a completion proof. The journal is tied to this operation
    * by the bound transaction identity, or — when no identity was bound — by
    * naming this exact plan revision.
+   *
+   * The result distinguishes three states, because "the status could not be
+   * read" is not the same as "there is no pending transaction":
+   *
+   * - `{ state: 'journal', journal }` — a matching pending journal exists;
+   * - `{ state: 'none' }` — the status was observable and has no matching
+   *   pending transaction;
+   * - `{ state: 'unobservable' }` — the status could not be read, so a parked
+   *   transaction can neither be confirmed nor excluded.
    */
   async function matchedPendingJournal(op) {
-    if (typeof desktop.status !== 'function') return null;
+    if (typeof desktop.status !== 'function') return { state: 'none' };
     let status;
-    try { status = await desktop.status(); } catch { return null; }
-    if (!status || typeof status !== 'object') return null;
-    if (status.invalidJournal === true) return null;
+    try { status = await desktop.status(); } catch { return { state: 'unobservable' }; }
+    if (!status || typeof status !== 'object') return { state: 'unobservable' };
+    if (status.invalidJournal === true) return { state: 'unobservable' };
     const journal = status.transaction ?? null;
-    if (!journal || typeof journal !== 'object') return null;
+    if (!journal || typeof journal !== 'object') return { state: 'none' };
     const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
     if (bound) {
-      if (journal.id !== op.desktopTransactionId) return null;
+      if (journal.id !== op.desktopTransactionId) return { state: 'none' };
     } else {
-      if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return null;
+      if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return { state: 'none' };
     }
-    if (journal.state === 'committed') return null;
-    return journal;
+    if (journal.state === 'committed') return { state: 'none' };
+    return { state: 'journal', journal };
   }
 
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
@@ -2289,22 +2298,29 @@ export function createSyncEngine(ports = {}) {
       if (afterSnapshotDigest === op.expectedAfterSnapshotDigest) {
         // A parked Desktop transaction is not completion: the local bytes may
         // already match while M5 still has to activate the write. Keep the
-        // durable identity and make no undo or base claim.
-        const pendingJournal = await matchedPendingJournal(op);
-        if (pendingJournal) {
+        // durable identity and make no undo or base claim. When the status
+        // cannot be read, a parked transaction can neither be confirmed nor
+        // excluded, so the operation also stays pending.
+        const pending = await matchedPendingJournal(op);
+        if (pending.state === 'journal' || pending.state === 'unobservable') {
+          const journal = pending.state === 'journal' ? pending.journal : null;
           op.phase = 'local-pending';
-          op.reason = 'desktop-transaction-pending';
+          op.reason = pending.state === 'journal' ? 'desktop-transaction-pending' : 'desktop-status-unreadable';
           op.transaction = {
             state: 'pending',
-            reason: typeof pendingJournal.state === 'string' ? pendingJournal.state : 'pending',
-            restartRequired: pendingJournal.state === 'restart-pending',
+            reason: pending.state === 'journal'
+              ? (typeof journal.state === 'string' ? journal.state : 'pending')
+              : 'status-unreadable',
+            restartRequired: pending.state === 'journal' && journal.state === 'restart-pending',
           };
           state.operation = op;
           state.localTransaction = op.transaction;
           return {
             status: 'pending',
-            code: 'desktop-transaction-pending',
-            message: '本机写入已排队，尚需 Desktop 完成激活，尚未视为完成。',
+            code: pending.state === 'journal' ? 'desktop-transaction-pending' : 'desktop-status-unreadable',
+            message: pending.state === 'journal'
+              ? '本机写入已排队，尚需 Desktop 完成激活，尚未视为完成。'
+              : '无法读取本机事务状态，无法确认写入是否已排队，保持待核对。',
             pending: sanitizePending(op),
             transaction: op.transaction,
           };
@@ -3480,11 +3496,14 @@ export function createSyncEngine(ports = {}) {
    *   from its own successful publish (a 200/unchanged response plus a
    *   verified revision read);
    * - the current head being exactly the published revision;
-   * - the current head's own parent being the published revision, which means
-   *   the next committed snapshot was built on it.
+   * - the published revision appearing in the committed head chain that
+   *   starts at the current head, which means a later committed snapshot was
+   *   built on it.
    *
-   * An uploaded immutable revision body, or a history record, is never proof
-   * of commitment by itself: this vault writes the revision before the head,
+   * The chain is bounded and each link must be a unique committed head, so
+   * several later publishes can still be proven. An uploaded immutable
+   * revision body, or a history record off that chain, is never proof of
+   * commitment by itself: this vault writes the revision before the head,
    * so a body can exist without the pointer ever moving. A compatible record
    * that carries only the revision cannot contradict the pointer either, so
    * it stays unresolved instead of being cleared. Everything else is unknown.
@@ -3524,12 +3543,63 @@ export function createSyncEngine(ports = {}) {
       && head.parent === before.revision) {
       return { status: 'not-landed', reason: 'child-built-on-pre-attempt-head' };
     }
+    // The published revision may be an ancestor further up the committed
+    // chain. The chain starts at the head this call read and is bounded, so
+    // it can only prove commitment through heads that were actually committed.
+    const chain = await committedHeadChain(headRead);
+    if (chain !== null && chain.some((link) => link.revision === candidate)) {
+      return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-ancestor' };
+    }
     return { status: 'unknown', reason: 'ancestry-unverified' };
   }
 
   function isRemoteOnlyPublish(op) {
     return Boolean(op) && (op.kind === 'apply' || op.kind === 'follow')
       && (op.localActions ?? []).length === 0;
+  }
+
+  /**
+   * The committed head chain reachable from the current pointer.
+   *
+   * The chain starts at the head this call just read — the committed pointer —
+   * and follows `parent` links backwards through the vault's committed history
+   * records. A history record is written only after its head write applied, so
+   * a record that sits on this chain is a previously committed head. The walk
+   * is bounded and requires a unique record per revision; anything missing or
+   * ambiguous yields `null`, which keeps the caller undecided rather than
+   * guessing. An isolated revision body or an off-chain history record never
+   * contributes.
+   */
+  async function committedHeadChain(headRead, maxDepth = 32) {
+    const current = headRead?.head ?? null;
+    if (!current || typeof current.revision !== 'string' || current.revision.length === 0) return null;
+    if (typeof store.listHistory !== 'function') return null;
+    let history;
+    try { history = await store.listHistory(); } catch { return null; }
+    if (!Array.isArray(history)) return null;
+    const byRevision = new Map();
+    for (const record of history) {
+      if (!record || record.invalidReason !== null && record.invalidReason !== undefined) continue;
+      const head = record.head ?? null;
+      if (!head || typeof head.revision !== 'string') continue;
+      const list = byRevision.get(head.revision) ?? [];
+      list.push(head);
+      byRevision.set(head.revision, list);
+    }
+    const chain = [{ revision: current.revision, parent: typeof current.parent === 'string' ? current.parent : null }];
+    let expected = typeof current.parent === 'string' ? current.parent : null;
+    let depth = 0;
+    while (typeof expected === 'string' && depth < maxDepth) {
+      const candidates = byRevision.get(expected) ?? [];
+      // The identity must be unique: two committed heads for one revision
+      // would make the ancestry ambiguous.
+      if (candidates.length !== 1) return null;
+      const head = candidates[0];
+      chain.push({ revision: head.revision, parent: typeof head.parent === 'string' ? head.parent : null });
+      expected = typeof head.parent === 'string' ? head.parent : null;
+      depth += 1;
+    }
+    return chain;
   }
 
   /**
@@ -3881,15 +3951,22 @@ export function createSyncEngine(ports = {}) {
         if (!localOnlyRecovery && recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-running-version-mismatch', message: '运行中的 DSH 版本与认证设备不一致，拒绝恢复。', pending: sanitizePending(op) };
         }
-        if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
-          return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
-        }
         // A remote-only publish has no local effect, so it is decided from
         // the authenticated head alone — before any local capture and without
         // touching the Desktop writer. Unknown evidence keeps the operation
         // pending instead of guessing.
-        if (!localOnlyRecovery && (op.localActions ?? []).length === 0
-          && (op.kind === 'apply' || op.kind === 'follow')) {
+        //
+        // The paired-identity and version-consistency gates above still apply:
+        // a peer version that does not match the running one blocks the
+        // recovery outright. The peer *fingerprint* comparison, however, is
+        // about re-executing the approved plan, and a remote-only settlement
+        // executes nothing locally — so it is settled from the committed
+        // pointer and the revision read-back instead of the stale fingerprint
+        // recorded before the upgrade.
+        if (!localOnlyRecovery && isRemoteOnlyPublish(op)) {
+          if (recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-running-version-mismatch', message: '运行中的 DSH 版本与认证设备不一致，拒绝恢复。', pending: sanitizePending(op) };
+          }
           const remoteOnly = await completeRemoteOnly(state, op, recoveryHead);
           if (remoteOnly) return remoteOnly;
           return {
@@ -3898,6 +3975,9 @@ export function createSyncEngine(ports = {}) {
             pending: sanitizePending(op),
             transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
           };
+        }
+        if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
         let localIdentityNow = null;
         try {
