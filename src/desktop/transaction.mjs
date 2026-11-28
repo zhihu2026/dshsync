@@ -27,6 +27,24 @@ const secretFieldNames = new Set([
   'sessionkey', 'secretkey', 'accesskey', 'webdavpassword', 'loginpassword', 'headers',
 ])
 
+function pluginIdentity(plugin) {
+  if (plugin === undefined || plugin === null || plugin.version === undefined || plugin.version === null) return undefined
+  return {
+    version: plugin.version,
+    fingerprint: plugin.contentFingerprint,
+    source: plugin.source ?? null,
+  }
+}
+
+function identityMatches(actual, expected) {
+  if (expected === undefined) return actual === undefined
+  if (actual === undefined) return false
+  if (actual.version !== expected.version) return false
+  if (expected.fingerprint !== undefined && actual.fingerprint !== expected.fingerprint) return false
+  if (expected.source !== undefined && JSON.stringify(actual.source ?? null) !== JSON.stringify(expected.source ?? null)) return false
+  return true
+}
+
 function approvalLinePattern(key) {
   return new RegExp(`^  (?:${escapeRegExp(key)}|${escapeRegExp(JSON.stringify(key))}):\\s*(.*)$`)
 }
@@ -34,55 +52,66 @@ function approvalLinePattern(key) {
 function approvalValueFor(text, key) {
   const lines = text.split('\n')
   let inBlock = false
+  const matches = []
   for (const line of lines) {
     if (/^allowBuilds:\s*$/.test(line)) { inBlock = true; continue }
-    if (inBlock && line.length > 0 && !/^\s/.test(line)) break
+    if (inBlock && line.length > 0 && !/^\s/.test(line) && !/^\s*#/.test(line)) break
     if (!inBlock) continue
     const match = approvalLinePattern(key).exec(line)
-    if (match !== null) return { present: true, value: match[1].trim(), line }
+    if (match !== null) matches.push({ value: match[1].trim(), line })
   }
-  return { present: false, value: null, line: null }
+  if (matches.length > 1) return { present: true, value: matches[0].value, line: matches[0].line, duplicates: matches.length }
+  if (matches.length === 1) return { present: true, value: matches[0].value, line: matches[0].line, duplicates: 1 }
+  return { present: false, value: null, line: null, duplicates: 0 }
 }
 
 function restoreBuildApprovalLines(current, before, keys) {
   let lines = current.split('\n')
   for (const key of keys) {
     const prior = approvalValueFor(before, key)
+    const currentValue = approvalValueFor(current, key)
+    if (currentValue.present) {
+      const allowed = new Set([prior.value, 'true'])
+      if (!allowed.has(currentValue.value)) {
+        return { ok: false, message: `build approval ${key} holds a newer value (${currentValue.value})` }
+      }
+    }
     const pattern = approvalLinePattern(key)
-    let index = -1
     let buildLine = -1
     let blockEnd = lines.length
     for (let position = 0; position < lines.length; position++) {
       if (/^allowBuilds:\s*$/.test(lines[position])) {
         buildLine = position
         for (let look = position + 1; look < lines.length; look++) {
-          if (lines[look].trim().length === 0) continue
-          if (!/^\s/.test(lines[look])) { blockEnd = look; break }
+          const line = lines[look]
+          if (line.trim().length === 0 || /^\s*#/.test(line)) continue
+          if (!/^\s/.test(line)) { blockEnd = look; break }
         }
         break
       }
     }
+    let indices = []
     for (let position = 0; position < lines.length; position++) {
-      if (position > buildLine && position < blockEnd && pattern.test(lines[position])) { index = position; break }
+      if (position > buildLine && position < blockEnd && pattern.test(lines[position])) indices.push(position)
     }
     if (!prior.present) {
-      if (index !== -1) lines = [...lines.slice(0, index), ...lines.slice(index + 1)]
+      for (const index of [...indices].reverse()) lines = [...lines.slice(0, index), ...lines.slice(index + 1)]
       continue
     }
-    if (index !== -1) {
-      lines = [...lines.slice(0, index), prior.line, ...lines.slice(index + 1)]
-    } else if (buildLine !== -1) {
-      lines = [...lines.slice(0, buildLine + 1), prior.line, ...lines.slice(buildLine + 1)]
-    } else {
+    if (indices.length === 0 && buildLine === -1) {
       lines = [...lines, 'allowBuilds:', prior.line, '']
+      continue
     }
+    for (const index of [...indices].reverse()) lines = [...lines.slice(0, index), ...lines.slice(index + 1)]
+    const insertAt = indices.length > 0 ? indices[0] : (buildLine === -1 ? lines.length : buildLine + 1)
+    lines = [...lines.slice(0, insertAt), prior.line, ...lines.slice(insertAt)]
   }
   const text = lines.join('\n')
   for (const key of keys) {
     const prior = approvalValueFor(before, key)
     const restored = approvalValueFor(text, key)
-    if (prior.present !== restored.present || prior.value !== restored.value) {
-      return { ok: false, message: 'the prior build-approval value could not be restored' }
+    if (prior.present !== restored.present || prior.value !== restored.value || restored.duplicates > 1) {
+      return { ok: false, message: 'the prior build-approval value could not be restored exactly' }
     }
   }
   return { ok: true, text }
@@ -121,14 +150,14 @@ async function backupLiveSlot(profileDir, transactionId, slot) {
   const root = liveByteBackupRoot(profileDir, transactionId)
   await mkdir(root, { recursive: true, mode: 0o700 })
   const destination = join(root, slot.replaceAll('/', '_'))
-  await cp(join(profileDir, 'node_modules', slot), destination, { recursive: true, force: true })
+  await cp(join(profileDir, 'node_modules', slot), destination, { recursive: true, force: true, verbatimSymlinks: true })
   return destination
 }
 
 async function restoreLiveSlotBytes(profileDir, backupDir, slot) {
   const target = join(profileDir, 'node_modules', slot)
   await rm(target, { recursive: true, force: true })
-  await cp(backupDir, target, { recursive: true, force: true })
+  await cp(backupDir, target, { recursive: true, force: true, verbatimSymlinks: true })
 }
 
 async function clearTransactionBackups(profileDir, transactionId) {
@@ -226,90 +255,6 @@ function normalizeRequest(input) {
   return { ok: true, request }
 }
 
-function flattenLeaves(value, prefix = '') {
-  const leaves = []
-  for (const [key, child] of Object.entries(value ?? {})) {
-    const path = prefix.length === 0 ? key : `${prefix}.${key}`
-    if (isPlainObject(child)) leaves.push(...flattenLeaves(child, path))
-    else leaves.push({ path, value: child })
-  }
-  return leaves
-}
-
-function rowAfterConfig(row) {
-  if (row.liveAfterConfig !== undefined) return row.liveAfterConfig
-  if (row.unset !== undefined) {
-    const next = cloneJson(row.liveBeforeConfig ?? {})
-    for (const field of row.unset) {
-      const segments = decodeConfigFieldPath(field)
-      if (segments !== undefined) deleteAtPath(next, segments)
-    }
-    return next
-  }
-  return mergeLiveConfig(row.liveBeforeConfig ?? {}, row.portableConfig ?? {})
-}
-
-function rowPhaseMatches(row, current, phase) {
-  const matches = (config) => {
-    if (row.unset !== undefined) {
-      for (const field of row.unset) {
-        const segments = decodeConfigFieldPath(field)
-        if (segments === undefined) continue
-        const value = getAtPath(current ?? {}, segments)
-        const want = getAtPath(config ?? {}, segments)
-        if (!sameLeaf(want, value)) return false
-      }
-      return true
-    }
-    for (const leaf of flattenLeaves(row.portableConfig ?? {})) {
-      const segments = decodeConfigFieldPath(leaf.path)
-      if (segments === undefined) continue
-      const want = getAtPath(config ?? {}, segments)
-      const actual = getAtPath(current ?? {}, segments)
-      if (!sameLeaf(want, actual)) return false
-    }
-    return true
-  }
-  if (phase === 'after') return matches(rowAfterConfig(row))
-  if (phase === 'before') return matches(row.liveBeforeConfig)
-  return matches(rowAfterConfig(row)) || matches(row.liveBeforeConfig)
-}
-
-function pickApprovedLeaves(config, effect, beforeConfig) {
-  const picked = {}
-  const paths = effect.unset !== undefined
-    ? effect.unset.map((field) => decodeConfigFieldPath(field)).filter((segments) => segments !== undefined)
-    : flattenLeaves(effect.portableConfig ?? {}).map((leaf) => decodeConfigFieldPath(leaf.path)).filter((segments) => segments !== undefined)
-  for (const segments of paths) {
-    const value = getAtPath(beforeConfig ?? {}, segments)
-    if (value?.present === true) setAtPath(picked, segments, value.value)
-  }
-  return picked
-}
-
-function typedUndoProof(record, inventoryProof, phase = 'before') {
-  const proof = cloneJson(inventoryProof)
-  const rows = record.effects.rows ?? []
-  if (Array.isArray(proof.rowConfigs)) {
-    proof.rowConfigs = proof.rowConfigs.map((entry) => {
-      const effect = rows.find((candidate) => candidate.rowId === entry.id)
-      if (effect === undefined) return { id: entry.id, config: {} }
-      const source = phase === 'after' ? effect.liveAfterConfig ?? effect.liveBeforeConfig : effect.liveBeforeConfig
-      return { id: entry.id, config: pickApprovedLeaves(entry.config, effect, source) }
-    })
-  }
-  if (Array.isArray(proof.rowsDisabled)) {
-    const changed = new Set((record.effects.enablement ?? []).map((effect) => effect.patchId))
-    proof.rowsDisabled = proof.rowsDisabled.filter((row) => changed.has(row.id))
-  }
-  return proof
-}
-
-function sameLeaf(left, right) {
-  if (left?.present !== right?.present) return false
-  return left?.present !== true || JSON.stringify(left.value) === JSON.stringify(right.value)
-}
-
 function getAtPath(value, segments) {
   let cursor = value
   for (const segment of segments) {
@@ -326,6 +271,94 @@ function setAtPath(target, segments, value) {
     cursor = cursor[segment]
   }
   cursor[segments[segments.length - 1]] = cloneJson(value)
+}
+
+function sameLeaf(left, right) {
+  const actual = right ?? { present: false }
+  if (left?.present !== actual.present) return false
+  return left?.present !== true || JSON.stringify(left.value) === JSON.stringify(actual.value)
+}
+
+function typedUndoProof(record, inventoryProof, phase = 'before') {
+  const proof = cloneJson(inventoryProof)
+  proof.rowConfigs = []
+  proof.rowLeaves = (record.effects.rows ?? []).flatMap((effect) => (effect.leaves ?? []).map((leaf) => ({
+    id: effect.rowId,
+    segments: leaf.segments,
+    expected: phase === 'after' ? leaf.after : leaf.before,
+  })))
+  if (Array.isArray(proof.rowsDisabled)) {
+    const changed = new Set((record.effects.enablement ?? []).map((effect) => effect.patchId))
+    proof.rowsDisabled = proof.rowsDisabled.filter((row) => changed.has(row.id))
+  }
+  return proof
+}
+
+function flattenLeafSegments(value, prefix = []) {
+  const leaves = []
+  for (const [key, child] of Object.entries(value ?? {})) {
+    const segments = [...prefix, key]
+    if (isPlainObject(child)) leaves.push(...flattenLeafSegments(child, segments))
+    else leaves.push({ segments, value: child })
+  }
+  return leaves
+}
+
+function encodePathSegments(segments) {
+  return segments.map((segment) => String(segment).replaceAll('%', '%25').replaceAll('.', '%2E')).join('.')
+}
+
+function flattenLeaves(value) {
+  return flattenLeafSegments(value).map(({ segments, value: leafValue }) => ({ path: encodePathSegments(segments), value: leafValue }))
+}
+
+function presenceAt(value, segments) {
+  const actual = getAtPath(value ?? {}, segments)
+  return actual?.present === true ? { present: true, value: actual.value } : { present: false }
+}
+
+function leafDescriptor(segments, value) {
+  return { segments, before: presenceAt(value, segments), after: { present: true, value: getAtPath(value, segments)?.value } }
+}
+
+function leavesForChange(config, beforeConfig) {
+  return flattenLeafSegments(config).map(({ segments, value: leafValue }) => ({
+    segments,
+    before: presenceAt(beforeConfig, segments),
+    after: { present: true, value: leafValue },
+  }))
+}
+
+function leavesForUnset(segments, beforeConfig) {
+  return [{ segments, before: presenceAt(beforeConfig, segments), after: { present: false } }]
+}
+
+function transformRowLeaves(current, leaves, { from, to, allowOpposite = false } = {}) {
+  const opposite = from === 'after' ? 'before' : 'after'
+  let next
+  for (const leaf of leaves) {
+    const expected = leaf[from]
+    const fallback = leaf[opposite]
+    const actual = getAtPath(current ?? {}, leaf.segments)
+    if (!sameLeaf(expected, actual)) {
+      if (!(allowOpposite && sameLeaf(fallback, actual))) {
+        throw new Error(`row leaf ${encodePathSegments(leaf.segments)} is a newer third state`)
+      }
+    }
+    next = next ?? cloneJson(current ?? {})
+    if (leaf[to].present === true) setAtPath(next, leaf.segments, cloneJson(leaf[to].value))
+    else deleteAtPath(next, leaf.segments)
+  }
+  return next ?? cloneJson(current ?? {})
+}
+
+function rowLeafMatches(row, current, target, { allowOpposite = false } = {}) {
+  const opposite = target === 'after' ? 'before' : 'after'
+  return (row.leaves ?? []).every((leaf) => {
+    const actual = getAtPath(current ?? {}, leaf.segments)
+    if (sameLeaf(leaf[target], actual)) return true
+    return allowOpposite && sameLeaf(leaf[opposite], actual)
+  })
 }
 
 function deleteAtPath(target, segments) {
@@ -533,15 +566,8 @@ function expectedBundleOrderAfter({ inventory, order, managedNames, installPlans
     }
     const segments = decodeConfigFieldPath(unset.field)
     if (segments === undefined) return { ok: false, refusals: [refusal('invalid-config', `unset field ${unset.field} is not a safe typed path`)] }
-    const normalized = segments.map((segment) => segment.toLowerCase().replaceAll(/[_\-.]/g, ''))
-    const secret = segments.find((segment) => normalized.includes(segment.toLowerCase().replaceAll(/[_\-.]/g, ''))
-      && (secretFieldNames.has(segment.toLowerCase().replaceAll(/[_\-.]/g, ''))))
-    if (secret !== undefined) return { ok: false, refusals: [refusal('privacy-violation', `unset field ${secret} is secret/device-local`)] }
-    const projectedRow = request.rows.rows.find((row) => row.id === unset.rowId)
-    const targetRow = request.target.rows?.find((row) => row.id === unset.rowId)
-    if (projectedRow?.protected === true || projectedRow?.managed === false || targetRow?.protected === true || targetRow?.managed === false) {
-      return { ok: false, refusals: [refusal('row-protected', `row ${unset.rowId} is protected/device-local and cannot be unset`)] }
-    }
+    const policy = unsetPolicyRefusal(unset, request, inventory)
+    if (policy !== undefined) return { ok: false, refusals: [policy] }
     const beforeRead = readRowText(patchText, { id: unset.rowId })
     if (beforeRead.ok === false) return { ok: false, refusals: [refusal(beforeRead.code, beforeRead.message, { row: unset.rowId })] }
     const unsetResult = unsetConfigField(patchText, { id: unset.rowId }, segments)
@@ -751,7 +777,18 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
         previousUsable: false,
       }
     }
-    const inventory = await readInventory()
+    let inventory = await readInventory()
+    let bytesRestored = false
+    for (const effect of journal.effects.dependencies ?? []) {
+      if (effect.byteBackup === undefined || effect.beforeFingerprint === undefined) continue
+      const slot = effect.slot ?? effect.name
+      const plugin = (inventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
+      if (plugin?.contentFingerprint !== effect.beforeFingerprint) {
+        await restoreLiveSlotBytes(profileDir, effect.byteBackup, slot)
+        bytesRestored = true
+      }
+    }
+    if (bytesRestored) inventory = await readInventory()
     const verification = verifyInventoryProof(journal.before.inventory, inventory, { requireLoadedOrigin })
     if (verification.ok === false) {
       await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackReason: reason, verification })
@@ -844,10 +881,6 @@ export function createDesktopTransaction(options = {}) {
     }
     const request = normalized.request
     const refusals = []
-    for (const unset of request.rows.unset) {
-      const blocked = unsetPolicyRefusal(unset, request, undefined)
-      if (blocked !== undefined) refusals.push(blocked)
-    }
     const mode = host !== undefined ? 'live' : 'offline'
     const evidence = { mode }
     if (refusals.length > 0) {
@@ -864,6 +897,11 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     evidence.inventory = { dshVersion: inventory.dshVersion, plugins: (inventory.plugins ?? []).length }
+    for (const unset of request.rows.unset) {
+      const blocked = unsetPolicyRefusal(unset, request, inventory)
+      if (blocked !== undefined) refusals.push(blocked)
+    }
+    if (refusals.length > 0) return { ok: false, code: refusals[0].code, refusals, evidence }
 
     if (mode === 'offline') {
       const toolchain = await verifyReleaseToolchain({ release, runner })
@@ -1017,6 +1055,24 @@ export function createDesktopTransaction(options = {}) {
         }
       }
     }
+    if (mode === 'live' && request.order.bundles === null) {
+      const builtIn = new Set((inventory.plugins ?? []).filter((plugin) => plugin.source?.kind === 'built-in').map((plugin) => plugin.slot ?? plugin.name))
+      for (const plan of [...planned.installPlans, ...planned.removePlans]) {
+        const slot = plan.slot ?? plan.name
+        if (plan.action !== 'remove' && (plan.previous === undefined || plan.previous === null)) continue
+        const order = inventory.bundleOrder ?? []
+        const index = order.indexOf(slot)
+        if (index === -1) continue
+        const later = order.slice(index + 1).filter((name) => !builtIn.has(name))
+        if (later.length > 0) {
+          return {
+            ok: false, code: 'bundle-order-unrecoverable',
+            refusals: [refusal('bundle-order-unrecoverable', `${slot} is not the last profile bundle; a replace/remove without an explicit order cannot restore its prior selection on this Host`)],
+            evidence,
+          }
+        }
+      }
+    }
     return { ok: true, evidence, refusals: [], request, inventory, plan: planned }
   }
 
@@ -1126,7 +1182,7 @@ export function createDesktopTransaction(options = {}) {
 
       try {
         await writeProfileFiles(profileDir, afterFiles, plan.control.modes)
-        const fileState = plan.fileEffects.map((effect) => ({ ...effect, inflight: false, applied: false }))
+        const fileState = plan.fileEffects.map((effect) => ({ ...effect, after: effect.after ?? (effect.operation === 'delete' ? { kind: 'absent' } : { digest: effect.digest, mode: effect.mode }), inflight: false, applied: false }))
         journal.effects.files = serializeFileEffects(fileState)
         await writeJournal(profileDir, { ...journal, state: 'applying' })
         for (const [index, effect] of plan.fileEffects.entries()) {
@@ -1147,6 +1203,22 @@ export function createDesktopTransaction(options = {}) {
       }
       if (testHooks.interruptAfter === 'files') {
         return { ok: false, status: 'failed', code: 'interrupted', targetUntouched: false, transactionId, evidence }
+      }
+      await writeJournal(profileDir, { ...journal, state: 'applied' })
+      for (const planAction of [...plan.installPlans, ...plan.removePlans]) {
+        const slot = planAction.slot ?? planAction.name
+        const existing = inventory.plugins?.find((plugin) => (plugin.slot ?? plugin.name) === slot)
+        if (existing === undefined || existing.contentFingerprint === undefined) continue
+        let effect = (journal.effects.dependencies ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
+        if (effect === undefined) {
+          effect = { slot, name: planAction.name, before: existing.version, after: planAction.version }
+          journal.effects.dependencies.push(effect)
+        }
+        effect.beforeFingerprint = existing.contentFingerprint
+        effect.beforeSource = existing.source
+        effect.byteBackup = liveByteBackupRoot(profileDir, transactionId) + '/' + slot.replaceAll('/', '_')
+        await writeJournal(profileDir, { ...journal, state: 'applying' })
+        await backupLiveSlot(profileDir, transactionId, slot)
       }
       await writeJournal(profileDir, { ...journal, state: 'applied' })
 
@@ -1268,6 +1340,12 @@ export function createDesktopTransaction(options = {}) {
         return { ok: false, status: 'rejected', code: fresh.code, refusals: [refusal(fresh.code, fresh.message, { plugin: action.name })], targetUntouched: true }
       }
     }
+    for (const unset of request.rows.unset) {
+      const blocked = unsetPolicyRefusal(unset, request, freshInventory)
+      if (blocked !== undefined) {
+        return { ok: false, status: 'rejected', code: blocked.code, refusals: [blocked], targetUntouched: true, evidence }
+      }
+    }
     let beforeInventory = freshInventory
     const journal = {
       schema: TRANSACTION_SCHEMA,
@@ -1319,6 +1397,7 @@ export function createDesktopTransaction(options = {}) {
           slot, name: planAction.name,
           before: existing?.version ?? undefined,
           beforeFingerprint: existing?.contentFingerprint,
+          beforeSource: existing?.source,
           beforeSpec: restore?.installSpec, beforeRecorded: restore?.recorded,
           after: planAction.version, afterSpec: planAction.installSpec, afterRecorded: planAction.recorded,
           removed: existing !== undefined,
@@ -1364,7 +1443,7 @@ export function createDesktopTransaction(options = {}) {
           ? undefined : liveByteBackupRoot(profileDir, transactionId) + '/' + slot.replaceAll('/', '_')
         journal.effects.dependencies.push({
           slot, name: planAction.name,
-          before: existing.version, beforeFingerprint: existing.contentFingerprint,
+          before: existing.version, beforeFingerprint: existing.contentFingerprint, beforeSource: existing.source,
           beforeSpec: restore.installSpec, beforeRecorded: restore.recorded,
           after: undefined,
           ...(byteBackup === undefined ? {} : { byteBackup }),
@@ -1394,27 +1473,22 @@ export function createDesktopTransaction(options = {}) {
         const beforeConfig = cloneJson(entry.options.config ?? {})
         const rowEffect = {
           rowId: change.id, name: change.name, created: false,
+          leaves: leavesForChange(change.config, beforeConfig),
           liveBeforeConfig: beforeConfig,
-          portableConfig: cloneJson(change.config),
           inflight: true, applied: false,
         }
         journal.effects.rows.push(rowEffect)
         await writeJournal(profileDir, { ...journal, state: 'applying' })
         touched = true
-        // Validate the approved leaves inside the ConfigEditor's own transform,
-        // against the value it holds under its lock, not a pre-lock snapshot.
+        // The same presence-aware leaf transform is used for apply, undo and
+        // both rollback directions; only the approved leaves are touched.
         await host.configEditor.edit(entry, (current) => {
-          for (const leaf of flattenLeaves(change.config)) {
-            const segments = decodeConfigFieldPath(leaf.path)
-            if (segments === undefined) throw new Error(`invalid approved leaf ${leaf.path}`)
-            const approved = getAtPath(beforeConfig, segments)
-            const actual = getAtPath(current ?? {}, segments)
-            if (!sameLeaf(approved, actual)) {
-              rowEffect.notApplied = true
-              throw new Error(`row ${change.id} leaf ${leaf.path} changed inside the ConfigEditor before apply`)
-            }
+          try {
+            return transformRowLeaves(current, rowEffect.leaves, { from: 'before', to: 'after' })
+          } catch (error) {
+            rowEffect.notApplied = true
+            throw error
           }
-          return mergeLiveConfig(current, change.config)
         })
         const effectiveAfter = typeof host.configEditor.configuration === 'function'
           ? host.configEditor.configuration().find((candidate) => candidate.entry === entry)
@@ -1435,10 +1509,10 @@ export function createDesktopTransaction(options = {}) {
         await writeJournal(profileDir, { ...journal, state: 'applying' })
       }
       for (const unset of request.rows.unset ?? []) {
-        const blocked = unsetPolicyRefusal(unset, request, beforeInventory)
+        const blocked = unsetPolicyRefusal(unset, request, await host.inventory())
         if (blocked !== undefined) {
-          await deleteJournal(profileDir).catch(() => undefined)
-          return { ok: false, status: 'rejected', code: blocked.code, refusals: [blocked], targetUntouched: true, evidence }
+          const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'row-policy-changed' })
+          return { ok: false, status: 'failed', code: blocked.code, refusals: [blocked], rollback: rolled, targetUntouched: false, evidence }
         }
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === unset.rowId)
         if (entry === undefined) {
@@ -1448,23 +1522,20 @@ export function createDesktopTransaction(options = {}) {
         const segments = decodeConfigFieldPath(unset.field)
         if (segments === undefined) return { ok: false, status: 'rejected', code: 'invalid-config', targetUntouched: true }
         const beforeConfig = cloneJson(entry.options.config ?? {})
-        const rowEffect = { rowId: unset.rowId, name: unset.rowId, created: false, liveBeforeConfig: beforeConfig, unset: [unset.field], inflight: true, applied: false }
+        const rowEffect = {
+          rowId: unset.rowId, name: unset.rowId, created: false,
+          leaves: leavesForUnset(segments, beforeConfig),
+          liveBeforeConfig: beforeConfig, inflight: true, applied: false,
+        }
         journal.effects.rows.push(rowEffect)
         await writeJournal(profileDir, { ...journal, state: 'applying' })
-        const approvedUnset = getAtPath(beforeConfig, segments)
         await host.configEditor.edit(entry, (current) => {
-          if (!sameLeaf(approvedUnset, getAtPath(current ?? {}, segments))) {
+          try {
+            return transformRowLeaves(current, rowEffect.leaves, { from: 'before', to: 'after' })
+          } catch (error) {
             rowEffect.notApplied = true
-            throw new Error(`row ${unset.rowId} leaf ${unset.field} changed inside the ConfigEditor before unset`)
+            throw error
           }
-          const next = cloneJson(current ?? {})
-          let cursor = next
-          for (const segment of segments.slice(0, -1)) {
-            if (!isPlainObject(cursor[segment])) return next
-            cursor = cursor[segment]
-          }
-          delete cursor[segments[segments.length - 1]]
-          return next
         })
         rowEffect.inflight = false
         rowEffect.applied = true
@@ -1495,6 +1566,17 @@ export function createDesktopTransaction(options = {}) {
           managedSlots, performedToggles: [],
         }
         await writeJournal(profileDir, { ...journal, state: 'applying' })
+      } else {
+        const touchedSlots = [...plan.installPlans, ...plan.removePlans]
+          .map((plan) => plan.slot ?? plan.name)
+          .filter((slot) => (beforeInventory.bundleOrder ?? []).includes(slot))
+        if (touchedSlots.length > 0) {
+          journal.effects.order = {
+            before: [...(beforeInventory.bundleOrder ?? [])], after: null,
+            managedSlots: [...new Set(touchedSlots)], performedToggles: [],
+          }
+          await writeJournal(profileDir, { ...journal, state: 'applying' })
+        }
       }
       if (request.order.rows.length > 0) {
         for (const rowId of request.order.rows) {
@@ -1512,7 +1594,7 @@ export function createDesktopTransaction(options = {}) {
         }
       }
       if (plan.fileEffects.length > 0) {
-        const fileState = plan.fileEffects.map((effect) => ({ ...effect, inflight: false, applied: false }))
+        const fileState = plan.fileEffects.map((effect) => ({ ...effect, after: effect.after ?? (effect.operation === 'delete' ? { kind: 'absent' } : { digest: effect.digest, mode: effect.mode }), inflight: false, applied: false }))
         journal.effects.files = serializeFileEffects(fileState)
         await writeJournal(profileDir, { ...journal, state: 'applying' })
         for (const [index, effect] of plan.fileEffects.entries()) {
@@ -1582,6 +1664,14 @@ export function createDesktopTransaction(options = {}) {
       }
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'verify-failed' })
       return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, evidence }
+    }
+    for (const effect of journal.effects.dependencies ?? []) {
+      if (effect.after === undefined) continue
+      const plugin = (actualInventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === (effect.slot ?? effect.name))
+      if (plugin !== undefined) {
+        effect.afterFingerprint = plugin.contentFingerprint
+        effect.afterSource = plugin.source ?? null
+      }
     }
     await writeJournal(profileDir, { ...journal, state: 'applied', verification })
     const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification }
@@ -1658,10 +1748,7 @@ export function createDesktopTransaction(options = {}) {
         if (row.liveBeforeConfig === undefined) continue
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
         if (entry === undefined) continue
-        await host.configEditor.edit(entry, (current) => {
-          if (!rowPhaseMatches(row, current, 'after')) throw new Error(`row ${row.rowId} changed before rollback`)
-          return cloneJson(row.liveBeforeConfig)
-        })
+        await host.configEditor.edit(entry, (current) => transformRowLeaves(current, row.leaves ?? [], { from: 'after', to: 'before' }))
       }
       for (const effect of [...(journal.effects.enablement ?? [])].reverse()) {
         const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
@@ -1717,12 +1804,18 @@ export function createDesktopTransaction(options = {}) {
 
   function offlineRestartGate(journal, input) {
     if (journal.state !== 'restart-pending') return undefined
-    if (typeof journal.bootId !== 'string' || journal.bootId.length === 0) return undefined
     const current = host?.bootId ?? input.bootId ?? bootId
-    if (typeof current !== 'string' || current.length === 0 || current === journal.bootId) {
+    if (typeof current !== 'string' || current.length === 0) {
       return {
         ok: false, status: 'needs-attention', code: 'restart-not-observed',
-        message: 'the offline transaction has no evidence of a later Host generation; restart and recover again',
+        message: 'restart-pending offline activation needs a validated running Host generation as evidence',
+        transaction: { state: journal.state },
+      }
+    }
+    if (typeof journal.bootId === 'string' && journal.bootId.length > 0 && current === journal.bootId) {
+      return {
+        ok: false, status: 'needs-attention', code: 'restart-not-observed',
+        message: 'the boot identity matches the transaction that wrote this journal; restart the Host first',
         transaction: { state: journal.state },
       }
     }
@@ -1835,10 +1928,21 @@ export function createDesktopTransaction(options = {}) {
       for (const effect of [...(journal.effects.dependencies ?? [])]) {
         const slot = effect.slot ?? effect.name
         let present = false
+        let currentIdentity
         try {
           const inventory = await host.inventory()
-          present = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
+          const plugin = (inventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
+          present = plugin?.version !== undefined && plugin?.version !== null
+          currentIdentity = pluginIdentity(plugin)
         } catch { present = true }
+        const expectedAfter = effect.after === undefined ? undefined
+          : { version: effect.after, fingerprint: effect.afterFingerprint, source: effect.afterSource }
+        const expectedBefore = effect.before === undefined ? undefined
+          : { version: effect.before, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
+        if (currentIdentity !== undefined
+          && !identityMatches(currentIdentity, expectedAfter) && !identityMatches(currentIdentity, expectedBefore)) {
+          throw new Error(`${slot} is a newer third state and cannot be recovered`)
+        }
         if (effect.after === undefined) {
           if (present) {
             const removal = await host.pluginManager.removeBundle(slot)
@@ -1860,11 +1964,7 @@ export function createDesktopTransaction(options = {}) {
         if (row.liveAfterConfig === undefined) continue
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
         if (entry === undefined) throw new Error(`row ${row.rowId} is not addressable`)
-        await host.configEditor.edit(entry, (current) => {
-          if (!rowPhaseMatches(row, current, 'either')) throw new Error(`row ${row.rowId} changed before undo recovery`)
-          return cloneJson(row.liveAfterConfig)
-        })
-      }
+        await host.configEditor.edit(entry, (current) => transformRowLeaves(current, row.leaves ?? [], { from: 'after', to: 'after', allowOpposite: true }))      }
       for (const effect of [...(journal.effects.enablement ?? [])].reverse()) {
         const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
         if (plugin !== undefined) {
@@ -1965,7 +2065,7 @@ export function createDesktopTransaction(options = {}) {
       if (journal.direction === 'undo') {
         const restored = await recoverInterruptedUndo(journal)
         return {
-          ok: restored.ok, status: restored.status,
+          ok: restored.ok, status: restored.status, ...(restored.code === undefined ? {} : { code: restored.code }),
           verification: restored.verification ?? { ...targetInventory, previousUsable: restored.previousUsable === true },
           rollback: restored,
         }
@@ -1979,7 +2079,8 @@ export function createDesktopTransaction(options = {}) {
     const incompleteTransaction = journal.state === 'applying'
     return {
       ok: rolled.previousUsable === true && incompleteTransaction,
-      status: 'rolled-back',
+      status: rolled.ok === false ? 'rollback-failed' : 'rolled-back',
+      ...(rolled.code === undefined ? {} : { code: rolled.code }),
       verification: incompleteTransaction
         ? { ...(rolled.verification ?? {}), targetVerification: targetInventory, previousUsable: rolled.previousUsable }
         : { ...targetInventory, previousUsable: rolled.previousUsable },
@@ -2121,11 +2222,20 @@ export function createDesktopTransaction(options = {}) {
     try {
       for (const effect of [...record.effects.dependencies].reverse()) {
         const slot = effect.slot ?? effect.name
-        let present = true
-        try {
-          const inventory = await host.inventory()
-          present = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
-        } catch { present = true }
+        let undoInventory
+        try { undoInventory = await host.inventory() } catch { undoInventory = undefined }
+        const currentPlugin = (undoInventory?.plugins ?? []).find((plugin) => (plugin.slot ?? plugin.name) === slot)
+        const currentIdentity = pluginIdentity(currentPlugin)
+        if (effect.after === undefined) {
+          if (currentIdentity !== undefined) {
+            return { ok: false, status: 'blocked', code: 'package-third-state', message: `${slot} is present although the committed transaction removed it` }
+          }
+        } else if (!identityMatches(currentIdentity, { version: effect.after, fingerprint: effect.afterFingerprint, source: effect.afterSource })) {
+          return { ok: false, status: 'blocked', code: 'package-third-state', message: `${slot} changed after the transaction; its exact bytes cannot be proven` }
+        }
+        const mirror = undoEffects.dependencies.find((candidate) => (candidate.slot ?? candidate.name) === slot)
+        if (mirror !== undefined) { mirror.undoState = 'removing'; await writeJournal(profileDir, { ...undoJournal, state: 'applying' }) }
+        const present = currentIdentity !== undefined
         if (present) {
           const removal = await host.pluginManager.removeBundle(slot)
           if (removal?.application === 'failed' || removal?.application === 'cancelled') {
@@ -2137,6 +2247,8 @@ export function createDesktopTransaction(options = {}) {
             if (still) return await rollbackLiveUndo(record, `undo could not remove ${slot}`, undoEffects)
           }
         }
+        const undoMirror = undoEffects.dependencies.find((candidate) => (candidate.slot ?? candidate.name) === slot)
+        if (undoMirror !== undefined) { undoMirror.undoState = 'restoring'; await writeJournal(profileDir, { ...undoJournal, state: 'applying' }) }
         if (effect.beforeSpec !== undefined) {
           let restored = true
           try {
@@ -2159,35 +2271,13 @@ export function createDesktopTransaction(options = {}) {
             return await rollbackLiveUndo(record, `undo did not restore the exact prior bytes of ${slot}`, undoEffects)
           }
         }
+        if (undoMirror !== undefined) { undoMirror.undoState = 'restored'; await writeJournal(profileDir, { ...undoJournal, state: 'applying' }) }
       }
       for (const row of [...record.effects.rows].reverse()) {
         if (row.liveBeforeConfig === undefined) continue
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
         if (entry === undefined) continue
-        await host.configEditor.edit(entry, (current) => {
-          if (!rowPhaseMatches(row, current, 'after')) throw new Error(`row ${row.rowId} changed before undo`)
-          const next = cloneJson(current ?? {})
-          if (row.unset !== undefined) {
-            for (const field of row.unset) {
-              const segments = decodeConfigFieldPath(field)
-              if (segments === undefined) continue
-              if (getAtPath(next, segments)?.present !== true) {
-                const old = getAtPath(row.liveBeforeConfig, segments)
-                if (old?.present === true) setAtPath(next, segments, old.value)
-              }
-            }
-            return next
-          }
-          for (const leaf of flattenLeaves(row.portableConfig ?? {})) {
-            const segments = decodeConfigFieldPath(leaf.path)
-            if (segments === undefined) continue
-            const old = getAtPath(row.liveBeforeConfig, segments)
-            if (old?.present === true) setAtPath(next, segments, old.value)
-            else deleteAtPath(next, segments)
-          }
-          return next
-        })
-      }
+        await host.configEditor.edit(entry, (current) => transformRowLeaves(current, row.leaves ?? [], { from: 'after', to: 'before' }))      }
       if (testHooks.interruptUndoAfter === 'rows') {
         return { ok: false, status: 'failed', code: 'interrupted', transactionId, evidence: { mode: 'live' } }
       }
@@ -2251,26 +2341,7 @@ export function createDesktopTransaction(options = {}) {
         if (row.liveAfterConfig === undefined) continue
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === row.rowId)
         if (entry === undefined) continue
-        await host.configEditor.edit(entry, (current) => {
-          if (!rowPhaseMatches(row, current, 'either')) throw new Error(`row ${row.rowId} changed before undo rollback`)
-          const next = cloneJson(current ?? {})
-          if (row.unset !== undefined) {
-            for (const field of row.unset) {
-              const segments = decodeConfigFieldPath(field)
-              if (segments !== undefined) deleteAtPath(next, segments)
-            }
-            return next
-          }
-          for (const leaf of flattenLeaves(row.portableConfig ?? {})) {
-            const segments = decodeConfigFieldPath(leaf.path)
-            if (segments === undefined) continue
-            const after = getAtPath(row.liveAfterConfig, segments)
-            if (after?.present === true) setAtPath(next, segments, after.value)
-            else deleteAtPath(next, segments)
-          }
-          return next
-        })
-      }
+        await host.configEditor.edit(entry, (current) => transformRowLeaves(current, row.leaves ?? [], { from: 'after', to: 'after', allowOpposite: true }))      }
       for (const effect of [...(record.effects.enablement ?? [])].reverse()) {
         const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
         if (plugin !== undefined) await host.pluginManager.setPluginEnabled(effect.entryId, effect.after)
@@ -2307,31 +2378,19 @@ export function createDesktopTransaction(options = {}) {
       const currentConfig = (id) => cloneJson(entries.find((entry) => entry.options?.id === id)?.options?.config ?? {})
       for (const row of record.effects.rows ?? []) {
         const current = currentConfig(row.rowId)
-        if (row.unset !== undefined) {
-          for (const field of row.unset) {
-            const segments = decodeConfigFieldPath(field)
-            if (segments !== undefined && getAtPath(current, segments)?.present === true) return `row ${row.rowId} was edited locally after the transaction`
-          }
-          continue
-        }
-        if (row.liveAfterConfig !== undefined) {
-          for (const leaf of flattenLeaves(row.portableConfig ?? {})) {
-            const segments = decodeConfigFieldPath(leaf.path)
-            if (segments === undefined) continue
-            const actual = getAtPath(current, segments)
-            if (actual?.present !== true || JSON.stringify(actual.value) !== JSON.stringify(leaf.value)) {
-              return `row ${row.rowId} was edited locally after the transaction`
-            }
-          }
-        }
+        if (!rowLeafMatches(row, current, 'after')) return `row ${row.rowId} was edited locally after the transaction`
       }
       for (const effect of record.effects.enablement ?? []) {
         const plugin = (await host.pluginManager.listPlugins()).find((candidate) => candidate.entryId === effect.entryId)
         if (plugin !== undefined && plugin.enabled !== effect.after) return `row ${effect.patchId} enablement changed after the transaction`
       }
       if (record.effects.order !== null && record.effects.order !== undefined) {
-        const actual = (inventory.bundleOrder ?? []).filter((name) => (record.effects.order.after ?? []).includes(name))
-        if (JSON.stringify(actual) !== JSON.stringify(record.effects.order.after)) return 'the managed bundle order changed after the transaction'
+        const after = record.effects.order.after
+        const expected = after ?? record.after.inventory?.bundleOrder ?? []
+        const actual = after === null
+          ? [...(inventory.bundleOrder ?? [])]
+          : (inventory.bundleOrder ?? []).filter((name) => after.includes(name))
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) return 'the managed bundle order changed after the transaction'
       }
       for (const effect of record.effects.files ?? []) {
         if (!(await portableWriteUnchanged(hydrateFileEffects([effect])[0]))) return `${effect.rel} changed after the transaction`
@@ -2379,12 +2438,12 @@ export function createDesktopTransaction(options = {}) {
 
   async function tryLiveBundleOrder({ expectedOrder, managedSlots, onToggle, onBeforeToggle }) {
     if (expectedOrder === null || expectedOrder === undefined) return { ok: false }
-    if (typeof host?.pluginManager?.setBundleEnabled !== 'function') return { ok: false }
     const managed = new Set((managedSlots ?? expectedOrder).filter((name) => typeof name === 'string'))
     try {
       const current = (await host.inventory()).bundleOrder ?? []
       const currentManaged = current.filter((name) => managed.has(name))
       if (JSON.stringify(currentManaged) === JSON.stringify(expectedOrder)) return { ok: true, already: true, performed: [] }
+      if (typeof host?.pluginManager?.setBundleEnabled !== 'function') return { ok: false }
       const performed = []
       // rc.5's selectBundle only appends, so a managed reorder is expressible by
       // deselecting the managed layers, then selecting them in the planned order.

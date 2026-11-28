@@ -26,7 +26,7 @@ test('portable leaf unset removes only the approved typed path and undo restores
   const row = inventory.rows.find((entry) => entry.id === 'llm-pi-ai')
   assert.equal(row.config.providers.zai.reasoning, undefined)
   const undo = await tx.undo()
-  assert.equal(undo.status, 'undo-committed')
+  assert.equal(undo.status, 'undo-committed', JSON.stringify(undo))
   assert.match(await fixture.file('cordis.patch.yml'), /reasoning: high/)
 })
 

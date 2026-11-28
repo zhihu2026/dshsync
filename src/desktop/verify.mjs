@@ -63,6 +63,8 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets =
       slot: plan.slot, name: plan.name, version: plan.version,
       family: plan.family, fingerprint: plan.fingerprint,
       source: plan.source, enabled: true, active: true,
+      ...(plan.action === 'install' && plan.replacesVersion !== undefined && plan.replacesVersion === plan.version
+        ? { generationRequired: true } : {}),
     }))
   return {
     dshVersion: expectedRelease.version,
@@ -158,6 +160,9 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     } else if (expected.version !== undefined && actual.loadedVersion !== undefined && actual.loadedVersion !== expected.version) {
       mismatches.push({ code: 'loaded-version-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.version, actual: actual.loadedVersion })
     }
+    if (expected.generationRequired === true && actual.loadedEvidence !== undefined && actual.loadedGeneration !== 'advanced') {
+      mismatches.push({ code: 'loaded-generation-unverified', slot: expected.slot, plugin: expected.name })
+    }
     const actualFamily = actual.source?.kind
     if (expected.family !== null) {
       if (actualFamily === undefined) {
@@ -212,6 +217,25 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
       mismatches.push({ code: 'row-enablement-mismatch', scope: 'rows', rowId: row.id, expected: row.disabled, actual: actual.disabled })
     }
   }
+  for (const expected of proof.rowLeaves ?? []) {
+    const actual = rowOf(inventory, expected.id)
+    if (actual === undefined || actual.config === undefined) {
+      mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id })
+      continue
+    }
+    let cursor = actual.config
+    let present = true
+    for (const segment of expected.segments) {
+      if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.hasOwn(cursor, segment)) { present = false; break }
+      cursor = cursor[segment]
+    }
+    const expectedLeaf = expected.expected ?? { present: false }
+    if (!present && !expectedLeaf.present) continue
+    if (present !== expectedLeaf.present || (expectedLeaf.present && JSON.stringify(cursor) !== JSON.stringify(expectedLeaf.value))) {
+      mismatches.push({ code: 'config-mismatch', scope: 'rows', rowId: expected.id, field: expected.segments.join('.') })
+    }
+  }
+
   for (const expected of proof.rowUnsets ?? []) {
     const actual = rowOf(inventory, expected.id)
     if (actual === undefined || actual.config === undefined) {
@@ -250,6 +274,7 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
         family: plugin.source?.kind, enabled: plugin.enabled, active: plugin.active,
         fingerprint: plugin.contentFingerprint,
         loadedOriginVerified: plugin.loadedOriginVerified, loadedVersion: plugin.loadedVersion,
+        loadedGeneration: plugin.loadedGeneration,
         ...(plugin.loadedEvidence === undefined ? {} : { loadedEvidence: plugin.loadedEvidence }),
       })),
       bundleOrder: inventory?.bundleOrder ?? [],

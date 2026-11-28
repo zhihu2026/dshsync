@@ -554,4 +554,30 @@ test('R4-1 resolver metadata moving without a new module namespace is not the lo
   const after = second.plugins.find((plugin) => plugin.slot === 'dsh-old-bundle')
   assert.equal(after.loadedOriginVerified, false)
   assert.equal(after.loadedVersion, undefined)
+  const third = await adapter.readInventory()
+  const again = third.plugins.find((plugin) => plugin.slot === 'dsh-old-bundle')
+  assert.equal(again.loadedOriginVerified, false)
+  assert.equal(again.loadedVersion, undefined)
+})
+
+test('R5-1 a same-version reinstall needs an advanced module generation', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifestWithBundle = JSON.parse(await fixture.file('package.json'))
+  manifestWithBundle.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifestWithBundle, null, 2)}\n`)
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live)
+  const tx = createDesktopTransaction(adapter.transactionOptions({ stageRoot: fixture.stageRoot, runner: fixture.runner }))
+  const result = await tx.apply(requestWith({
+    dshVersion: PINNED_RELEASE.version,
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+      replacesVersion: '2.0.0',
+      replacesFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(result.ok, false, JSON.stringify(result))
+  assert.equal(result.code, 'verify-failed')
+  assert.ok(result.verification.mismatches.some((mismatch) => mismatch.code === 'loaded-generation-unverified'))
+  assert.equal(result.rollback.previousUsable, true)
 })

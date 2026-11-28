@@ -205,7 +205,7 @@ test('R3-3 offline recovery verifies a compatible later Host read-only before qu
     isProcessAlive: () => true,
     scanProcesses: async () => [{ pid: 4321, command: fixture.profileDir }],
   })
-  const recovered = await second.recover()
+  const recovered = await second.recover({ bootId: 'boot-later' })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   assert.equal(recovered.status, 'committed')
 })

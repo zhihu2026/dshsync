@@ -58,6 +58,14 @@ class M5HostSmokeService extends ServiceBase {
       order: { bundles: [slot], rows: [], managedSlots: [slot] }, files: { writes: [], deletes: [] }, approvals: { builds: [] }, affected: [], target,
     })
     const afterV1 = await adapter.readInventory()
+    const v1b = await tx.apply({
+      planRevision: 'm5hostsmoke-v1-same-version', dshVersion: '0.2.2-rc.5',
+      packages: { actions: [{ slot, name: fixture.name, packageName: fixture.name, action: 'install', version: fixture.v1.version, source: source(fixture.v1Path), contentFingerprint: fixture.v1.fingerprint, replacesVersion: fixture.v1.version, replacesFingerprint: fixture.v1.fingerprint }], blocked: false },
+      rows: { rows: afterV1.rows, changes: [], applied: [], unset: [], blocked: false },
+      order: { bundles: [slot], rows: [], managedSlots: [slot] }, files: { writes: [], deletes: [] }, approvals: { builds: [] }, affected: [],
+      target: { ...target, installed: afterV1.plugins.map((plugin) => ({ slot: plugin.slot, name: plugin.name, version: plugin.version, contentFingerprint: plugin.contentFingerprint, source: plugin.source })) },
+    })
+    const afterV1b = await adapter.readInventory()
     const v2 = await tx.apply({
       planRevision: 'm5hostsmoke-v2', dshVersion: '0.2.2-rc.5',
       packages: { actions: [{ slot, name: fixture.name, packageName: fixture.name, action: 'install', version: fixture.v2.version, source: source(fixture.v2Path), contentFingerprint: fixture.v2.fingerprint, replacesVersion: fixture.v1.version, replacesFingerprint: fixture.v1.fingerprint }], blocked: false },
@@ -70,8 +78,10 @@ class M5HostSmokeService extends ServiceBase {
       bootId: globalThis[BOOT], profileDir: profile.dir, slot,
       before: { plugins: before.plugins, bundleOrder: before.bundleOrder },
       afterV1: { plugins: afterV1.plugins, bundleOrder: afterV1.bundleOrder },
+      afterV1b: { plugins: afterV1b.plugins, bundleOrder: afterV1b.bundleOrder },
       after: { plugins: after.plugins, bundleOrder: after.bundleOrder },
       v1: { status: v1.status, code: v1.code ?? null, verification: v1.verification ?? null, rollback: v1.rollback ?? null },
+      v1b: { status: v1b.status, code: v1b.code ?? null, verification: v1b.verification ?? null, rollback: v1b.rollback ?? null },
       v2: { status: v2.status, code: v2.code ?? null, verification: v2.verification ?? null, rollback: v2.rollback ?? null },
     }
   }

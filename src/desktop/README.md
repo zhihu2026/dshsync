@@ -82,21 +82,35 @@ the Loader entry exposes a real `moduleNamespace`, that namespace maps to a
 loaded module URL inside the installed slot, and `pluginPackages.packageOf` names
 the same slot. Resolver publication alone is not activation: if the package
 version moves while the observed module-namespace identity stays unchanged, the
-record is reported unverified (`stale-module-namespace`).
+record is reported unverified (`stale-module-namespace`) and keeps the older
+bound version across repeated reads; a same-version reinstall must additionally
+show `loadedGeneration:'advanced'` before it can verify.
 
-Successful live replacement/removal keeps a symlink-preserving byte backup of
-the previous slot through the committed record, so local undo can restore exact
-prior bytes after a reinstall that the source would not reproduce; the backup is
-cleared only when undo completes or a newer commit supersedes it. Order toggles
-are journaled in-flight and rollback recomposes the full prior managed
-subsequence. Portable inverses refuse current bytes/modes/links that match
+Every config row effect is a presence-aware typed leaf list (`segments`,
+`before`, `after`) used by apply, undo, rollback and recovery, so nested
+siblings and keys containing dots are preserved. Package effects journal the
+slot's before/after version, fingerprint and source; undo and interrupted-undo
+recovery compare the current slot identity and keep the journal on a newer
+third state. Successful live replacement/removal keeps a symlink-preserving
+(`verbatimSymlinks`) byte backup of the previous slot through the committed
+record, so local undo can restore exact prior bytes after a reinstall that the
+source would not reproduce; offline frozen-install failures use the same backup
+route. The backup is cleared only when undo completes or a newer commit
+supersedes it. Order toggles are journaled in-flight and rollback recomposes the full prior
+managed subsequence. A replace/remove without an explicit order records the
+full prior order and refuses `bundle-order-unrecoverable` before mutation when
+the slot is not the last profile bundle. Portable file effects record their expected after digest/mode before the
+write, so in-flight recovery distinguishes an unwritten before state from a
+newer third state. Portable inverses refuse current bytes/modes/links that match
 neither the recorded before nor after state.
 
 Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 `setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
-`restart-pending` until `recover()` after quit + relaunch.
+`restart-pending` until `recover()` provides a validated later Host generation
+(`input.bootId`/Host boot); recovery without that evidence stays
+`restart-not-observed`.
 
 `facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
 credentials-local resolution when supplied (otherwise the real Host cwd and HOME
@@ -107,15 +121,19 @@ before any mutation.
 Build approvals are bound to exactly one planned install
 (`build-approval-ambiguous` otherwise). Each install receives only its own keys,
 a key is never resent to a later install, and the consumed keys are journaled
-with the exact prior pending/absent workspace value so rollback restores that
-value (not blanket `true`) and verifies it. The live path still requires the
+with the exact prior pending/absent workspace line so rollback restores that
+value (not blanket `true`) and verifies it. The approval parser treats a
+zero-indent comment inside `allowBuilds` as a YAML comment, removes duplicate
+lines, and refuses to overwrite a newer explicit value. The live path still requires the
 target workspace to already hold those exact undecided pending keys
 (`build-approval-not-pending`); recording a brand-new pending approval through a
 failure remains an M7 integration follow-up.
 
 Live and offline unsets share the same shape/secret/target-row
-protection/device-local checks before any staging; live also requires the row to
-be addressable. Undo verifies approved typed leaves (nested siblings preserved),
+protection/device-local checks against the trusted inventory after each read,
+before any staging; live also requires the row to be addressable and re-checks
+policy from the post-staging inventory. A rejection after any effect runs the
+recorded rollback and is never reported as targetUntouched. Undo verifies approved typed leaves (nested siblings preserved),
 and its in-lock transform refuses a value that is newer than the committed
 after-image. Whole patch-row deletion is not a supported effect: `rows.deletes` or a
 `patch:'delete'|'remove'` change returns `row-deletion-unsupported` before any

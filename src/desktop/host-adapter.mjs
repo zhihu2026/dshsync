@@ -298,7 +298,7 @@ export function createDesktopHostAdapter(options = {}) {
             loadedEvidenceComplete = false
             loadedEvidence = 'stale-module-namespace'
             moduleObservations.set(entry.entryId, {
-              namespace, namespaceVersion: candidate.version, namespaceLocation,
+              namespace, namespaceVersion: previous.namespaceVersion, namespaceLocation,
             })
             continue
           }

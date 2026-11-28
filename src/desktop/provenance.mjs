@@ -268,6 +268,7 @@ export function verifyPackageAction(action, { inventory, target, expectedVersion
   }
   return {
     ...normalized, ok: true, action: 'install', fingerprint: action.contentFingerprint,
+    ...(action.replacesVersion === undefined ? {} : { replacesVersion: action.replacesVersion }),
     previous: previous === undefined ? undefined : {
       slot: previous.slot ?? slot, name: previous.name,
       version: previous.version, source: previous.source, contentFingerprint: previous.contentFingerprint,
