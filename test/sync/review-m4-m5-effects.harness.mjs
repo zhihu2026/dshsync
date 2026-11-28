@@ -51,6 +51,7 @@ test('real M4 protected order survives and unrelated order dimension is omitted'
 
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
+import { createMemoryStateStore } from '../../src/sync/state.mjs';
 import { setupWorld, DEVICE_A as A, DEVICE_B as B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from './helpers/world.mjs';
 
 for (const upperCase of [true,false]) test(`real M4 → M6 engine/bridge → real M5 file pull shares one canonical approval order, mixed case=${upperCase}`, { skip: SKIP_REAL }, async(t)=>{
@@ -282,6 +283,8 @@ test('real M4 → M6 → M5 pending-journal binding or verified rollback after a
   assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
   assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
   assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
+  assert.equal(journal.rawBeforeDigest, state.operation.desktopRawBeforeDigest);
+  assert.equal(journal.rawAfterDigest, state.operation.desktopRawAfterDigest);
   const journalBefore = JSON.stringify(journalStatus.transaction);
   const mismatched = await w.states[B].read();
   mismatched.operation.desktopTransactionId = 'wrong-transaction-id';
@@ -348,6 +351,8 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
   assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
   assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
+  assert.equal(journal.rawBeforeDigest, state.operation.desktopRawBeforeDigest);
+  assert.equal(journal.rawAfterDigest, state.operation.desktopRawAfterDigest);
   const journalBefore = JSON.stringify(journalStatus.transaction);
   const wrongIdentityRejection = await tx.recover({ expectedTransaction: { id: 'wrong-in-lock-id' } });
   assert.equal(wrongIdentityRejection.status, 'rejected', JSON.stringify(wrongIdentityRejection));
@@ -356,27 +361,37 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
   const targetPath = join(roots['agents-home'], 'AGENTS.md');
   const targetBefore = await readFile(targetPath, 'utf8');
-  const mismatched = await w.states[B].read();
+  const baseState = await w.states[B].read();
+  assert.equal(baseState.operation.phase, 'local-pending', JSON.stringify(baseState.operation));
+  const mismatched = await createMemoryStateStore(baseState).read();
   mismatched.operation.desktopTransactionId = 'wrong-transaction-id';
-  await w.states[B].write(mismatched);
-  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
+  const mismatchStore = createMemoryStateStore(baseState);
+  await mismatchStore.write(mismatched);
+  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: mismatchStore, desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
   const blocked = await fresh.recover();
   assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
   assert.equal(blocked.code, 'desktop-transaction-mismatch');
   assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
   assert.equal(await readFile(targetPath, 'utf8'), targetBefore);
-  const restored = await w.states[B].read();
-  restored.operation.desktopTransactionId = journal.id;
-  await w.states[B].write(restored);
-  const rolled = await fresh.recover({ rollbackAfterQuit: true });
+  const rollbackStore = createMemoryStateStore(baseState);
+  const rollbackEngine = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: rollbackStore, desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
+  const remoteHeadBefore = (await w.stores[A].readHead()).head;
+  const rolled = await rollbackEngine.recover({ rollbackAfterQuit: true });
   if (rolled.status === 'blocked' && rolled.code === 'desktop-rolled-back') {
-    assert.equal((await w.states[B].read()).operation, null);
+    assert.equal((await rollbackStore.read()).operation, null);
     assert.equal((await tx.status()).transaction, null);
+    await assert.rejects(readFile(targetPath), { code: 'ENOENT' });
+    assert.equal((await w.stores[A].readHead()).head.revision, remoteHeadBefore.revision);
   } else {
     assert.equal(rolled.status, 'unknown', JSON.stringify(rolled));
-    assert.equal(rolled.code, 'desktop-needs-attention');
-    assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
-    assert.equal((await w.states[B].read()).operation.desktopTransactionId, journal.id);
-    assert.equal(await readFile(targetPath, 'utf8'), targetBefore);
+    assert.equal(['desktop-needs-attention', 'desktop-rollback-failed', 'desktop-failed', 'previous-state-mismatch'].includes(rolled.code), true, JSON.stringify(rolled));
+    assert.equal(rolled.transaction?.reason, 'rollback-failed', JSON.stringify(rolled));
+    const journalAfter = (await tx.status()).transaction;
+    assert.equal(journalAfter.state, 'rollback-failed');
+    for (const field of ['id', 'direction', 'planRevision', 'dshVersion', 'approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest', 'rawBeforeDigest', 'rawAfterDigest', 'startedAt', 'envelopeDigest']) {
+      assert.equal(journalAfter[field], journal[field], field);
+    }
+    assert.equal((await rollbackStore.read()).operation.desktopTransactionId, journal.id);
+    await assert.rejects(readFile(targetPath), { code: 'ENOENT' });
   }
 });

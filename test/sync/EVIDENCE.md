@@ -9,7 +9,7 @@
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
 | M4 snapshot | merged main | `33d717e` |
-| M5 desktop transaction | wt-5 工作树 | `2284bfc`（R7 契约提交；文档 tip `2bb6610`） |
+| M5 desktop transaction | wt-5 工作树 | `bcac71b`（R8 契约提交；文档 tip `d5b86f6`；reviewer-i 指出 rollback-failed） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `33d717e`、M5 R7 `2284bfc`、M10 `f727960` → **109 tests / 109 pass / 0 fail / 0 skip**。
+- harness：M4 `33d717e`、M5 R8 `bcac71b`、M10 `f727960` → **109 tests / 109 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -378,7 +378,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ## R9（M5 R6 identity binding / omission selector / automaticTick）证据
 
-- M5 R7 `2284bfc` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
+- M5 R8 `bcac71b` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
 - `desktop-port` recover 接受 `{expectedTransaction, runningHost}`；engine `recover(options)` 校验 runningHost inventory dshVersion 与 operation pinned version 后才传给 M5。
 - 文件 omission 选择器改为使用 item 顶层 category（修复 `item.value.category` 误读）；真实 root-ancestor-symlink omission 仍阻断并返回 bounded `{area,reason,category,name}`，无 path/值。
 - automaticTick 在 blocked/conflict/stale/confirmation 时不覆盖 foreground `lastPreview`；settled no-op tick（head 未变）在 apply 返回 noop 后恢复 foreground preview，因此 owner 的后续 apply 仍绑定；真正写数据的 tick 正常 consume。新增 conflict 与 settled-noop 两个 foreground→tick→apply 测试。
@@ -387,7 +387,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ## R10（M7 review-e interface seams / M5 R7 semanticIdentity）证据
 
-- M5 R7 `2284bfc`；`desktop-port` apply 发送 `semanticIdentity:{approvedSnapshotDigest,approvedLocalDigest,expectedAfterSnapshotDigest}`；engine 从 M5 result/status 持久化 transactionId、journal state/startedAt/envelopeDigest/desktop mode。
+- M5 R8 `bcac71b`；`desktop-port` apply 发送 `semanticIdentity:{approvedSnapshotDigest,approvedLocalDigest,expectedAfterSnapshotDigest}`；engine 从 M5 result/status 持久化 transactionId、journal state/startedAt/envelopeDigest/desktop mode。
 - recovery 只读 `status()` 并要求 id/direction/planRevision/dshVersion/desktop mode/state/startedAt/envelopeDigest 与持久化 operation 一致；semantic approved* 必须来自 M5 semanticIdentity（不得为 raw control digest）。缺失或不等 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不 mutate。匹配后传完整 `expectedTransaction`（id,direction,planRevision,dshVersion,state,startedAt,envelopeDigest,approved*）。
 - facade `recover(options)` 不再丢弃 M7 trusted `runningHost:{pid,bootId,inventory}`；M6 校验 pid 正整数/bootId/loaded inventory/dshVersion pinned 后透传。M7 不接收 raw journal identity。
 - sync mode（planner `mode`）与 M5 `live|offline` transaction mode 分离：只比较持久化 desktop mode，不与 planner mode 混用。
@@ -395,12 +395,11 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - M5 reviewer-h：restart-pending evidence 仍 provisional，M6 只透传 trusted Host 证据并 fail closed；真实 M4→M6→M5 expected-journal recovery 与 M7/M8 packaged F1/F2 尚未运行。
 
 
-## R11（实际 M4→M6→M5 pending journal）证据
+## R11（实际 M4→M6→M5 pending journal / R8 rollback）证据
 
-- pin：M4 merged `33d717e`、M5 R7 `2284bfc`、M10 `f727960`；harness 109/109，direct 81/12/69。
-- 真实 M4 capture/projection → M6 actual port → M5 actual offline writer（无 verifyNow）文件-only apply：M5 返回 `restart-pending` 并留下 `.dshsync/transaction.json`；M6 apply 为 `pending`，目标文件按 M5 写入。
-- 实际 `transaction.status()` 返回 journal `id/direction/planRevision/dshVersion/state/startedAt/envelopeDigest` 与 `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`；全部等于 M6 durable operation 的 `desktopTransactionId/localDshVersion` 与 semantic digests。`desktop-port` 已在 apply 中发送 `semanticIdentity`。
-- 真实 M5 以错误 `expectedTransaction.id` 调用 `recover` → `rejected/desktop-transaction-mismatch`、`targetUntouched:true`，journal 字节不变、目标文件不变。该非竞态用例只能证明 **precheck rejection/no-effect**，未证明到达 writer-lock 内的第二次比较（R7 源码含 precheck + in-lock 双检查，本用例不构造竞态）。M6 recovery 用错误持久化 id → `blocked/desktop-transaction-mismatch`，journal/patch 不变。
-- `recover({rollbackAfterQuit:true})` 在当前 R7 `2284bfc` 仍返回 `unknown/desktop-needs-attention`（R8 的 rollback-after-quit 尚未发布）；absent 分支明确记录：coordinator operation 仍为原 pending、journal 字节不变、目标文件仍为 pending 写入内容，未误清/误回滚。R8 pin 到达后同一测试切为正向：operation 清空、journal null、文件回滚。
-- 另一真实 package install fixture 到达 M5 后因 staging 指纹不匹配触发普通 verify 失败回滚，`status().transaction` null、patch 未变；作为真实 rollback 证据。
-- 未完成：R8 rollbackAfterQuit、trusted Host/restart 激活（reviewer-h provisional）；M7/M8 packaged F1/F2 未运行。
+- pin：M4 merged `33d717e`、M5 R8 `bcac71b`、M10 `f727960`；harness 109/109，direct 81/12/69。
+- 真实 file-only offline apply（无 verifyNow/host）：M5 `restart-pending` + `.dshsync/transaction.json`；M6 `pending`，目标文件按 M5 写入。真实 `status()` 的 id/direction/planRevision/dshVersion/state/startedAt/envelopeDigest、semanticIdentity 三个 digest 与 rawBefore/rawAfter 均等于 M6 durable operation；desktop-port 已发送 semanticIdentity。
+- 真实 M5 `recover({expectedTransaction:{id:'wrong-in-lock-id'}})` → `rejected/desktop-transaction-mismatch`、`targetUntouched:true`，journal 不变、文件不变；该非竞态用例只证明 precheck rejection/no-effect，不声称到达 writer-lock 第二次比较。M6 wrong persisted id → blocked mismatch 无 mutation。
+- R8 `recover({rollbackAfterQuit:true})` 实际结果（review-i 一致）：M5 把 portable 文件恢复到之前状态（本 fixture 为 absent），但 journal 变 `rollback-failed`（reason `packaged-no-restart`，code `previous-state-mismatch`/loaded-origin-unverified）且没有删除；M6 返回 `unknown`，code 保留 `previous-state-mismatch`，transaction.reason `rollback-failed`，coordinator operation 仍为原 pending、未被误清或误提交；identity 字段保持不变。pull 未产生远端写入（远 head 不变）。
+- reviewer-i/M5 依赖：rollbackAfterQuit 的 inverse 需要用独立的 disk-restoration proof，不能靠 loaded-origin；修好后同一测试的正向分支应变为 M5 `rolled-back` + journal 删除 + M6 `desktop-rolled-back`（operation 清空、文件 absent、无远端写）。测试分支已保留并会切换。
+- 未完成：M5 inverse proof/重启 trusted Host provider（R8 `runningHostProvider` 需内部返回 `{pid,bootId,profileDir,inventory}`；M7 不提供 renderer identity）；restart activation 不声称已通过。

@@ -410,6 +410,8 @@ export function createSyncEngine(ports = {}) {
     if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
     if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
     if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
+    if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
+    if (typeof journal.rawAfterDigest === 'string') op.desktopRawAfterDigest = journal.rawAfterDigest;
     if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
   }
 
@@ -3363,8 +3365,10 @@ export function createSyncEngine(ports = {}) {
             if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string'
               || typeof journal.state !== 'string' || typeof journal.startedAt !== 'string'
               || typeof journal.envelopeDigest !== 'string'
+              || typeof journal.rawBeforeDigest !== 'string' || typeof journal.rawAfterDigest !== 'string'
               || typeof op.desktopTransactionId !== 'string'
-              || typeof op.desktopStartedAt !== 'string' || typeof op.desktopEnvelopeDigest !== 'string') {
+              || typeof op.desktopStartedAt !== 'string' || typeof op.desktopEnvelopeDigest !== 'string'
+              || typeof op.desktopRawBeforeDigest !== 'string' || typeof op.desktopRawAfterDigest !== 'string') {
               return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '本机事务日志缺少可信身份，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
             }
             const identityMismatch = journal.id !== op.desktopTransactionId
@@ -3374,7 +3378,9 @@ export function createSyncEngine(ports = {}) {
               || (typeof journal.mode === 'string' && typeof op.desktopTransactionMode === 'string' && journal.mode !== op.desktopTransactionMode)
               || (typeof journal.state === 'string' && typeof op.desktopJournalState === 'string' && journal.state !== op.desktopJournalState)
               || (typeof journal.startedAt === 'string' && typeof op.desktopStartedAt === 'string' && journal.startedAt !== op.desktopStartedAt)
-              || (typeof journal.envelopeDigest === 'string' && typeof op.desktopEnvelopeDigest === 'string' && journal.envelopeDigest !== op.desktopEnvelopeDigest);
+              || (typeof journal.envelopeDigest === 'string' && typeof op.desktopEnvelopeDigest === 'string' && journal.envelopeDigest !== op.desktopEnvelopeDigest)
+              || (typeof journal.rawBeforeDigest === 'string' && typeof op.desktopRawBeforeDigest === 'string' && journal.rawBeforeDigest !== op.desktopRawBeforeDigest)
+              || (typeof journal.rawAfterDigest === 'string' && typeof op.desktopRawAfterDigest === 'string' && journal.rawAfterDigest !== op.desktopRawAfterDigest);
             if (identityMismatch) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的身份不一致。', pending: sanitizePending(op) };
             }
@@ -3394,6 +3400,8 @@ export function createSyncEngine(ports = {}) {
               approvedSnapshotDigest: journal.approvedSnapshotDigest,
               approvedLocalDigest: journal.approvedLocalDigest,
               expectedAfterSnapshotDigest: journal.expectedAfterSnapshotDigest,
+              rawBeforeDigest: journal.rawBeforeDigest,
+              rawAfterDigest: journal.rawAfterDigest,
             };
           }
         }
@@ -3413,12 +3421,16 @@ export function createSyncEngine(ports = {}) {
           if (status === 'restart-pending') {
             return { status: 'pending', operation: 'recover', code: 'desktop-restart-pending', pending: sanitizePending(op), transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } };
           }
-          if (status === 'unknown' || status === 'needs-attention' || status === 'invalid-journal') {
+          if (status === 'unknown' || status === 'needs-attention' || status === 'invalid-journal'
+            || status === 'rollback-failed' || status === 'failed' || status === 'transaction-changed') {
             return {
-              status: 'unknown', operation: 'recover', code: `desktop-${status}`,
+              status: 'unknown', operation: 'recover', code: recovered.code ?? `desktop-${status}`,
               pending: sanitizePending(op),
               transaction: { state: 'unknown', reason: status, restartRequired: false },
             };
+          }
+          if (status === 'rejected') {
+            return { status: 'blocked', operation: 'recover', code: recovered.code ?? 'desktop-transaction-mismatch', message: recovered.message ?? '本机事务拒绝了恢复身份。', pending: sanitizePending(op) };
           }
           if (status === 'rolled-back') {
             if (op.phase === 'remote-committed') {
@@ -3428,6 +3440,7 @@ export function createSyncEngine(ports = {}) {
               return { status: 'pending', operation: 'recover', code: 'desktop-rolled-back', pending: sanitizePending(op), transaction: { state: 'confirmed', reason: 'rolled-back', restartRequired: false } };
             }
             state.operation = null;
+            state.localTransaction = { state: 'confirmed', reason: 'rolled-back', restartRequired: false };
             await writeState(state);
             return { status: 'blocked', operation: 'recover', code: 'desktop-rolled-back', message: '本机事务已回滚到之前可用的配置。' };
           }
