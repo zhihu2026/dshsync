@@ -347,6 +347,15 @@ export function buildDesktopPort(options = {}) {
       : Array.isArray(projectedOrders?.rows?.requested)
         ? projectedOrders.rows.requested
         : [];
+    const rowEnablementChange = (projected.configs?.changes ?? []).some((entry) => entry && typeof entry.disabled === 'boolean');
+    if (rowsPresent && !rowEnablementChange) {
+      return {
+        status: 'rejected',
+        code: 'unsupported-effect',
+        reason: '当前 Desktop 事务无法表达已启用行的纯顺序重排，已拒绝。',
+        effect: { key: 'order:rows', kind: 'order', reason: 'row-order-unsupported' },
+      };
+    }
     const order = (bundlesPresent || rowsPresent) && orderChanged
       ? {
         ...(bundlesPresent ? {

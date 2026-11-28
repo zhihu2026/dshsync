@@ -365,15 +365,8 @@ export function createSyncEngine(ports = {}) {
     return null;
   }
 
-  function validatorTransitionAllowed(approved, now, rawDigest, rawNowDigest, strategy) {
-    if (approved === null || approved === undefined) return false;
-    if (now === null || now === undefined) return false;
-    if (!rawDigest || !rawNowDigest || rawDigest !== rawNowDigest) return false;
-    const token = (value) => typeof value === 'string' && value.startsWith('digest:');
-    if (token(approved) || token(now)) return false;
-    if (typeof approved === 'string' && approved.startsWith('W/')) return false;
-    if (typeof now === 'string' && now.startsWith('W/')) return false;
-    return strategy === 'etag';
+  function validatorTransitionAllowed() {
+    return false;
   }
 
   function headObservation(headRead) {
@@ -869,6 +862,8 @@ export function createSyncEngine(ports = {}) {
       categories: normalCategories,
       overrides: [...overrides, ...released],
     });
+    const firstJoin = input.base?.items === null || input.base?.items === undefined;
+    if (firstJoin) return normal;
     if (rejoin.length === 0 && released.length === 0) return normal;
     const rejoinPlan = rejoin.length > 0
       ? buildPlanObject({
@@ -1421,8 +1416,10 @@ export function createSyncEngine(ports = {}) {
             observation: sanitizeObservation(saved),
           };
         }
+        const scopedCategories = JSON.stringify([...(planObject.categories ?? [])].sort())
+          !== JSON.stringify([...(settings.categories ?? [])].sort());
         if (planObject.status === 'noop') {
-          const headForBase = prepared.remote.head ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null } : null;
+          const headForBase = !scopedCategories && prepared.remote.head ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null } : null;
           completeOperation(state, {
             kind: 'apply',
             consume: null,
@@ -1672,14 +1669,10 @@ export function createSyncEngine(ports = {}) {
         await writeState(state);
         return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
       }
-      let validatorTransition = null;
       if (validatorChanged) {
-        if (!validatorTransitionAllowed(context.remote.validator, validatorNow, approvedHeadDigest, nowHeadDigest, store.writeStrategy)) {
-          state.operation = null;
-          await writeState(state);
-          return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
-        }
-        validatorTransition = 'etag-requalified';
+        state.operation = null;
+        await writeState(state);
+        return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
       }
       try {
         const peerNow = await readPeers(state, headNow.head);
@@ -1710,7 +1703,6 @@ export function createSyncEngine(ports = {}) {
       op.remoteBefore.generation = headNow.head?.generation ?? op.remoteBefore.generation;
       op.remoteBefore.revision = headNow.head?.revision ?? op.remoteBefore.revision;
       op.remoteBefore.rawDigest = nowHeadDigest ?? op.remoteBefore.rawDigest ?? null;
-      if (validatorTransition) op.remoteBefore.validatorTransition = validatorTransition;
       state.operation = op;
       await writeState(state);
 
@@ -1772,7 +1764,7 @@ export function createSyncEngine(ports = {}) {
         generation: reconciled.head?.generation ?? null,
         revision: reconciled.revisionId ?? reconciled.head?.revision ?? null,
         validator: reconciled.validator ?? null,
-        rawDigest: reconciled.head?.raw ? sha256Hex(Buffer.from(reconciled.head.raw)) : null,
+        rawDigest: reconciled.rawDigest ?? (reconciled.head?.raw ? sha256Hex(Buffer.from(reconciled.head.raw)) : null),
       };
       op.reason = null;
       state.operation = op;
@@ -1804,9 +1796,7 @@ export function createSyncEngine(ports = {}) {
       const rawMoved = op.committed.rawDigest
         ? (!afterDigest || afterDigest !== op.committed.rawDigest)
         : false;
-      const transition = validatorMoved && !rawMoved
-        ? validatorTransitionAllowed(op.committed.validator, afterValidator, op.committed.rawDigest, afterDigest, store.writeStrategy)
-        : false;
+      const transition = false;
       if (headAfter.invalid || headAfter.head?.revision !== committedRevision
         || (op.committed.generation && headAfter.head?.generation !== op.committed.generation)
         || (validatorMoved && !transition)
@@ -1956,7 +1946,18 @@ export function createSyncEngine(ports = {}) {
       op.reason = 'local-state-mismatch-after-apply';
       op.transaction = { state: 'unknown', reason: op.reason, restartRequired: false };
       state.operation = op;
-      return { status: 'unknown', code: 'local-apply-unknown', message: '本机应用结果与预期不一致，已保留待核对记录。', pending: sanitizePending(op), transaction: op.transaction };
+      const desktopOutcome = {
+        status: typeof result?.status === 'string' ? result.status : null,
+        code: typeof result?.code === 'string' ? result.code : null,
+        reason: typeof result?.reason === 'string' ? result.reason : null,
+        transaction: typeof result?.transaction === 'object' && result.transaction !== null
+          ? { state: result.transaction.state ?? null, reason: result.transaction.reason ?? null, restartRequired: result.transaction.restartRequired === true }
+          : null,
+        changed: result?.changed && typeof result.changed === 'object'
+          ? { local: Number.isInteger(result.changed.local) ? result.changed.local : null, remote: Number.isInteger(result.changed.remote) ? result.changed.remote : null }
+          : null,
+      };
+      return { status: 'unknown', code: 'local-apply-unknown', message: '本机应用结果与预期不一致，已保留待核对记录。', pending: sanitizePending(op), transaction: op.transaction, desktopOutcome, refusals: sanitizeRefusals(result?.refusals) };
     }
 
     if (status === 'restart-pending' || status === 'activation-deferred') {
@@ -2052,7 +2053,7 @@ export function createSyncEngine(ports = {}) {
       } catch (error) {
         return { status: 'unknown', reason: 'revision-verification-failed' };
       }
-      return { status: 'committed', head, validator, revisionId, recovery: published.recovery ?? null };
+      return { status: 'committed', head, validator, rawDigest: head?.raw ? sha256Hex(Buffer.from(head.raw)) : null, revisionId, recovery: published.recovery ?? null };
     }
     if (status === 'conflict') {
       return { status: 'conflict-remote', head: published.head ?? null };
@@ -2076,7 +2077,7 @@ export function createSyncEngine(ports = {}) {
       } catch (error) {
         return { status: 'unknown', reason: 'revision-verification-failed' };
       }
-      return { status: 'committed', head: current.head, validator: current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null, revisionId, recovery: 'head-verified' };
+      return { status: 'committed', head: current.head, validator: current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null, rawDigest: current.raw ? sha256Hex(Buffer.from(current.raw)) : null, revisionId, recovery: 'head-verified' };
     }
     const currentValidator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
     if (currentValidator === context.remote.validator) {
@@ -2861,13 +2862,16 @@ export function createSyncEngine(ports = {}) {
         const generation = damagedRevision
           ? (damagedRevision.head.generation ?? null)
           : headGenerationOf(headRead);
+        if (typeof options.expectedHeadGeneration !== 'string' || typeof options.confirmationTag !== 'string') {
+          return { status: 'blocked', operation: 'repairRemote', code: 'invalid-request', message: '修复必须同时提供 expectedHeadGeneration 与 confirmationTag。' };
+        }
         if (options.confirmationTag !== tag) {
           return staleResult('repairRemote', 'confirmation-tag-mismatch', {
             expectedHeadGeneration: generation,
             confirmationTag: tag,
           });
         }
-        if (options.expectedHeadGeneration !== undefined && options.expectedHeadGeneration !== generation) {
+        if (options.expectedHeadGeneration !== generation) {
           return staleResult('repairRemote', 'head-generation-mismatch', {
             expectedHeadGeneration: generation,
             confirmationTag: tag,
@@ -3166,9 +3170,10 @@ export function createSyncEngine(ports = {}) {
           const headDigest = recoveryHead.raw ? sha256Hex(Buffer.from(recoveryHead.raw)) : null;
           const candidateDigest = op.target?.candidateDigest ?? null;
           const observedDigest = op.target?.observedHead?.digest ?? null;
-          const landed = Boolean(recoveryHead.head && (
-            candidateDigest ? headDigest === candidateDigest : recoveryHead.head.revision === (op.target?.revisionId ?? null)
-          ));
+          if (!candidateDigest) {
+            return { status: 'unknown', operation: 'recover', code: 'repair-outcome-unknown', message: '兼容修复缺少精确候选回执，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'repair-outcome-unknown', restartRequired: false } };
+          }
+          const landed = Boolean(recoveryHead.head && headDigest === candidateDigest);
           if (landed) {
             op.phase = 'remote-committed';
             op.committed = {
@@ -3192,7 +3197,7 @@ export function createSyncEngine(ports = {}) {
             return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
           }
         }
-        if (recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
+        if (!localOnlyRecovery && recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-running-version-mismatch', message: '运行中的 DSH 版本与认证设备不一致，拒绝恢复。', pending: sanitizePending(op) };
         }
         if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
@@ -3204,7 +3209,7 @@ export function createSyncEngine(ports = {}) {
         if (expectedRecoveryRevision && recoveryHead && !targetLanded) {
           const observed = headObservation(recoveryHead);
           if (observed.revision !== expectedRecoveryRevision) {
-            if (targetAttempt && op.phase === 'remote-pending' && observed.revision !== targetAttempt) {
+            if (targetAttempt && (op.phase === 'prepared' || op.phase === 'remote-pending') && observed.revision !== targetAttempt) {
               state.operation = null;
               lastPreview = null;
               await writeState(state);
@@ -3233,7 +3238,7 @@ export function createSyncEngine(ports = {}) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
           }
         }
-        if (typeof desktop.recover === 'function') {
+        if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote') {
           let recovered;
           try {
             recovered = await desktop.recover();
@@ -3388,7 +3393,7 @@ export function createSyncEngine(ports = {}) {
               return result;
             }
             let blobs = null;
-            const blobRevision = op.committed?.revision ?? op.remoteBefore?.revision ?? null;
+            const blobRevision = localOnlyRecovery ? null : (op.committed?.revision ?? op.remoteBefore?.revision ?? null);
             if (blobRevision) {
               try {
                 const revision = await store.readRevision(blobRevision);

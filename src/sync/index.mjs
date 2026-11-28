@@ -238,7 +238,7 @@ export async function createSyncCoordinator(input = {}) {
 
   function connectionChange(current, ports) {
     if (!ports.connectionId) return { kind: 'none' };
-    if (!current.connectionId) return { kind: 'unbound' };
+    if (!current.connectionId) return activeOperationState(current) ? { kind: 'unbound-pending' } : { kind: 'unbound' };
     if (current.connectionId === ports.connectionId) return { kind: 'same' };
     if (activeOperationState(current)) return { kind: 'pending' };
     return { kind: 'changed' };
@@ -260,8 +260,8 @@ export async function createSyncCoordinator(input = {}) {
   async function bindConnection(current, ports) {
     const change = connectionChange(current, ports);
     if (change.kind === 'none' || change.kind === 'same') return current;
-    if (change.kind === 'pending') {
-      throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
+    if (change.kind === 'pending' || change.kind === 'unbound-pending') {
+      throw new SyncError('connection-changed', '存在未绑定连接的未完成写操作；请先显式恢复或清除该状态。');
     }
     if (change.kind === 'changed') resetForConnection(current, ports.connectionId);
     else current.connectionId = ports.connectionId;
@@ -386,7 +386,7 @@ export async function createSyncCoordinator(input = {}) {
     const ports = await resolvePorts(current);
     const change = connectionChange(current, ports);
     if (options.readOnly === true) {
-      if (change.kind === 'pending' || change.kind === 'changed') {
+      if (change.kind === 'pending' || change.kind === 'changed' || change.kind === 'unbound-pending') {
         throw new SyncError('connection-changed', '同步连接已改变；请重新连接后再预览或查看状态。');
       }
     } else {
@@ -450,7 +450,7 @@ export async function createSyncCoordinator(input = {}) {
     });
     const ports = await resolvePorts(nextState);
     const change = connectionChange(nextState, ports);
-    if (change.kind === 'pending') {
+    if (change.kind === 'pending' || change.kind === 'unbound-pending') {
       throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
     }
     if (change.kind === 'changed') resetForConnection(nextState, ports.connectionId);

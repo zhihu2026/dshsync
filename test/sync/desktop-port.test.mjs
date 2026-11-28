@@ -83,6 +83,22 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
   assert.deepEqual(request.approvals, { builds: [] });
 });
 
+test('a pure enabled-row reorder is refused before M5', async () => {
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => ({ ...fakeSnapshot(), items: [...fakeSnapshot().items.filter((entry) => entry.key !== 'order:rows'), { key: 'order:rows', kind: 'order', category: 'plugin', value: ['row-2', 'row-1'], fingerprint: 'sha256:new-rows' }] }),
+    projectSnapshot: ({ snapshot }) => ({ files: { writes: [], omissions: [] }, plugins: { actions: [], blocked: false }, orders: { rows: { present: true, effective: ['row-1', 'row-2'], managedIds: ['row-1', 'row-2'] } }, configs: { rows: [], changes: [], applied: [], blocked: false }, blocked: false, snapshot }),
+    transaction: { async apply() { throw new Error('M5 must not be called'); } },
+  });
+  const current = await port.capture();
+  const item = structuredClone(current.items.find((entry) => entry.key === 'order:rows'));
+  item.value = ['row-1', 'row-2'];
+  item.fingerprint = 'sha256:rows';
+  const out = await port.apply({ actions: [{ key: 'order:rows', kind: 'order', action: 'restore', item }] });
+  assert.deepEqual({ status: out.status, code: out.code, reason: out.effect?.reason }, { status: 'rejected', code: 'unsupported-effect', reason: 'row-order-unsupported' });
+});
+
 test('buildDesktopPort rejects a blocked projection before calling M5', async () => {
   const port = buildDesktopPort({
     profileDir: '/tmp/profile',

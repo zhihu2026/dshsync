@@ -252,6 +252,10 @@ test('invalid remote head can only be repaired with an explicit tag, auth and a 
   assert.equal(preview.status, 'blocked');
   assert.equal(preview.code, 'head-invalid');
   const localBefore = world.desktops[DEVICE_A].stateBytes();
+  const missingGeneration = await world.engines[DEVICE_A].repairRemote({
+    confirmationTag: status.remote.invalid.confirmationTag,
+  });
+  assert.deepEqual({ status: missingGeneration.status, code: missingGeneration.code }, { status: 'blocked', code: 'invalid-request' });
   const badTag = await world.engines[DEVICE_A].repairRemote({
     expectedHeadGeneration: status.remote.headGeneration,
     confirmationTag: 'dshsync-tag:' + '0'.repeat(64),

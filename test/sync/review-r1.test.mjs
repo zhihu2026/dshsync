@@ -237,6 +237,22 @@ test('a pull-only migration publishes the approved new source instead of recordi
   assert.notEqual(after.head.generation, remote.head.generation);
 });
 
+test('a partial-category no-op does not advance the global common base', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
+  const file = fileItem('instruction', 'agents-home', 'AGENTS.md', 'server instruction v2\n');
+  world.desktops[DEVICE_A].setItem(file.item, file.blob);
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const partial = await world.engines[DEVICE_B].preview({ categories: ['plugin'] });
+  assert.equal(partial.status, 'noop', JSON.stringify(partial));
+  const applied = await world.engines[DEVICE_B].apply({ revision: partial.observation.planRevision });
+  assert.equal(applied.status, 'noop', JSON.stringify(applied));
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, baseBefore);
+  const full = await world.engines[DEVICE_B].preview({});
+  assert.equal(full.plan.items.find((entry) => entry.key.startsWith('file:instruction')).action, 'pull');
+});
+
 test('a pending write fences automatic ticks and recovery does not duplicate the publish', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   seed(world);

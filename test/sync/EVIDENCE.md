@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `4377cbf`（review tip） |
-| M5 desktop transaction | wt-5 工作树 | `c377b5f`（R4 契约提交；文档 tip `a6efde9`） |
+| M4 snapshot | wt-4 工作树 | `901fd61` |
+| M5 desktop transaction | wt-5 工作树 | `6a80e4c`（R5 契约提交；文档 tip `da29e32`） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
 
@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 93
-# pass 93
+# tests 96
+# pass 96
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 67 total, pass 8, fail 0, skipped 59
+# tests 70 total, pass 10, fail 0, skipped 60
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 93/93 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 96/96 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `4377cbf`、M5 R4 `c377b5f`、M10 `f727960` → **93 tests / 93 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **96 tests / 96 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -330,3 +330,29 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - P1.5 只有代码路径，未加确定性并发测试；P1.4 真实 M5 order toggle/undo 未执行（仅 request shape spy + 真实 M5 文件/leaf）。
 - P1.2 legacy quarantine、etag qualification transition 尚无独立测试；P1.6 replay excluded scope 与 no-op release 无独立测试。
 - 未运行 Apache live lock、M5 live Host apply、M7/M8 打包 F1/F2；跨协调器原子性仍非单事务。
+
+
+## R6（reviewer-f + 真实 B adoption）修复证据
+
+### 真实 B 首采用
+
+- 根因：`unsafeOmission` 把无 `path` 的 plugin-scope provenance omission 当作覆盖所有 changed file（`key.includes('')`），导致 `projection-incomplete`；真实 global/private-boundary 拒绝仍保留。
+- 修复：只有 file category（instruction/skill）或 `global` omission 能阻断文件效果；blocked apply 返回 `refusals`（M7-safe `{area,reason,category?,name?}`，最多 20，无 path/值）。
+- 测试：plugin provenance omission 不再阻断文件效果；global private-boundary omission 仍拒绝且 DTO 无 path。pin 已交 M8 复跑 A/B isolated adoption。
+
+### reviewer-f 覆盖
+
+- P1.1（部分）：`prepared` 阶段的 target superseded 也清 WAL；repair 恢复不执行 Desktop recover；但完整 M5 journal/plan identity 绑定与 committed target 全观察比较仍未实现。
+- P1.2（部分）：纯拉取恢复 base 选择未修（仍可能留旧共同基线）；followOnce/restore category scope 未修；本次仅保留既有行为。
+- P1.3：移除 prequalified store 的 ETag 例外（同 raw token 变化一律 stale）；`reconcilePublish` 从同一 read 返回 `rawDigest` 并持久化；新增 token-only stale probe 仍绿。
+- P1.4：repair 必须同时提供 `expectedHeadGeneration` 与 `confirmationTag`（缺失返回 `invalid-request`），prepared 两形式与 candidate WAL 保留；legacy 无精确 candidate 的恢复保持 unknown；repair recovery 不调用 Desktop recover；新增 damaged 原 head 完好 `repair-not-applied` probe。
+- P1.5（部分）：新增纯 enabled-row reorder 在 M5 前的 `unsupported-effect/row-order-unsupported` 拒绝与单测；M5 R5 bundle-order 非 last 替换仍要求显式 order，M6 尚未自动补发。
+- P1.6：undo/restoreUndo recovery 使用 `headForBase=null`、跳过 running-version/changed-peer、local-only 不再读取远端 blob；landed undo base 不变测试保留。
+- P1.7（部分）：未绑定 WAL 现在归类 `unbound-pending` 并在 connect/read-only/绑定前拒绝；但已绑定连接变化后的 rejected 调用仍可能先 reset 再返回拒绝。
+- P1.8：first join（无共同 base）不再合并 category rejoin/released 计划，先走 waiting/seed 语义；既有 rejoin/seed 测试仍绿。
+- P1.9（部分）：partial-category no-op 不再推进全局 base（新增测试）；部分分类 ready 执行仍未收窄/阻断。
+- P2：`git diff --check` clean；EVIDENCE 计数更新；README 仍声明部分 M5 行为，需后续校正。
+
+### 未完成
+
+- P1.1/P1.2/P1.5/P1.7/P1.9 的完整语义（M5 journal 绑定、纯拉取 verified base、bundle-order 自动补发、reset-on-reject、partial ready 阻断）未全部实现；真实 M5 order toggle、Apache 与 M7/M8 packaged F1/F2 未运行。
