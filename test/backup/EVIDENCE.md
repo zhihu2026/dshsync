@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 8)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 9)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -310,6 +310,69 @@ node --test 'test/*/*.test.mjs'        # 592 tests, 589 pass, 3 pre-existing ski
 
 (`/tmp/m11-tip9-scoped.log`, `/tmp/m11-tip9-full.log`.)
 
+### review-h RED on exact parent e82d7f2
+
+`review-h.test.mjs` was authored first and run against
+`e82d7f2f7ae3796e342aebc1c5d97874b2f77d3d` (working tree stashed to the parent
+content for the run):
+
+```sh
+node --test 'test/backup/review-h.test.mjs'
+```
+
+`/tmp/m11-reviewh-red.log`: **0 pass / 3 fail**.
+
+```
+not ok 1 - direct Verify read failure invalidates the cached ok without Verify recovery
+  after verifyVersion EACCES on a warm 'ok' cache the list still showed 'ok'
+not ok 2 - after permissions recover the due tick publishes without explicit Verify
+  parent cadence returned 'ok, scanned:0' and the due tick published a second archive
+not ok 3 - direct export read failure also invalidates the cached ok
+  parent cadence stayed 'ok' after exportVersion EACCES
+```
+
+## GREEN
+
+Final scoped run:
+
+```sh
+node --test 'test/backup/*.test.mjs'
+```
+
+```
+1..66
+# tests 66
+# pass 66
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+```
+
+(`/tmp/m11-scoped-reviewh2.log`.)
+
+Full available suite:
+
+```sh
+node --test 'test/*/*.test.mjs'
+```
+
+```
+1..595
+# tests 595
+# pass 592
+# fail 0
+# cancelled 0
+# skipped 3
+# todo 0
+```
+
+(`/tmp/m11-full-reviewh2.log`.) The 3 skips are the pre-existing stock Apache
+mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
+`test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
+
+Committed-tip verification is recorded after the final review-h commit below.
+
 ## review-b fixes and their regressions
 
 1. **Raw writer removed from the public surface; retention verifies the actual
@@ -519,6 +582,37 @@ node --test 'test/*/*.test.mjs'        # 592 tests, 589 pass, 3 pre-existing ski
    unresolved observation invalidates the older cached fact at the shared
    boundary" — a warm `ok` cache entry is discarded after retention observed the
    file unreadable, and the next probe re-reads to `ok` with a `not-due` tick.
+
+## review-h fixes and their regressions
+
+1. **Direct-read failures invalidate cached observations at the read boundary.**
+   Filesystem read inventory in `src/backup/store.mjs`: coordinator token read
+   (lock bookkeeping, no archive observation), routine-scan `readFile`
+   (`classifyCandidateWithSource` — already returned a non-cached unresolved
+   observation), `inspectVersion` direct `readFile` (shared by `verifyVersion`,
+   `openVersion`, `exportVersion` and the just-published replacement check),
+   retention `lstatOrNull` identity re-checks, and `nextSequence`/`collectCandidates`
+   name scans. Only the `inspectVersion` read could bypass invalidation: it threw
+   the raw filesystem error before reaching `rememberClassification`, leaving a
+   warm `ok` fact for an identical cache identity. The fix catches the read
+   failure, calls `forgetClassification(identity)`, and re-throws the original
+   error — public error behaviour (EACCES and friends) is unchanged while every
+   caller that directly learns a previously observed archive cannot currently be
+   read now invalidates the observation, even with unchanged cache identity. The
+   routine-scan path additionally calls `forgetClassification` explicitly for
+   symmetry; missing/reappearing regular files are unchanged (a vanished file
+   reports `UNKNOWN_VERSION`, and a re-appearing one is re-read fresh because the
+   identity-keyed entry no longer matches or was invalidated).
+   Regressions: "direct Verify read failure invalidates the cached ok without
+   Verify recovery" (warm ok → Verify EACCES → list
+   `unclassified/temporarily-unreadable`, cadence `inconclusive` unresolved:1
+   scanned:0, real due tick `classification-inconclusive` with no publish and the
+   archive preserved), "after permissions recover the due tick publishes without
+   explicit Verify" (stat identity unchanged, list recovers to `ok`, cadence `ok`
+   at the original timestamp, due tick publishes at exactly 06:59:40 with
+   `nextDueAt` 07:59:40, both rows reopen), and "direct export read failure also
+   invalidates the cached ok" (export EACCES → cadence inconclusive → recovery →
+   not-due).
 
 ## Changed behavior covered by ordinary tests
 

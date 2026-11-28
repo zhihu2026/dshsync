@@ -159,8 +159,10 @@ export function createBackupArchiveStore({
       bytes = await readFile(candidate.path);
     } catch {
       // A transient read failure (permissions, I/O) is not evidence that the
-      // archive is bad: never cache it, and let cadence count the row as
-      // still unresolved so a recovered file is retried later.
+      // archive is bad: never cache it, invalidate any older cached fact at
+      // the same shared boundary, and let cadence count the row as still
+      // unresolved so a recovered file is retried later.
+      forgetClassification(candidate);
       return { value: { status: 'unclassified', reason: 'temporarily-unreadable' }, fresh: false };
     }
     const classification = await classify({ bytes, name: candidate.id });
@@ -269,7 +271,14 @@ export function createBackupArchiveStore({
         classification,
       };
     }
-    const bytes = await readFile(path);
+    const bytes = await readFile(path).catch((error) => {
+      // The archive was previously observed but cannot currently be read:
+      // surface the real filesystem error while invalidating any older
+      // cached observation at the same shared boundary, so cadence counts
+      // the row as unresolved until a later probe re-reads it.
+      forgetClassification(identity);
+      throw error;
+    });
     const classification = await classify({ bytes, name: id });
     identity.sizeBytes = bytes.length;
     rememberClassification(identity, {
