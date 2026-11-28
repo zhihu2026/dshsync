@@ -158,14 +158,22 @@ version, loaded inventory (every slot the after-proof expects active must report
 lock and the observed inventory must differ in boot identity from the
 transaction, so a stale pre-lock proof cannot commit. Arbitrary labels,
 caller/disk facts alone or a live/offline writer-mode mismatch stay
-`restart-not-observed`/`host-mode-mismatch`. `recover({rollbackAfterQuit:true})`
+`restart-not-observed`/`host-mode-mismatch`. An observation is required even for config- and file-only changes: the
+after-proof has no plugin entries there, so the pinned `dshVersion` and boot
+difference carry the proof. A pending undo re-verifies its committed record's
+typed undo proof at commit time, including whole-row absence for created rows.
+
+`recover({rollbackAfterQuit:true})`
 performs a disk-restoration rollback without a loaded origin: before any
 package inverse it re-reads the actual slot on disk (beyond the inventory) and
 refuses `package-third-state` unless the slot matches the recorded after or
-before physical identity (version, fingerprint, source, or recorded absence);
-a recorded presence with a byte backup counts as rebuildable mid-repair state.
-The same physical guard runs on every offline inverse entry, and a refusal
-happens before the journal flips, so retrying keeps the preserved bytes.
+before physical identity (version, fingerprint, source, or recorded absence).
+The same guard runs on every offline inverse entry — apply failure, undo
+failure and recovery — including slots a committed transaction removed, and a
+refusal happens before the journal flips, so retrying keeps the preserved
+bytes. A historical byte backup is never accepted as evidence of current
+ownership; only a mid-apply rollback may clear the transaction's own install
+residue.
 
 `facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
 credentials-local resolution when supplied (otherwise the real Host cwd and HOME
