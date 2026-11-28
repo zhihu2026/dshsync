@@ -4,7 +4,8 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createTransaction, digestFile, installAction, makeFixture, makeLiveHost, requestWith } from '../desktop/helpers.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
-import { captureSnapshot } from '../../src/snapshot/index.mjs';
+import { captureSnapshot, itemFingerprint } from '../../src/snapshot/index.mjs';
+import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
 import { createMemoryStateStore } from '../../src/sync/state.mjs';
 import { settingItem } from './helpers/items.mjs';
 import { setupWorld, DEVICE_A as A, DEVICE_B as B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from './helpers/world.mjs';
@@ -91,4 +92,89 @@ test('M6 consumes a genuine M5 deferred receipt after a lost response without re
   assert.equal(w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']), writesBefore);
   assert.equal(repeated, false);
   assert.equal(JSON.stringify(result).includes(committed.lastCommitted.receipt.rawAfterDigest), false);
+});
+
+test('M4 projection through M6 produces and recovers one genuine M5 deferred transaction', async (t) => {
+  const name = '@deepseek-ai/dsh-skill-filesystem';
+  const version = '0.2.2-rc.5';
+  const id = 'portable-skill-row';
+  const fixture = await makeFixture({ packages: { [name]: { name, version, bundle: true } } });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome };
+  let host = makeLiveHost(fixture);
+  const firstHost = host;
+  const filteredInventory = async () => {
+    const current = await host.inventory();
+    const rows = current.rows.filter((entry) => entry.id === id).map((entry) => ({ ...entry, managed: true }));
+    const plugins = current.plugins.filter((entry) => entry.slot === name).map((entry) => ({ ...entry, ...(rows.length ? { patchId: id } : {}) }));
+    return { ...current, plugins, rows, bundleOrder: [], rowOrder: [] };
+  };
+  const capture = async () => captureSnapshot({ profileDir: fixture.profileDir, dshHome: fixture.dshHome, agentsHome: fixture.agentsHome, dshVersion: version, inventory: await filteredInventory(), pluginConfigs: host.entries.filter((entry) => entry.options.id === id).map((entry) => ({ id: entry.options.id, name: entry.options.name, config: entry.options.config })) });
+  const target = async () => ({ roots, installed: (await host.inventory()).plugins, rows: [], localMappings: [], bundleOrder: [] });
+  let tx = await createTransaction(fixture, { host });
+  const m4 = await import('../../src/snapshot/index.mjs');
+  const portFor = (transaction) => buildDesktopPort({ profileDir: fixture.profileDir, dshVersion: version, captureSnapshot: capture, projectSnapshot: m4.projectSnapshot, transaction, target });
+  let port = portFor(tx);
+  const w = await setupWorld(t, { desktopB: port });
+  const local = await port.capture();
+  const value = { name, slot: name, version, source: { kind: 'registry', name, version }, contentFingerprint: await fixture.packageFingerprint(name, version) };
+  const item = (key, kind, entryValue) => ({ key, kind, category: 'plugin', value: entryValue, fingerprint: itemFingerprint(kind, entryValue) });
+  const wanted = [
+    item(`plugin:${name}`, 'plugin', value),
+    item(`plugin-row:${id}#${name}`, 'setting', { name, disabled: false }),
+    item(`plugin-config:${id}#${name}#watch`, 'setting', true),
+  ];
+  await w.publishDirect({ items: [...local.items, ...wanted], blobs: local.blobs });
+  const preview = await w.engines[B].preview();
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const result = await w.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(result.status, 'pending', JSON.stringify(result));
+  const operation = (await w.states[B].read()).operation;
+  const pending = (await tx.status()).transaction;
+  assert.equal(pending.reason, 'row-not-yet-addressable');
+  assert.equal(pending.state, 'restart-pending');
+  assert.equal(pending.rawAfterDigest, null);
+  assert.equal(pending.id, operation.desktopTransactionId);
+  assert.equal(pending.approvedSnapshotDigest, operation.approvedSnapshotDigest);
+  assert.equal(pending.approvedLocalDigest, operation.approvedLocalDigest);
+  assert.equal(pending.expectedAfterSnapshotDigest, operation.expectedAfterSnapshotDigest);
+  host = makeLiveHost(fixture);
+  host.bootId = 'boot-portable-next';
+  host.entries.push({ options: { id, name, config: {} }, entryId: `entry:${id}`, fiber: {} });
+  const inventory = host.inventory.bind(host);
+  host.inventory = async () => {
+    const result = await inventory();
+    const entry = host.entries.find((candidate) => candidate.options.id === id);
+    if (!result.rows.some((candidate) => candidate.id === id)) result.rows.push({ id, entryId: entry.entryId, slot: name, name, disabled: false, config: structuredClone(entry.options.config) });
+    if (!result.rowOrder.includes(id)) result.rowOrder.push(id);
+    return result;
+  };
+  tx = await createTransaction(fixture, { host });
+  const lostReplyTx = { ...tx, async recover(options) {
+    const outcome = await tx.recover(options);
+    if (outcome.status === 'committed') throw new Error('simulated lost reply');
+    return outcome;
+  } };
+  port = portFor(lostReplyTx);
+  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: version, passphraseProvider: async () => w.passphrase, now: w.clock });
+  const writesBefore = w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']);
+  const lost = await fresh.recover();
+  assert.equal(lost.status, 'unknown', JSON.stringify(lost));
+  assert.equal(lost.code, 'desktop-recovery-failed');
+  assert.ok((await w.states[B].read()).operation);
+  assert.equal((await tx.status()).transaction, null);
+  assert.equal((await tx.status()).lastCommitted.receipt?.id, pending.id);
+  port = portFor(tx);
+  const afterRestart = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: version, passphraseProvider: async () => w.passphrase, now: w.clock });
+  const recovered = await afterRestart.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-receipt-verified');
+  assert.equal((await w.states[B].read()).operation, null);
+  const finalLocal = await port.capture();
+  assert.equal(finalLocal.items.find((entry) => entry.key === `plugin-config:${id}#${name}#watch`)?.value, true);
+  const finalRemote = await w.readRemoteItems();
+  assert.equal(finalRemote.items.find((entry) => entry.key === `plugin-config:${id}#${name}#watch`)?.value, true);
+  assert.equal(firstHost.calls.filter((call) => call.method === 'installBundle').length, 1);
+  assert.equal(host.calls.filter((call) => call.method === 'installBundle').length, 0);
+  assert.equal(w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']), writesBefore);
 });

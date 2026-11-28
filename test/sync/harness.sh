@@ -11,7 +11,7 @@ mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-5}"
 M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
-M5_SHA_EXPECTED="${M5_SHA:-e8cb36ced72d1400f2447c4bc60e70779150ad43}"
+M5_SHA_EXPECTED="${M5_SHA:-da46b81bf05645a7f2568cb736143bcf5cb8f37c}"
 M10_SHA_EXPECTED="${M10_SHA:-f727960}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi

@@ -256,6 +256,11 @@ test('a pending M5 journal without trusted identity stays unverified and is not 
   const fresh = engineFor(world, DEVICE_B, { desktop, stateStore });
   const result = await fresh.recover();
   assert.deepEqual({ status: result.status, code: result.code ?? null, recovered, pending: Boolean((await stateStore.read()).operation) }, { status: 'unknown', code: 'desktop-transaction-unverified', recovered: false, pending: true });
+  const noStatus = { ...desktop, status: undefined };
+  const withoutStatus = await engineFor(world, DEVICE_B, { desktop: noStatus, stateStore }).recover();
+  assert.equal(withoutStatus.code, 'desktop-transaction-unverified', JSON.stringify(withoutStatus));
+  assert.equal(recovered, false);
+  assert.ok((await stateStore.read()).operation);
 });
 
 test('recovery binds the exact M5 journal identity and passes expectedTransaction to the writer', { skip: SKIP }, async (t) => {
@@ -354,6 +359,17 @@ test('a bound deferred live journal with no verified after image remains pending
   completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
   assert.equal(completed.code, 'desktop-after-image-unverified', JSON.stringify(completed));
   currentReceipt = receipt;
+  const unavailableStore = { ...world.stores[DEVICE_B], async readRevision() { throw new Error('revision unavailable'); } };
+  completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore, store: unavailableStore }).recover();
+  assert.equal(completed.code, 'recovery-snapshot-unverified', JSON.stringify(completed));
+  assert.equal(mutatorCalled, false);
+  assert.ok((await receiptStore.read()).operation);
+  const remoteWrites = world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']);
+  completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore, passphrase: 'incorrect passphrase' }).recover();
+  assert.equal(completed.code, 'recovery-snapshot-unverified', JSON.stringify(completed));
+  assert.equal(mutatorCalled, false);
+  assert.equal(world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']), remoteWrites);
+  assert.ok((await receiptStore.read()).operation);
   completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
   assert.equal(completed.status, 'applied', JSON.stringify(completed));
   assert.equal((await receiptStore.read()).operation, null);

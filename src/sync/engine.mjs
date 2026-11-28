@@ -3382,7 +3382,26 @@ export function createSyncEngine(ports = {}) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
           }
         }
+        const mayHaveDesktopEffect = ['remote-committed', 'local-pending', 'local-unknown'].includes(op.phase);
+        if (!localOnlyRecovery && op.kind !== 'repairRemote' && mayHaveDesktopEffect) {
+          const revisionId = op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null;
+          if (!revisionId || recoveryHead?.head?.revision !== revisionId) {
+            return { status: 'unknown', operation: 'recover', code: 'recovery-snapshot-unverified', message: '无法核对已批准的服务器快照，保持待恢复。', pending: sanitizePending(op) };
+          }
+          try {
+            const revision = await store.readRevision(revisionId);
+            const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+            const document = await documents.decode(entries);
+            if (!Array.isArray(document.items)) throw new SyncError('snapshot-invalid', '快照内容不可用。');
+          } catch {
+            return { status: 'unknown', operation: 'recover', code: 'recovery-snapshot-unverified', message: '无法验证已批准的服务器快照，保持待恢复。', pending: sanitizePending(op) };
+          }
+        }
         let recoveryExpectedTransaction = null;
+        if (op.kind !== 'repairRemote' && mayHaveDesktopEffect
+          && typeof desktop.recover === 'function' && typeof desktop.status !== 'function') {
+          return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '无法只读核对本机事务身份，保持待恢复。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
+        }
         if (options.runningHostProvider !== undefined && typeof options.runningHostProvider !== 'function') {
           return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-provider-invalid', message: 'runningHostProvider 必须是可信的内部函数。', pending: sanitizePending(op) };
         }
@@ -3400,7 +3419,7 @@ export function createSyncEngine(ports = {}) {
             }
           }
         }
-        if (typeof desktop.status === 'function' && op.kind !== 'repairRemote') {
+        if (typeof desktop.status === 'function' && op.kind !== 'repairRemote' && mayHaveDesktopEffect) {
           let desktopStatus;
           try { desktopStatus = await desktop.status(); } catch {
             return { status: 'unknown', operation: 'recover', code: 'desktop-status-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-status-failed', restartRequired: false } };
@@ -3468,7 +3487,7 @@ export function createSyncEngine(ports = {}) {
             };
           }
         }
-        if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote') {
+        if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote' && mayHaveDesktopEffect) {
           let recovered;
           try {
             const recoverInput = {
