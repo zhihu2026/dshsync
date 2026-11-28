@@ -1398,6 +1398,32 @@ previousUsable true and base/web/fixture order. This real Host smoke is
 separate from the synthetic recovery tests above. The current M6 pending
 recovery gate remains a separate dependency and was not verified here.
 
+## Reviewer-q offline undo follow-up
+
+The parent was `0cb0d59b673bdfaf434dcb9c4a9556885c0fb151`. A clean archive
+of that parent with `r16-regressions.test.mjs` overlaid failed both cases. The
+first uses public offline apply → later-boot recover → local note → undo:
+manifest and lockfile had already changed before the refusal. The second
+reproduces undo compensation after a one-time frozen-install failure: the
+committed materialized skill was not restored.
+
+The offline undo writer now runs the complete portable inverse precheck under
+the profile lock before creating its journal or changing controls. The
+compensation path uses a separate precheck for restoration of the committed
+after-image; it does not require the materialized directory to be empty when
+it is not restoring the original link. When the original link has already
+been restored, compensation verifies that link without reading through it,
+then retains the link at the recorded backup path while restoring committed
+files. The two new synthetic-fixture cases verify conflict preservation and a
+direct retry with two skill files, and separately verify compensation and a
+subsequent successful undo after a one-time install failure.
+
+The Desktop suite includes newly measured offline bundled-pnpm tests. The
+packaged rc.5 same-version reinstall and rollback evidence in the preceding
+section is carried from reviewer-q's independent verification of product
+`39dbf29`; a new real Host smoke was not run for this offline-undo change.
+M6's pending recovery gate remains separate.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
