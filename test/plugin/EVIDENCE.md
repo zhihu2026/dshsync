@@ -1049,19 +1049,22 @@ Reviewed exact tip `3611b45`; fixes at `d940958` (docs after). RED came from
 reviewer-e's actual-M6-facade reproduction and synthetic owner/controller
 fixtures; GREEN is the service/controller suite plus mount/scheduler tests.
 
-1. **First scheduled mirror no longer silently discards an explicit owner
-   preview (P2).** A fresh mount still starts unreconciled, so a full mirror is
-   required before any enabled automatic effect. When an explicit
-   (non-silent) owner preview is actionable at the current epoch, the tick
-   returns `noop/foreground-preview-pending` without calling `updateSettings`
-   or `automaticTick`, preserving the preview; after the owner applies, the
-   next tick performs the full mirror then ticks. A silent (`silent:true`)
-   preview cannot be preserved through M6 `configure`, so after the mirror
-   invalidates it M7 clears the cached preview/epoch and an Apply is refused
-   with `DSHSYNC_RECONNECT_REQUIRED` (run Preview again) instead of silently
-   applying a stale observation. A successful full settings RPC signs the
-   mirror so the next tick does not repeat it; partial Follow still never signs
-   full reconciliation, and credential-outage ticks stay blocked.
+1. **Open preview never disables scheduling; it is reported stale only for
+   meaningful changes (P2).** A fresh mount still starts unreconciled, so every
+   enabled tick performs the required full mirror before any automatic effect;
+   an open preview no longer causes an indefinite skip. After the mirror, if
+   the mirrored signature differs from the signature captured at preview time,
+   the cached preview is invalidated; a truly nonmutating tick (noop/blocked/
+   conflict/confirmation with unchanged head) preserves it, while an
+   applied/pending/unknown tick or a head change invalidates it. An outdated
+   Apply then returns `DSHSYNC_RECONNECT_REQUIRED` instead of applying a stale
+   observation. A successful full settings RPC signs the mirror so the next
+   tick does not repeat it; partial Follow never signs full reconciliation;
+   credential-outage ticks remain blocked. Dependency: M6's
+   unchanged-effective-settings `configure` path (`7672aa1` and its next pin)
+   must preserve the observation for the no-op case; with the frozen `c0af466`
+   facade an actual `configure` can still clear it, which remains an
+   unverified M6 dependency until that pin is merged.
 2. **Authoritative receipt reconciliation (P2).** `status` merges the active
    binding: explicit `undoAvailable:false`/`undoRevision:null` clears the cached
    ordinary receipt, explicit `restoreAvailable:false`/`restoreRevision:null`
