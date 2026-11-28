@@ -1192,13 +1192,66 @@ Deliverables at `c2ff3b2`:
   M5 `2284bfc`, M6 `83341ab`, M10 `f727960`, plan `ff10882`): **77 files,
   289,843 bytes**, SHA-256
   `194e58b1d1dfe6b75422e1594a9ee7f2af318d89f097506ff7e9ac3323c23c5e`.
-- Latest merged M6 pin `069775a` changes recovery/pending-journal semantics only;
-  M6 confirms preview/configure/ticks/facade recover behavior is unchanged from
-  `83341ab`, so the facade proof stands and no M7 rerun is needed. The refreshed
-  diagnostic at M7 `c2ff3b2`, M4 `33d717e`, M5 `2284bfc`, M6 `069775a` is
-  **77 files, 289,866 bytes**, SHA-256
-  `bd2561e0cf6e172e26f8661a06ac4e808840a09a234fb349370aa1f6ed99f6bb`.
+- Evidence correction (reviewer-g): `069775a` is an **M6 branch pin**, absent
+  from Main `33d717e`; it is not a merged pin. Its delta adds
+  `expectedAfterSnapshotDigest` to ordinary desktop apply and
+  `rollbackAfterQuit` to recovery dispatch. Preview/configure/ticks/facade
+  recover behavior is unchanged from `83341ab`, so the M7 facade proof stands.
+  The `069775a` archive is a reproducible **diagnostic only**; real Desktop
+  writer/journal behavior remains a separate proof.
   Helper unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0, arm64
   signed/x86_64 unsigned. Exact suite **145/145**.
 - M5 restart journal proof, final M8 merged package and Intel runtime remain
+  open.
+
+
+## 26. Reviewer-g round: explicit preview invalidity, stale Restore, pair receipts
+
+Reviewed exact tip `3bfdbb5`; fixes at `7dd3c23` (docs after). RED is the
+ordinary controller refresh/pair case; GREEN is the scoped controller suite plus
+an actual M6 `83341ab` facade + M7 controller proof on ordinary loopback.
+
+1. **Explicit authoritative `preview.valid:false` disarms the page (P2).**
+   Refresh/load now clear the current page preview, choices and consent whenever
+   the status carries an object with an own `valid` boolean equal to `false` —
+   covering M6/M7 observation loss after Follow, successful Restore, or any
+   consumption — in addition to the existing `invalidated:true` and
+   revision-mismatch rules. An absent/degraded `preview` field is distinct and
+   does not clear the page. A stale Restore (`stale-preview`) clears the stale
+   page state and refresh; the retry Preview carries no old
+   `planRevision`/`expectedHeadGeneration`.
+2. **Pair/reconnect reconcile authoritative receipts (P2).** Service
+   `connect` compares the pre/post vault identity: a changed binding clears
+   both caches immediately (existing behavior); a same-binding pair only
+   invalidates the old preview and leaves the still-valid M6 receipts intact.
+   The native controller invalidates the old preview, then performs its own
+   automatic status refresh, so same-binding ordinary undo and restore-undo are
+   enabled again without a user Refresh, while a changed binding stays cleared.
+   Historical `lastResult` still never supplies an action handle. An ordinary
+   first Apply and the independent restore receipt remain.
+3. **Actual M6 `83341ab` facade + controller proof** (ordinary synthetic world,
+   loopback DAV, no user data): turning Follow off after a ready preview left
+   `preview:null` and Apply disabled on refresh; an ordinary Apply produced undo
+   receipt `sha256:63d7…96d7`; after a local change a Restore applied and
+   consumed the preview (`preview:null`, restore receipt
+   `sha256:e7ff…5244`, ordinary undo unchanged); a same-binding Pair then
+   restored both buttons via its automatic refresh (`undoDisabled:false`,
+   `restoreUndoDisabled:false`) while a changed-vault Pair clears (scoped test).
+4. R8 trusted `runningHostProvider` target profile/boot/inventory shape is being
+   coordinated with M6; M7 continues to send trusted values only on the internal
+   restart-pending path, never to the renderer, and makes no restart-activation
+   claim before actual app verification.
+
+Deliverables at `7dd3c23`:
+- Dependency-free M7 pack: **16 files, 47,253 bytes**, SHA-256
+  `5cdb6fe9656ce97aff5b0f8a7c68811e6a39a6001ef107ece0dfff93d6c6b772`.
+- Proof-pin full assembly (M7 `7dd3c23`, M4 `33d717e`, M5 `2284bfc`, M6
+  `83341ab`, M10 `f727960`, plan `ff10882`): **77 files, 289,981 bytes**,
+  SHA-256 `642787c7c68453752a1620600d3ab09801d640549416f737f394dce50eb38165`.
+- Branch-diagnostic assembly (same M7/M4/M5/M10/plan, M6 branch `069775a`):
+  **77 files, 290,000 bytes**, SHA-256
+  `d0feeab8066e3efcacb202583adf3583aba4c41468a2d94ef37787d2417fca08`.
+  Helper unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0,
+  arm64 signed/x86_64 unsigned. Exact suite **148/148**.
+- M5 restart journal activation, final M8 merged package and Intel runtime remain
   open.
