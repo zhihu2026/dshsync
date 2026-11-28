@@ -49,9 +49,12 @@ authentication; `verifyVersion` returns that status, while `openVersion`/
 - `unclassified` — beyond the bounded classification scan (200 own-named files by
   default) and not yet individually observed, or temporarily unreadable
   (permissions, I/O) at scan time; preserved. Transient read failures are never
-  cached as corruption and never consumed as authentication budget: the row stays
-  retryable, cadence counts it as unresolved, and a recovered file is re-read and
-  reported with its real status on the next probe. `verifyVersion(id)` performs
+  persisted as observations anywhere in the shared cache (list, cadence, Verify,
+  just-published and retention paths all go through the same boundary): an
+  unresolved fresh observation instead invalidates any older cached fact for that
+  row, the row stays retryable, cadence counts it as unresolved, and a recovered
+  file is re-read and reported with its real status on the next probe without
+  manual Verify. `verifyVersion(id)` performs
   one on-demand classification and reconciles the status; oversized rows are
   deterministically corrupt without authentication. Once observed, a capped
   row is projected with its current cached status (`ok`/`locked`/`foreign`/

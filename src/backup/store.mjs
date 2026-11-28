@@ -120,7 +120,18 @@ export function createBackupArchiveStore({
     return entry.value;
   }
 
+  function forgetClassification(candidate) {
+    classificationCache.delete(candidate.id);
+  }
+
   function rememberClassification(candidate, value) {
+    // An unresolved observation is a non-fact: never persist it over a prior
+    // completed classification, and drop any stale fact it cannot confirm so
+    // the next probe re-reads the file.
+    if (value.status === 'unclassified') {
+      forgetClassification(candidate);
+      return;
+    }
     if (classificationCache.has(candidate.id)) classificationCache.delete(candidate.id);
     if (classificationCache.size >= MAX_OBSERVATIONS) {
       const oldest = classificationCache.keys().next().value;

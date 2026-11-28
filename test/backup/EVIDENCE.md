@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 7)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 8)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -238,6 +238,69 @@ node --test 'test/*/*.test.mjs'        # 590 tests, 587 pass, 3 pre-existing ski
 
 (`/tmp/m11-tip8-scoped.log`, `/tmp/m11-tip8-full.log`.)
 
+### review-g RED on exact parent 1a1670a
+
+`review-g.test.mjs` was authored first and run against
+`1a1670a4545989f22b48b51960b1ba8f6dbc91d6` (working tree stashed to the parent
+content for the run):
+
+```sh
+node --test 'test/backup/review-g.test.mjs'
+```
+
+`/tmp/m11-reviewg-red.log`: **0 pass / 2 fail**.
+
+```
+not ok 1 - retention observing a transient read failure keeps cadence recovering without Verify
+  after permission recovery the same instance still listed
+  'unclassified/temporarily-unreadable' (parent cached the fresh unresolved
+  observation in pruneOwned) instead of 'ok'
+not ok 2 - a fresh unresolved observation invalidates the older cached fact at the shared boundary
+  cadence stayed 'inconclusive' instead of resolving 'ok' without manual Verify
+```
+
+## GREEN
+
+Final scoped run:
+
+```sh
+node --test 'test/backup/*.test.mjs'
+```
+
+```
+1..63
+# tests 63
+# pass 63
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+```
+
+(`/tmp/m11-scoped-reviewg2.log`.)
+
+Full available suite:
+
+```sh
+node --test 'test/*/*.test.mjs'
+```
+
+```
+1..592
+# tests 592
+# pass 589
+# fail 0
+# cancelled 0
+# skipped 3
+# todo 0
+```
+
+(`/tmp/m11-full-reviewg.log`.) The 3 skips are the pre-existing stock Apache
+mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
+`test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
+
+Committed-tip verification is recorded after the final review-g commit below.
+
 ## review-b fixes and their regressions
 
 1. **Raw writer removed from the public surface; retention verifies the actual
@@ -426,6 +489,27 @@ node --test 'test/*/*.test.mjs'        # 590 tests, 587 pass, 3 pre-existing ski
    budget during recovery" (inconclusive with `scanned:0, unresolved:1` under
    cap 1; disabled tick publishes nothing; after recovery cadence `ok` and tick
    `not-due`).
+
+## review-g fixes and their regressions
+
+1. **Retryability enforced at the shared observation-cache write boundary.**
+   `rememberClassification` now treats `unclassified` as a non-fact: it never
+   persists an unresolved result over a prior completed classification and drops
+   any stale fact the unresolved observation cannot confirm. This covers every
+   cache write path uniformly (routine list/cadence scans, `verifyVersion`,
+   the just-published replacement, `pruneOwned` fresh classification and
+   oversize handling) instead of adding path-specific exceptions. Oversized
+   deterministic `corrupt`, cached completed progress, per-probe fresh-auth
+   budget and fresh destructive retention are unchanged.
+   Regressions: "retention observing a transient read failure keeps cadence
+   recovering without Verify" — a durable backup at 05:59:40, mode 000 while a
+   controlled earlier manual commit runs retention, restore 0600 → the same
+   instance lists both rows `ok` without manual Verify, cadence `ok` at the
+   original timestamp, the real due tick publishes at 06:59:40 with the next
+   deadline, fs identity unchanged and both old rows reopenable; and "a fresh
+   unresolved observation invalidates the older cached fact at the shared
+   boundary" — a warm `ok` cache entry is discarded after retention observed the
+   file unreadable, and the next probe re-reads to `ok` with a `not-due` tick.
 
 ## Changed behavior covered by ordinary tests
 
