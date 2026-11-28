@@ -97,9 +97,17 @@ export function inspectSnapshotMetadata(snapshot, entries) {
       if (!Number.isSafeInteger(snapshot.stats[key]) || snapshot.stats[key] < 0) {
         return { ok: false, reason: 'stats-value' };
       }
-      if (snapshot.stats[key] !== derived[key]) {
-        return { ok: false, reason: 'stats-mismatch' };
-      }
+    }
+    for (const key of SNAPSHOT_STAT_KEYS) {
+      if (snapshot.stats[key] === derived[key]) continue;
+      // The genuine M4 encoder's omitted-stats fallback writes
+      // totalFileBytes: 0 even when validated file entries exist; that exact
+      // legacy placeholder stays compatible, while every other disagreement
+      // (mismatched counts or a non-placeholder byte total) is malformed.
+      const legacyPlaceholder = key === 'totalFileBytes'
+        && snapshot.stats[key] === 0
+        && derived.totalFileBytes > 0;
+      if (!legacyPlaceholder) return { ok: false, reason: 'stats-mismatch' };
     }
   }
   return { ok: true, derived };

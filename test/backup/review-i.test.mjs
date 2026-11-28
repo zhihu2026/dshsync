@@ -146,20 +146,26 @@ test('a readable return is re-read fresh even though it was observed before', as
   assert.deepEqual(await service.listVersions(), []);
 
   await rename(holdingPath, version.path);
+  // Cadence is the FIRST probe after the return: it must authenticate the
+  // returned archive fresh (scanned 1), proving the empty listing invalidated
+  // the old cached fact.
+  const cadence = await service.cadenceStatus();
+  assert.equal(cadence.status, 'ok');
+  assert.equal(cadence.createdAt, BASE_TIME - 20 * 1000);
+  assert.equal(cadence.scanned, 1);
+  assert.equal(cadence.unresolved, 0);
+
+  // The second probe reuses the completed observation from the first.
+  const second = await service.cadenceStatus();
+  assert.equal(second.status, 'ok');
+  assert.equal(second.createdAt, BASE_TIME - 20 * 1000);
+  assert.equal(second.scanned, 0);
+  assert.equal(second.unresolved, 0);
+
   const listed = await service.listVersions();
   const row = listed.find((entry) => entry.id === version.id);
   assert.equal(row.status, 'ok');
   assert.equal(row.createdAt, BASE_TIME - 20 * 1000);
-
-  const cadence = await service.cadenceStatus();
-  assert.equal(cadence.status, 'ok');
-  assert.equal(cadence.createdAt, BASE_TIME - 20 * 1000);
-  // The empty listing invalidated the cached fact, so the immediately preceding
-  // listVersions probe re-authenticated the returned archive fresh; this probe
-  // then finds the completed observation (scanned 0) — proof the fresh read
-  // happened on return without any manual Verify.
-  assert.equal(cadence.scanned, 0);
-  assert.equal(cadence.unresolved, 0);
   const tick = await service.runScheduledBackup({
     captureOptions: profile.captureOptions,
     now: BASE_TIME,
