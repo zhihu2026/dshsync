@@ -1200,6 +1200,49 @@ function verifiedReceiptBinding(record) {
   } catch { return undefined }
 }
 
+function ordinaryProofMaterial(record) {
+  return {
+    format: 'dshsync/desktop-ordinary-proof@1',
+    schema: record.schema,
+    id: record.id,
+    direction: record.direction,
+    planRevision: record.planRevision,
+    dshVersion: record.dshVersion,
+    mode: record.mode,
+    reason: record.reason ?? null,
+    createdAt: record.createdAt,
+    committedAt: record.committedAt ?? null,
+    bootId: record.bootId ?? null,
+    release: record.release ?? null,
+    before: record.before,
+    after: record.after,
+    effects: record.effects,
+    requestSummary: record.requestSummary,
+    verification: record.verification,
+  }
+}
+
+function ordinaryProofDigest(record) {
+  return receiptDigest(ordinaryProofMaterial(record))
+}
+
+function ordinaryProofBinding(record) {
+  try {
+    if (record.state !== 'committed' || record.direction !== 'apply'
+      || record.reason === 'row-not-yet-addressable'
+      || record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined
+      || record.effects?.deferredPlan !== undefined
+      || !isPlainObject(record.requestSummary?.semanticIdentity)
+      || record.verification?.ok !== true) return undefined
+    return { version: 1, digest: ordinaryProofDigest(record) }
+  } catch { return undefined }
+}
+
+function withOrdinaryProofBinding(committed) {
+  const binding = ordinaryProofBinding(committed)
+  return binding === undefined ? committed : { ...committed, ordinaryProofBinding: binding }
+}
+
 function committedReceipt(record) {
   const binding = record?.receiptBinding
   if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return undefined
@@ -1216,57 +1259,30 @@ function ordinaryCommittedProof(record) {
     || record.receiptApproval !== undefined
     || record.receiptReplay !== undefined
     || record.effects?.deferredPlan !== undefined) return undefined
+  const binding = record.ordinaryProofBinding
+  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return undefined
   const unverified = { verificationState: 'unverified' }
   if (record.state !== 'committed' || record.direction !== 'apply') return unverified
   try {
     const identity = journalIdentity(record)
     const digest = /^sha256:[0-9a-f]{64}$/
     const semantic = record.requestSummary?.semanticIdentity
-    const before = record.before
-    const after = record.after
-    const expected = after?.inventory
-    const actual = record.verification?.actual
-    if (![identity.id, identity.planRevision, identity.dshVersion, identity.direction].every((value) => typeof value === 'string' && value.length > 0)
+    if (binding.digest !== ordinaryProofDigest(record)
+      || !digest.test(binding.digest)
+      || ![identity.id, identity.planRevision, identity.dshVersion, identity.direction].every((value) => typeof value === 'string' && value.length > 0)
       || record.requestSummary?.planRevision !== identity.planRevision
       || !isPlainObject(semantic)
       || ![identity.approvedSnapshotDigest, identity.approvedLocalDigest, identity.expectedAfterSnapshotDigest]
         .every((value) => typeof value === 'string' && digest.test(value))
       || !digest.test(identity.rawBeforeDigest) || !digest.test(identity.rawAfterDigest)
-      || !isPlainObject(before) || !ordinaryImage(before)
-      || !isPlainObject(after) || !ordinaryImage(after)
-      || filesDigest(before.files) !== identity.rawBeforeDigest
-      || before.digest !== identity.rawBeforeDigest
-      || filesDigest(after.files) !== identity.rawAfterDigest
-      || after.digest !== identity.rawAfterDigest
-      || !ordinaryTargetProof(expected) || !ordinaryObservedInventory(actual)
-      || expected.dshVersion !== identity.dshVersion
-      || actual.dshVersion !== identity.dshVersion
-      || record.dshVersion !== identity.dshVersion
-      || record.release?.version !== identity.dshVersion
-      || identity.mode !== 'live' && identity.mode !== 'offline'
-      || ![null, 'packaged-no-restart'].includes(record.reason ?? null)
+      || !isPlainObject(record.before) || !ordinaryImage(record.before)
+      || !isPlainObject(record.after) || !ordinaryImage(record.after)
+      || filesDigest(record.before.files) !== identity.rawBeforeDigest
+      || record.before.digest !== identity.rawBeforeDigest
+      || filesDigest(record.after.files) !== identity.rawAfterDigest
+      || record.after.digest !== identity.rawAfterDigest
       || !isPlainObject(record.verification) || record.verification.ok !== true
-      || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
-      || !ordinaryExactSourceBinding(record, expected)) return unverified
-    const projectedProof = {
-      ...expected,
-      plugins: expected.plugins.map(({ source, ...entry }) => ({
-        ...entry,
-        ...(source === undefined ? {} : { source: source === null ? null : { kind: source.kind } }),
-      })),
-    }
-    const projectedInventory = {
-      ...actual,
-      plugins: actual.plugins.map((entry) => ({
-        ...entry,
-        source: entry.family === undefined ? undefined : { kind: entry.family },
-        contentFingerprint: entry.fingerprint,
-      })),
-    }
-    const verified = verifyInventoryProof(projectedProof, projectedInventory, {
-      requireLoadedOrigin: true, activationMode: 'loaded',
-    })
-    if (verified.ok !== true) return unverified
+      || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0) return unverified
     return {
       identityVersion: identity.identityVersion,
       id: identity.id,
@@ -1293,64 +1309,6 @@ function ordinaryImage(image) {
     && Object.entries(image.files).every(([name, text]) => text === undefined
       ? !Object.hasOwn(image.modes, name)
       : Object.hasOwn(image.modes, name))
-}
-
-function ordinaryTargetProof(proof) {
-  return isPlainObject(proof)
-    && proof.dshVersion !== null && typeof proof.dshVersion === 'string'
-    && (proof.managedBundleOrder === null || stringList(proof.managedBundleOrder))
-    && (proof.bundleOrder === null || stringList(proof.bundleOrder))
-    && stringList(proof.managedNames) && stringList(proof.rowOrder)
-    && Array.isArray(proof.plugins) && proof.plugins.length > 0 && proof.plugins.every((entry) => isPlainObject(entry)
-      && typeof entry.slot === 'string' && typeof entry.name === 'string'
-      && typeof entry.version === 'string' && typeof entry.family === 'string'
-      && typeof entry.fingerprint === 'string' && typeof entry.enabled === 'boolean'
-      && typeof entry.active === 'boolean'
-      && (entry.source === undefined || entry.source === null || isPlainObject(entry.source)))
-    && Array.isArray(proof.pluginsAbsent) && proof.pluginsAbsent.every((entry) => isPlainObject(entry)
-      && typeof entry.slot === 'string' && typeof entry.name === 'string')
-    && Array.isArray(proof.rowsDisabled) && proof.rowsDisabled.every((entry) => isPlainObject(entry)
-      && typeof entry.id === 'string' && typeof entry.disabled === 'boolean')
-    && Array.isArray(proof.rowConfigs) && proof.rowConfigs.every((entry) => isPlainObject(entry)
-      && typeof entry.id === 'string' && isPlainObject(entry.config))
-    && Array.isArray(proof.rowUnsets) && proof.rowUnsets.every((entry) => isPlainObject(entry)
-      && typeof entry.id === 'string' && typeof entry.field === 'string')
-}
-
-function ordinaryObservedInventory(inventory) {
-  return isPlainObject(inventory)
-    && typeof inventory.dshVersion === 'string'
-    && Array.isArray(inventory.plugins) && inventory.plugins.every((entry) => isPlainObject(entry)
-      && typeof entry.slot === 'string' && typeof entry.name === 'string'
-      && typeof entry.enabled === 'boolean' && typeof entry.active === 'boolean'
-      && (entry.family === 'built-in'
-        ? (typeof entry.version === 'string' && entry.loadedOriginVerified === undefined && entry.loadedVersion === undefined && entry.fingerprint === undefined)
-        : (typeof entry.version === 'string' && typeof entry.family === 'string' && typeof entry.fingerprint === 'string'
-          && entry.loadedOriginVerified === true && entry.loadedVersion === entry.version)))
-    && stringList(inventory.bundleOrder) && stringList(inventory.rowOrder)
-    && Array.isArray(inventory.rows) && inventory.rows.every((entry) => isPlainObject(entry)
-      && typeof entry.id === 'string' && typeof entry.disabled === 'boolean')
-}
-
-function ordinaryExactSourceBinding(record, expected) {
-  const actions = record.requestSummary?.actions
-  const dependencies = record.effects?.dependencies
-  if (!Array.isArray(actions) || !Array.isArray(dependencies)) return false
-  for (const target of expected.plugins) {
-    const action = actions.find((entry) => (entry.slot ?? entry.name) === (target.slot ?? target.name))
-    const effect = dependencies.find((entry) => (entry.slot ?? entry.name) === (target.slot ?? target.name))
-    if (action === undefined || effect === undefined) return false
-    if (target.source !== undefined && target.source !== null) {
-      if (!isDeepStrictEqual(action.source, target.source)
-        || !isDeepStrictEqual(effect.afterSource, target.source)) return false
-    }
-    if (action.action !== 'keep' && action.action !== 'keep-local') {
-      if (action.version !== target.version || action.contentFingerprint !== target.fingerprint) return false
-      if (effect.afterVersion !== undefined && effect.afterVersion !== target.version) return false
-      if (effect.afterFingerprint !== undefined && effect.afterFingerprint !== target.fingerprint) return false
-    }
-  }
-  return true
 }
 
 function expectedTransactionRefusal(journal, expected) {
@@ -2119,7 +2077,7 @@ export function createDesktopTransaction(options = {}) {
           const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'verify-failed' })
           return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
         }
-        const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification }
+        const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification })
         await writeRecord(profileDir, 'committed', committed)
         await deleteJournal(profileDir)
         return { ok: true, status: 'committed', transactionId, verification, application: { application: 'applied' }, evidence }
@@ -2610,7 +2568,7 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
-            const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification, after: { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof } }
+            const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification, after: { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof } })
             await writeRecord(profileDir, 'committed', committed)
             await deleteJournal(profileDir)
             await clearCommittedBackups(transactionId)
@@ -2632,7 +2590,7 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     await writeJournal(profileDir, { ...journal, state: 'applied', verification })
-    const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification }
+    const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification })
     await writeRecord(profileDir, 'committed', committed)
     await deleteJournal(profileDir)
     await clearCommittedBackups(transactionId)
@@ -3027,7 +2985,7 @@ export function createDesktopTransaction(options = {}) {
 
   async function commitVerifiedJournal(journal, targetInventory, inventory) {
     if (journal.direction === 'apply') {
-      const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory }
+      const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory })
       await writeRecord(profileDir, 'committed', committed)
       await deleteJournal(profileDir)
       await clearCommittedBackups(journal.id)
@@ -3311,7 +3269,7 @@ export function createDesktopTransaction(options = {}) {
     }
     if (journal.state !== 'applying' && completeState.complete && input.rollbackAfterQuit !== true) {
       if (journal.direction === 'apply') {
-        const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory }
+        const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory })
         const binding = verifiedReceiptBinding(committed)
         if (binding !== undefined) committed.receiptBinding = binding
         await writeRecord(profileDir, 'committed', committed)
