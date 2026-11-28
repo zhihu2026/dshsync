@@ -902,3 +902,68 @@ Both deliverables at fix tip `906e94c`:
 Exact suite **119/119**. M4/M5/M6 remain unmerged at this diagnostic pin; M8
 owns the merged two-desktop acceptance, including the native page adoption and
 restore-undo paths.
+
+## 21. Reviewer-c round: settings port, adoption, receipts, scheduling, device identity
+
+Exact reviewed tip `e5c957a`; fixes verified at `5714280` (docs after it). RED came
+from reviewer-c's exact-source analysis and the checked-in contract fixtures;
+GREEN is the native controller → real owner projection → M6-shaped coordinator
+suite plus an actual mount-settings port test.
+
+1. **Mounted settings callback (P1).** `index.mjs` called
+   `localSettingsPatchFromCoordinator` without importing it, so every M6 Follow
+   mirror callback threw and every automatic tick recorded
+   `settings-reconcile-failed`. The mapper is imported, the mount now uses one
+   exported `createSettingsPort(settings)`, and `mount-settings.test.mjs` feeds
+   the exact M6 Follow patch (`mode/follow/intervalMinutes/categories`) through
+   that port, persists it, blocks a tick during a credential outage, then runs a
+   healthy tick after credentials return. An unchanged healthy tick does not
+   reconfigure M6; a changed connection binding does.
+2. **Confirmable noop adoption and two-step rejoin (P1).** Apply now allows
+   `plan.status:'noop'` only when the projected confirmation requires
+   `confirmFirstPull`; the empty follow-wait remains non-actionable. When M6
+   returns a resolved plan/confirmation after conflict choices, the client
+   publishes that plan/observation/confirmation, retains the chosen set, and the
+   second explicit confirmation sends the same choices plus
+   `confirmFirstPull:true`. Owner-action projection now keeps
+   `plan`/`observation`/`localOnly` and `firstPullConfirmationRequired`/
+   `requiredInput`.
+3. **Consecutive restore receipts (P1).** A successful restore refreshes
+   authoritative status and atomically updates `sync.restoreRevision` and
+   `lastRestore`; two consecutive restores with different receipts send the
+   newest local receipt to restore-undo, never the previous status or server
+   revision.
+4. **Recovery receipts and outcomes (P2).** On verified recovery, authoritative
+   `null` `undoRevision`/`restoreRevision` clear the cached receipts
+   (`Object.hasOwn` distinguishes them from degraded/omitted status), consumed
+   fallbacks no longer enable undo/restore-undo, `changed:null` no longer
+   discards the result summary, and pending/unknown repair refreshes status so
+   recovery is immediately available.
+5. **Foreground preview vs timer (P2).** Reconciliation now runs only when the
+   settings/binding signature changes (settings values plus a credential/
+   connection epoch), so an unchanged healthy tick never calls M6
+   `updateSettings` and cannot clear a foreground preview through that path.
+   M6 was asked to confirm whether its own `automaticTick` consumes the
+   observation when it pauses/noops; M7 does not auto-apply after a stale notice.
+6. **Device guidance (P2).** The page requires a trusted row matching
+   `version.remote` and positive `comparison` before naming a lower peer;
+   equal-precedence identity differences, unknown ordering and untrusted peers
+   show the identity-difference message, never a peer upgrade instruction.
+7. **Committed diagnostic (P2).** `desktopOutcome.status:'committed'` is
+   accepted; the fixture now uses M6's actual `applied|committed` branch shape
+   with `changed`, nested `request` counts, safe `refusals`, and no
+   roots/paths/values; nested counts still normalize into `requestSummary`.
+
+Deliverables at `5714280`:
+- Dependency-free M7 pack: **16 files, 45,384 bytes**, SHA-256
+  `3ebbfe4829f0a96236b8d3103a04935244799fc6878128a2d2c101c25ce08056`.
+- Full diagnostic assembly (M7 `5714280`, M4 `b578fa6`, M5 `880f589`, M6
+  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 283,408 bytes**,
+  SHA-256 `36ac5876d2c40f7865510bb8eb0b053e3f4e1df02734d4159e3bddc294e2fdb4`.
+  `anchor-read` 69,448 bytes, mode 0755, sha `02614ea6…55`, source
+  `0b0d08b1…13`, both slices minos 12.0, arm64 signed/x86_64 unsigned.
+- Isolated rc.5 install of that tarball: bundle active (`include:dshsync`),
+  helper 755, `verify-native.sh` OK, bounded read exact bytes/mode, bounded
+  `list` returned `nested`/`x.txt`, owner status rc.5 with coordinator available.
+- Exact suite **127/127**. M4/M5/M6 remain unmerged; M8 owns merged product
+  acceptance.
