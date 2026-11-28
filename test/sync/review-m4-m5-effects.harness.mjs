@@ -349,10 +349,10 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
   assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
   const journalBefore = JSON.stringify(journalStatus.transaction);
-  const inLockMismatch = await tx.recover({ expectedTransaction: { id: 'wrong-in-lock-id' } });
-  assert.equal(inLockMismatch.status, 'rejected', JSON.stringify(inLockMismatch));
-  assert.equal(inLockMismatch.code, 'desktop-transaction-mismatch');
-  assert.equal(inLockMismatch.targetUntouched, true);
+  const wrongIdentityRejection = await tx.recover({ expectedTransaction: { id: 'wrong-in-lock-id' } });
+  assert.equal(wrongIdentityRejection.status, 'rejected', JSON.stringify(wrongIdentityRejection));
+  assert.equal(wrongIdentityRejection.code, 'desktop-transaction-mismatch');
+  assert.equal(wrongIdentityRejection.targetUntouched, true);
   assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
   const targetPath = join(roots['agents-home'], 'AGENTS.md');
   const targetBefore = await readFile(targetPath, 'utf8');

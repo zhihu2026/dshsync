@@ -400,7 +400,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - pin：M4 merged `33d717e`、M5 R7 `2284bfc`、M10 `f727960`；harness 109/109，direct 81/12/69。
 - 真实 M4 capture/projection → M6 actual port → M5 actual offline writer（无 verifyNow）文件-only apply：M5 返回 `restart-pending` 并留下 `.dshsync/transaction.json`；M6 apply 为 `pending`，目标文件按 M5 写入。
 - 实际 `transaction.status()` 返回 journal `id/direction/planRevision/dshVersion/state/startedAt/envelopeDigest` 与 `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`；全部等于 M6 durable operation 的 `desktopTransactionId/localDshVersion` 与 semantic digests。`desktop-port` 已在 apply 中发送 `semanticIdentity`。
-- 真实 M5 在锁内以错误 `expectedTransaction.id` 调用 `recover` → `rejected/desktop-transaction-mismatch`、`targetUntouched:true`，journal 字节不变、目标文件不变。M6 recovery 用错误持久化 id → `blocked/desktop-transaction-mismatch`，journal/patch 不变。
-- `recover({rollbackAfterQuit:true})` 在当前 R7 `2284bfc` 仍返回 `unknown/desktop-needs-attention`（R8 的 rollback-after-quit 尚未发布），M6 pending/journal 与目标文件均未改变；该分支保留为 negative。完成后 coordinator operation 仍是原 pending，未误清。
+- 真实 M5 以错误 `expectedTransaction.id` 调用 `recover` → `rejected/desktop-transaction-mismatch`、`targetUntouched:true`，journal 字节不变、目标文件不变。该非竞态用例只能证明 **precheck rejection/no-effect**，未证明到达 writer-lock 内的第二次比较（R7 源码含 precheck + in-lock 双检查，本用例不构造竞态）。M6 recovery 用错误持久化 id → `blocked/desktop-transaction-mismatch`，journal/patch 不变。
+- `recover({rollbackAfterQuit:true})` 在当前 R7 `2284bfc` 仍返回 `unknown/desktop-needs-attention`（R8 的 rollback-after-quit 尚未发布）；absent 分支明确记录：coordinator operation 仍为原 pending、journal 字节不变、目标文件仍为 pending 写入内容，未误清/误回滚。R8 pin 到达后同一测试切为正向：operation 清空、journal null、文件回滚。
 - 另一真实 package install fixture 到达 M5 后因 staging 指纹不匹配触发普通 verify 失败回滚，`status().transaction` null、patch 未变；作为真实 rollback 证据。
 - 未完成：R8 rollbackAfterQuit、trusted Host/restart 激活（reviewer-h provisional）；M7/M8 packaged F1/F2 未运行。
