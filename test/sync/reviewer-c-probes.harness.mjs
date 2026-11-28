@@ -137,6 +137,22 @@ test('a damaged referenced revision has an explicit repair route with approval a
   assert.deepEqual({reason:s.remote.reason,tag:!!s.remote.invalid?.confirmationTag,repair:r.code},{reason:'head-revision-missing',tag:true,repair:null});
 });
 
+test('a damaged revision whose original head is intact recovers as not-applied, not superseded', async (t) => {
+  const w=await setupWorld(t); await seed(w); await adopt(w); await push(w,'green');
+  const {head}=await w.stores[A].readHead();
+  const revPath=w.server.filePaths().find(p=>p.includes(head.revision));
+  assert.ok(revPath);
+  w.server.files.delete(revPath);
+  const s=await w.engines[B].status();
+  const baseStore=w.stores[B];
+  const attempted=engine(w,B,{store:{...baseStore,async repairHead(){throw Object.assign(new Error('reply unknown'),{code:'WRITE_OUTCOME_UNKNOWN'});}}});
+  const result=await attempted.repairRemote({confirmationTag:s.remote.invalid?.confirmationTag,expectedHeadGeneration:s.remote.headGeneration});
+  assert.equal(result.status,'unknown',JSON.stringify(result));
+  const fresh=engine(w,B,{stateStore:w.states[B]});
+  const recovery=await fresh.recover();
+  assert.deepEqual({status:recovery.status,code:recovery.code??null,operation:((await w.stateOf(B)).operation??null)},{status:'stale-preview',code:'repair-not-applied',operation:null});
+});
+
 test('valid JSON null state fails closed instead of silently creating a fresh state', async (t) => {
   const dir=await mkdtemp(join(tmpdir(),'m6-review-state-')); t.after(()=>rm(dir,{recursive:true,force:true}));
   const store=await createFileStateStore({directory:dir});
