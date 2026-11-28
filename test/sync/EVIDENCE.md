@@ -557,3 +557,27 @@ GREEN：`test/sync/reviewer-l-ordinary.mjs` 21/21。
 RED：在精确父提交 `8cfde64` 的临时副本 `/tmp/m6-pass-red2` 里只弱化口令门禁（`readRemote` 把解密失败当作空的可用快照、peer 的 `invalid-mac`/`rejected` 门禁关闭），该用例失败：期望 `passphrase`，实际得到 `unexpected`。GREEN 在未弱化的代码上通过。
 
 结果：隔离 harness 151 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R19（tower 精确提交复核）修复证据
+
+精确父提交 `2a5761f`（R18 的 tip）。Tower 复核冻结 tip 时指出三点，均确认为真实问题：
+
+- `classifyRemoteCommit` 的 `committed-observation` 只检查 `revision` 是字符串，因此只带修订 ID 的兼容记录会被直接当作已落地。
+- 推进共同基线前没有真正读回并解密该修订：原修订暂不可读或口令错误时仍可能推进基线。
+- `recover()` 的本机 undo/restoreUndo 分支仍启动 `store.readHead()` 与 `readPeers()`，把本机证明与可选远端状态混在一起。
+
+修复：
+
+- **完整观察才算 committed 证据**：只有 generation、validator、rawDigest 三者齐备的 committed 记录才是落地证据；只带修订 ID 的兼容记录回退到当前可核验的 head/parent 证据，指针证据不足时保持 pending，不清操作。兼容状态仍可加载（`src/sync/state.mjs` 未改）。
+- **推进基线前读回修订**：`completeRemoteOnly` 在推进共同基线前必须 `readRevision` 并用当前口令解密解码。修订暂不可读 → `unknown/remote-base-unreadable`；口令错误 → `unknown/passphrase`；两者都保留操作、基线不动。真实回读与已被后代推进两个正常场景仍按原发布修订推进基线。
+- **本机撤销不触网**：`recover()` 对 undo/restoreUndo 完全跳过 `readHead()` 与 `readPeers()`，本机证明与可选远端状态分开。
+
+RED 记录（精确父提交 `2a5761f`，目录 `/tmp/m6-r19-parent`，engine 校验和 `3641e0e…` 与父提交一致）：`test/sync/m19-recovery-proofs.harness.mjs` 6 条中 3 条失败。
+
+- 「已提交的观察在原修订暂不可读时保持待核对」失败：父提交推进了共同基线。
+- 「已提交的观察在口令错误时保持待核对」失败：父提交推进了共同基线。
+- 「本机撤销重放不触网且保持旧基线」失败：父提交的恢复仍读取远端指针。
+
+另外 3 条（兼容记录经当前指针落地、兼容记录经后代落地、兼容记录在无指针证据时保持待核对）在父提交上已通过，说明兼容读取路径本身未被破坏。
+
+结果：隔离 harness 178 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。

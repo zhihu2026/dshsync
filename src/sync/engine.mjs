@@ -3476,27 +3476,32 @@ export function createSyncEngine(ports = {}) {
    * authenticated head.
    *
    * Landed evidence is one of:
-   * - the four-field committed observation this coordinator recorded from its
-   *   own successful publish (a 200/unchanged response plus a verified
-   *   revision read);
+   * - a complete four-field committed observation this coordinator recorded
+   *   from its own successful publish (a 200/unchanged response plus a
+   *   verified revision read);
    * - the current head being exactly the published revision;
    * - the current head's own parent being the published revision, which means
    *   the next committed snapshot was built on it.
    *
    * An uploaded immutable revision body, or a history record, is never proof
    * of commitment by itself: this vault writes the revision before the head,
-   * so a body can exist without the pointer ever moving. A head that is
-   * provably unrelated (a root head, or a child of the pre-attempt head) is
-   * definite non-landing. Everything else stays unknown.
+   * so a body can exist without the pointer ever moving. A compatible record
+   * that carries only the revision cannot contradict the pointer either, so
+   * it stays unresolved instead of being cleared. Everything else is unknown.
    */
   async function classifyRemoteCommit(op, headRead) {
     const committed = op.committed && typeof op.committed.revision === 'string' ? op.committed : null;
-    if (committed) {
-      return { status: 'landed', revision: committed.revision, generation: committed.generation ?? null, evidence: 'committed-observation' };
+    const completeObservation = committed !== null
+      && typeof committed.generation === 'string' && committed.generation.length > 0
+      && typeof committed.validator === 'string' && committed.validator.length > 0
+      && typeof committed.rawDigest === 'string' && committed.rawDigest.length > 0;
+    if (completeObservation) {
+      return { status: 'landed', revision: committed.revision, generation: committed.generation, evidence: 'committed-observation' };
     }
-    const candidate = typeof op.target?.revisionId === 'string' ? op.target.revisionId : null;
+    const candidate = committed?.revision
+      ?? (typeof op.target?.revisionId === 'string' ? op.target.revisionId : null);
     // The target revision is persisted before the publish is attempted, so a
-    // missing target means no publish ever started: there is nothing to land.
+    // missing candidate means no publish ever started: there is nothing to land.
     if (candidate === null) return { status: 'not-landed', reason: 'publish-not-attempted' };
     if (!headRead || headRead.invalid) return { status: 'unknown', reason: 'head-unavailable' };
     const head = headRead.head ?? null;
@@ -3507,6 +3512,9 @@ export function createSyncEngine(ports = {}) {
     if (typeof head.parent === 'string' && head.parent === candidate) {
       return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-descendant' };
     }
+    // A committed record that lacks the full observation is compatible state,
+    // not a licence to clear the operation: keep it unresolved.
+    if (committed) return { status: 'unknown', reason: 'commit-record-incomplete' };
     const before = op.remoteBefore ?? null;
     if (before && sameHeadObservation(before, headObservation(headRead))) {
       return { status: 'not-landed', reason: 'head-unchanged' };
@@ -3538,7 +3546,14 @@ export function createSyncEngine(ports = {}) {
       try { observed = await store.readHead({ allowMissingEtag: true }); } catch { observed = null; }
     }
     const classified = await classifyRemoteCommit(op, observed);
-    if (classified.status === 'unknown') return null;
+    if (classified.status === 'unknown') {
+      return {
+        status: 'unknown', operation: 'recover', code: 'remote-commit-unverified',
+        message: '服务器指针不足以证明本次发布是否落地，保持待核对。',
+        pending: sanitizePending(op),
+        transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
+      };
+    }
     if (classified.status === 'not-landed') {
       state.operation = null;
       state.pending = null;
@@ -3553,18 +3568,27 @@ export function createSyncEngine(ports = {}) {
       }
       return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'not-applied' };
     }
-    // Pointer evidence says this revision was committed; the base revision
-    // must still be readable and decodable before it becomes the common base.
-    // A committed observation was already read successfully at publish time.
-    if (classified.evidence !== 'committed-observation') {
-      try {
-        const revision = await store.readRevision(classified.revision);
-        const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
-        const document = await documents.decode(entries);
-        if (!Array.isArray(document.items)) return null;
-      } catch {
-        return null;
-      }
+    // Pointer evidence says this revision was committed, but the common base
+    // is only useful if the next preview can read it back. Read and decode the
+    // revision before advancing the base; a revision that is temporarily
+    // unreadable, or a wrong passphrase, keeps the operation pending.
+    try {
+      const revision = await store.readRevision(classified.revision);
+      const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+      const document = await documents.decode(entries);
+      if (!Array.isArray(document.items)) throw new SyncError('snapshot-invalid', '已发布的快照内容不可用。');
+    } catch (error) {
+      const wrongPassphrase = error?.name === 'SealError'
+        && (error.code === 'AUTH_FAILED' || error.code === 'BAD_PASSPHRASE' || error.code === 'passphrase');
+      return {
+        status: 'unknown', operation: 'recover',
+        code: wrongPassphrase ? 'passphrase' : 'remote-base-unreadable',
+        message: wrongPassphrase
+          ? '口令不正确，无法读取已发布的修订，保持待核对。'
+          : '已发布的修订暂时无法读取，保持待核对。',
+        pending: sanitizePending(op),
+        transaction: { state: 'unknown', reason: wrongPassphrase ? 'passphrase' : 'remote-base-unreadable', restartRequired: false },
+      };
     }
     const headForBase = {
       revision: classified.revision,
@@ -3800,34 +3824,30 @@ export function createSyncEngine(ports = {}) {
         const localOnlyRecovery = op.kind === 'undo' || op.kind === 'restoreUndo';
         let recoveryHead = null;
         let recoveryPeer = null;
-        try {
-          recoveryHead = await store.readHead({ allowMissingEtag: true });
-          if (recoveryHead.invalid) {
-            if (op.kind === 'repairRemote') {
-              const currentDigest = recoveryHead.invalid.bytes ? sha256Hex(Buffer.from(recoveryHead.invalid.bytes)) : null;
-              const originalDigest = op.target?.observedHead?.digest ?? null;
-              state.operation = null;
-              lastPreview = null;
-              await writeState(state);
-              if (currentDigest && originalDigest && currentDigest === originalDigest) {
-                return { status: 'stale-preview', operation: 'recover', code: 'repair-not-applied', reconciled: 'unchanged-original' };
+        if (!localOnlyRecovery) {
+          try {
+            recoveryHead = await store.readHead({ allowMissingEtag: true });
+            if (recoveryHead.invalid) {
+              if (op.kind === 'repairRemote') {
+                const currentDigest = recoveryHead.invalid.bytes ? sha256Hex(Buffer.from(recoveryHead.invalid.bytes)) : null;
+                const originalDigest = op.target?.observedHead?.digest ?? null;
+                state.operation = null;
+                lastPreview = null;
+                await writeState(state);
+                if (currentDigest && originalDigest && currentDigest === originalDigest) {
+                  return { status: 'stale-preview', operation: 'recover', code: 'repair-not-applied', reconciled: 'unchanged-original' };
+                }
+                return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
               }
-              return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+              return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器指针无效，拒绝自动恢复。', pending: sanitizePending(op) };
             }
-            if (!localOnlyRecovery) return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器指针无效，拒绝自动恢复。', pending: sanitizePending(op) };
-            recoveryHead = null;
-          } else {
             recoveryPeer = await readPeers(state, recoveryHead.head);
-          }
-        } catch (error) {
-          if (!localOnlyRecovery) {
+          } catch (error) {
             const mapped = describeError(error);
             return { status: 'blocked', operation: 'recover', code: `recovery-${mapped.code}`, message: '恢复前无法验证当前设备/版本，已停止。', pending: sanitizePending(op) };
           }
-          recoveryHead = null;
-          recoveryPeer = null;
         }
-        if (op.kind === 'repairRemote' && op.phase === 'remote-pending' && !recoveryHead.invalid) {
+        if (op.kind === 'repairRemote' && op.phase === 'remote-pending' && recoveryHead && !recoveryHead.invalid) {
           const headDigest = recoveryHead.raw ? sha256Hex(Buffer.from(recoveryHead.raw)) : null;
           const candidateDigest = op.target?.candidateDigest ?? null;
           const observedDigest = op.target?.observedHead?.digest ?? null;
@@ -3909,6 +3929,14 @@ export function createSyncEngine(ports = {}) {
             }
             const remoteOnly = await completeRemoteOnly(state, op);
             if (remoteOnly) return remoteOnly;
+            if (isRemoteOnlyPublish(op)) {
+              return {
+                status: 'unknown', operation: 'recover', code: 'remote-commit-unverified',
+                message: '服务器指针不足以证明本次发布是否落地，保持待核对。',
+                pending: sanitizePending(op),
+                transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
+              };
+            }
             const landedLocally = await completeWhenLocallyLanded(state, op);
             if (landedLocally) return landedLocally;
             const settled = await settleNeverApplied(state, op);
@@ -4186,6 +4214,14 @@ export function createSyncEngine(ports = {}) {
             // it, so the classifier decides rather than the movement alone.
             const remoteOnly = await completeRemoteOnly(state, op, headRead);
             if (remoteOnly) return remoteOnly;
+            if (isRemoteOnlyPublish(op)) {
+              return {
+                status: 'unknown', operation: 'recover', code: 'remote-commit-unverified',
+                message: '服务器指针不足以证明本次发布是否落地，保持待核对。',
+                pending: sanitizePending(op),
+                transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
+              };
+            }
             state.operation = null;
             lastPreview = null;
             await writeState(state);
