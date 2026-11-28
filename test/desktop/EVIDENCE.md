@@ -969,8 +969,9 @@ P2. **Status identity.** `status()`/`recover()` bind `mode` and `reason` with st
 ## R10 review fixes (reviewer-k 6 P1 + P2)
 
 The R10 suite is 187/187 at tip `5ffa7d2` (rebased base product `ba392b0`);
-`test/desktop/r10-regressions.test.mjs` holds the ten focused tests, each written
-against exact-parent RED first.
+`test/desktop/r10-regressions.test.mjs` holds nine focused tests (R10-1, R10-2,
+R10-3a, R10-3b, R10-4, R10-5, R10-6, R10-6b, R10-8), all nine RED on the exact
+parent `b726e5b` before the fixes.
 
 1. **Every inverse entry guards the physical slot; retry keeps preserved bytes.**
    The physical guard now runs for all offline `rollbackTo` entries (apply failure,
@@ -1043,6 +1044,88 @@ revalidation) was removed.
   at `8fa0ea9` failed the frozen install with `ERR_PNPM_BROKEN_LOCKFILE` and
   produced the `5ffa7d2` key/value lockstep rebase fix (`R10-6b`); the runs
   above are that fix's positive controls.
+
+## R11 review fixes (reviewer-l 6 P1 + P2)
+
+The R11 suite is 196/196 at product commit `3312243`;
+`test/desktop/r11-regressions.test.mjs` holds nine focused tests, each written
+against exact-parent RED first.
+
+1. **Every inverse path proves the physical slot; a byte backup is not ownership.**
+   Offline undo no longer skips removed slots (`R11-1a`: a committed removal whose
+   emptied slot gained a v9 package and a local note is refused `package-third-state`
+   with the note kept), quit recovery of a pending removal refuses an occupant the
+   recorded image does not describe (`R11-1b`), and the shared slot guard no longer
+   accepts a historical byte backup as evidence of current ownership — only true
+   identity matches plus the narrow mid-apply own-residue acceptance remain.
+   `R10-1` still preserves the repeated clean-first-install refusal.
+2. **Versioned identity binding survives upgrade; deferred replay records a verified
+   control image.** `journalIdentity` publishes `identityVersion: 1` plus the legacy
+   double-prefix digest; a caller that persisted the R9-era `sha256:sha256:…`
+   binding keeps recovering after upgrade (`R11-2`), while a wrong digest is still
+   rejected. Deferred replay persists the verified control files/digest when the
+   units complete, so the committed record carries a real `rawAfterDigest` instead
+   of null (`R11-2b`). The verified-pending/raw-digest gate proposal was sent to M6
+   before landing; M6-side confirmation is still pending and claimed nowhere.
+3. **Config- and file-only activation also needs a credible compatible later Host.**
+   `validateRunningHostObservation` no longer relies on after-proof plugin entries
+   (absent for config/file-only changes): the observation must carry the pinned
+   `dshVersion`, so a stripped, alive-pid DTO is refused `restart-not-observed` and
+   the same DTO with the real inventory commits (`R11-3`). Quiescent disk-only
+   rollback stays separate.
+4. **One tokenizer for approval parsing, editing and insertion.** Wrapped flow maps
+   strip per-line comments outside quotes, split on commas outside quotes, and
+   approve/add/insert uniformly: a pending key followed by `, # review decision`
+   and a sibling line now approves without swallowing the sibling (`R11-4`),
+   adding to an empty wrapped flow inserts the key, and the offline undo precheck
+   reads stored decisions through `parseAllowBuildsPolicy` instead of a plain
+   two-space regex. The re-flowed single-line output drops the inline comment
+   text but preserves every recorded decision (pnpm grammar-true); noted as a
+   formatting tradeoff. Verified against the bundled pnpm grammar probes.
+5. **Deferred resume conflicts are structured and keep the pending identity.** File,
+   enablement and order phases of deferred replay return
+   `needs-attention/deferred-conflict` with `phase` and `rel` (`R11-5`: a local file
+   at the planned destination keeps the pending state, the journal stays
+   `restart-pending` with persisted progress, the local edit survives, and the
+   pre-conflict status identity still binds). The protected-row recheck from R10
+   still passes.
+6. **Lockfile rebase matches pnpm's own emission grammar.** pnpm 11.28.5 emits
+   unquoted plain-scalar keys even with spaces or commas and single-quotes flow
+   values containing flow indicators; the rebase now does the same (the R10
+   double-quote form was read as a literal quote by the frozen install). The
+   key's terminator colon is preserved and the rewrite is idempotent (`R10-6`,
+   `R10-6b`, `R11-6`); the full staged→profile frozen round-trip with
+   `run, local` and `run local` paths was reproduced with the real bundled pnpm.
+
+P2. **Restart recovery of a pending undo proves created-row absence.** The undo
+   journal persists `effects.undoTarget`, and committing a pending undo re-verifies
+   with the typed proof (whole-row `rowsAbsent` for created rows, clean-install
+   slots required absent, package/order/mode checks included); an observation still
+   reporting the created row fails `undo-verify-failed` with `row-still-present`
+   (`R11-P2`). The `rowsAbsent` expectation stays on the undo direction only, so
+   live compensation's `phase:'after'` proof is unaffected.
+
+Standards: the no-op `guardPackageState` parameter was removed (the physical guard
+runs unconditionally on every non-undo inverse); the R10 evidence now counts nine
+RED cases correctly.
+
+### R11 exact-tip real runs
+
+- Fixture rebuilt from `3312243`: tarball SHA-256
+  `13094f7e8d31a81c75c1784c6395aea28517e3803a4a01dc5c33a2c9559f5566`
+  (`/tmp/m5-host-r23/m5hostsmoke-1.0.0-rc.1.tgz`).
+- Real isolated packaged rc.5 fixed owner endpoint `{args:{}}`, HTTP 200: v1
+  committed (verification ok), v1b same-version reinstall committed
+  (verification ok), broken v2 `install-failed` rolled back
+  `previousUsable:true`; final active order `base, web, m5host-fixture`; owner
+  inventory check passed. No user profile/credentials/NAS/DAV touched.
+- Bundled-pnpm offline driver at M8 ordinary depth `home/state/acceptance-stage`
+  (isolated fresh HOME, bundled pnpm 11.28.5) at `3312243`: hoisted linker — v1
+  committed; v2 `verify-failed` rolled back `previousUsable:true`,
+  `targetUntouched:true`, identical profile digest, order preserved. Isolated
+  linker — same v1 commit and v2 rollback, `targetUntouched:true`, digest
+  identical. Plain paths under both linkers; the spaced/comma grammar was
+  verified with the direct pnpm round-trip probe described in finding 6.
 
 ## Known limits
 
