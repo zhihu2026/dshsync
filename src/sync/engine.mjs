@@ -253,12 +253,16 @@ export function createSyncEngine(ports = {}) {
 
   function fault(operation, error, extra = {}) {
     const mapped = describeError(error);
+    const devices = Array.isArray(mapped.details?.devices)
+      ? mapped.details.devices.filter((entry) => entry && typeof entry === 'object' && typeof entry.version === 'string')
+      : [];
     return {
       status: mapped.code === 'network' && operation !== 'preview' ? 'unknown' : 'blocked',
       operation,
       code: mapped.code,
       message: mapped.message,
       details: mapped.details,
+      ...(devices.length > 0 ? { version: { local: dshVersion, remote: null, devices } } : {}),
       retryable: mapped.retryable === true,
       ...extra,
     };
@@ -329,7 +333,7 @@ export function createSyncEngine(ports = {}) {
 
   function unsupportedLocalEffect(planObject) {
     for (const entry of planObject.items) {
-      if (!['delete-local', 'delete-remote', 'delete-both'].includes(entry.action)) continue;
+      if (!['delete-local', 'delete-both'].includes(entry.action)) continue;
       if (entry.kind === 'setting' && entry.key.startsWith('plugin-row:')) {
         return { key: entry.key, kind: entry.kind, reason: 'row-removal-unsupported' };
       }
@@ -340,12 +344,43 @@ export function createSyncEngine(ports = {}) {
 
   function unsupportedPlanEffect(planObject) {
     for (const entry of planObject.items) {
-      if (!['delete-local', 'delete-remote', 'delete-both'].includes(entry.action)) continue;
-      if (!REMOTE_MUTATING.has(entry.action)) continue;
+      if (entry.action !== 'delete-both') continue;
       if (entry.kind === 'setting' && entry.key.startsWith('plugin-row:')) return { key: entry.key, kind: entry.kind, reason: 'row-removal-unsupported' };
       if (entry.kind === 'order') return { key: entry.key, kind: entry.kind, reason: 'order-removal-unsupported' };
     }
     return null;
+  }
+
+  function validatorTransitionAllowed(approved, now, rawDigest, rawNowDigest, strategy) {
+    if (approved === null || approved === undefined) return false;
+    if (now === null || now === undefined) return false;
+    if (!rawDigest || !rawNowDigest || rawDigest !== rawNowDigest) return false;
+    const token = (value) => typeof value === 'string' && value.startsWith('digest:');
+    if (token(approved) || token(now)) return false;
+    if (typeof approved === 'string' && approved.startsWith('W/')) return false;
+    if (typeof now === 'string' && now.startsWith('W/')) return false;
+    return strategy === 'etag';
+  }
+
+  function headObservation(headRead) {
+    return {
+      revision: headRead?.head?.revision ?? null,
+      generation: headRead?.head?.generation ?? null,
+      validator: headRead?.token ?? headRead?.revisionToken ?? headRead?.validator ?? headRead?.etag ?? null,
+      rawDigest: headRead?.raw ? sha256Hex(Buffer.from(headRead.raw)) : null,
+    };
+  }
+
+  function sameHeadObservation(recorded, observed) {
+    if (!recorded || !observed) return false;
+    if (recorded.revision !== observed.revision) return false;
+    if (recorded.generation !== null && recorded.generation !== undefined
+      && recorded.generation !== observed.generation) return false;
+    if (recorded.validator !== null && recorded.validator !== undefined
+      && recorded.validator !== observed.validator) return false;
+    if (recorded.rawDigest !== null && recorded.rawDigest !== undefined
+      && recorded.rawDigest !== observed.rawDigest) return false;
+    return true;
   }
 
   async function captureLocal() {
@@ -1152,7 +1187,9 @@ export function createSyncEngine(ports = {}) {
   function previewResult(operation, planObject, observation, context, extra = {}) {
     const confirmation = confirmationOf(planObject, context.migration);
     return {
-      status: context.migration && planObject.mode !== 'follow-server' ? 'ready' : planObject.status,
+      status: planObject.status === 'conflict' || planObject.status === 'blocked'
+        ? planObject.status
+        : (context.migration && planObject.mode !== 'follow-server' ? 'ready' : planObject.status),
       operation,
       code: describePlanBlock(planObject)?.code ?? null,
       message: describePlanBlock(planObject)?.message ?? null,
@@ -1325,7 +1362,8 @@ export function createSyncEngine(ports = {}) {
             ? options.seed === true
             : options.confirmFirstPull === true)
           : true;
-        if (planObject.status === 'noop' && migration && mode !== 'follow-server') {
+        if (migration && mode !== 'follow-server'
+          && planObject.status !== 'blocked' && planObject.status !== 'conflict') {
           if (!confirmed) {
             return {
               status: 'blocked',
@@ -1370,12 +1408,18 @@ export function createSyncEngine(ports = {}) {
           };
         }
         if (planObject.status === 'noop') {
-          if (prepared.remote.head) state.baseRevisionId = prepared.remote.head.revision;
-          state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !(planObject.rejoinCategories ?? []).includes(category));
+          const headForBase = prepared.remote.head ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null } : null;
+          completeOperation(state, {
+            kind: 'apply',
+            consume: null,
+            localActions: [],
+            releasedKeys: planObject.releasedKeys ?? [],
+            rejoinCategories: planObject.rejoinCategories ?? [],
+          }, headForBase);
+          const released = new Set(planObject.releasedKeys ?? []);
+          if (released.size > 0) state.fieldOverrides = (state.fieldOverrides ?? []).filter((entry) => !released.has(entry.key));
           state.settings = settings;
           lastPreview = null;
-          state.pending = null;
-          state.localTransaction = null;
           const result = {
             status: 'noop',
             operation: 'apply',
@@ -1500,6 +1544,7 @@ export function createSyncEngine(ports = {}) {
       planRevision: planObject.revision,
       mode,
       categories,
+      excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
       firstJoinAuthority: authority,
       choices,
       approvedSnapshotDigest,
@@ -1607,10 +1652,20 @@ export function createSyncEngine(ports = {}) {
       const nowHeadDigest = headNow.raw ? sha256Hex(Buffer.from(headNow.raw)) : null;
       const representationChanged = Boolean(approvedHeadDigest && nowHeadDigest && approvedHeadDigest !== nowHeadDigest);
       const rawMissing = !approvedHeadDigest || !nowHeadDigest;
-      if (representationChanged || (rawMissing && (validatorNow ?? null) !== (context.remote.validator ?? null))) {
+      const validatorChanged = (validatorNow ?? null) !== (context.remote.validator ?? null);
+      if (representationChanged || (rawMissing && validatorChanged)) {
         state.operation = null;
         await writeState(state);
         return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
+      }
+      let validatorTransition = null;
+      if (validatorChanged) {
+        if (!validatorTransitionAllowed(context.remote.validator, validatorNow, approvedHeadDigest, nowHeadDigest, store.writeStrategy)) {
+          state.operation = null;
+          await writeState(state);
+          return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
+        }
+        validatorTransition = 'etag-requalified';
       }
       try {
         const peerNow = await readPeers(state, headNow.head);
@@ -1641,6 +1696,7 @@ export function createSyncEngine(ports = {}) {
       op.remoteBefore.generation = headNow.head?.generation ?? op.remoteBefore.generation;
       op.remoteBefore.revision = headNow.head?.revision ?? op.remoteBefore.revision;
       op.remoteBefore.rawDigest = nowHeadDigest ?? op.remoteBefore.rawDigest ?? null;
+      if (validatorTransition) op.remoteBefore.validatorTransition = validatorTransition;
       state.operation = op;
       await writeState(state);
 
@@ -1730,12 +1786,17 @@ export function createSyncEngine(ports = {}) {
       const committedRevision = op.committed.revision;
       const afterValidator = headAfter.token ?? headAfter.revisionToken ?? headAfter.validator ?? headAfter.etag ?? null;
       const afterDigest = headAfter.raw ? sha256Hex(Buffer.from(headAfter.raw)) : null;
-      if (!op.committed.rawDigest && afterDigest) op.committed.rawDigest = afterDigest;
+      const validatorMoved = op.committed.validator && afterValidator !== op.committed.validator;
+      const rawMoved = op.committed.rawDigest
+        ? (!afterDigest || afterDigest !== op.committed.rawDigest)
+        : false;
+      const transition = validatorMoved && !rawMoved
+        ? validatorTransitionAllowed(op.committed.validator, afterValidator, op.committed.rawDigest, afterDigest, store.writeStrategy)
+        : false;
       if (headAfter.invalid || headAfter.head?.revision !== committedRevision
         || (op.committed.generation && headAfter.head?.generation !== op.committed.generation)
-        || (op.committed.validator && afterValidator !== op.committed.validator
-          && (!op.committed.rawDigest || !afterDigest))
-        || (op.committed.rawDigest && afterDigest && afterDigest !== op.committed.rawDigest)) {
+        || (validatorMoved && !transition)
+        || rawMoved) {
         op.phase = 'remote-committed';
         op.reason = 'remote-moved-after-commit';
         state.operation = op;
@@ -1812,15 +1873,12 @@ export function createSyncEngine(ports = {}) {
       localApplied = { status: 'applied' };
     }
 
-    if (headForBase && headForBase.revision) state.baseRevisionId = headForBase.revision;
-    updateFieldLedger(state, planObject);
+    if (state.operation !== null) {
+      completeOperation(state, op, headForBase);
+    }
     state.undo = undo ?? state.undo;
-    state.operation = null;
-    state.pending = null;
-    state.localTransaction = null;
-    state.resumeFollow = null;
     state.settings = settings;
-    state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !(planObject.rejoinCategories ?? []).includes(category));
+    lastPreview = null;
 
     const result = {
       status: 'applied',
@@ -1964,13 +2022,13 @@ export function createSyncEngine(ports = {}) {
     const revisionId = published?.revisionId ?? attemptedRevisionId;
     if (status === 'applied' || status === 'unchanged') {
       let head = published.head ?? null;
-      let validator = published.revisionToken ?? published.etag ?? (published.head ? undefined : null);
+      let validator = published.token ?? published.revisionToken ?? published.validator ?? published.etag ?? (published.head ? undefined : null);
       if (!head) {
         try {
           const current = await store.readHead({ allowMissingEtag: true });
           if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
           head = current.head;
-          validator = current.validator !== undefined ? current.validator : current.etag;
+          validator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
         } catch (error) {
           return { status: 'unknown', reason: 'head-read-failed' };
         }
@@ -2004,7 +2062,7 @@ export function createSyncEngine(ports = {}) {
       } catch (error) {
         return { status: 'unknown', reason: 'revision-verification-failed' };
       }
-      return { status: 'committed', head: current.head, validator: current.validator !== undefined ? current.validator : current.etag, revisionId, recovery: 'head-verified' };
+      return { status: 'committed', head: current.head, validator: current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null, revisionId, recovery: 'head-verified' };
     }
     const currentValidator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
     if (currentValidator === context.remote.validator) {
@@ -2044,7 +2102,7 @@ export function createSyncEngine(ports = {}) {
         choices: [],
         firstJoinAuthority: 'server',
       });
-      const note = async (result) => {
+      const note = (result) => exclusive(async () => {
         if (['noop', 'blocked', 'conflict', 'stale-preview'].includes(result.status)) {
           const current = await readState();
           recordResult(current, {
@@ -2058,7 +2116,7 @@ export function createSyncEngine(ports = {}) {
           await writeState(current);
         }
         return { ...result, operation: 'auto' };
-      };
+      });
       if (previewed.confirmation?.required) {
         return note({
           status: 'blocked',
@@ -2282,7 +2340,7 @@ export function createSyncEngine(ports = {}) {
             keys: undoResult.keys,
           };
         }
-        const unsupportedUndo = undoResult.actions.find((action) => action.kind === 'order'
+        const unsupportedUndo = undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
           || (action.kind === 'setting' && action.key.startsWith('plugin-row:') && action.action !== 'restore'));
         if (unsupportedUndo) {
           return { status: 'blocked', operation: 'undo', code: 'unsupported-effect', message: '撤销包含无法表达的行/顺序效果，已拒绝。', effect: unsupportedUndo };
@@ -2656,7 +2714,7 @@ export function createSyncEngine(ports = {}) {
             keys: undoResult.keys,
           };
         }
-        const unsupportedUndo = undoResult.actions.find((action) => action.kind === 'order'
+        const unsupportedUndo = undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
           || (action.kind === 'setting' && action.key.startsWith('plugin-row:') && action.action !== 'restore'));
         if (unsupportedUndo) {
           return { status: 'blocked', operation: 'restoreUndo', code: 'unsupported-effect', message: '撤销恢复包含无法表达的行/顺序效果，已拒绝。', effect: unsupportedUndo };
@@ -2842,6 +2900,7 @@ export function createSyncEngine(ports = {}) {
         }
         let sealedRepair = null;
         let repairRevision = state.baseRevisionId;
+        let preparedAttempt = null;
         if (damagedRevision) {
           const baseRevision = await store.readRevision(state.baseRevisionId);
           const entries = await snapshots.unpack(baseRevision.bytes, await resolvePassphrase());
@@ -2903,10 +2962,9 @@ export function createSyncEngine(ports = {}) {
         };
         state.operation = repairOperation;
         await writeState(state);
-        let result;
-        try {
-          if (damagedRevision && typeof store.prepareHeadRepair === 'function') {
-            const candidate = await store.prepareHeadRepair({
+        if (typeof store.prepareHeadRepair === 'function') {
+          const prepared = await store.prepareHeadRepair(damagedRevision
+            ? {
               kind: 'damaged-revision',
               observedHead: {
                 bytes: Buffer.from(headRead.raw),
@@ -2923,25 +2981,52 @@ export function createSyncEngine(ports = {}) {
                 deviceId,
                 createdAt: nowIso(now),
               },
-            });
-            repairOperation.target = {
-              revisionId: candidate.head.revision,
-              candidateDigest: candidate.digest,
-              candidateGeneration: candidate.generation,
-              candidateBytes: Buffer.from(candidate.bytes).toString('base64'),
-              observedHead: repairOperation.target.observedHead,
-              candidate: {
-                revision: candidate.head.revision,
-                parent: candidate.head.parent,
-                deviceId: candidate.head.deviceId,
-                createdAt: candidate.head.createdAt,
+            }
+            : {
+              kind: 'invalid-head',
+              invalid: {
+                bytes: Buffer.from(invalidRepresentation.bytes),
+                etag: invalidRepresentation.etag ?? null,
+                digest: sha256Hex(Buffer.from(invalidRepresentation.bytes)),
               },
-            };
-            state.operation = repairOperation;
-            await writeState(state);
-            const attempt = await store.repairHead({ attempt: candidate });
+              newHead: {
+                format: 'dshsync.head/1',
+                revision: state.baseRevisionId,
+                parent: null,
+                deviceId,
+                createdAt: nowIso(now),
+              },
+            });
+          preparedAttempt = prepared;
+          repairOperation.target = {
+            revisionId: prepared.head.revision,
+            candidateDigest: prepared.digest,
+            candidateGeneration: prepared.generation,
+            candidateBytes: Buffer.from(prepared.bytes).toString('base64'),
+            observedHead: repairOperation.target.observedHead,
+            candidate: {
+              revision: prepared.head.revision,
+              parent: prepared.head.parent,
+              deviceId: prepared.head.deviceId,
+              createdAt: prepared.head.createdAt,
+            },
+          };
+          state.operation = repairOperation;
+          await writeState(state);
+        } else if (invalidRepresentation.bytes) {
+          const digest = sha256Hex(Buffer.from(invalidRepresentation.bytes));
+          state.localQuarantine = [
+            { digest, bytes: Buffer.from(invalidRepresentation.bytes).toString('base64'), at: nowIso(now) },
+            ...(state.localQuarantine ?? []).filter((entry) => entry.digest !== digest),
+          ].slice(0, 8);
+          await writeState(state);
+        }
+        let result;
+        try {
+          if (preparedAttempt) {
+            const attempt = await store.repairHead({ attempt: preparedAttempt });
             if (attempt.status === 'applied' || attempt.status === 'exact-landed') {
-              result = { ...attempt, head: attempt.head ?? candidate.head };
+              result = { ...attempt, head: attempt.head ?? preparedAttempt.head };
             } else if (attempt.status === 'superseded') {
               state.operation = null;
               await writeState(state);
@@ -2990,7 +3075,9 @@ export function createSyncEngine(ports = {}) {
             await writeState(state);
             return { status: 'unknown', operation: 'repairRemote', code: 'repair-outcome-unknown', message: '修复写入结果无法确认，已保留待核对记录。', pending: sanitizePending(state.operation) };
           }
-          return fault('repairRemote', error);
+          state.operation = null;
+          await writeState(state);
+          return { status: 'blocked', operation: 'repairRemote', code: mapped.code ?? 'repair-rejected', message: mapped.message ?? '服务器拒绝了修复。' };
         }
         const actualHead = result.head ?? newHead;
         const originalDigest = invalidRepresentation.bytes ? sha256Hex(Buffer.from(invalidRepresentation.bytes)) : null;
@@ -3061,17 +3148,76 @@ export function createSyncEngine(ports = {}) {
           recoveryHead = null;
           recoveryPeer = null;
         }
+        if (op.kind === 'repairRemote' && op.phase === 'remote-pending' && !recoveryHead.invalid) {
+          const headDigest = recoveryHead.raw ? sha256Hex(Buffer.from(recoveryHead.raw)) : null;
+          const candidateDigest = op.target?.candidateDigest ?? null;
+          const observedDigest = op.target?.observedHead?.digest ?? null;
+          const landed = Boolean(recoveryHead.head && (
+            candidateDigest ? headDigest === candidateDigest : recoveryHead.head.revision === (op.target?.revisionId ?? null)
+          ));
+          if (landed) {
+            op.phase = 'remote-committed';
+            op.committed = {
+              revision: recoveryHead.head.revision,
+              generation: recoveryHead.head.generation ?? null,
+              validator: recoveryHead.token ?? recoveryHead.revisionToken ?? recoveryHead.validator ?? recoveryHead.etag ?? null,
+              rawDigest: headDigest,
+            };
+            op.reason = null;
+            state.operation = op;
+            await writeState(state);
+          } else if (observedDigest && headDigest === observedDigest) {
+            state.operation = null;
+            lastPreview = null;
+            await writeState(state);
+            return { status: 'stale-preview', operation: 'recover', code: 'repair-not-applied', reconciled: 'unchanged-original' };
+          } else {
+            state.operation = null;
+            lastPreview = null;
+            await writeState(state);
+            return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+          }
+        }
         if (recoveryPeer && tryIdentity(recoveryPeer.remoteDshVersion) !== tryIdentity(dshVersion)) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-running-version-mismatch', message: '运行中的 DSH 版本与认证设备不一致，拒绝恢复。', pending: sanitizePending(op) };
         }
-        if (op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
+        if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
         const targetAttempt = op.target?.revisionId ?? null;
         const targetLanded = Boolean(targetAttempt && recoveryHead?.head && recoveryHead.head.revision === targetAttempt);
         const expectedRecoveryRevision = op.committed?.revision ?? (op.kind === 'undo' || op.kind === 'restoreUndo' ? null : op.remoteBefore?.revision ?? null);
-        if (expectedRecoveryRevision && !targetLanded && recoveryHead && (recoveryHead.head?.revision ?? null) !== expectedRecoveryRevision) {
-          return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
+        if (expectedRecoveryRevision && recoveryHead && !targetLanded) {
+          const observed = headObservation(recoveryHead);
+          if (observed.revision !== expectedRecoveryRevision) {
+            if (targetAttempt && op.phase === 'remote-pending' && observed.revision !== targetAttempt) {
+              state.operation = null;
+              lastPreview = null;
+              await writeState(state);
+              return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+            }
+            return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
+          }
+          const recorded = op.committed?.revision === expectedRecoveryRevision
+            ? { revision: op.committed.revision, generation: op.committed.generation ?? null, validator: op.committed.validator ?? null, rawDigest: op.committed.rawDigest ?? null }
+            : { revision: op.remoteBefore?.revision ?? null, generation: op.remoteBefore?.generation ?? null, validator: op.remoteBefore?.validator ?? null, rawDigest: op.remoteBefore?.rawDigest ?? null };
+          if (!sameHeadObservation(recorded, observed)) {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-head-representation-changed', message: '服务器指针的同一修订在恢复前表示已变化，拒绝自动恢复。', pending: sanitizePending(op) };
+          }
+        }
+        if (!localOnlyRecovery && recoveryHead?.head) {
+          let headAgain;
+          let peerAgain;
+          try {
+            headAgain = await store.readHead({ allowMissingEtag: true });
+            peerAgain = await readPeers(state, headAgain.head);
+          } catch (error) {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-recheck-failed', message: '恢复前无法再次验证服务器指针与设备版本，已停止。', pending: sanitizePending(op) };
+          }
+          if (headAgain.invalid || !sameHeadObservation(headObservation(recoveryHead), headObservation(headAgain))
+            || peerAgain.fingerprint !== recoveryPeer?.fingerprint) {
+            return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
+          }
         }
         if (typeof desktop.recover === 'function') {
           let recovered;
@@ -3190,7 +3336,15 @@ export function createSyncEngine(ports = {}) {
           const local = await captureLocal();
           const snapshotNow = fullSnapshotDigest(local);
           if (snapshotNow === op.expectedAfterSnapshotDigest) {
-            const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+            const revisionToVerify = op.committed?.revision ?? op.remoteBefore?.revision ?? null;
+            if (!localOnlyRecovery && revisionToVerify) {
+              try {
+                await store.readRevision(revisionToVerify);
+              } catch {
+                return { status: 'unknown', operation: 'recover', code: 'committed-snapshot-unreadable', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'committed-snapshot-unreadable', restartRequired: false } };
+              }
+            }
+            const headForBase = localOnlyRecovery ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
             await completeOperation(state, op, headForBase);
             lastPreview = null;
             const result = {
@@ -3209,7 +3363,7 @@ export function createSyncEngine(ports = {}) {
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
             if ((op.localActions ?? []).length === 0) {
-              const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+              const headForBase = localOnlyRecovery ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
               await completeOperation(state, op, headForBase);
               const result = {
                 status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
@@ -3263,11 +3417,11 @@ export function createSyncEngine(ports = {}) {
               result: applied,
               state,
               operation: op,
-              planObject: { items: op.localActions ?? [], categories: op.categories, excluded: [] },
+              planObject: { items: op.localActions ?? [], categories: op.categories, excluded: (op.excludedKeys ?? []).map((key) => ({ key })) },
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
-              remotePublished: true,
-              headForBase: { revision: op.committed?.revision ?? null, generation: op.committed?.generation ?? null },
+              remotePublished: !localOnlyRecovery,
+              headForBase: localOnlyRecovery ? null : { revision: op.committed?.revision ?? null, generation: op.committed?.generation ?? null },
             });
             if (mapped) {
               await writeState(state);

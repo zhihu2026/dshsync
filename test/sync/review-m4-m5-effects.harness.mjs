@@ -33,15 +33,17 @@ for (const protectedTarget of [false,true]) test(`real M4 capture to real M5 off
 
 test('real M4 protected order survives and unrelated order dimension is omitted', { skip: SKIP_REAL }, async () => {
   const roots={'dsh-home':'/tmp/fixture-dsh','agents-home':'/tmp/fixture-agents'};
-  const target={roots, installed:[],localMappings:[],rows:[{id:'fs-check',name:plugin},{id:'protected-local',name:plugin,protected:true}],protectedPackages:['protected-bundle'],protectedRowIds:['protected-local'],bundleOrder:['bundle-a','protected-bundle','bundle-b'],rowOrder:['protected-local','fs-check']};
+  const target={roots, installed:[],localMappings:[],rows:[{id:'fs-check',name:plugin},{id:'protected-local',name:plugin,protected:true}],protectedPackages:['protected-bundle'],protectedRowIds:['protected-local'],bundleOrder:['bundle-a','protected-bundle','bundle-b'],rowOrder:['fs-check']};
   const first=item('order:bundles','order',['bundle-a','bundle-b']);
   const next=item('order:bundles','order',['bundle-b','bundle-a']);
   const rowItem=item(`plugin-row:${row.id}#${plugin}`,'setting',{name:plugin,disabled:false});
+  const rowOrder=item('order:rows','order',['fs-check']);
   const source={kind:'dsh-desktop',dshVersion:version,os:'test',profile:'fixture'};
-  const captured={schema:snapshot.SNAPSHOT_SCHEMA,source,items:[first,rowItem],blobs:new Map(),omissions:[]};
+  const captured={schema:snapshot.SNAPSHOT_SCHEMA,source,items:[first,rowItem,rowOrder],blobs:new Map(),omissions:[]};
   let request;
   const port=buildDesktopPort({profileDir:'/tmp/fixture-profile',dshVersion:version,captureSnapshot:async()=>captured,projectSnapshot:snapshot.projectSnapshot,transaction:{async apply(r){request=r;return {status:'committed'};}},target});
-  assert.equal((await port.apply({actions:[{key:first.key,kind:'order',action:'restore',item:next}]})).status,'committed');
+  const orderOut=await port.apply({actions:[{key:first.key,kind:'order',action:'restore',item:next}]});
+  assert.equal(orderOut.status,'committed',JSON.stringify(orderOut));
   assert.deepEqual(request.order.bundles,['bundle-b','protected-bundle','bundle-a']);
   assert.deepEqual(request.order.managedSlots,['bundle-b','bundle-a']);
   assert.ok(request.order.rows == null,JSON.stringify(request.order));

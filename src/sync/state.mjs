@@ -6,6 +6,10 @@ import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
 export const STATE_VERSION = 1;
 export const STATE_MAX_BYTES = 256 * 1024 * 1024;
 const OPERATION_PHASES = new Set(['prepared', 'remote-pending', 'remote-committed', 'local-pending', 'local-unknown', 'completed']);
+const OPERATION_KINDS = new Set(['apply', 'follow', 'undo', 'restore', 'restoreUndo', 'repairRemote']);
+const REMOTE_PHASES = new Set(['remote-pending', 'remote-committed']);
+const LOCAL_PHASES = new Set(['local-pending', 'local-unknown']);
+const LOCAL_ONLY_KINDS = new Set(['undo', 'restoreUndo']);
 
 export class StateError extends Error {
   constructor(code, message) {
@@ -52,8 +56,14 @@ export function normalizeState(value) {
       || typeof operation.deviceId !== 'string' || operation.deviceId.length === 0
       || typeof operation.phase !== 'string' || !OPERATION_PHASES.has(operation.phase)
       || typeof operation.id !== 'string' || operation.id.length === 0
-      || typeof operation.kind !== 'string' || operation.kind.length === 0) {
+      || typeof operation.kind !== 'string' || !OPERATION_KINDS.has(operation.kind)) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation record is corrupted');
+    }
+    if (LOCAL_ONLY_KINDS.has(operation.kind) && !['prepared', 'local-pending', 'local-unknown'].includes(operation.phase)) {
+      throw new StateError('OPERATION_WAL_INVALID', 'local-only operation has a remote phase');
+    }
+    if (operation.kind === 'repairRemote' && !REMOTE_PHASES.has(operation.phase)) {
+      throw new StateError('OPERATION_WAL_INVALID', 'repair operation has an unsupported phase');
     }
     if (operation.localActions !== undefined && !Array.isArray(operation.localActions)) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation localActions is corrupted');
@@ -65,12 +75,19 @@ export function normalizeState(value) {
         throw new StateError('OPERATION_WAL_INVALID', 'durable local operation lacks required proofs');
       }
     }
-    if ((operation.phase === 'remote-pending' || operation.phase === 'remote-committed')
-      && (!operation.target || typeof operation.target !== 'object')) {
+    if (REMOTE_PHASES.has(operation.phase)
+      && (!operation.target || typeof operation.target !== 'object' || Array.isArray(operation.target)
+        || typeof operation.target.revisionId !== 'string' || operation.target.revisionId.length === 0)) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its candidate');
     }
+    if (REMOTE_PHASES.has(operation.phase) && operation.kind !== 'repairRemote'
+      && (!operation.remoteBefore || typeof operation.remoteBefore !== 'object' || Array.isArray(operation.remoteBefore))) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its observed head');
+    }
     if (operation.phase === 'remote-committed' && operation.kind !== 'repairRemote'
-      && (!operation.committed || typeof operation.committed.revision !== 'string')) {
+      && (!operation.committed || typeof operation.committed.revision !== 'string'
+        || (operation.committed.generation !== null && operation.committed.generation !== undefined
+          && typeof operation.committed.generation !== 'string'))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable committed operation lacks its observer');
     }
   }

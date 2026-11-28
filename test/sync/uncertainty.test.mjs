@@ -413,7 +413,7 @@ test('M7 facade exposes the agreed surface, persists the opaque undo record, and
   assert.equal(preview.schemaVersion, 1);
   assert.equal(status.schemaVersion, 1);
   const applied = await coordinator.apply({ revision: preview.observation.planRevision });
-  assert.equal(applied.status, 'applied');
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
   assert.equal(applied.schemaVersion, 1);
   assert.equal(typeof applied.undoRevision, 'string');
   assert.equal(coordinator.automaticTick !== undefined, true);

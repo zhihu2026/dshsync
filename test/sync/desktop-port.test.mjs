@@ -330,7 +330,7 @@ test('real M4 capture/projection through M6 bridge commits in the real M5 offlin
   const { mkdtemp, mkdir, writeFile, readFile, chmod, realpath } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'm6-rtl-'))); 
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'm6-rtl-')));
   const profileDir = join(root, 'profile'); const dshHome = join(root, 'dsh'); const agentsHome = join(root, 'agents'); const stageRoot = join(root, 'stage'); const appDir = join(root, 'app');
   await mkdir(profileDir, { recursive: true }); await mkdir(dshHome, { recursive: true }); await mkdir(agentsHome, { recursive: true }); await mkdir(stageRoot, { recursive: true }); await mkdir(appDir, { recursive: true });
   await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'fixture-profile', version: '1.0.0', dependencies: {} }));

@@ -240,7 +240,7 @@ HARNESS_DIR=/tmp/m6-r1 test/sync/harness.sh
 
 ```bash
 # /tmp/m6-c: e9c58b8 src/sync + reviewer-c probes + M4/M5
-node --test test/sync/reviewer-c-probes.test.mjs
+node --test test/sync/reviewer-c-probes.harness.mjs
 # tests 15, pass 2, fail 13
 ```
 

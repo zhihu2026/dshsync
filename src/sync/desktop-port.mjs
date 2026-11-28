@@ -299,9 +299,14 @@ export function buildDesktopPort(options = {}) {
         };
       })
       .filter(Boolean);
+    const approvedPackageSlots = Array.isArray(request.affected)
+      ? new Set(request.affected.filter((entry) => entry.kind === 'plugin' && typeof entry.key === 'string' && entry.key.startsWith('plugin:'))
+        .map((entry) => entry.key.slice('plugin:'.length)))
+      : null;
+    const approvedPackageActions = (entry) => approvedPackageSlots === null || approvedPackageSlots.has(entry.slot ?? entry.name);
     const packages = {
       ...(projected.plugins ?? { actions: [], blocked: false }),
-      actions: [...(projected.plugins?.actions ?? []), ...packageRemovals],
+      actions: [...(projected.plugins?.actions ?? []), ...packageRemovals].filter(approvedPackageActions),
     };
     const projectedOrders = projected.orders;
     const protectedPackages = effectiveTarget?.protectedPackages ?? [];

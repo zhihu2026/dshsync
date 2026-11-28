@@ -41,9 +41,16 @@ test('repair has its exact durable candidate before sending CAS and never misatt
   const url=pathOf(w); w.server.seedFile(url,Buffer.from('{truncated'));
   const baseStore=w.stores[A];
   let preEffect;
+  let candidateDigest=null;
   const attempted=engine(w,A,{store:{...baseStore,async repairHead(o){
     preEffect=(await w.stateOf(A)).operation;
-    await w.stores[B].repairHead({...o,newHead:{...o.newHead,deviceId:B}});
+    candidateDigest=o.attempt?.digest ?? null;
+    if (o.attempt) {
+      const other=await w.stores[B].prepareHeadRepair({kind:'invalid-head',invalid:{bytes:o.attempt.original.bytes,etag:o.attempt.original.etag ?? null},newHead:{...o.attempt.head,deviceId:B}});
+      await w.stores[B].repairHead({attempt:other});
+    } else {
+      await w.stores[B].repairHead({...o,newHead:{...o.newHead,deviceId:B}});
+    }
     throw Object.assign(new Error('reply unknown'),{code:'WRITE_OUTCOME_UNKNOWN'});
   }}});
   const p=await attempted.status();
@@ -51,7 +58,27 @@ test('repair has its exact durable candidate before sending CAS and never misatt
   assert.equal(result.status,'unknown');
   const recovery=await engine(w,A).recover();
   assert.equal((await baseStore.readHead()).head.deviceId,B);
-  assert.deepEqual({beforeCAS: !!preEffect, recovery: recovery.code}, {beforeCAS:true, recovery:'remote-superseded'});
+  assert.deepEqual({beforeCAS: !!preEffect, exactCandidate: candidateDigest === preEffect.target.candidateDigest, recovery: recovery.code}, {beforeCAS:true, exactCandidate:true, recovery:'remote-superseded'});
+});
+
+test('malformed head repair uses the prepared candidate and recovers its exact landed bytes', async (t) => {
+  const w=await setupWorld(t); await seed(w); await adopt(w);
+  const url=pathOf(w); w.server.seedFile(url,Buffer.from('{truncated'));
+  const baseStore=w.stores[A];
+  let prepared=null;
+  const attempted=engine(w,A,{store:{...baseStore,async repairHead(o){
+    prepared=o.attempt ?? null;
+    await baseStore.repairHead(o);
+    throw Object.assign(new Error('reply unknown'),{code:'WRITE_OUTCOME_UNKNOWN'});
+  }}});
+  const p=await attempted.status();
+  const result=await attempted.repairRemote({expectedHeadGeneration:p.remote.headGeneration,confirmationTag:p.remote.invalid.confirmationTag});
+  assert.equal(result.status,'unknown',JSON.stringify(result));
+  assert.equal(prepared?.kind,'invalid-head');
+  const head=await baseStore.readHead();
+  assert.ok(head.head);
+  const recovery=await engine(w,A).recover();
+  assert.deepEqual({status:recovery.status,code:recovery.code??null,revision:(await baseStore.readHead()).head.revision},{status:'applied',code:'repair-recovered',revision:head.head.revision});
 });
 
 test('pull-only uncertain recovery rejects a newer head before invoking Desktop', async (t) => {
@@ -213,6 +240,20 @@ test('same-generation head token replacement after the approval recheck is stale
   const result=await e.apply({revision:p.observation.planRevision});
   assert.ok(reads>=3);
   assert.deepEqual({status:result.status,remote:(await w.readRemoteItems()).items.find(i=>i.key===field).value},{status:'stale-preview',remote:'blue'});
+});
+
+test('a same-revision token change without raw change is stale before dispatch', async (t) => {
+  const w=await setupWorld(t); await seed(w); await adopt(w);
+  w.desktops[A].setItem(settingItem(field,'green'));
+  const store=w.stores[A]; let reads=0; let phase='preview';
+  const e=engine(w,A,{store:{...store,async readHead(...args) {
+    const head=await store.readHead(...args);
+    return phase==='apply' && ++reads===3 ? {...head, token:'digest:changed-without-bytes'} : head;
+  }}});
+  const p=await e.preview();
+  phase='apply';
+  const result=await e.apply({revision:p.observation.planRevision});
+  assert.deepEqual({status:result.status,code:result.code??null},{status:'stale-preview',code:'head-representation-changed'});
 });
 
 test('whole patch-row deletion is refused identically at preview and never mutates either side', async(t)=>{

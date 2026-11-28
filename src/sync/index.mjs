@@ -119,6 +119,16 @@ export function deriveVaultId({ baseUrl, username } = {}) {
   return `vault-${sha256Hex(`${url.origin}${path}\u0000${account}`).slice(0, 40)}`;
 }
 
+function canonicalEndpoint(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    const path = url.pathname.replace(/\/+$/, '');
+    return `${url.origin}${path}`;
+  } catch {
+    return baseUrl;
+  }
+}
+
 function validateWebdav(webdav) {
   if (webdav === null || typeof webdav !== 'object' || Array.isArray(webdav)) {
     throw new SyncError('not-configured', '尚未配置 WebDAV 同步连接。');
@@ -226,26 +236,36 @@ export async function createSyncCoordinator(input = {}) {
   let disposed = false;
   let facadeTail = Promise.resolve();
 
+  function connectionChange(current, ports) {
+    if (!ports.connectionId) return { kind: 'none' };
+    if (!current.connectionId) return { kind: 'unbound' };
+    if (current.connectionId === ports.connectionId) return { kind: 'same' };
+    if (activeOperationState(current)) return { kind: 'pending' };
+    return { kind: 'changed' };
+  }
+
+  function resetForConnection(current, connectionId) {
+    current.connectionId = connectionId;
+    current.baseRevisionId = null;
+    current.lastPreview = null;
+    current.undo = null;
+    current.restoreUndo = null;
+    current.rejoinCategories = [];
+    current.fieldOverrides = [];
+    current.lastResult = null;
+    current.operation = null;
+  }
+
+  /** Mutating calls bind first: refused while a write is pending, reset when idle. */
   async function bindConnection(current, ports) {
-    if (!ports.connectionId) return current;
-    if (current.connectionId && current.connectionId !== ports.connectionId) {
-      if (activeOperationState(current)) {
-        throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
-      }
-      current.connectionId = ports.connectionId;
-      current.baseRevisionId = null;
-      current.lastPreview = null;
-      current.undo = null;
-      current.restoreUndo = null;
-      current.rejoinCategories = [];
-      current.fieldOverrides = [];
-      current.lastResult = null;
-      current.operation = null;
-      await stateStore.write(current);
-    } else if (!current.connectionId) {
-      current.connectionId = ports.connectionId;
-      await stateStore.write(current);
+    const change = connectionChange(current, ports);
+    if (change.kind === 'none' || change.kind === 'same') return current;
+    if (change.kind === 'pending') {
+      throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
     }
+    if (change.kind === 'changed') resetForConnection(current, ports.connectionId);
+    else current.connectionId = ports.connectionId;
+    await stateStore.write(current);
     return current;
   }
 
@@ -350,7 +370,7 @@ export async function createSyncCoordinator(input = {}) {
       stateStore,
       deviceId,
       vaultId,
-      connectionId: sha256Hex(`${webdav.baseUrl}\u0000${webdav.username ?? ''}\u0000${vaultId}`),
+      connectionId: sha256Hex(`${canonicalEndpoint(webdav.baseUrl)}\u0000${webdav.username ?? ''}\u0000${vaultId}`),
       dshVersion: desktopVersion,
       passphraseProvider: async () => passphrase,
       peerRecordVersion: providedPorts?.peerRecordVersion ?? 1,
@@ -360,11 +380,18 @@ export async function createSyncCoordinator(input = {}) {
     return ports;
   }
 
-  async function getEngine(force = false) {
+  async function getEngine(force = false, options = {}) {
     if (disposed) throw new SyncError('disposed', '同步协调器已关闭。');
     const current = await currentState();
     const ports = await resolvePorts(current);
-    await bindConnection(current, ports);
+    const change = connectionChange(current, ports);
+    if (options.readOnly === true) {
+      if (change.kind === 'pending' || change.kind === 'changed') {
+        throw new SyncError('connection-changed', '同步连接已改变；请重新连接后再预览或查看状态。');
+      }
+    } else {
+      await bindConnection(current, ports);
+    }
     if (!engine || force || engineSignature !== ports.signature) {
       engine = createSyncEngine({
         plan: ports.plan,
@@ -395,11 +422,13 @@ export async function createSyncCoordinator(input = {}) {
   async function status() {
     const current = await currentState();
     try {
-      const active = await getEngine();
+      const active = await getEngine(false, { readOnly: true });
       return stamp(await active.status());
     } catch (error) {
+      const code = describeError(error).code;
       const degraded = statusFromState(current, { dshVersion: desktopVersion, deviceId: current.deviceId, vaultId: current.vaultId });
-      degraded.code = describeError(error).code;
+      degraded.code = code;
+      if (code === 'connection-changed') degraded.connectionChanged = true;
       return stamp(degraded);
     }
   }
@@ -420,6 +449,12 @@ export async function createSyncCoordinator(input = {}) {
       pairedDeviceIds: paired,
     });
     const ports = await resolvePorts(nextState);
+    const change = connectionChange(nextState, ports);
+    if (change.kind === 'pending') {
+      throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
+    }
+    if (change.kind === 'changed') resetForConnection(nextState, ports.connectionId);
+    else if (change.kind !== 'none') nextState.connectionId = ports.connectionId;
     const store = ports.store;
     const registry = ports.peers;
     try {
@@ -473,9 +508,10 @@ export async function createSyncCoordinator(input = {}) {
       }
     }
     state = normalizeState({
-      ...current,
-      vaultId: webdav.vaultId,
+      ...nextState,
+      vaultId,
       pairedDeviceIds: paired,
+      connectionId: ports.connectionId ?? nextState.connectionId ?? null,
     });
     await stateStore.write(state);
     engine = null;
@@ -492,7 +528,31 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function preview(options = {}) {
-    const active = await getEngine();
+    if (Object.hasOwn(options, 'expectedHeadGeneration') && options.expectedHeadGeneration !== undefined
+      && typeof options.expectedHeadGeneration !== 'string') {
+      return stamp({
+        status: 'blocked',
+        operation: 'preview',
+        code: 'invalid-request',
+        message: 'expectedHeadGeneration 若提供必须是非空字符串；普通预览请省略该字段，不能用 null。',
+      });
+    }
+    let active;
+    try {
+      active = await getEngine(false, { readOnly: true });
+    } catch (error) {
+      const mapped = describeError(error);
+      if (mapped.code === 'connection-changed') {
+        return stamp({
+          status: 'blocked',
+          operation: 'preview',
+          code: 'connection-changed',
+          message: '同步连接已改变；请重新连接（connect）后再预览。',
+          connectionChanged: true,
+        });
+      }
+      throw error;
+    }
     const result = await active.preview(options);
     if (options.expectedHeadGeneration !== undefined
       && result.observation

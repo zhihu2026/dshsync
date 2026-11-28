@@ -35,6 +35,13 @@ async function bootstrap(world) {
   return { init, preview, joined };
 }
 
+async function assertRejectCode(promise, code) {
+  let error;
+  try { await promise; } catch (caught) { error = caught; }
+  assert.ok(error, `expected rejection ${code}`);
+  assert.equal(error.code ?? error.message, code);
+}
+
 function engineFor(world, deviceId, options = {}) {
   const initial = createInitialState({ deviceId });
   initial.vaultId = world.vaultId;
@@ -205,6 +212,31 @@ test('upgraded peers migrate the snapshot source only after explicit confirmatio
   assert.equal(remote.snapshot.source.dshVersion, '0.2.3-rc.6');
 });
 
+test('a pull-only migration publishes the approved new source instead of recording the old head', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  for (const deviceId of [DEVICE_A, DEVICE_B]) {
+    await world.registerVersion(deviceId, '0.2.3-rc.6', 4);
+    world.rebuildEngine(deviceId, '0.2.3-rc.6');
+  }
+  const remote = await world.readRemoteItems(DEVICE_A);
+  const key = 'plugin-config:row-1#alpha#color';
+  const items = remote.items.map((entry) => (entry.key === key ? settingItem(key, 'green') : entry));
+  await world.publishDirect({ items, blobs: remote.snapshot?.blobs ?? new Map(), source: { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'test', profile: 'alpha' } });
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.plan.status, 'ready');
+  assert.equal(preview.migration.from, '0.2.2-rc.5');
+  assert.equal(preview.plan.items.find((entry) => entry.key === key).action, 'pull');
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(applied.migration, true);
+  const after = await world.readRemoteItems(DEVICE_B);
+  assert.equal(after.snapshot.source.dshVersion, '0.2.3-rc.6');
+  assert.notEqual(after.head.generation, remote.head.generation);
+});
+
 test('a pending write fences automatic ticks and recovery does not duplicate the publish', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   seed(world);
@@ -324,14 +356,16 @@ test('opaque M10 token is used for effect and unmatched weak ETags fail closed',
   const realHead = await real.readHead();
   const token = 'digest:opaque-head-token';
   let expected;
+  let publishedOnce = false;
   const store = {
     ...real,
     async readHead(options) {
       const head = await real.readHead(options);
-      return { ...head, token };
+      return { ...head, token: publishedOnce && typeof head.token === 'string' ? head.token : token };
     },
     async publish(options) {
       expected = options.expectedEtag;
+      publishedOnce = true;
       return real.publish({ ...options, expectedEtag: realHead.etag });
     },
   };
@@ -566,6 +600,31 @@ test('an unknown undo reply is recovered once and consumes the undo record', { s
   assert.equal((await world.stateOf(DEVICE_B)).undo, null);
 });
 
+test('a landed local-only undo recovered after a lost reply keeps its previous base and ignores a newer head', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const pull = await world.engines[DEVICE_B].preview({});
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: pull.observation.planRevision })).status, 'applied');
+  const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'red'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const record = (await world.stateOf(DEVICE_B)).undo;
+  assert.ok(record);
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: true });
+  const attempted = await world.engines[DEVICE_B].undo({ revision: record.revision });
+  assert.equal(attempted.status, 'unknown', JSON.stringify(attempted));
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const fresh = engineFor(world, DEVICE_B, { stateStore });
+  const recovered = await fresh.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'blue');
+  assert.equal((await stateStore.read()).baseRevisionId, baseBefore, 'a local-only undo must not adopt the unrelated newer head');
+  assert.equal((await stateStore.read()).operation, null);
+});
+
 test('an approval source-root change invalidates the preview proof even when bytes match', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
@@ -597,6 +656,62 @@ test('connect initializes the WebDAV namespace on an empty server before verifyi
   assert.equal(world.server.collections.has('/dshsync/v1/default/'), true, 'connect must initialize the server namespace');
   assert.equal(result.paired, false);
   assert.equal(typeof result.devices.length, 'number');
+  const nullGeneration = await coordinator.preview({ expectedHeadGeneration: null });
+  assert.deepEqual({ status: nullGeneration.status, code: nullGeneration.code }, { status: 'blocked', code: 'invalid-request' });
+});
+
+test('a pending connection rebind is refused before connect side effects', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  const base = world.server.url;
+  const endpoint = (() => { const url = new URL(base); return `${url.origin}${url.pathname.replace(/\/+$/, '')}`; })();
+  const initial = createInitialState({ deviceId: DEVICE_A });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  initial.connectionId = createHash('sha256').update(`${endpoint}\u0000u\u0000${world.vaultId}`).digest('hex');
+  initial.operation = {
+    id: 'op-pending-rebind', kind: 'apply', phase: 'remote-pending',
+    vaultId: world.vaultId, deviceId: DEVICE_A, startedAt: '2026-01-01T00:00:00.000Z',
+    target: { revisionId: 'pending-revision' },
+    remoteBefore: { revision: null, generation: null, validator: null, peerFingerprint: null },
+  };
+  const stateStore = createMemoryStateStore(initial);
+  const before = world.server.requests.length;
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_A], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: base, username: 'u', password: 'p', vaultId: 'other-vault' }) },
+    ports: { state: stateStore },
+  });
+  await assertRejectCode(coordinator.connect({ pairWith: [DEVICE_A] }), 'connection-changed');
+  assert.equal(world.server.requests.length, before, 'connect must refuse before namespace/register effects');
+  assert.equal((await stateStore.read()).operation.id, 'op-pending-rebind');
+});
+
+test('status and preview inspect a changed connection without writing state', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  const base = world.server.url;
+  const endpoint = (() => { const url = new URL(base); return `${url.origin}${url.pathname.replace(/\/+$/, '')}`; })();
+  const initial = createInitialState({ deviceId: DEVICE_A });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  initial.connectionId = createHash('sha256').update(`${endpoint}\u0000u\u0000${world.vaultId}`).digest('hex');
+  initial.baseRevisionId = 'base-before-rebind';
+  const stateStore = createMemoryStateStore(initial);
+  const before = JSON.stringify(stateStore.snapshot());
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_A], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: base, username: 'u', password: 'p', vaultId: 'other-vault' }) },
+    ports: { state: stateStore },
+  });
+  const status = await coordinator.status();
+  assert.equal(status.code, 'connection-changed');
+  assert.equal(status.baseRevisionId, 'base-before-rebind');
+  const preview = await coordinator.preview({});
+  assert.deepEqual({ status: preview.status, code: preview.code, changed: preview.connectionChanged }, { status: 'blocked', code: 'connection-changed', changed: true });
+  assert.equal(JSON.stringify(stateStore.snapshot()), before, 'read-only inspection must not reset the connection record');
 });
 
 test('a landed uncertain initial publish is reconciled by a fresh engine instead of fenced', { skip: SKIP }, async (t) => {
@@ -627,6 +742,30 @@ test('a landed uncertain initial publish is reconciled by a fresh engine instead
   const recovered = await fresh.recover();
   assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
   assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
+});
+
+test('an uncertain publish superseded by another device ends in a cleared superseded state', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  const real = world.stores[DEVICE_A];
+  const store = {
+    ...real,
+    async publish() {
+      throw Object.assign(new Error('lost reply'), { code: 'WRITE_OUTCOME_UNKNOWN' });
+    },
+  };
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_A].read());
+  const engine = engineFor(world, DEVICE_A, { store, stateStore });
+  const attempted = await engine.syncNow();
+  assert.equal(attempted.status, 'unknown', JSON.stringify(attempted));
+  world.desktops[DEVICE_B].setItem(settingItem(key, 'red'));
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  assert.equal((await world.engines[DEVICE_B].syncNow()).status, 'applied');
+  const fresh = engineFor(world, DEVICE_A, { store: real, stateStore });
+  const recovered = await fresh.recover();
+  assert.deepEqual({ status: recovered.status, code: recovered.code ?? null, operation: (await stateStore.read()).operation }, { status: 'stale-preview', code: 'remote-superseded', operation: null });
 });
 
 test('a landed uncertain established publish is reconciled by a fresh engine instead of fenced', { skip: SKIP }, async (t) => {
