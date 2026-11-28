@@ -1415,3 +1415,18 @@ Supported vs not implemented (relative to the screenshots):
   backup now, encrypted export/import with validation-preview + explicit
   confirmation and existing Desktop transaction; bounded renderer summary only,
   no raw snapshot, no apply path in M11.
+
+M11 review-a heads-up (not a dependency; no M7 backup code yet): the final
+backup service will require the trusted Desktop `dshVersion` in addition to a
+user-chosen absolute directory and its own passphrase; the only writer is
+`captureAndBackup(captureOptions)` (no caller-provided snapshot/capture callback;
+`os/profile/policy/dshVersion/source/snapshot` capture options are rejected),
+and scheduled runs capture internally. `listVersions` statuses become
+`ok|locked|foreign|corrupt|unclassified`, `open/export` only for `ok`, and
+versions carry `durable` plus `retention{pruned,retained,failures,skipped}`;
+`BACKUP_BUSY` is explicit and foreign settings files are refused rather than
+overwritten. M7 will supply `dshVersion` from trusted Host facts, pass only
+bounded approved capture options (no renderer snapshot), project only safe
+status/counts in the native list, and keep import as validation summary until an
+explicit M5 transaction path is approved. M11 rework is still RED; M7 does not
+bind the provisional pin.
