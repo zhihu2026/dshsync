@@ -45,6 +45,13 @@ window.__ModuleLoader__.load({
       connHeading: '连接',
       connIntro: '密码绑定服务地址与用户名；两者任一改变都需要重新录入密码。',
       baseUrl: '服务地址',
+      collection: '备份文件夹',
+      collectionHint: '服务器上存放备份的文件夹名称；服务地址与文件夹名共同决定实际写入位置。',
+      collectionDestination: '实际写入位置',
+      provisionCollection: '创建此文件夹',
+      connectAndProvision: '连接并创建备份文件夹',
+      provisionCollectionOk: '服务器上的备份文件夹已就绪。',
+      provisionCollectionExists: '服务器上的备份文件夹已存在，已确认可用。',
       username: '用户名',
       vaultId: '同步目录标识',
       vaultIdHint: '默认 default，共用同一 WebDAV 目录；多组同步可用不同的安全标识。',
@@ -206,6 +213,13 @@ window.__ModuleLoader__.load({
       connHeading: 'Connection',
       connIntro: 'The password is bound to the base URL and username; changing either requires entering it again.',
       baseUrl: 'Base URL',
+      collection: 'Backup folder',
+      collectionHint: 'The folder on the server that holds the backups; the server address and this name together decide where files are written.',
+      collectionDestination: 'Actual destination',
+      provisionCollection: 'Create this folder',
+      connectAndProvision: 'Connect and create the backup folder',
+      provisionCollectionOk: 'The backup folder on the server is ready.',
+      provisionCollectionExists: 'The backup folder already exists on the server and is confirmed usable.',
       username: 'Username',
       vaultId: 'Vault identifier',
       vaultIdHint: 'Default `default` shares the WebDAV folder; use another safe identifier for a separate sync group.',
@@ -377,6 +391,27 @@ window.__ModuleLoader__.load({
       return text
     }
 
+    /**
+     * The actual server destination for the current draft: the server address
+     * with the named collection as its last path segment. Returns null when the
+     * draft does not form a usable URL, so the page never shows an invented
+     * location.
+     */
+    function effectiveDestination(snapshot) {
+      const raw = String(snapshot?.drafts?.baseUrl ?? '').trim()
+      const name = String(snapshot?.drafts?.collection ?? '').trim()
+      if (raw === '' || name === '') return null
+      let url
+      try {
+        url = new URL(raw)
+      } catch {
+        return null
+      }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+      const root = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
+      return `${root}/${encodeURIComponent(name)}`
+    }
+
     function plainHttpEndpointOf(value) {
       try {
         const url = new URL(String(value ?? '').trim())
@@ -435,7 +470,7 @@ window.__ModuleLoader__.load({
         error: null,
         busy: null,
         notice: null,
-        drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupImportPath: '' },
+        drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupImportPath: '' },
         backup: null,
         backupPreview: null,
         conflicts: {},
@@ -667,6 +702,7 @@ window.__ModuleLoader__.load({
           await controller.run('saveConnection', async () => {
             const result = await call('saveWebDav', {
               baseUrl: state.drafts.baseUrl,
+              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
               username: state.drafts.username,
               password: state.drafts.password,
               vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
@@ -690,6 +726,61 @@ window.__ModuleLoader__.load({
             } else {
               publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
             }
+          })
+        },
+
+        /**
+         * The native Connect flow: save the connection, then provision the
+         * collection on the destination that was just saved. The expected
+         * destination is asserted, so a binding that changed in between is
+         * refused instead of provisioned.
+         */
+        async connectAndProvision() {
+          await controller.run('connectAndProvision', async () => {
+            const saved = await call('saveWebDav', {
+              baseUrl: state.drafts.baseUrl,
+              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
+              username: state.drafts.username,
+              password: state.drafts.password,
+              vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
+            })
+            const expected = effectiveDestination({ drafts: { ...state.drafts, baseUrl: saved.baseUrl } })
+            const result = await call('provisionWebDavCollection', {
+              collection: saved.collection ?? undefined,
+              expectedUrl: expected ?? undefined,
+            })
+            const data = state.data
+            if (data !== null) {
+              publish({
+                data: {
+                  ...data,
+                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(saved.collection === undefined ? {} : { collection: saved.collection }) } },
+                },
+                drafts: { ...state.drafts, password: '' },
+                collection: result,
+                notice: { kind: 'ok', message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable' },
+              })
+            } else {
+              publish({ drafts: { ...state.drafts, password: '' }, collection: result, notice: { kind: 'ok', message: 'The backup folder on the server is ready' } })
+            }
+          })
+        },
+
+        async provisionCollection() {
+          await controller.run('provisionCollection', async () => {
+            const result = await call('provisionWebDavCollection', {
+              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
+              // The page must not provision a binding that changed since it
+              // was rendered, so the expected destination is asserted.
+              expectedUrl: effectiveDestination(state) ?? undefined,
+            })
+            publish({
+              collection: result,
+              notice: {
+                kind: 'ok',
+                message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable',
+              },
+            })
           })
         },
 
@@ -1360,6 +1451,11 @@ window.__ModuleLoader__.load({
               value: snapshot.drafts.baseUrl, 'aria-label': t('baseUrl'), autoComplete: 'url',
               onChange: event => controller.setDraft('baseUrl', event.target.value),
             })),
+            h(Field, { label: t('collection') }, h(Input, {
+              value: snapshot.drafts.collection, 'aria-label': t('collection'), autoComplete: 'off',
+              placeholder: 'dsh备份',
+              onChange: event => controller.setDraft('collection', event.target.value),
+            })),
             h(Field, { label: t('username') }, h(Input, {
               value: snapshot.drafts.username, 'aria-label': t('username'), autoComplete: 'username',
               onChange: event => controller.setDraft('username', event.target.value),
@@ -1374,6 +1470,13 @@ window.__ModuleLoader__.load({
               value: snapshot.drafts.vaultId, 'aria-label': t('vaultId'), placeholder: 'default',
               onChange: event => controller.setDraft('vaultId', event.target.value),
             }))),
+          h('p', { className: 'dshsync-hint' }, t('collectionHint')),
+          effectiveDestination(snapshot) === null
+            ? null
+            : h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('collectionDestination')}: ${effectiveDestination(snapshot)}`),
+          h('div', { className: 'dshsync-row' },
+            h(Button, { variant: 'primary', onClick: () => { void controller.connectAndProvision() } }, t('connectAndProvision')),
+            h(Button, { variant: 'outline', onClick: () => { void controller.provisionCollection() } }, t('provisionCollection'))),
           h('p', { className: 'dshsync-hint' }, t('vaultIdHint')),
           h('div', { className: 'dshsync-section' },
             h('h4', null, t('allowedPrivateEndpoints')),

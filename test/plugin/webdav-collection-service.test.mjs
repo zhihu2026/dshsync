@@ -199,3 +199,24 @@ test('a requested base URL that differs from the saved binding is not a second d
   const transport = vault.calls.find(call => call.kind === 'transport')
   assert.equal(transport.options.baseUrl, 'http://192.168.1.10:8080/owned')
 })
+
+test('an expected destination that no longer matches the saved binding is refused', async () => {
+  const vault = fakeVault([])
+  const { service } = await harness({ vault })
+  await assert.rejects(
+    () => service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: 'http://192.168.1.10:8080/elsewhere/other' }),
+    (error) => error.code === 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH',
+  )
+  assert.equal(vault.calls.length, 0, 'a stale page cannot provision a changed binding')
+})
+
+test('the expected destination may match the saved binding exactly', async () => {
+  const vault = fakeVault([
+    { status: 201, ok: true },
+    { status: 207, ok: true, bytes: COLLECTION_BODY },
+  ])
+  const { service } = await harness({ vault })
+  const result = await service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: CHILD_ENDPOINT })
+  assert.equal(result.collectionUrl, CHILD_ENDPOINT)
+  assert.equal(result.created, true)
+})

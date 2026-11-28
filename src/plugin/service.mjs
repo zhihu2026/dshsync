@@ -1364,6 +1364,19 @@ export class DshSyncService extends ServiceBase {
       } catch (error) {
         throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The saved WebDAV address is not usable', {})
       }
+      // The caller may assert the canonical destination it expects, so a page
+      // working from a stale view cannot provision a changed saved binding.
+      if (typeof input.expectedUrl === 'string' && input.expectedUrl.length > 0) {
+        let expected
+        try {
+          expected = splitCollectionUrl(input.expectedUrl)
+        } catch (error) {
+          throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The expected destination is not usable', {})
+        }
+        if (expected.collectionUrl !== saved.collectionUrl) {
+          throw new RemoteError('DSHSYNC_WEBDAV_COLLECTION_MISMATCH', 'The saved connection no longer points at the expected destination; save the connection first', {})
+        }
+      }
       // A requested collection is a consistency check only.
       if (input.collection !== undefined && input.collection !== null && input.collection !== '') {
         let requested

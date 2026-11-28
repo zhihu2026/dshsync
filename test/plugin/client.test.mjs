@@ -98,7 +98,8 @@ function responseTable() {
   return {
     status,
     preview,
-    saveWebDav: { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD },
+    saveWebDav: { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD, collection: 'dsh备份' },
+    provisionWebDavCollection: { collection: 'dsh备份', collectionUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', parentUrl: 'https://dav.example.test/dav', created: true, alreadyExisted: false },
     savePassphrase: { passphrase: { configured: true } },
     forgetPassphrase: { passphrase: { configured: false } },
     forgetWebDav: { webdav: { configured: false } },
@@ -217,6 +218,7 @@ test('connection and passphrase saves call the host with typed drafts and clear 
   await controller.saveConnection()
   assert.deepEqual(calls.at(-1), ['saveWebDav', {
     baseUrl: 'https://dav.example.test/dav',
+    collection: 'dsh备份',
     username: 'alice',
     password: DAV_PASSWORD,
     vaultId: 'default',
@@ -514,4 +516,22 @@ test('an inconclusive backup cadence shows verification-needed and only Verify o
   const buttons = nodes.filter(node => node.type === 'Button')
   assert.ok(buttons.some(node => node.props.children === 'backupVerify'))
   assert.equal(buttons.find(node => node.props.children === 'backupExport').props.disabled, true)
+})
+
+test('the native Connect flow saves the connection and provisions its own saved destination', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'https://dav.example.test/dav')
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'alice')
+  controller.setDraft('password', DAV_PASSWORD)
+  await controller.connectAndProvision()
+  const saved = calls.find(([method]) => method === 'saveWebDav')
+  const provisioned = calls.find(([method]) => method === 'provisionWebDavCollection')
+  assert.ok(saved !== undefined)
+  assert.ok(provisioned !== undefined)
+  assert.equal(saved[1].collection, 'dsh备份')
+  assert.equal(provisioned[1].collection, 'dsh备份')
+  assert.equal(provisioned[1].expectedUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(controller.getSnapshot().drafts.password, '')
 })
