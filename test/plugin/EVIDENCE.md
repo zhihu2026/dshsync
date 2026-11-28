@@ -1308,3 +1308,54 @@ Deliverables at `c6347d8`:
   arm64 signed/x86_64 unsigned. Exact suite **152/152**.
 - M5 R9 trusted-provider/restart activation, final M8 merged package and Intel
   runtime remain open.
+
+## 28. Reviewer-i round: one owner-observation lifetime across actions
+
+Reviewed exact tip `af6eda7`; fixes at `d781ed5` (docs after). Reviewer-i is
+correct that the previous EVIDENCE repair inventory claim was aspirational: at
+`af6eda7` `repairRemote` returned directly without marking consumption. The
+single lifetime rule is now actually implemented and tested.
+
+1. **Host status no longer advertises consumed observations (P2).** The
+   observation is marked consumed for Apply `applied/noop/pending/unknown/
+   stale-preview/failed`, Restore `restored/noop/stale-preview/pending/unknown/
+   blocked/failed`, Repair `repaired/pending/unknown/stale-preview/blocked/
+   failed`, and passphrase save/forget. A returned `blocked/confirmation-required`
+   rejoin result keeps its observation (the client publishes the resolved plan
+   for explicit confirmation). `status.preview.valid:false` is the single
+   explicit consumed/rejected signal; an omitted/degraded `preview` object
+   remains distinct and does not clear. Pending/unknown Apply preserves its
+   recovery transaction and the Recover control.
+2. **Unconfirmed Pair (P2).** The controller now clears the preview/consent and
+   performs its status reconciliation even when the returned Pair is
+   unconfirmed, while preserving the failure notice; successful same-binding
+   Pair still reconciles both independent receipts.
+3. **Passphrase save/forget (P2).** Service marks the observation consumed and
+   the controller clears preview/consent immediately, so the old plan and
+   explicit consent are not actionable while credentials change; current
+   binding undo/restore receipts remain independent and degraded status
+   omissions remain distinct.
+
+Actual M6 `83341ab` facade + controller proofs (ordinary loopback/synthetic):
+- Pending Apply (`restart-pending` desktop writer): after Apply+Refresh the page
+  preview is `null`, Apply disabled, Recover enabled, transaction `pending`, and
+  Host status `preview.valid:false` — recovery transaction preserved.
+- Unconfirmed Pair (unknown peer): page preview `null`, `sync.paired:false`,
+  failure notice preserved ("Device pairing was not confirmed"), Host status
+  `preview.valid:false`.
+Repair/stale-Restore/passphrase ordinary branches are covered by the
+controller/service suite with M6-shaped results; reviewer-i's real M6 scenarios
+reproduced them, and M7 now uses the same mark/refresh path.
+
+Deliverables at `d781ed5`:
+- Dependency-free M7 pack: **16 files, 47,530 bytes**, SHA-256
+  `987e70c37e4425e946b99d40b5f923d371f1e3e9b391f9875fb660b42dc61447`.
+- Proof-pin full (M7 `d781ed5`, M4 `33d717e`, M5 `2284bfc`, M6 `83341ab`,
+  M10 `f727960`, plan `ff10882`): **77 files, 290,266 bytes**, SHA-256
+  `f16fc760ed50733190d40ddd6432d31a481952e487d63413d233b4ae576e00f3`.
+- M6 branch `069775a` diagnostic: **77 files, 290,287 bytes**, SHA-256
+  `bc66437c253d650f2e1091bd4f287089dba977e75be9a0f213228096c3917eba`.
+  Helper unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0,
+  arm64 signed/x86_64 unsigned. Exact suite **156/156**.
+- M5 R9 trusted provider/restart activation, final M8 merged package and Intel
+  runtime remain open.
