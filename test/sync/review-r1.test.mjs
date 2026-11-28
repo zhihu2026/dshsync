@@ -325,6 +325,17 @@ test('a blocked automatic tick preserves the foreground choice preview for a lat
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'green');
 });
 
+test('a settled no-op automatic tick preserves the foreground preview for the owner apply', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const foreground = await world.engines[DEVICE_B].preview({});
+  assert.equal(foreground.status, 'noop', JSON.stringify(foreground));
+  const tick = await world.engines[DEVICE_B].automaticTick();
+  assert.equal(tick.status, 'noop', JSON.stringify(tick));
+  const applied = await world.engines[DEVICE_B].apply({ revision: foreground.observation.planRevision });
+  assert.deepEqual({ status: applied.status, code: applied.code ?? null }, { status: 'noop', code: null });
+});
+
 test('a partial-category no-op does not advance the global common base', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);

@@ -209,7 +209,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - no-op：automatic no-op 走 apply 的完整 observation/confirmation/base reducer；不直接读取/写入 pre-preview state。
 - completion：normal/recovered 共用一个 transition，精确消费 releasedKeys/rejoinCategories 并更新 ledger；本地 undo 用 retained blobs 可在远端不可用时恢复。
 - connection：所有 facade 端口产生 connectionId；connect 在 namespace/register 前绑定/校验 pending；vaultId 显式或稳定派生并持久化。
-- 验证：harness 精确归档 M4 901fd61、M5 R6 880f589、M10 f727960；105/105；直接运行 79 total / 12 pass / 67 skip。
+- 验证：harness 精确归档 M4 901fd61、M5 R6 880f589、M10 f727960；106/106；直接运行 80 total / 12 pass / 68 skip。
 
 ## 正确性边界（必须明确）
 

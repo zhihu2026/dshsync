@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 105
-# pass 105
+# tests 106
+# pass 106
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 79 total, pass 12, fail 0, skipped 67
+# tests 80 total, pass 12, fail 0, skipped 68
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 105/105 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 106/106 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R6 `880f589`、M10 `f727960` → **105 tests / 105 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R6 `880f589`、M10 `f727960` → **106 tests / 106 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -381,5 +381,5 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - M5 R6 `880f589` pin；`desktop-port` 的 recover 透传 options；engine 从 M5 result/status 持久化 `desktopTransactionId`、dshVersion、mode，并在恢复时只读 `status()` 比对 id/direction/planRevision/dshVersion/mode 与 caller semantic `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`。缺字段或不一致 → `desktop-transaction-unverified`/`desktop-transaction-mismatch`，pending 保留，不调用 mutating recover。M5 reviewer-g 指出这些语义 digest 仍与 profile control digest 混用，M6 因此对真实 M5 保持 fail closed，等待 M5 R7 分离字段；M7 不接收 raw journal proof。
 - `desktop-port` recover 接受 `{expectedTransaction, runningHost}`；engine `recover(options)` 校验 runningHost inventory dshVersion 与 operation pinned version 后才传给 M5。
 - 文件 omission 选择器改为使用 item 顶层 category（修复 `item.value.category` 误读）；真实 root-ancestor-symlink omission 仍阻断并返回 bounded `{area,reason,category,name}`，无 path/值。
-- automaticTick 在 blocked/conflict/stale/confirmation 时不覆盖 foreground `lastPreview`；ready/noop 仍由 tick 正常 apply/consume。新增 conflict foreground→tick→apply 测试。
+- automaticTick 在 blocked/conflict/stale/confirmation 时不覆盖 foreground `lastPreview`；settled no-op tick（head 未变）在 apply 返回 noop 后恢复 foreground preview，因此 owner 的后续 apply 仍绑定；真正写数据的 tick 正常 consume。新增 conflict 与 settled-noop 两个 foreground→tick→apply 测试。
 - 未完成：M5 semantic/control digest 分离（reviewer-g finding 8）未落地；真实 M5 join 的 recovery 仍 fail closed。Apache/live Host/M7/M8 packaged F1/F2 未运行。

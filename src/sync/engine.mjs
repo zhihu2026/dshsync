@@ -2211,6 +2211,9 @@ export function createSyncEngine(ports = {}) {
         seed: false,
       });
       if (applied.status !== 'applied' && applied.status !== 'noop') return note(applied);
+      if (applied.status === 'noop' && savedPreview && applied.headGeneration === savedPreview.headGeneration) {
+        lastPreview = savedPreview;
+      }
       return { ...applied, operation: 'auto' };
     });
     autoTail = work.then(() => undefined, () => undefined);
