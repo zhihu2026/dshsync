@@ -1487,3 +1487,13 @@ folder picker (`validateBackupDirectory`), trusted `dshVersion`, capture-only
 snapshot withheld, and one M7 backup timer. No M11 module is present, no backup
 data was written, and no final integration is claimed while M11 review-a is
 still in progress.
+
+Backup UI seams are now implemented as pure, dependency-free helpers in
+`src/plugin/backup-options.mjs` + tests: image-1 frequencies/retention
+(`off|1h|6h|1d|1w`, `3|7|14|30`), bounded version-row projection
+(`id/createdAtIso/sizeBytes/status/durable`, only M11 statuses, no paths),
+import validation summary (`source/schema/itemCount/fileCount/entriesCount`,
+no snapshot/applyPlan), and run/retention summary
+(`pruned/retained/failures/skipped`, no bytes/passphrase). No M11 module is
+imported and no backup data is written; native controls can bind these
+projections when the final pin lands.
