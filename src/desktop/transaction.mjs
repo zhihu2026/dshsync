@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
-import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
+import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
 import { verifyPackageAction } from './provenance.mjs'
@@ -1097,7 +1097,8 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
     const fileEffects = hydrateFileEffects(journal.effects.files ?? [])
       .filter((effect) => effect.inflight === true || effect.applied === true || effect.applied === undefined)
     try {
-      await precheckPortableRestoration(fileEffects)
+      if (journal.direction === 'undo') await precheckPortableAfterRestoration(fileEffects)
+      else await precheckPortableRestoration(fileEffects)
     } catch (error) {
       return { ok: false, status: 'rollback-failed', code: 'rollback-failed', message: String(error.message ?? error), previousUsable: false }
     }
@@ -2928,6 +2929,11 @@ export function createDesktopTransaction(options = {}) {
       if (idle.ok === false) return { ok: false, status: 'blocked', code: idle.code, message: idle.message, targetUntouched: true }
       const recheck = await affectedStateChanged(record)
       if (recheck !== undefined) return { ok: false, status: 'blocked', code: 'newer-local-edits', message: recheck, targetUntouched: true }
+      try {
+        await precheckPortableRestoration(hydrateFileEffects(record.effects.files ?? []))
+      } catch (error) {
+        return { ok: false, status: 'blocked', code: 'newer-local-edits', message: String(error.message ?? error), targetUntouched: true }
+      }
       const current = await readStateFiles(profileDir)
       const inventory = await inventoryNow()
       for (const effect of record.effects.dependencies ?? []) {

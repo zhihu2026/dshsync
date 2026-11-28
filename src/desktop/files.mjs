@@ -559,12 +559,28 @@ export async function portableWriteUnchanged(effect) {
 }
 
 
-/** Re-create the applied file state (used when an undo transaction must roll back). */
-export async function restorePortableWritesAfter(effects) {
+export async function precheckPortableAfterRestoration(effects) {
   for (const effect of effects) {
     if (effect.after === undefined) continue
     await assertRestorable(effect)
-    await assertCurrentState(effect, ['before', 'after'])
+    let restoredLink = false
+    for (const ancestor of effect.materialized ?? []) {
+      const info = await optionalLstat(ancestor.abs)
+      if (info?.isSymbolicLink() === true) {
+        if (await readlink(ancestor.abs) !== ancestor.prior.target) throw new Error(`the linked ancestor ${ancestor.rel} changed`)
+        restoredLink = true
+        break
+      }
+    }
+    if (!restoredLink) await assertCurrentState(effect, ['before', 'after'])
+  }
+}
+
+/** Re-create the applied file state (used when an undo transaction must roll back). */
+export async function restorePortableWritesAfter(effects) {
+  await precheckPortableAfterRestoration(effects)
+  for (const effect of effects) {
+    if (effect.after === undefined) continue
     if (effect.operation === 'delete') {
       const info = await optionalLstat(effect.abs)
       if (info !== undefined) {
@@ -576,7 +592,8 @@ export async function restorePortableWritesAfter(effects) {
     for (const ancestor of effect.materialized ?? []) {
       const info = await optionalLstat(ancestor.abs)
       if (info?.isSymbolicLink() === true) {
-        const backupPath = join(effect.rootAbs, '.dshsync-backups', 'undo', ancestor.rel)
+        const backupPath = ancestor.prior.backupPath
+        if (await optionalLstat(backupPath) !== undefined) throw new Error(`the linked ancestor ${ancestor.rel} backup already exists`)
         await mkdir(dirname(backupPath), { recursive: true, mode: 0o700 })
         await rename(ancestor.abs, backupPath)
       }
