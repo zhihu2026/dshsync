@@ -41,6 +41,32 @@ Methods:
   (`desktop-transaction-mismatch` / `desktop-transaction-unverified`,
   `targetUntouched:true`).
 
+For a verified deferred live apply, internal `status().lastCommitted` retains
+`state`, `transactionId` and `committedAt` and adds:
+
+```js
+receipt: {
+  identityVersion: 1,
+  id, direction: 'apply', planRevision, dshVersion,
+  approvedSnapshotDigest, approvedLocalDigest, expectedAfterSnapshotDigest,
+  rawAfterDigest, verificationState: 'verified',
+}
+```
+
+The receipt is available only after a `row-not-yet-addressable` replay commits
+with no remaining deferred plan, successful inventory verification and a
+persisted control-file after-image matching its recorded SHA-256 digest. The
+transaction ID, plan revision and DSH version must be non-empty strings, and
+all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
+Older, incomplete, unverified or malformed records omit `receipt`. The semantic
+digests are the caller's persisted identity, not a semantic snapshot verified
+by M5. The raw digest describes the verified committed image and is not updated
+when local controls subsequently change. A caller confirming a lost recovery
+response must bind every identity field to its operation, compare a fresh
+`localDigest()` with `rawAfterDigest`, and separately compare a fresh semantic
+snapshot with `expectedAfterSnapshotDigest`. No control contents or renderer
+fields are included in this receipt.
+
 `request` (M6 builds it from M4 projections):
 
 ```

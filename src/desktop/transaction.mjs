@@ -920,6 +920,42 @@ function journalIdentity(journal) {
   }
 }
 
+function committedReceipt(record) {
+  if (!isPlainObject(record) || record.state !== 'committed' || record.direction !== 'apply'
+    || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
+    || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
+    || !isPlainObject(record.after) || !isPlainObject(record.after.inventory)
+    || record.after.inventory.dshVersion !== record.dshVersion
+    || !['plugins', 'pluginsAbsent', 'managedNames', 'rowOrder', 'rowsDisabled', 'rowConfigs', 'rowUnsets']
+      .every((field) => Array.isArray(record.after.inventory[field]))
+    || !isPlainObject(record.after.files) || Object.keys(record.after.files).length === 0
+    || !Object.entries(record.after.files).every(([name, text]) => PROFILE_FILES.includes(name) && typeof text === 'string')
+    || !isPlainObject(record.verification) || record.verification.ok !== true
+    || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
+    || !isPlainObject(record.verification.actual) || record.verification.actual.dshVersion !== record.dshVersion
+    || !['plugins', 'bundleOrder', 'rowOrder', 'rows'].every((field) => Array.isArray(record.verification.actual[field]))) return undefined
+
+  const identity = journalIdentity(record)
+  const digest = /^sha256:[0-9a-f]{64}$/
+  if (![identity.id, identity.planRevision, identity.dshVersion].every((value) => typeof value === 'string' && value.length > 0)
+    || ![identity.approvedSnapshotDigest, identity.approvedLocalDigest, identity.expectedAfterSnapshotDigest, identity.rawAfterDigest]
+      .every((value) => typeof value === 'string' && digest.test(value))
+    || filesDigest(record.after.files) !== identity.rawAfterDigest) return undefined
+
+  return {
+    identityVersion: identity.identityVersion,
+    id: identity.id,
+    direction: identity.direction,
+    planRevision: identity.planRevision,
+    dshVersion: identity.dshVersion,
+    approvedSnapshotDigest: identity.approvedSnapshotDigest,
+    approvedLocalDigest: identity.approvedLocalDigest,
+    expectedAfterSnapshotDigest: identity.expectedAfterSnapshotDigest,
+    rawAfterDigest: identity.rawAfterDigest,
+    verificationState: 'verified',
+  }
+}
+
 function expectedTransactionRefusal(journal, expected) {
   if (expected === null || expected === undefined) return undefined
   if (typeof expected !== 'object') return refusal('invalid-request', 'expectedTransaction must be an object')
@@ -3422,6 +3458,7 @@ export function createDesktopTransaction(options = {}) {
   async function status() {
     const { journal, invalid } = await readJournal(profileDir)
     const committed = await readRecord(profileDir, 'committed')
+    const receipt = committedReceipt(committed)
     const undoRecord = await readRecord(profileDir, 'undo')
     return {
       transaction: journal === null
@@ -3429,7 +3466,7 @@ export function createDesktopTransaction(options = {}) {
         : { ...journalIdentity(journal), state: invalid ? 'invalid-journal' : journal.state, reason: journal.reason ?? null },
       invalidJournal: invalid,
       undoAvailable: committed !== null,
-      lastCommitted: committed === null ? null : { state: committed.state, transactionId: committed.id, committedAt: committed.committedAt ?? null },
+      lastCommitted: committed === null ? null : { state: committed.state, transactionId: committed.id, committedAt: committed.committedAt ?? null, ...(receipt === undefined ? {} : { receipt }) },
       lastUndo: undoRecord === null ? null : { state: undoRecord.state, transactionId: undoRecord.id },
       transactionDirectory: transactionDirectory(profileDir),
     }
