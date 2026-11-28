@@ -75,6 +75,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R6 GREEN (after the reviewer-f fixes, from committed `880f589`):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 145
+# pass 145
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -678,6 +687,76 @@ The R5 suite is 132/132 at `6a80e4c`.
 - Bundled-pnpm offline driver: v1 committed; v2 verify-failed rolled back
   `previousUsable:true`, `targetUntouched:true`, identical digest/order; disk
   proof only (`activeFiberProof:null`).
+
+## R6 review fixes (reviewer-f 9 P1 items)
+
+The R6 suite is 145/145 at `880f589`.
+
+1. **Transaction-start activation baseline.** Each same-version proof carries
+   per-row activation tokens from the pre-write inventory; verification requires
+   every required row token to differ. Partial reloads, one stale row or a
+   later policy read no longer certify new bytes. Repeated unchanged reads keep
+   the older bound version. Tests: `R6-1`, extended `R4-1`.
+2. **protectedRowIds.** Live/offline unset policy includes
+   `target.protectedRowIds`, projected-row lists and inventory lists. Test:
+   `R6-2`.
+3. **Typed shape/owned-leaf inverses.** A leaf that would displace a scalar is
+   refused before mutation; one presence-aware leaf transform is used for
+   apply/undo/rollback/recovery; post-rollback and typed undo verification check
+   only transaction-owned leaves. Tests: `R6-3`, `R4-3`.
+4. **Package after images in every path.** Effects record after version,
+   fingerprint and source at journal creation, so restart-deferred commits keep
+   an undo identity. Undo/recovery and inline rollback compare the disk slot
+   identity against before/after and keep the journal on a third state. Test:
+   `R6-4`, `R5-4`.
+5. **Linked payload and direction-specific bytes.** Backup resolves the slot's
+   real payload, preserves internal relative symlink text, refuses payloads
+   outside the profile, and offline undo restores the extended prior bytes while
+   its inverse skips the apply-direction before backup. Tests: `R6-5b`,
+   `R5-5b`; real bundled-pnpm isolated-linker driver also passed.
+6. **Pinned YAML approval policy.** `allowBuilds` parsing supports quoted keys/
+   values, inline comments, block/flow maps and duplicate detection; pending
+   detection and offline approval writing use it. Live rollback reads/compares/
+   writes the policy under the profile writer lock and refuses a newer explicit
+   value. Tests: `R6-6`, `R6-6b`, `R5-6`.
+7. **Order before any Host change.** The journal records the full prior order
+   and managed restoration scope before package mutators, including
+   package-only replacements without order input. A capable Host may recover
+   the managed subsequence; otherwise preflight refuses
+   `bundle-order-unrecoverable`. Tests: `R6-7`, `R6-7b`, `R5-7`.
+8. **Control-file third states.** Offline rollback compares each control file
+   against its recorded before/after image, restores only recorded transitions,
+   preserves newer local edits and keeps the journal
+   (`control-file-third-state`). Test: `R6-8`.
+9. **Running Host restart evidence.** Restart-pending offline activation needs
+   `recover({runningHost:{bootId,inventory}})`: a non-empty label or disk-only
+   inventory is insufficient; pinned version and loaded inventory are checked.
+   Active bypass labels stay `restart-not-observed`. Tests: `R6-9`, `R5-9`,
+   updated recovery tests.
+10. **Journal identity and in-lock binding.** `status()` exposes read-only
+    `id/direction/state/planRevision/approvedSnapshotDigest/approvedLocalDigest/
+    expectedAfterSnapshotDigest/envelopeDigest/startedAt`. `recover()`
+    `expectedTransaction` is rechecked before and again inside the writer lock;
+    mismatches return `rejected`/`desktop-transaction-mismatch` (or
+    `desktop-transaction-unverified`) with `targetUntouched:true`. Test:
+    `R6-11`.
+
+### R6 exact-tip real runs
+
+- Fixture rebuilt from `880f589`: SHA-256
+  `810aa13129695b3d012f5d13062316df8b6fd2cb30b532c4bcfe549dbed11a7b`.
+- Real isolated rc.5 Host fixed owner `{args:{}}`, HTTP 200: v1 committed,
+  same-version reinstall committed, broken v2 install-failed/rolled-back
+  (`previousUsable:true`), owner inventory still v1 active in base/web/v1 order.
+- Bundled-pnpm offline driver, hoisted linker: v1 committed; v2 verify-failed
+  rolled back with identical digest/order, `previousUsable:true`,
+  `targetUntouched:true`, disk-only proof.
+- Bundled-pnpm offline driver, isolated linker (`nodeLinker: isolated`, real
+  `.pnpm` slot link): same pass. Both supported linker shapes verified.
+- Additional M6/M8 file-only adoption trace: M5's ordinary file-only write
+  transaction with AGENTS + skill commits and materializes both files
+  (`R6-10`); the B adoption unknown is M6's zero-write/guard path, and M6
+  c0af466 added `no-file-effects` refusal plus request summaries.
 
 ## Known limits
 

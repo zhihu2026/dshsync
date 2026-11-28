@@ -28,7 +28,13 @@ Methods:
 - `recover()` — call after relaunch; verifies inventory + control files and
   commits or rolls back the durable journal.
 - `undo()` — local-only inverse of the last committed transaction.
-- `status()` — pending transaction state, `undoAvailable`, last commit/undo.
+- `status()` — read-only pending identity (`id`, `direction`, `state`,
+  `planRevision`, `approvedSnapshotDigest`, `approvedLocalDigest`,
+  `expectedAfterSnapshotDigest`, `envelopeDigest`, `startedAt`),
+  `invalidJournal`, `undoAvailable`, last commit/undo. `recover()` accepts
+  `expectedTransaction` with the same fields and rechecks them inside its lock
+  before any mutation (`desktop-transaction-mismatch` /
+  `desktop-transaction-unverified`, `targetUntouched:true`).
 
 `request` (M6 builds it from M4 projections):
 
@@ -84,22 +90,31 @@ the same slot. Resolver publication alone is not activation: if the package
 version moves while the observed module-namespace identity stays unchanged, the
 record is reported unverified (`stale-module-namespace`) and keeps the older
 bound version across repeated reads; a same-version reinstall must additionally
-show `loadedGeneration:'advanced'` before it can verify.
+show `loadedGeneration:'advanced'` before it can verify. Verification compares
+per-row activation tokens against the transaction-start baseline, so one stale
+row or a partial reload cannot pass, and later policy inventories keep the same
+baseline.
 
 Every config row effect is a presence-aware typed leaf list (`segments`,
 `before`, `after`) used by apply, undo, rollback and recovery, so nested
-siblings and keys containing dots are preserved. Package effects journal the
+siblings and keys containing dots are preserved. A leaf whose ancestor is an
+existing scalar is refused as `invalid-config` before any write, and post-
+rollback verification checks only transaction-owned leaves. Package effects journal the
 slot's before/after version, fingerprint and source; undo and interrupted-undo
 recovery compare the current slot identity and keep the journal on a newer
 third state. Successful live replacement/removal keeps a symlink-preserving
 (`verbatimSymlinks`) byte backup of the previous slot through the committed
 record, so local undo can restore exact prior bytes after a reinstall that the
 source would not reproduce; offline frozen-install failures use the same backup
-route. The backup is cleared only when undo completes or a newer commit
-supersedes it. Order toggles are journaled in-flight and rollback recomposes the full prior
-managed subsequence. A replace/remove without an explicit order records the
-full prior order and refuses `bundle-order-unrecoverable` before mutation when
-the slot is not the last profile bundle. Portable file effects record their expected after digest/mode before the
+route. The backup resolves the slot's real payload, preserves its internal relative
+symlink text, and refuses payloads outside the profile. Offline install/undo
+use the same direction-specific byte images. The backup is cleared only when
+undo completes or a newer commit supersedes it. Order toggles are journaled in-flight and the full prior order is recorded
+before the first package mutator, including package-only replacements with no
+explicit order input. A non-last replacement is allowed when the Host can
+restore the managed subsequence, and the transaction recomposes the expected
+order before verification; otherwise it refuses `bundle-order-unrecoverable`
+before mutation. Portable file effects record their expected after digest/mode before the
 write, so in-flight recovery distinguishes an unwritten before state from a
 newer third state. Portable inverses refuse current bytes/modes/links that match
 neither the recorded before nor after state.
@@ -108,9 +123,9 @@ Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 `setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
-`restart-pending` until `recover()` provides a validated later Host generation
-(`input.bootId`/Host boot); recovery without that evidence stays
-`restart-not-observed`.
+`restart-pending` until `recover({runningHost:{bootId,inventory}})` provides a
+validated compatible running Host (pinned version and loaded inventory); an
+arbitrary label or disk-only inventory stays `restart-not-observed`.
 
 `facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
 credentials-local resolution when supplied (otherwise the real Host cwd and HOME
@@ -132,7 +147,8 @@ failure remains an M7 integration follow-up.
 Live and offline unsets share the same shape/secret/target-row
 protection/device-local checks against the trusted inventory after each read,
 before any staging; live also requires the row to be addressable and re-checks
-policy from the post-staging inventory. A rejection after any effect runs the
+policy from the post-staging inventory; `target.protectedRowIds` and inventory
+`protectedRowIds` are enforced as well. A rejection after any effect runs the
 recorded rollback and is never reported as targetUntouched. Undo verifies approved typed leaves (nested siblings preserved),
 and its in-lock transform refuses a value that is newer than the committed
 after-image. Whole patch-row deletion is not a supported effect: `rows.deletes` or a
