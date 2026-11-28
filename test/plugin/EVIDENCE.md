@@ -885,10 +885,19 @@ Both deliverables at fix tip `906e94c`:
   44,489 bytes**, SHA-256
   `dd3170662dce1f2d04f0730df924d6467273d987954f17d90bcd0f066ee962c0`;
   it intentionally ships no `src/sync`/`src/snapshot`/`src/desktop` modules.
-- Full diagnostic assembly (M7 `906e94c`, M4 `5257d74`, M5 `6a80e4c`, M6
-  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 273,912 bytes**,
-  SHA-256 `535e7bd3865c94bd4a2228c701afe177911138b991c76d0450257b3dca1bcb47`;
-  `src/snapshot/native/anchor-read` `-rwxr-xr-x`, sha `017b8b56…ad`.
+- Full diagnostic assembly with M4's current helper pin (`c77029b` adds the
+  bounded `list` operation; M7 `fa788cf`, M5 `6a80e4c`, M6 `c0af466`, M10
+  `f727960`, plan `ff10882`): **77 files, 277,768 bytes**, SHA-256
+  `a12650e8d68eec0ea25f72e863937a70c848cedb9f3c408d638652a4040be85f`.
+  `src/snapshot/native/anchor-read` is `-rwxr-xr-x`, 69,496 bytes, sha
+  `365eee9f…da`; source `926c92dd…ec`; both slices minos 12.0; arm64 signed,
+  x86_64 unsigned (see the per-slice result above).
+- Isolated rc.5 install of that tarball: bundle present and active; installed
+  helper mode `755`, `verify-native.sh` OK; a real bounded read returned exact
+  bytes/mode and a real bounded `list` returned `nested`/`x.txt`; owner status
+  reported rc.5 and an available coordinator. The previous `017b8b56` helper
+  proof is superseded; M4 owns listing semantics and the prior read behavior is
+  unchanged.
 
 Exact suite **119/119**. M4/M5/M6 remain unmerged at this diagnostic pin; M8
 owns the merged two-desktop acceptance, including the native page adoption and
