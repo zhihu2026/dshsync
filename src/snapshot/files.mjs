@@ -854,8 +854,9 @@ async function captureSkillRoot(state, options) {
         scopeKey,
         identityKey(resolved.info),
       );
-      if (skillListing.reason !== undefined) {
-        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, markerLogicalPath, skillListing.reason);
+      const resourceByteLimited = skillListing.reason === 'name-bytes-limit';
+      if (skillListing.reason !== undefined && !resourceByteLimited) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, skillListing.reason);
         continue;
       }
       const markerCaptured = await captureFile(state, {
@@ -867,6 +868,10 @@ async function captureSkillRoot(state, options) {
         allowedRoots: scopedRoots,
         scopeKey,
       });
+      if (resourceByteLimited) {
+        addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'name-bytes-limit');
+        continue;
+      }
       if (!markerCaptured) continue;
       await captureSkillTree(state, {
         directoryReal: resolved.realPath,

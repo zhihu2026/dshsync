@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 25)
+# M4 evidence — portable snapshot and privacy boundary (review round 26)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -234,14 +234,21 @@ node --test 'test/snapshot/*.test.mjs'
    is allowed under a different explicit grant, and an AGENTS read in a linked home
    under an explicit ancestor) plus an inert admission-map case. All 3 pass on the fix;
    they are post-fix guards, not a baseline RED replay.
-26. Existing tests were updated only for intentional API/reason shifts; failures
+26. After reviewer-y, `test/snapshot/review-y.test.mjs` added 1 ordinary fixture and was
+   run at the exact reviewed tip **a8d8aa1** (`/tmp/m4-review-y-a8d-red.log`):
+   **0 pass, 1 fail**. The actual first failure was the top-level `alpha/SKILL.md` item
+   expected present but absent — the origin resource listing's name-byte cap dropped the
+   otherwise valid marker and blamed the marker path. Sibling-skill, second-AGENTS and
+   directory-scoped omission assertions were not reached. Ordinary synthetic names only,
+   below the shared entry budget; no race or disclosure reproduction.
+27. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **156 tests, 156 pass, 0 fail** (`/tmp/m4-review-x-scoped.log`).
-Combined vault/plan/snapshot suite: **396 tests, 396 pass, 0 fail**
-(`/tmp/m4-review-x-combined.log`).
+Final run: **157 tests, 157 pass, 0 fail** (`/tmp/m4-review-y-scoped.log`).
+Combined vault/plan/snapshot suite: **397 tests, 397 pass, 0 fail**
+(`/tmp/m4-review-y-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -266,6 +273,7 @@ Combined vault/plan/snapshot suite: **396 tests, 396 pass, 0 fail**
 | `review-v.test.mjs` | 5 | round-22 reviewer: narrower explicit grant priority, zero-hop anchor identity refusal with no names, per-directory `name-bytes-limit` distinct from shared `work-limit`, byte-limited nested directory leaves sibling skill and second AGENTS root, locale-independent alias order; ordinary synthetic files/inert maps |
 | `review-w.test.mjs` | 4 | round-23 reviewer: the byte-cap crossing entry is counted as inspected, a wrong nested chain emits no names, admitted parent identity is immutable in the capture map, and ordinary nested marker/resource/dual-AGENTS capture stays deterministic |
 | `review-x.test.mjs` | 3 | round-24 reviewer: top-level skill origin is admitted/list-verified before a cross-grant linked marker, linked-home AGENTS uses the admitted canonical home identity under its explicit ancestor, and inert admission ids keep a parent while recording a child |
+| `review-y.test.mjs` | 1 | round-25 reviewer: a valid top-level marker survives a resource-only name-byte overflow, the omission is scoped to the directory, sibling skill and both AGENTS roots continue; ordinary synthetic names only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -437,6 +445,13 @@ Evidence highlights:
   grant, the origin proof completes first; no item or blob is accepted from that skill
   scope before that proof. Top-level listing then reuses the verified entries instead
   of listing the directory a second time.
+- A per-directory `name-bytes-limit` is a resource-listing outcome, not a marker
+  outcome: once the origin chain has been verified, an individually in-budget marker
+  is still accepted, the redacted omission is reported against the directory logical
+  path, no resource names are consumed, and later sibling skills and the other
+  AGENTS root continue. Other listing failures (identity/unreadable/shared work limit)
+  omit the directory scope before marker capture. The listing itself remains
+  all-or-nothing.
 - Listings call the same native helper's bounded `list` operation. The anchor is
   resolved through the no-follow canonical component walk; every intermediate and final
   chain identity is verified before `fdopendir` returns names. Entry count exhaustion
