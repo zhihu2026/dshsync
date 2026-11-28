@@ -7,6 +7,7 @@ import { join } from 'node:path'
 /** A deterministic in-memory DAV server used only by acceptance unit tests. */
 export function createFakeDav({ base = 'http://dav.test' } = {}) {
   const files = new Map()
+  const collections = new Set()
   const calls = []
   const decode = path => decodeURI(path).split('/').map(segment => {
     try { return decodeURIComponent(segment) } catch { return segment }
@@ -15,10 +16,11 @@ export function createFakeDav({ base = 'http://dav.test' } = {}) {
     const parsed = new URL(url)
     const path = decode(parsed.pathname)
     calls.push({ method: options.method, path: parsed.pathname, decoded: path })
-    const exists = files.has(path)
+    const exists = files.has(path) || collections.has(path)
+      || [...files.keys()].some(key => key.startsWith(path + '/'))
     if (options.method === 'MKCOL') {
       if (exists) return new Response(null, { status: 405 })
-      files.set(path, Buffer.alloc(0))
+      collections.add(path)
       return new Response(null, { status: 201 })
     }
     if (options.method === 'PUT') {
@@ -26,6 +28,8 @@ export function createFakeDav({ base = 'http://dav.test' } = {}) {
       const ifNoneMatch = options.headers?.['if-none-match']
       if (ifNoneMatch === '*' && exists) return new Response(null, { status: 412 })
       files.set(path, body)
+      const parent = path.slice(0, path.lastIndexOf('/'))
+      if (parent.length > 0) collections.add(parent)
       return new Response(null, { status: exists ? 204 : 201 })
     }
     if (options.method === 'GET') {
@@ -34,6 +38,7 @@ export function createFakeDav({ base = 'http://dav.test' } = {}) {
     }
     if (options.method === 'DELETE') {
       for (const key of [...files.keys()]) if (key === path || key.startsWith(path + '/')) files.delete(key)
+      for (const key of [...collections]) if (key === path || key.startsWith(path + '/')) collections.delete(key)
       return new Response(null, { status: 204 })
     }
     if (options.method === 'PROPFIND') return new Response(null, { status: exists ? 207 : 404 })

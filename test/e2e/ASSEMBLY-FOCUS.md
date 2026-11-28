@@ -487,3 +487,13 @@ planned for test cleanup.
   the measurement: the final package still has to exercise its own in-product
   transaction.
 - Tests use a deterministic in-memory DAV and synthetic sealed archives only.
+
+- Read-through fixes on the first-publish and rotation proofs: a publisher or
+  follower apply that is not `applied` blocks instead of passing; the publisher
+  marker must be present in the independently decrypted archive and credential
+  values must be absent; the follower file must carry the published bytes with
+  mode 0644; the published head and revision bytes must be unchanged after the
+  follower adopts; the named child must answer 404 before the product connects
+  and 207 after the first publish. Credential rotation approves the exact child
+  endpoint before the password rule is consulted, compares canonical UTF-8
+  paths, stores configuration only, and restores the original binding.

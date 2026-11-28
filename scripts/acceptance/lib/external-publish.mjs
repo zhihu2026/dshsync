@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { approveExternalHttp } from './external-dav.mjs'
-import { inspectSnapshotArchive, vaultPaths } from './vault-remote.mjs'
+import { listZipEntries, unsealEnvelope } from './privacy.mjs'
+import { vaultPaths } from './vault-remote.mjs'
 
 /** The product's WebDAV base URL: always nested under the owned collection. */
 export function productBaseUrl({ origin, namespace, folder = null }) {
@@ -40,7 +41,7 @@ export async function readPublishedRevision({ request, baseUrl, vaultId }) {
   if (typeof parsed.revision !== 'string' || !/^[a-f0-9]{64}$/u.test(parsed.revision)) throw new Error('published head has no revision id')
   const revision = await request({ method: 'GET', path: `${paths.revisions}${parsed.revision}.seal` })
   if (revision.status !== 200 || revision.bytes === null) throw new Error('published revision is not readable')
-  return { revision: parsed.revision, head: parsed, bytes: revision.bytes }
+  return { revision: parsed.revision, head: parsed, headBytes: head.bytes, bytes: revision.bytes }
 }
 
 /**
@@ -59,6 +60,7 @@ export const externalFirstPublishScenario = {
     const original = readFileSync(file)
     const marker = `external-first-publish-${randomBytes(8).toString('hex')}`
     writeFileSync(file, Buffer.concat([original, Buffer.from(`\n${marker}\n`)]))
+    const publishedBytes = readFileSync(file)
     try {
       await session.rpcA.updateSettings({ mode: 'bidirectional' })
       const preview = await session.rpcA.preview({})
@@ -66,33 +68,47 @@ export const externalFirstPublishScenario = {
         return { status: 'blocked', reason: `publisher preview ${String(preview?.status)} code=${String(preview?.code)}` }
       }
       const applied = await session.rpcA.apply({ revision: preview.plan.revision, seed: true })
-      if (!['applied', 'pending'].includes(applied?.status)) {
+      if (applied?.status !== 'applied') {
         return { status: 'blocked', reason: `publisher apply ${String(applied?.status)} code=${String(applied?.code)}` }
       }
       const vaultId = (await session.deviceIdOf(session.rpcA)).vaultId
       const published = await readPublishedRevision({ request: session.request, baseUrl, vaultId })
-      const inspected = inspectSnapshotArchive({
-        bytes: published.bytes,
-        passphrase: session.passphrase,
-        markers: [session.connection.password, session.passphrase],
-      })
+      const entries = listZipEntries(unsealEnvelope(published.bytes, session.passphrase).plaintext)
+      if (!entries.some(entry => entry.bytes.includes(Buffer.from(marker)))) {
+        throw new Error('the publisher marker is absent from the independently decrypted archive')
+      }
+      for (const secret of [session.connection.password, session.passphrase]) {
+        if (entries.some(entry => entry.bytes.includes(Buffer.from(secret)))) {
+          throw new Error('a credential value is present in the published archive')
+        }
+      }
+      const childPath = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
+      const child = await session.request({ method: 'PROPFIND', path: childPath, headers: { depth: '0' } })
+      if (child.status !== 207) throw new Error('the named child collection is not present after the first publish')
       const remoteBefore = session.remoteFingerprint(await session.remoteOf(vaultId))
       const previewB = await session.rpcB.preview({})
       if (previewB?.plan?.revision === undefined) {
         return { status: 'blocked', reason: `follower preview ${String(previewB?.status)} code=${String(previewB?.code)}` }
       }
       const pulled = await session.rpcB.apply({ revision: previewB.plan.revision, confirmFirstPull: true })
-      if (!['applied', 'pending'].includes(pulled?.status)) {
+      if (pulled?.status !== 'applied') {
         return { status: 'blocked', reason: `follower apply ${String(pulled?.status)} code=${String(pulled?.code)}` }
       }
+      const followerFile = join(session.b.agents, 'AGENTS.md')
+      const followerBytes = readFileSync(followerFile)
+      if (!followerBytes.equals(publishedBytes)) throw new Error('the follower file does not carry the published bytes')
+      const followerMode = statSync(followerFile).mode & 0o777
+      if (followerMode !== 0o644) throw new Error(`the follower instruction mode is ${followerMode.toString(8)}`)
       const after = await readPublishedRevision({ request: session.request, baseUrl, vaultId })
       if (!after.bytes.equals(published.bytes)) throw new Error('the published revision changed while the follower adopted it')
+      if (!after.headBytes.equals(published.headBytes)) throw new Error('the published head changed while the follower adopted it')
       if (session.remoteFingerprint(await session.remoteOf(vaultId)) !== remoteBefore) throw new Error('the follower published to the remote')
       return {
         evidence: [
           { source: 'observed', detail: `first publish wrote ${publishedPrefix({ baseUrl, vaultId })} with revision ${published.revision.slice(0, 12)}` },
-          { source: 'observed', detail: `independently unsealed ${String(inspected.entryCount)} archive entries; DAV password and seal passphrase absent` },
-          { source: 'observed', detail: `second device adopted the published revision (${String(pulled.status)}) and the published bytes stayed identical` },
+          { source: 'observed', detail: `the publisher marker is present in the independently decrypted archive (${String(entries.length)} entries); credential values absent` },
+          { source: 'observed', detail: `the named child collection answers 207 after the first publish` },
+          { source: 'observed', detail: `the follower adopted the exact published bytes with mode 0644 and the published head and revision bytes stayed identical` },
           ...(folder === null ? [] : [{ source: 'observed', detail: `configured folder ${folder} carried the first publish` }]),
         ],
       }
@@ -113,9 +129,12 @@ export const externalCredentialRotationScenario = {
   async run(session) {
     const baseUrl = session.connection.baseUrl.replace(/\/+$/u, '')
     const child = `${baseUrl}/rotated`
+    const childEndpoint = plainHttpEndpointFor(child)
     await session.rpcA.saveConnection(session.connection)
     const same = await session.rpcA.saveConnection({ baseUrl: session.connection.baseUrl, username: session.connection.username })
-    if (String(same?.baseUrl ?? '').replace(/\/+$/u, '') !== baseUrl) throw new Error('same-address save did not echo the connection')
+    if (plainHttpEndpointFor(String(same?.baseUrl ?? '')) !== plainHttpEndpointFor(baseUrl)) {
+      throw new Error('same-address save did not echo the connection')
+    }
     let refusal = null
     try {
       await session.rpcA.saveConnection({ baseUrl: session.connection.baseUrl, username: `${session.connection.username}-changed` })
@@ -123,6 +142,10 @@ export const externalCredentialRotationScenario = {
     if (refusal === null) throw new Error('changing the username without a password was accepted')
     if (refusal.code !== 'DSHSYNC_CONNECTION_REENTRY_REQUIRED') throw new Error(`unexpected refusal ${String(refusal.code)}`)
     await session.rpcA.forgetConnection()
+    // The plain-HTTP policy is checked before the password rule, so the exact
+    // child endpoint is approved first; no invented user is ever used against
+    // the server, this only stores configuration.
+    await approveExternalHttp([session.rpcA], childEndpoint)
     let needsPassword = false
     try {
       await session.rpcA.saveConnection({ baseUrl: child, username: `${session.connection.username}-rotated` })
@@ -131,13 +154,18 @@ export const externalCredentialRotationScenario = {
       if (!needsPassword) throw error
     }
     if (!needsPassword) throw new Error('a forgotten connection accepted a new binding without a password')
-    await approveExternalHttp([session.rpcA], child)
     const rotated = await session.rpcA.saveConnection({ baseUrl: child, username: `${session.connection.username}-rotated`, password: session.connection.password })
-    if (String(rotated?.baseUrl ?? '').replace(/\/+$/u, '') !== child) throw new Error('the rotated child binding was not stored')
+    if (plainHttpEndpointFor(String(rotated?.baseUrl ?? '')) !== childEndpoint) throw new Error('the rotated child binding was not stored')
+    // Restore the original binding so later cases keep the shared fixture state.
+    const restored = await session.rpcA.saveConnection({ ...session.connection })
+    if (plainHttpEndpointFor(String(restored?.baseUrl ?? '')) !== plainHttpEndpointFor(baseUrl)) {
+      throw new Error('the original binding was not restored')
+    }
     return {
       evidence: [
         { source: 'observed', detail: 'same binding saves without a password; a changed username is refused with DSHSYNC_CONNECTION_REENTRY_REQUIRED' },
-        { source: 'observed', detail: `after forgetting, a child binding under the owned collection required a fresh password and was approved for that exact endpoint` },
+        { source: 'observed', detail: `the child endpoint ${childEndpoint} was approved on its own owner before the password rule was consulted` },
+        { source: 'observed', detail: 'the rotated child binding was stored by configuration only and the original binding was restored afterwards' },
       ],
     }
   },
@@ -198,4 +226,15 @@ export const externalRollbackMeasurementScenario = {
       ],
     }
   },
+}
+
+/**
+ * Assert the named child collection is genuinely empty before the product
+ * touches it: an absent collection answers 404 on a depth-0 PROPFIND.
+ */
+export async function assertEmptyNamedChild({ request, baseUrl }) {
+  const path = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
+  const response = await request({ method: 'PROPFIND', path, headers: { depth: '0' } })
+  if (response.status !== 404) throw new Error(`the named child collection already exists (PROPFIND ${String(response.status)})`)
+  return { path, status: response.status }
 }

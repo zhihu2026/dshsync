@@ -9,7 +9,7 @@ import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
 import { externalPrivacyScenario, externalRestoreScenario, externalUnsupportedScenario } from './lib/external-scenarios.mjs'
-import { externalCredentialRotationScenario, externalFirstPublishScenario, externalRollbackMeasurementScenario, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
+import { assertEmptyNamedChild, externalCredentialRotationScenario, externalFirstPublishScenario, externalRollbackMeasurementScenario, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
@@ -73,6 +73,10 @@ function parseArguments(argv) {
       throw new Error('external DAV requires disposable desktop/product execution with an explicit supported driver list and tarball')
     }
     if (options.drivers.includes('P21') && options.drivers.at(-1) !== 'P21') throw new Error('external P21 must be the last selected scenario')
+    if (options.drivers.includes('P14') && options.drivers.at(-1) !== 'P14') throw new Error('external P14 must be the last selected scenario')
+    for (const id of ['F3', 'P12', 'P14', 'P21']) {
+      if (options.drivers.includes(id) && options.drivers.indexOf('F0') !== 0) throw new Error(`external ${id} requires F0 as the first scenario`)
+    }
     if (options.drivers.some(id => ['P12', 'P21'].includes(id)) && (options.drivers.indexOf('F0') !== 0 || options.drivers.indexOf('F1') !== 1)) throw new Error('external P12 and P21 require F0,F1 as the first scenarios')
     if (!process.env.DSH_ACCEPTANCE_DAV_ORIGIN || !process.env.DSH_ACCEPTANCE_DAV_USERNAME || !process.env.DSH_ACCEPTANCE_DAV_PASSWORD) {
       throw new Error('external DAV requires transient origin, username and password environment inputs')
@@ -585,8 +589,12 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
     if (target.mode === 'external') {
-      await approveExternalHttp([session.rpcA, session.rpcB], plainHttpEndpointFor(productBaseUrl))
       await dav.acquire()
+      if (folder !== null) {
+        const empty = await assertEmptyNamedChild({ request, baseUrl: productBaseUrl })
+        report.notes.push(`named child checked empty before the product connected (${empty.path})`)
+      }
+      await approveExternalHttp([session.rpcA, session.rpcB], plainHttpEndpointFor(productBaseUrl))
       recordScenario(report, { id: 'S2', title: 'External DAV test collection', status: 'pass', evidence: [{ source: 'observed', detail: 'Unique collection created and ownership marker independently verified' }] })
     }
     await session.rpcA.saveConnection(session.connection)
