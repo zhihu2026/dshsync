@@ -17,11 +17,12 @@ import {
   mergeLiveConfig, normalizeOrder, validatePortableConfig, parseAllowBuildsPolicy, pendingBuildKeys,
 } from './yaml.mjs'
 import {
-  beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal, writeRecord,
+  beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal as writeJournalRecord, writeRecord,
 } from './journal.mjs'
 import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, sha256, writeFileAtomic } from './util.mjs'
 
 const DEFAULT_MANAGED_LOCK_WAIT_MS = 120_000
+const ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@1'
 const secretFieldNames = new Set([
   'apikey', 'apikeyvalue', 'password', 'passphrase', 'token', 'accesstoken', 'refreshtoken',
   'secret', 'clientsecret', 'credentials', 'authorization', 'bearer', 'privatekey', 'cookie',
@@ -1242,7 +1243,9 @@ function ordinaryProofDigest(record) {
 
 function ordinaryPlanBinding(record) {
   try {
-    if (record.reason === 'row-not-yet-addressable'
+    if (record.direction !== 'apply'
+      || !isPlainObject(record.requestSummary?.semanticIdentity)
+      || record.reason === 'row-not-yet-addressable'
       || record.receiptApproval !== undefined || record.receiptReplay !== undefined
       || record.effects?.deferredPlan !== undefined) return undefined
     return { version: 1, digest: ordinaryProofDigest(record) }
@@ -1252,6 +1255,7 @@ function ordinaryPlanBinding(record) {
 function ordinaryProofBinding(record) {
   try {
     if (record.state !== 'committed' || record.direction !== 'apply'
+      || record.ordinaryProofProtocol !== ORDINARY_PROOF_PROTOCOL
       || record.reason === 'row-not-yet-addressable'
       || record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined
       || record.effects?.deferredPlan !== undefined
@@ -1262,22 +1266,49 @@ function ordinaryProofBinding(record) {
 }
 
 function ordinaryPlanContinuous(journal) {
-  if (journal?.ordinaryPlanBinding === undefined) return true
-  const binding = journal.ordinaryPlanBinding
+  const marked = journal?.ordinaryProofProtocol !== undefined || journal?.ordinaryPlanBinding !== undefined
+  if (!marked) return true
+  if (journal.ordinaryProofProtocol !== ORDINARY_PROOF_PROTOCOL) return false
+  return ordinaryPlanContinuityDigest(journal)
+}
+
+function ordinaryPlanContinuityDigest(journal) {
+  const binding = journal?.ordinaryPlanBinding
   if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return false
   try { return binding.digest === ordinaryProofDigest(journal) } catch { return false }
 }
 
-function withoutOrdinaryProof(journal) {
-  if (ordinaryPlanContinuous(journal)) return journal
-  const { requestSummary, ordinaryPlanBinding, ...rest } = journal
-  const { semanticIdentity, ...summary } = requestSummary ?? {}
-  return { ...rest, requestSummary: summary }
+function ordinaryContinuityRefusal(journal) {
+  if (journal?.reason === 'row-not-yet-addressable'
+    || journal?.receiptBinding !== undefined
+    || journal?.receiptApproval !== undefined
+    || journal?.receiptReplay !== undefined
+    || journal?.effects?.deferredPlan !== undefined) return undefined
+  if (ordinaryPlanContinuous(journal)) return undefined
+  return {
+    ok: false,
+    status: 'needs-attention',
+    code: 'operation-record-invalid',
+    message: 'the pending ordinary transaction no longer matches its approved plan; its journal and current files were preserved',
+    transaction: journalIdentity(journal),
+  }
 }
 
 function withOrdinaryPlanBinding(journal) {
-  const binding = ordinaryPlanBinding(journal)
-  return binding === undefined ? journal : { ...journal, ordinaryPlanBinding: binding }
+  const bound = ordinaryPlanBinding(journal)
+  if (bound === undefined) return journal
+  return { ...journal, ordinaryProofProtocol: ORDINARY_PROOF_PROTOCOL, ordinaryPlanBinding: bound }
+}
+
+async function writeJournal(profileDir, journal) {
+  const marked = journal?.ordinaryProofProtocol !== undefined || journal?.ordinaryPlanBinding !== undefined
+  await writeJournalRecord(profileDir, marked ? withOrdinaryPlanBinding(journal) : journal)
+}
+
+async function beginBoundJournal(profileDir, journal) {
+  const bound = withOrdinaryPlanBinding(journal)
+  Object.assign(journal, bound)
+  await beginJournal(profileDir, journal)
 }
 
 function withOrdinaryProofBinding(committed) {
@@ -1301,9 +1332,11 @@ function ordinaryCommittedProof(record) {
     || record.receiptApproval !== undefined
     || record.receiptReplay !== undefined
     || record.effects?.deferredPlan !== undefined) return undefined
-  const binding = record.ordinaryProofBinding
-  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return undefined
+  if (record.ordinaryProofProtocol === undefined) return undefined
   const unverified = { verificationState: 'unverified' }
+  if (record.ordinaryProofProtocol !== ORDINARY_PROOF_PROTOCOL) return unverified
+  const binding = record.ordinaryProofBinding
+  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return unverified
   if (record.state !== 'committed' || record.direction !== 'apply') return unverified
   try {
     const identity = journalIdentity(record)
@@ -2008,7 +2041,7 @@ export function createDesktopTransaction(options = {}) {
         }
       }
       try {
-        await beginJournal(profileDir, withOrdinaryPlanBinding(journal))
+        await beginBoundJournal(profileDir, journal)
       } catch (error) {
         if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
         throw error
@@ -2252,7 +2285,7 @@ export function createDesktopTransaction(options = {}) {
     journal.effects.order = null
     journal.bootId = currentBootId()
     try {
-      await beginJournal(profileDir, withOrdinaryPlanBinding(journal))
+      await beginBoundJournal(profileDir, journal)
     } catch (error) {
       if (error.code === 'EEXIST') return { ok: false, status: 'rejected', code: 'transaction-pending', refusals: [refusal('transaction-pending', 'another transaction journal exists')], targetUntouched: true }
       throw error
@@ -2530,6 +2563,8 @@ export function createDesktopTransaction(options = {}) {
           }
         }
       }
+      const controlBeforePortable = await readStateFiles(profileDir)
+      journal.after = { files: controlBeforePortable.files, digest: controlBeforePortable.digest, modes: controlBeforePortable.modes, inventory: plan.expectedProof }
       if (plan.fileEffects.length > 0) {
         const fileState = plan.fileEffects.map((effect) => ({ ...effect, after: effect.after ?? (effect.operation === 'delete' ? { kind: 'absent' } : { digest: effect.digest, mode: effect.mode }), inflight: false, applied: false }))
         journal.effects.files = serializeFileEffects(fileState)
@@ -2548,6 +2583,11 @@ export function createDesktopTransaction(options = {}) {
         }
         touched = true
         if (typeof testHooks.afterLiveFiles === 'function') await testHooks.afterLiveFiles({ profileDir })
+        const controlAfterPortable = await readStateFiles(profileDir)
+        if (filesDigest(controlAfterPortable.files) !== controlBeforePortable.digest
+          || PROFILE_FILES.some((name) => controlAfterPortable.modes[name] !== controlBeforePortable.modes[name])) {
+          throw new Error('a control file changed outside the approved live transaction')
+        }
       }
       if (journal.effects.order !== null && journal.effects.order !== undefined
         && Array.isArray(plan.expectedProof.bundleOrder)) {
@@ -2573,14 +2613,14 @@ export function createDesktopTransaction(options = {}) {
             const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'bundle-order-unrecoverable' })
             return { ok: false, status: 'failed', code: 'bundle-order-unrecoverable', rollback: rolled, targetUntouched: rolled.ok === true, evidence }
           }
+          const controlAfterOrder = await readStateFiles(profileDir)
+          journal.after = { files: controlAfterOrder.files, digest: controlAfterOrder.digest, modes: controlAfterOrder.modes, inventory: plan.expectedProof }
         }
       }
     } catch (error) {
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'live-write-failed' })
       return { ok: false, status: 'failed', code: 'live-write-failed', message: String(error.message ?? error), rollback: rolled, evidence }
     }
-    const afterControl = await readStateFiles(profileDir)
-    journal.after = { files: afterControl.files, digest: afterControl.digest, modes: afterControl.modes, inventory: plan.expectedProof }
     if (restarted.length > 0) {
       const pending = withOrdinaryPlanBinding({
         ...journal, state: 'restart-pending', pendingAt: nowStamp(now),
@@ -2615,10 +2655,11 @@ export function createDesktopTransaction(options = {}) {
           const afterReorderInventory = await host.inventory()
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
-            const completion = await committedCompletionEvidence(profileDir, journal, journal.after?.files)
+            const finalControl = await readStateFiles(profileDir)
+            journal.after = { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof }
+            const completion = await committedCompletionEvidence(profileDir, journal, journal.after.files)
             if (completion.ok) {
-              const finalControl = await readStateFiles(profileDir)
-              const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification, after: { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof } })
+              const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: reorderedVerification })
               await writeRecord(profileDir, 'committed', committed)
               await deleteJournal(profileDir)
               await clearCommittedBackups(transactionId)
@@ -3043,8 +3084,7 @@ export function createDesktopTransaction(options = {}) {
 
   async function commitVerifiedJournal(journal, targetInventory, inventory) {
     if (journal.direction === 'apply') {
-      const proofJournal = withoutOrdinaryProof(journal)
-      const committed = withOrdinaryProofBinding({ ...proofJournal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory })
+      const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: targetInventory })
       await writeRecord(profileDir, 'committed', committed)
       await deleteJournal(profileDir)
       await clearCommittedBackups(journal.id)
@@ -3089,6 +3129,10 @@ export function createDesktopTransaction(options = {}) {
       return { ok: false, status: 'invalid-journal', code: 'recovery-invalid-journal', message: 'the durable transaction journal is unreadable; no profile write was attempted' }
     }
     if (journal === null) return { ok: true, status: 'nothing' }
+    if (journal.mode !== 'live') {
+      const continuity = ordinaryContinuityRefusal(journal)
+      if (continuity !== undefined) return continuity
+    }
     const expectedMismatch = expectedTransactionRefusal(journal, input.expectedTransaction)
     if (expectedMismatch !== undefined) {
       return { ok: false, status: 'rejected', code: expectedMismatch.code, refusals: [expectedMismatch], targetUntouched: true, transaction: journalIdentity(journal) }
@@ -3111,6 +3155,8 @@ export function createDesktopTransaction(options = {}) {
             if (fresh.invalid || fresh.journal === null || fresh.journal.id !== journal.id || fresh.journal.state !== journal.state) {
               return { ok: false, status: 'needs-attention', code: 'transaction-changed', message: 'the transaction journal changed while waiting for the profile lock' }
             }
+            const freshContinuity = ordinaryContinuityRefusal(fresh.journal)
+            if (freshContinuity !== undefined) return freshContinuity
             const expectedMismatch = expectedTransactionRefusal(fresh.journal, input.expectedTransaction)
             if (expectedMismatch !== undefined) {
               return { ok: false, status: 'rejected', code: expectedMismatch.code, refusals: [expectedMismatch], targetUntouched: true, transaction: journalIdentity(fresh.journal) }
@@ -3174,6 +3220,8 @@ export function createDesktopTransaction(options = {}) {
           if (fresh.invalid || fresh.journal === null || fresh.journal.id !== journal.id || fresh.journal.state !== journal.state) {
             return { ok: false, status: 'needs-attention', code: 'transaction-changed', message: 'the transaction journal changed while waiting for the profile lock' }
           }
+          const freshContinuity = ordinaryContinuityRefusal(fresh.journal)
+          if (freshContinuity !== undefined) return freshContinuity
           const expectedMismatch = expectedTransactionRefusal(fresh.journal, input.expectedTransaction)
           if (expectedMismatch !== undefined) {
             return { ok: false, status: 'rejected', code: expectedMismatch.code, refusals: [expectedMismatch], targetUntouched: true, transaction: journalIdentity(fresh.journal) }
@@ -3286,6 +3334,8 @@ export function createDesktopTransaction(options = {}) {
         }
       }
     }
+    const continuity = ordinaryContinuityRefusal(journal)
+    if (continuity !== undefined) return continuity
     let inventory
     try { inventory = await inventoryNow() } catch (error) {
       return { ok: false, status: 'unknown', code: 'inventory-unavailable', message: String(error.message ?? error), transaction: { state: journal.state } }
@@ -3328,8 +3378,7 @@ export function createDesktopTransaction(options = {}) {
     }
     if (journal.state !== 'applying' && completeState.complete && input.rollbackAfterQuit !== true) {
       if (journal.direction === 'apply') {
-        const proofJournal = withoutOrdinaryProof(journal)
-        const committed = withOrdinaryProofBinding({ ...proofJournal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory })
+        const committed = withOrdinaryProofBinding({ ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory })
         const binding = verifiedReceiptBinding(committed)
         if (binding !== undefined) committed.receiptBinding = binding
         await writeRecord(profileDir, 'committed', committed)

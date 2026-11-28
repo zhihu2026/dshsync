@@ -38,9 +38,8 @@ test('guarded recovery does not bind proof from incomplete pending target eviden
     expectedTransaction,
     runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-incomplete', inventory: await fixture.inventory() }),
   })
-  assert.equal(recovered.status, 'committed', JSON.stringify(recovered))
-  const proof = (await restarted.status()).lastCommitted.proof
-  assert.ok(proof === undefined || proof.verificationState === 'unverified')
+  assert.equal(recovered.ok, false, JSON.stringify(recovered))
+  assert.equal((await restarted.status()).lastCommitted, null)
 })
 
 test('immediate live file mode and bytes must match approved effect', async () => {

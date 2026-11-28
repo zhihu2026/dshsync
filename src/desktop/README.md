@@ -60,8 +60,13 @@ bytes as proof; callers must compare `rawAfterDigest` with a fresh
 `localDigest()` and bind the other identity fields to their own attempt. The
 proof is issued only when the persisted target preserves complete package,
 source, enablement, row, order and DSH identity evidence and the committed
-verification used the activation strength required by that route. Immediate
-disk-only commits may verify selected bytes and versions without loaded-Host
+verification used the activation strength required by that route. Ordinary
+journals written by this protocol carry an internal `ordinaryProofProtocol`
+marker and a continuity binding refreshed at each recoverable checkpoint; a
+marked journal whose approved evidence changed is rejected before recovery
+acts. Pre-protocol journals, including ones with `semanticIdentity`, recover
+under the legacy contract and never mint ordinary proof. Immediate disk-only
+commits may verify selected bytes and versions without loaded-Host
 origin; guarded activation recovery requires the real loaded origin and
 version for the active target. Portable file effects and final control
 bytes/modes are rechecked on every immediate completion path before proof.
