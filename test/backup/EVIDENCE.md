@@ -96,7 +96,7 @@ node --test 'test/*/*.test.mjs'        # 551 tests, 548 pass, 3 pre-existing ski
 
 (`/tmp/m11-clean-scoped.log`, `/tmp/m11-clean-full.log`.)
 
-Committed-tip verification (`git archive` of commit **284ded9** extracted to
+Committed-tip verification (`git archive` of commit **958bc47** extracted to
 `/tmp/m11-tip`, no `.git`, no build outputs):
 
 ```sh
@@ -105,7 +105,7 @@ node --test 'test/backup/*.test.mjs'   # 22 pass, 0 fail, 0 skipped
 node --test 'test/*/*.test.mjs'        # 551 tests, 548 pass, 3 pre-existing skips, 0 fail
 ```
 
-(`/tmp/m11-tip-scoped.log`, `/tmp/m11-tip-full.log`.)
+(`/tmp/m11-tip2-scoped.log`, `/tmp/m11-tip2-full.log`.)
 
 ## Task evidence map
 
