@@ -978,3 +978,62 @@ Deliverables at `5714280`:
   `list` returned `nested`/`x.txt`, owner status rc.5 with coordinator available.
 - Exact suite **127/127**. M4/M5/M6 remain unmerged; M8 owns merged product
   acceptance.
+
+## 22. Reviewer-d round: original apply revision, full settings mirror, undo split
+
+Reviewed exact tip `68c8f8e`; fixes at `87e842e`, `5487b43` (M6 runningHost),
+docs after. RED came from reviewer-d's exact M6 source comparison and the
+checked-in contract fixtures; GREEN is the native controller → real owner
+projection → M6-shaped coordinator tests plus mount-port/scheduler fixtures.
+
+1. **Second rejoin confirmation uses the coordinator's original revision (P1).**
+   After conflict choices, M6 returns the recomputed resolved plan plus the
+   original `observation.planRevision` and keeps its `lastPreview` there. The
+   page displays the resolved plan but binds consent to the observation, and the
+   second click now sends `observation.planRevision` (not the resolved plan
+   revision) with the retained exact choices and `confirmFirstPull:true`. The
+   fixture coordinator rejects any other revision as `revision-mismatch`, so the
+   test proves the real M6 request gate rather than accepting any revision.
+2. **Full settings mirror before automatic effects (P1).** A fresh mount starts
+   unreconciled even with credentials already restored; the first enabled tick
+   must call M6 `updateSettings` with full current mode/canonical categories/
+   interval before `automaticTick`. A successful Follow (partial follow+interval
+   patch) never signs full reconciliation, so a later tick still performs the
+   complete mirror. M6 mirror callbacks persist through the actual
+   `createSettingsPort`. Restart tests use an independent fresh coordinator call
+   log, proving `updateSettings(full)` then `automaticTick` after restart.
+3. **Ordinary undo vs restore undo stay independent (P2).** A successful restore
+   no longer overwrites the ordinary `undoRevision` (M6 aliases its
+   `undoRevision` to the restore receipt); `lastRestore.restoreRevision` and
+   `sync.restoreRevision` carry the restore receipt. Ordinary Undo/Undo Restore
+   requests and button availability merge the authoritative top-level receipt,
+   `sync.undoRevision`/`restoreRevision` and availability without cross-vetoing:
+   a first Apply exposes its new receipt immediately even when the old status
+   said `undoAvailable:false`, and restore does not make Undo send a restore
+   receipt. Recovery's authoritative null receipts still clear both.
+
+4. **Trusted runningHost recovery (new M6 pin).** M6 `2fc6ce9` accepts
+   `recover({runningHost:{bootId,inventory}})`. `index.mjs` now provides a
+   trusted provider from the mounted M5 host adapter (`hostBootId()` plus
+   `readInventory()`), and `service.recover` forwards it only when status marks
+   `restartRequired:true`; it sends no `expectedTransaction`/journal identity.
+   Non-restart recovery calls `recover()` with no input, and a provider failure
+   omits `runningHost`. M6 remains the owner of the WAL↔M5 identity proof and
+   reports unverified/mismatch without effect. `c0af466` stays frozen for M8;
+   M6's automaticTick foreground-observation preservation pin remains open.
+
+Deliverables at `5487b43`:
+- Dependency-free M7 pack: **16 files, 45,633 bytes**, SHA-256
+  `1b103bbf3e33ab91af1cc8bd41909403b26006396dbba3c4c2f33e3073d19515`.
+- Full diagnostic assembly (M7 `5487b43`, M4 `a8d8aa1`, M5 `880f589`, M6
+  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 284,088 bytes**,
+  SHA-256 `abb91e6cfd7018c02f7043b6c1605688106b3fa6d786619a741457f4bf4d0f5d`.
+  M4's `a8d8aa1` is capture-only; `anchor-read` remains 69,448 bytes, 0755,
+  sha `6d67bc32…a5`, source `85b5285d…21`, both slices minos 12.0, arm64
+  signed/x86_64 unsigned.
+- Isolated rc.5 install at the identical `6f64752` artifact: bundle active
+  (`include:dshsync`), helper 755, `verify-native.sh` OK, bounded read exact
+  bytes/mode, bounded `list` `nested`/`x.txt`, owner status rc.5 + coordinator
+  available. The artifact hash is unchanged at `a8d8aa1`.
+- Exact suite **132/132**. M4/M5/M6 remain unmerged; M8 owns merged product
+  acceptance and the M6 automaticTick preservation pin.
