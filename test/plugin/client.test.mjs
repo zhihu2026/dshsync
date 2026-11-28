@@ -255,6 +255,30 @@ test('apply sends revision, explicit seed and conflict choices; restart pending 
   assert.match(snapshot.notice.message, /quit|reopen|restart/i)
 })
 
+test('a blocked apply notice shows safe refusal codes, never a path or value', async () => {
+  const { controller, table } = harness()
+  table.apply = {
+    status: 'blocked',
+    code: 'projection-incomplete',
+    message: 'the projection omitted a changed protected file',
+    refusals: [
+      { area: 'file', reason: 'private-profile', path: 'skills/example/linked-profile.yml' },
+      { area: 'config', key: 'plugin-config:llm#apiKey', reason: 'device-local-field', value: 'secret-value' },
+    ],
+  }
+  await controller.load()
+  controller.selectConflict('plugin:beta', 'remote')
+  controller.setSeed(true)
+  await controller.apply()
+  const notice = controller.getSnapshot().notice
+  assert.equal(notice.kind, 'error')
+  assert.match(notice.message, /projection-incomplete/)
+  assert.match(notice.message, /file:private-profile/)
+  assert.match(notice.message, /config:device-local-field/)
+  assert.equal(notice.message.includes('skills/example'), false)
+  assert.equal(notice.message.includes('secret-value'), false)
+})
+
 function harnessWithPreview(preview, statusOverrides = {}) {
   const plugin = loadPlugin()
   const calls = []

@@ -17,7 +17,7 @@ const PLAN_KEYS = ['mode', 'status', 'firstJoin', 'firstJoinAuthority', 'categor
 const ITEM_KEYS = ['key', 'kind', 'category', 'action', 'item', 'previousLocal', 'previousRemote', 'overwritesLocal', 'overwritesRemote', 'resolution', 'fingerprint']
 const CONFLICT_KEYS = ['key', 'kind', 'category', 'reason', 'base', 'local', 'remote', 'choices', 'fingerprint']
 const LOCAL_ONLY_KEYS = ['key', 'kind', 'category', 'label', 'reason', 'action']
-const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'namespace', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured']
+const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'namespace', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured', 'refusals']
 const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'lastResult', 'lastRestore', 'undoRevision']
 const DEVICE_KEYS = ['id', 'name', 'version', 'current', 'upgradeRequired', 'trusted']
 
@@ -87,6 +87,7 @@ export function projectResult(result, secrets = []) {
   if (isPlainObject(result.pending)) out.pending = pickKeys(result.pending, ['kind', 'reason', 'headGeneration', 'attemptedRevisionId'], secrets)
   if (isPlainObject(result.changed)) out.changed = pickKeys(result.changed, ['local', 'remote', 'applied', 'skipped', 'conflicts'], secrets)
   if (isPlainObject(result.replacement)) out.replacement = sanitizeValue(result.replacement, secrets, 2)
+  if (Array.isArray(result.refusals)) out.refusals = result.refusals.map(entry => pickKeys(entry, ['area', 'reason', 'key', 'name', 'category'], secrets, 2))
   if (Array.isArray(result.keys)) out.keys = result.keys.map(key => redactText(String(key), secrets))
   return out
 }

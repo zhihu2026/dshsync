@@ -50,3 +50,40 @@ test('the Remote preview wrapper preserves a ready plan/observation/localOnly', 
   assert.equal(value.observation.headGeneration, 'hg-1')
   assert.equal(value.localOnly[0].reason, 'device-local-field')
 })
+
+test('a blocked apply keeps its safe refusal list for acceptance audit', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') }); await settings.load()
+  const coordinator = createFakeCoordinator({
+    async apply(input) {
+      this.calls.push(['apply', input])
+      return {
+        status: 'blocked',
+        operation: 'apply',
+        code: 'projection-incomplete',
+        replacement: { localCount: 0, remoteCount: 0, keys: [] },
+        refusals: [
+          { area: 'file', reason: 'private-profile', path: 'skills/example/linked-profile.yml' },
+          { area: 'config', key: 'plugin-config:llm#apiKey', reason: 'device-local-field' },
+          { area: 'plugin', name: 'example-plugin', reason: 'not-installed', value: 'should-not-surface' },
+        ],
+        message: 'the projection omitted a changed protected file',
+      }
+    },
+  })
+  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets: createSecretStore({ credentials: createMemoryCredentials() }), desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator }, hostCwd: '/Users/private/host-cwd', hostHome: '/Users/private/home',
+  })
+  const value = await service.apply({ revision: 'rev-1', choices: [], seed: false })
+  assert.equal(value.status, 'blocked')
+  assert.equal(value.code, 'projection-incomplete')
+  assert.equal(value.message, 'the projection omitted a changed protected file')
+  assert.deepEqual(value.refusals, [
+    { area: 'file', reason: 'private-profile' },
+    { area: 'config', key: 'plugin-config:llm#apiKey', reason: 'device-local-field' },
+    { area: 'plugin', name: 'example-plugin', reason: 'not-installed' },
+  ], 'safe codes/categories/identifiers only; no path or values')
+  assert.equal(JSON.stringify(value).includes('/Users/private'), false)
+  assert.deepEqual(coordinator.calls.at(-1), ['apply', { revision: 'rev-1', choices: [], seed: false, confirmFirstPull: false }])
+})

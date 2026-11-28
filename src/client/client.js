@@ -295,7 +295,11 @@ window.__ModuleLoader__.load({
     }
 
     function noticeForStatus(status, result) {
-      const detail = result?.pending?.reason ?? result?.reason ?? result?.code ?? result?.status ?? 'unknown'
+      const refused = Array.isArray(result?.refusals)
+        ? result.refusals.map(entry => `${entry?.area ?? 'item'}:${entry?.reason ?? 'refused'}`).join(', ')
+        : ''
+      const base = result?.pending?.reason ?? result?.reason ?? result?.code ?? result?.status ?? 'unknown'
+      const detail = refused.length > 0 ? `${base} (${refused})` : base
       switch (status) {
         case 'applied': return { kind: 'ok', code: 'noticeOk', params: { message: detail }, message: `Applied (${detail})` }
         case 'noop': return { kind: 'ok', code: 'noticeOk', params: { message: detail }, message: 'No changes' }
