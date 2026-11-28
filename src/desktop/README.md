@@ -57,11 +57,15 @@ proof: {
 `rawBeforeDigest` and `rawAfterDigest` are derived only from the committed
 record's persisted images. The status adapter does not relabel current disk
 bytes as proof; callers must compare `rawAfterDigest` with a fresh
-`localDigest()` and bind the other identity fields to their own attempt. Old
-or malformed records with partial proof-bearing fields return
-`proof: { verificationState: 'unverified' }`; older records without proof
-inputs retain the legacy commit summary. This proof is internal status data and
-is not included in user-facing status projections.
+`localDigest()` and bind the other identity fields to their own attempt. The
+proof is issued only when the persisted target preserves complete package,
+source, enablement, row, order and DSH identity evidence and the committed
+verification used loaded-Host activation. Deferred traces, including any
+receipt binding or unfinished deferred plan, are excluded from the ordinary
+branch. Legacy records without the complete proof inputs retain the legacy
+commit summary; records with partial or inconsistent proof-bearing fields
+expose `proof: { verificationState: 'unverified' }`. This proof is internal
+status data and is not included in user-facing status projections.
 
 For a verified deferred live apply, internal `status().lastCommitted` retains
 `state`, `transactionId` and `committedAt` and adds:

@@ -121,7 +121,7 @@ test('independent attempts with identical target semantics remain distinct by pl
   assert.notEqual(committed.proof.planRevision, 'same-semantics-first')
 })
 
-test('legacy and malformed committed records remain readable as unverified proof', async () => {
+test('partial and malformed committed records remain readable as unverified proof', async () => {
   const fixture = await makeFixture()
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   await tx.apply(await committedRequest(fixture, 'ordinary-legacy-attempt'))
