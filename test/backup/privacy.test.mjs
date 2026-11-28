@@ -1,0 +1,276 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { snapshotEntries } from '../../src/snapshot/index.mjs';
+import {
+  createZip,
+  packSnapshot,
+  readZip,
+  seal,
+  unseal,
+} from '../../src/vault/index.mjs';
+import {
+  createLocalBackupService,
+  validateBackupImport,
+} from '../../src/backup/index.mjs';
+import {
+  CANARY,
+  DSH_VERSION,
+  PASSPHRASE,
+  makeSnapshot,
+  makeTemp,
+  scanEntries,
+  scanLatin1,
+  writeJson,
+  writeText,
+} from './helpers.mjs';
+
+const CANARY_VALUES = Object.freeze(Object.values(CANARY));
+
+async function profileFixture(t) {
+  const home = await makeTemp(t, 'm11-profile');
+  const dshHome = join(home, 'dsh');
+  const agentsHome = join(home, 'agents');
+  const profileDir = join(dshHome, 'profiles', 'desktop');
+  const privateDir = join(dshHome, 'Device-Private-Profile');
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(agentsHome, { recursive: true });
+
+  await writeJson(join(profileDir, 'package.json'), {
+    name: 'dsh-profile-desktop',
+    private: true,
+    dependencies: {},
+    dsh: { profile: { bundles: [] } },
+  });
+  await writeText(join(agentsHome, 'AGENTS.md'), '# Agents\n\nBenign portable instructions.\n');
+  await writeText(join(agentsHome, 'skills', 'alpha', 'SKILL.md'), '---\nname: alpha\n---\nPortable skill body.\n');
+
+  await writeText(join(dshHome, '.env'), `DSH_API_KEY=${CANARY.apiKey}\nDSH_LOGIN=${CANARY.login}\n`);
+  await writeText(join(dshHome, '.credentials.yaml'), `token: ${CANARY.credential}\n`);
+  await writeText(join(agentsHome, '.credentials.yaml'), `token: ${CANARY.credential}\n`);
+  await writeText(
+    join(profileDir, 'cordis.patch.yml.bak-123456'),
+    `# private profile backup ${CANARY.deviceProfile}\n`,
+  );
+  await writeText(
+    join(privateDir, 'device.json'),
+    `${JSON.stringify({ profile: CANARY.deviceProfile, login: CANARY.login })}\n`,
+  );
+  return { home, dshHome, agentsHome, profileDir, privateDir };
+}
+
+async function makeBackups(t, label = 'm11-backups') {
+  const root = await makeTemp(t, label);
+  const directory = join(root, 'selected backup folder');
+  await mkdir(directory);
+  const service = await createLocalBackupService({ directory, passphrase: PASSPHRASE });
+  return { root, directory, service };
+}
+
+async function makeTargetProfile(t) {
+  const root = await makeTemp(t, 'm11-target');
+  const profileDir = join(root, 'profiles', 'desktop');
+  await mkdir(profileDir, { recursive: true });
+  const files = {
+    'package.json': '{"name":"target-profile"}\n',
+    'cordis.patch.yml': 'plugins: {}\n',
+  };
+  for (const [name, text] of Object.entries(files)) await writeText(join(profileDir, name), text);
+  return { root, profileDir, files };
+}
+
+async function readTarget(profileDir, files) {
+  const result = {};
+  for (const name of Object.keys(files)) result[name] = await readFile(join(profileDir, name), 'utf8');
+  return result;
+}
+
+test('synthetic API key, login and private Profile markers never enter a backup ZIP', async (t) => {
+  const fixture = await profileFixture(t);
+  const { directory, service } = await makeBackups(t);
+
+  const version = await service.captureAndBackup({
+    profileDir: fixture.profileDir,
+    dshHome: fixture.dshHome,
+    agentsHome: fixture.agentsHome,
+    dshVersion: DSH_VERSION,
+    hostCwd: fixture.home,
+    hostHome: fixture.home,
+    privatePaths: [fixture.privateDir],
+    pluginConfigs: [{
+      id: 'row-secret',
+      name: '@acme/secret-plugin',
+      config: {
+        apiKey: CANARY.apiKey,
+        login: CANARY.login,
+        deviceProfile: { path: CANARY.deviceProfile, login: CANARY.login },
+      },
+    }],
+  });
+
+  const env = await readFile(join(fixture.dshHome, '.env'), 'utf8');
+  assert.ok(env.includes(CANARY.apiKey));
+  assert.ok(env.includes(CANARY.login));
+  const device = await readFile(join(fixture.privateDir, 'device.json'), 'utf8');
+  assert.ok(device.includes(CANARY.deviceProfile));
+  const credentials = await readFile(join(fixture.dshHome, '.credentials.yaml'), 'utf8');
+  assert.ok(credentials.includes(CANARY.credential));
+
+  const raw = await readFile(version.path);
+  const entries = readZip(unseal(raw, PASSPHRASE));
+  assert.deepEqual(scanEntries(entries, CANARY_VALUES), []);
+  assert.deepEqual(scanLatin1(raw, CANARY_VALUES), []);
+
+  const paths = entries.map((entry) => entry.path);
+  assert.ok(paths.includes('snapshot.json'));
+  assert.ok(paths.includes('files/instruction/agents-home/AGENTS.md'));
+  assert.ok(paths.includes('files/skill/agents-home/alpha/SKILL.md'));
+  for (const path of paths) {
+    assert.equal(path.includes('profiles/desktop'), false, path);
+    assert.equal(path.includes('.credentials'), false, path);
+    assert.equal(path.includes('.env'), false, path);
+    assert.equal(path.includes('Device-Private-Profile'), false, path);
+  }
+
+  const manifest = Buffer.from(entries.find((entry) => entry.path === 'snapshot.json').data).toString('utf8');
+  assert.equal(manifest.includes(fixture.dshHome), false);
+  assert.equal(manifest.includes(fixture.profileDir), false);
+  assert.deepEqual(scanLatin1(raw, [fixture.dshHome, fixture.profileDir]), []);
+  assert.equal(directory.startsWith(fixture.dshHome), false);
+  assert.equal(directory.startsWith(fixture.agentsHome), false);
+});
+
+test('exported archive stays sealed, portable and independently reopenable', async (t) => {
+  const { directory, service } = await makeBackups(t);
+  const snapshot = makeSnapshot({ agentsText: '# Export me\n' });
+  const version = await service.backupNow({ snapshot });
+
+  const exported = await service.exportVersion(version.id);
+  assert.equal(exported.filename, version.id);
+  assert.deepEqual(exported.bytes, await readFile(join(directory, version.id)));
+  assert.equal(exported.envelopeSha256, createHash('sha256').update(exported.bytes).digest('hex'));
+  assert.equal(exported.bytes.subarray(0, 8).toString('ascii'), 'DSHSEAL1');
+  assert.notEqual(exported.bytes.subarray(0, 4).toString('binary'), 'PK\x03\x04');
+  assert.deepEqual(scanLatin1(exported.bytes, ['# Export me']), []);
+
+  const entries = readZip(unseal(exported.bytes, PASSPHRASE));
+  for (const entry of entries) {
+    assert.equal(entry.path.startsWith('/'), false);
+    assert.equal(entry.path.includes('\\'), false);
+    assert.equal(entry.path.split('/').includes('..'), false);
+  }
+  assert.deepEqual(entries.map((entry) => entry.path), [
+    'snapshot.json',
+    'files/instruction/agents-home/AGENTS.md',
+  ]);
+
+  const revalidated = await validateBackupImport(exported.bytes, {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(revalidated.ok, true);
+  assert.deepEqual(revalidated.preview.snapshot.items, snapshot.items);
+});
+
+test('wrong passphrase, DSH mismatch and malformed archives never yield an apply plan', async (t) => {
+  const { service } = await makeBackups(t);
+  const target = await makeTargetProfile(t);
+  const before = await readTarget(target.profileDir, target.files);
+  const snapshot = makeSnapshot({ agentsText: '# Import validation\n' });
+  const archive = packSnapshot(snapshotEntries(snapshot), PASSPHRASE);
+
+  const wrong = await validateBackupImport(archive, {
+    passphrase: 'a different independent passphrase',
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.code, 'WRONG_PASSPHRASE');
+  assert.equal(wrong.preview, null);
+  assert.equal(wrong.applyPlan, null);
+
+  const mismatchedBoard = await validateBackupImport(archive, {
+    passphrase: PASSPHRASE,
+    dshVersion: '0.2.3',
+  });
+  assert.equal(mismatchedBoard.ok, false);
+  assert.equal(mismatchedBoard.code, 'DSH_VERSION_MISMATCH');
+  assert.equal(mismatchedBoard.applyPlan, null);
+  assert.equal(mismatchedBoard.issues.some((issue) => issue.actual === DSH_VERSION), true);
+
+  const foreignSnapshot = packSnapshot(
+    snapshotEntries(makeSnapshot({ dshVersion: '0.2.2-rc.4' })),
+    PASSPHRASE,
+  );
+  const mismatchedArchive = await validateBackupImport(foreignSnapshot, {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(mismatchedArchive.code, 'DSH_VERSION_MISMATCH');
+  assert.equal(mismatchedArchive.applyPlan, null);
+
+  const truncated = await validateBackupImport(archive.subarray(0, archive.length - 4), {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(truncated.ok, false);
+  assert.equal(truncated.code, 'MALFORMED_ARCHIVE');
+  assert.equal(truncated.preview, null);
+  assert.equal(truncated.applyPlan, null);
+
+  const notEncrypted = await validateBackupImport(createZip(snapshotEntries(snapshot)), {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(notEncrypted.ok, false);
+  assert.equal(notEncrypted.code, 'NOT_ENCRYPTED');
+  assert.equal(notEncrypted.applyPlan, null);
+
+  const notZip = await validateBackupImport(seal(Buffer.from('this is not zipped'), PASSPHRASE), {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(notZip.code, 'MALFORMED_ARCHIVE');
+
+  const extraEntry = await validateBackupImport(
+    seal(createZip([...snapshotEntries(snapshot), { path: 'extra.txt', data: Buffer.from('extra') }]), PASSPHRASE),
+    { passphrase: PASSPHRASE, dshVersion: DSH_VERSION },
+  );
+  assert.equal(extraEntry.code, 'MALFORMED_ARCHIVE');
+  assert.equal(extraEntry.applyPlan, null);
+
+  assert.equal(service.applyImport, undefined);
+  assert.deepEqual(await readTarget(target.profileDir, target.files), before);
+});
+
+test('a valid import returns only a preview and never writes the target profile', async (t) => {
+  const { service } = await makeBackups(t);
+  const target = await makeTargetProfile(t);
+  const before = await readTarget(target.profileDir, target.files);
+  const snapshot = makeSnapshot({ agentsText: '# Preview only\n' });
+  const archive = packSnapshot(snapshotEntries(snapshot), PASSPHRASE);
+
+  const result = await validateBackupImport(archive, {
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'ok');
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.applyPlan, null);
+  assert.equal(result.preview.format, 'dshsync/snapshot@1');
+  assert.equal(result.preview.source.dshVersion, DSH_VERSION);
+  assert.equal(result.preview.itemCount, snapshot.items.length);
+  assert.deepEqual(result.preview.snapshot.items, snapshot.items);
+  assert.deepEqual(result.preview.entries.map((entry) => entry.path), [
+    'snapshot.json',
+    'files/instruction/agents-home/AGENTS.md',
+  ]);
+  for (const entry of result.preview.entries) {
+    assert.equal(entry.path.startsWith('/'), false);
+    assert.equal(entry.path.split('/').includes('..'), false);
+  }
+
+  assert.deepEqual(await readTarget(target.profileDir, target.files), before);
+});
