@@ -1418,6 +1418,10 @@ export function createSyncEngine(ports = {}) {
         }
         const scopedCategories = JSON.stringify([...(planObject.categories ?? [])].sort())
           !== JSON.stringify([...(settings.categories ?? [])].sort());
+        const scopedRejoin = (planObject.rejoinCategories ?? []).length > 0 || (planObject.releasedKeys ?? []).length > 0;
+        if (scopedCategories && !scopedRejoin && planObject.status === 'ready') {
+          return { status: 'blocked', operation: 'apply', code: 'scoped-base-unsupported', message: '部分分类的执行会推进未采用范围的共同基线，已拒绝。', planRevision: planObject.revision };
+        }
         if (planObject.status === 'noop') {
           const headForBase = !scopedCategories && prepared.remote.head ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null } : null;
           completeOperation(state, {
@@ -1558,6 +1562,15 @@ export function createSyncEngine(ports = {}) {
       excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
       firstJoinAuthority: authority,
       choices,
+      localDshVersion: context.local.dshVersion,
+      approvedHead: context.remote.head
+        ? {
+          revision: context.remote.head.revision ?? null,
+          generation: context.remote.head.generation ?? null,
+          validator: context.remote.validator ?? null,
+          rawDigest: context.remote.headRead?.raw ? sha256Hex(Buffer.from(context.remote.headRead.raw)) : null,
+        }
+        : null,
       approvedSnapshotDigest,
       approvedLocalDigest,
       approvedTransactionDigest,
@@ -2406,6 +2419,7 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: record.planRevision,
+          localDshVersion: local.dshVersion,
           approvedSnapshotDigest,
           approvedLocalDigest: approvedSemanticDigest,
           approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
@@ -2597,6 +2611,7 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: planObject.revision,
+          localDshVersion: recheck.local.dshVersion,
           approvedSnapshotDigest,
           approvedLocalDigest: approvedSemanticDigest,
           approvedTransactionDigest: typeof desktop.localDigest === 'function' ? restoreLocalDigest : null,
@@ -2775,6 +2790,7 @@ export function createSyncEngine(ports = {}) {
         }
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
+          localDshVersion: local.dshVersion,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
           expectedAfterDigest, expectedAfterSnapshotDigest,
           remoteBefore: { generation: headRead?.head?.generation ?? null, revision: headRead?.head?.revision ?? null, validator: headRead ? (headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null) : null, peerFingerprint: peerNow?.fingerprint ?? null },
@@ -3213,8 +3229,24 @@ export function createSyncEngine(ports = {}) {
         if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
+        let localIdentityNow = null;
+        try {
+          localIdentityNow = await captureLocal();
+        } catch {
+          if (!localOnlyRecovery) return { status: 'blocked', operation: 'recover', code: 'recovery-capture-failed', message: '恢复前无法读取本机状态。', pending: sanitizePending(op) };
+        }
+        if (localIdentityNow && typeof op.localDshVersion === 'string'
+          && tryIdentity(localIdentityNow.dshVersion) !== tryIdentity(op.localDshVersion)) {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-local-version-changed', message: '本机 DSH 版本与操作记录不一致，拒绝恢复。', pending: sanitizePending(op) };
+        }
         const targetAttempt = op.target?.revisionId ?? null;
         const targetLanded = Boolean(targetAttempt && recoveryHead?.head && recoveryHead.head.revision === targetAttempt);
+        if (targetLanded && op.committed && op.committed.generation !== null && op.committed.generation !== undefined
+          && op.committed.validator !== null && op.committed.validator !== undefined
+          && op.committed.rawDigest !== null && op.committed.rawDigest !== undefined
+          && !sameHeadObservation(op.committed, headObservation(recoveryHead))) {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-head-representation-changed', message: '落地候选的完整观察与持久化记录不一致，拒绝恢复。', pending: sanitizePending(op) };
+        }
         const expectedRecoveryRevision = op.committed?.revision ?? (op.kind === 'undo' || op.kind === 'restoreUndo' ? null : op.remoteBefore?.revision ?? null);
         if (expectedRecoveryRevision && recoveryHead && !targetLanded) {
           const observed = headObservation(recoveryHead);
@@ -3256,6 +3288,24 @@ export function createSyncEngine(ports = {}) {
           if (headAgain.invalid || !sameHeadObservation(headObservation(recoveryHead), headObservation(headAgain))
             || peerAgain.fingerprint !== recoveryPeer?.fingerprint) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
+          }
+        }
+        if (typeof desktop.status === 'function' && op.kind !== 'repairRemote') {
+          let desktopStatus;
+          try { desktopStatus = await desktop.status(); } catch {
+            return { status: 'unknown', operation: 'recover', code: 'desktop-status-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-status-failed', restartRequired: false } };
+          }
+          if (desktopStatus?.transaction) {
+            if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
+              return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
+            }
+            if (typeof desktopStatus.transaction.direction === 'string' && desktopStatus.transaction.direction !== 'apply') {
+              return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务方向与待恢复操作不一致。', pending: sanitizePending(op) };
+            }
+            const journalPlan = desktopStatus.transaction.planRevision;
+            if (typeof journalPlan === 'string' && typeof op.planRevision === 'string' && journalPlan !== op.planRevision) {
+              return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的计划不一致。', pending: sanitizePending(op) };
+            }
           }
         }
         if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote') {
@@ -3460,7 +3510,10 @@ export function createSyncEngine(ports = {}) {
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
               remotePublished: !localOnlyRecovery,
-              headForBase: localOnlyRecovery ? null : { revision: op.committed?.revision ?? null, generation: op.committed?.generation ?? null },
+              headForBase: localOnlyRecovery ? null : {
+                revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
+                generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
+              },
             });
             if (mapped) {
               await writeState(state);

@@ -563,8 +563,20 @@ export async function createSyncCoordinator(input = {}) {
     return stamp(result);
   }
 
+  async function preserveOnRefusal(work) {
+    const before = await currentState();
+    const result = await work();
+    const after = await currentState();
+    if (result && ['blocked', 'stale-preview', 'conflict'].includes(result.status)
+      && before.operation === null && after.operation === null
+      && before.connectionId !== after.connectionId) {
+      await stateStore.write(before);
+    }
+    return result;
+  }
+
   async function apply(options = {}) {
-    return getEngine().then((active) => active.apply(options)).then(stamp);
+    return preserveOnRefusal(() => getEngine().then((active) => active.apply(options)).then(stamp));
   }
 
   async function follow(options = {}) {
@@ -610,7 +622,7 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function syncNow(options = {}) {
-    return getEngine().then((active) => active.syncNow(options)).then(stamp);
+    return preserveOnRefusal(() => getEngine().then((active) => active.syncNow(options)).then(stamp));
   }
 
   async function recover() {

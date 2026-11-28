@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 96
-# pass 96
+# tests 100
+# pass 100
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 70 total, pass 10, fail 0, skipped 60
+# tests 74 total, pass 11, fail 0, skipped 63
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 96/96 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 100/100 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **96 tests / 96 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **100 tests / 100 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -357,3 +357,13 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 ### 未完成
 
 - P1.1/P1.2/P1.5/P1.7/P1.9 的完整语义（M5 journal 绑定、纯拉取 verified base、bundle-order 自动补发、reset-on-reject、partial ready 阻断）未全部实现；真实 M5 order toggle、Apache 与 M7/M8 packaged F1/F2 未运行。
+
+
+## R7（reviewer-f 五项收尾）证据
+
+- P1.1：恢复前读取本机快照并比较持久化 `localDshVersion`；读取只读 `desktop.status()`，invalid/needs-attention journal 与方向/planRevision 不匹配即 `desktop-journal-needs-attention`/`desktop-transaction-mismatch`，不调用 recover；落地 committed 且 generation/validator/raw 均可比较时要求完整一致。M5 只读 identity 的 id/digests 字段已向 M5 owner 提出；当前只绑定可用字段，缺 identity 时不盲目 recover。
+- P1.2：纯拉取重放 `headForBase` 使用 committed → remoteBefore → approvedHead revision；新增 replay pure-pull 测试断言 base 指向实际服务器 revision。
+- P1.5：package 替换/移除 managed 非 last slot 时，若 order 未变化也发送 `order:{bundles: target.bundleOrder, managedSlots}` 作为声明不变量；纯 enabled-row reorder 在 M5 前 `row-order-unsupported` 拒绝。
+- P1.7：未绑定 WAL 拒绝 rebind；facade `apply`/`syncNow` 在连接 reset 后返回 blocked/stale/conflict 时恢复操作前 state（base/undo/ledger/connection），新增“refused apply 保留旧 state”测试。
+- P1.9：partial-category ready 且无 rejoin/release 时 `scoped-base-unsupported` 拒绝；no-op 不推进未选分类 base；first join 先于 rejoin。
+- 未完成：M5 journal id/digest 绑定等待 M5 owner 只读 contract；真实 M5 order toggle/Host apply、Apache、M7/M8 packaged F1/F2 未运行。

@@ -356,7 +356,12 @@ export function buildDesktopPort(options = {}) {
         effect: { key: 'order:rows', kind: 'order', reason: 'row-order-unsupported' },
       };
     }
-    const order = (bundlesPresent || rowsPresent) && orderChanged
+    const packageEffect = (packages.actions ?? []).some((action) => action.action === 'install' || action.action === 'remove');
+    const packageTouchesManagedSlot = (packages.actions ?? []).some((action) => (action.action === 'install' || action.action === 'remove')
+      && managedSlots.includes(action.slot ?? action.name));
+    const orderInvariant = !bundlesPresent && packageEffect && packageTouchesManagedSlot
+      && Array.isArray(effectiveTarget?.bundleOrder) && effectiveTarget.bundleOrder.length > 0;
+    let order = (bundlesPresent || rowsPresent) && orderChanged
       ? {
         ...(bundlesPresent ? {
           bundles: Array.isArray(projectedOrders?.bundles?.effective)
@@ -367,6 +372,9 @@ export function buildDesktopPort(options = {}) {
         ...(rowsPresent ? { rows: managedIds } : {}),
       }
       : null;
+    if (orderInvariant && order === null) {
+      order = { bundles: [...effectiveTarget.bundleOrder], managedSlots };
+    }
     const expectedFileActions = (request.actions ?? []).filter((action) => action.kind === 'file');
     if (expectedFileActions.length > 0 && writes.length === 0 && deletedFiles.length === 0) {
       return {

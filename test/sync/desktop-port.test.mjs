@@ -460,3 +460,32 @@ test('plugin provenance omissions do not block file effects; global omissions do
   assert.equal(blocked.code, 'projection-incomplete');
   assert.deepEqual(blocked.refusals, [{ area: 'file', reason: 'private-boundary-unavailable', category: 'global' }]);
 });
+
+test('a package replacement of a managed non-last slot carries the effective order invariant', async () => {
+  let request = null;
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => fakeSnapshot(),
+    projectSnapshot: ({ snapshot }) => ({
+      files: { writes: [], omissions: [] },
+      plugins: { actions: [{ slot: 'alpha', name: 'alpha', action: 'install', version: '2.1.0' }], blocked: false },
+      configs: { rows: [], changes: [], applied: [], blocked: false },
+      blocked: false,
+      snapshot,
+    }),
+    transaction: { async apply(body) { request = body; return { status: 'committed' }; } },
+    target: {
+      roots: { 'dsh-home': '/tmp/d', 'agents-home': '/tmp/a' },
+      installed: [
+        { slot: 'alpha', name: 'alpha', version: '2.0.0', source: { kind: 'registry' }, contentFingerprint: 'sha256:alpha' },
+        { slot: 'beta', name: 'beta', version: '1.0.0', source: { kind: 'registry' }, contentFingerprint: 'sha256:beta' },
+      ],
+      bundleOrder: ['alpha', 'beta', '@deepseek-ai/dsh-base'],
+      managedSlots: ['alpha', 'beta'],
+    },
+  });
+  const result = await port.apply({ actions: [{ key: 'plugin:alpha', kind: 'plugin', action: 'restore', item: fakeSnapshot().items[0] }] });
+  assert.equal(result.status, 'committed');
+  assert.deepEqual(request.order, { bundles: ['alpha', 'beta', '@deepseek-ai/dsh-base'], managedSlots: ['alpha', 'beta'] });
+});

@@ -237,6 +237,25 @@ test('a pull-only migration publishes the approved new source instead of recordi
   assert.notEqual(after.head.generation, remote.head.generation);
 });
 
+test('a replayed pure pull records the verified remote revision as its base', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  const attempted = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(attempted.status, 'unknown', JSON.stringify(attempted));
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const fresh = engineFor(world, DEVICE_B, { stateStore });
+  const recovered = await fresh.recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'green');
+  const head = await world.stores[DEVICE_A].readHead();
+  assert.equal((await stateStore.read()).baseRevisionId, head.head.revision);
+});
+
 test('a partial-category no-op does not advance the global common base', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
@@ -251,6 +270,42 @@ test('a partial-category no-op does not advance the global common base', { skip:
   assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, baseBefore);
   const full = await world.engines[DEVICE_B].preview({});
   assert.equal(full.plan.items.find((entry) => entry.key.startsWith('file:instruction')).action, 'pull');
+});
+
+test('a partial-category ready apply is refused instead of advancing the unselected base', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const partial = await world.engines[DEVICE_B].preview({ categories: ['plugin'] });
+  assert.equal(partial.status, 'ready', JSON.stringify(partial));
+  const applied = await world.engines[DEVICE_B].apply({ revision: partial.observation.planRevision });
+  assert.deepEqual({ status: applied.status, code: applied.code }, { status: 'blocked', code: 'scoped-base-unsupported' });
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, baseBefore);
+});
+
+test('a refused apply restores the connection record and local base after an unbound rebind', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  const base = world.server.url;
+  const endpoint = (() => { const url = new URL(base); return `${url.origin}${url.pathname.replace(/\/+$/, '')}`; })();
+  const initial = createInitialState({ deviceId: DEVICE_A });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  initial.connectionId = createHash('sha256').update(`${endpoint}\u0000u\u0000${world.vaultId}`).digest('hex');
+  initial.baseRevisionId = 'base-before-refusal';
+  const stateStore = createMemoryStateStore(initial);
+  const before = JSON.stringify(stateStore.snapshot());
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_A], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: base, username: 'u', password: 'p', vaultId: 'other-vault' }) },
+    ports: { state: stateStore },
+  });
+  const result = await coordinator.apply({ revision: 'sha256:unapproved' });
+  assert.equal(result.status, 'stale-preview');
+  assert.equal(JSON.stringify(stateStore.snapshot()), before, 'a refused apply must retain the previous connection/base record');
 });
 
 test('a pending write fences automatic ticks and recovery does not duplicate the publish', { skip: SKIP }, async (t) => {
