@@ -95,6 +95,7 @@ window.__ModuleLoader__.load({
       backupEmpty: '还没有备份版本。',
       backupExport: '导出',
       backupExportChoose: '选择导出文件夹',
+      backupVerify: '验证版本',
       backupImportPath: '导入文件（绝对路径）',
       backupPreview: '校验导入',
       backupPreviewHint: '只读取并校验文件，不写入；应用导入仍需后续明确确认的 Desktop 事务。',
@@ -253,6 +254,7 @@ window.__ModuleLoader__.load({
       backupEmpty: 'No backup versions yet.',
       backupExport: 'Export',
       backupExportChoose: 'Choose export folder',
+      backupVerify: 'Verify version',
       backupImportPath: 'Import file (absolute path)',
       backupPreview: 'Validate import',
       backupPreviewHint: 'Read-only validation; applying an import still needs a later explicit Desktop transaction.',
@@ -1193,6 +1195,16 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async verifyBackupVersion(id) {
+          await controller.run('verifyBackupVersion', async () => {
+            const result = await call('backupVerifyVersion', { id })
+            const current = state.backup ?? {}
+            publish({ backup: { ...current, versions: result.versions ?? current.versions ?? [] }, notice: result.verified?.status === 'ok'
+              ? { kind: 'ok', message: 'Backup version verified' }
+              : { kind: 'error', message: result.verified?.reason ?? result.verified?.status ?? 'Backup version is not usable' } })
+          })
+        },
+
         async exportBackupVersion(id) {
           await controller.run('exportBackupVersion', async () => {
             if (typeof pickDirectory !== 'function') {
@@ -1651,7 +1663,11 @@ window.__ModuleLoader__.load({
             : h('ul', { className: 'dshsync-list' }, ...versions.map(entry => h('li', { key: entry.id ?? 'unknown' },
               h('div', { className: 'dshsync-item' },
                 h('span', { className: 'dshsync-mono' }, `${entry.createdAtIso ?? ''} · ${String(entry.sizeBytes ?? 0)} · ${statusLabels[entry.status] ?? entry.status}`),
-                h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport')))))),
+                h('div', { className: 'dshsync-row' },
+                  entry.status === 'unclassified'
+                    ? h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.verifyBackupVersion(entry.id) } }, t('backupVerify'))
+                    : null,
+                  h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport'))))))),
           h('h4', null, t('backupImportPath')),
           h('div', { className: 'dshsync-row' },
             h(Field, { label: t('backupImportPath') }, h(Input, {

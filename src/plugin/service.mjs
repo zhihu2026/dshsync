@@ -79,6 +79,7 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'backupList',
   'backupExport',
   'backupImportPreview',
+  'backupVerifyVersion',
 ])
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -894,6 +895,29 @@ export class DshSyncService extends ServiceBase {
     return await this.run('backupList', async () => {
       const status = await this.backupStatusValue()
       return { versions: status.versions ?? [], error: status.error ?? null }
+    })
+  }
+
+  async backupVerifyVersion(input) {
+    this.owner()
+    return await this.run('backupVerifyVersion', async () => {
+      const service = await this.backupServiceOrThrow()
+      if (!isPlainObject(input) || typeof input.id !== 'string' || input.id.length === 0) {
+        throw new RemoteError('DSHSYNC_BACKUP_VERSION_INVALID', 'A backup version id is required', {})
+      }
+      const result = await service.verifyVersion(input.id)
+      const status = await this.backupStatusValue()
+      return {
+        verified: {
+          id: typeof result?.id === 'string' ? result.id : input.id,
+          status: typeof result?.status === 'string' ? result.status : 'unclassified',
+          ...(typeof result?.reason === 'string' ? { reason: result.reason } : {}),
+          sizeBytes: Number.isSafeInteger(result?.sizeBytes) ? result.sizeBytes : 0,
+          ...(typeof result?.dshVersion === 'string' ? { dshVersion: result.dshVersion } : {}),
+        },
+        versions: status.versions ?? [],
+        error: status.error ?? null,
+      }
     })
   }
 

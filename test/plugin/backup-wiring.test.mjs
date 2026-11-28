@@ -41,6 +41,12 @@ function fakeBackupModule({ directory, versions = [] } = {}) {
         if (row?.status !== 'ok') throw Object.assign(new Error('not usable'), { code: row?.status === 'locked' ? 'LOCKED_ARCHIVE' : 'FOREIGN_VERSION' })
         return { filename: 'dshsync-backup-20260101T000000Z-1-abcdef12.dshbackup', bytes: Buffer.from('sealed-envelope'), envelopeSha256: 'a'.repeat(64) }
       },
+      async verifyVersion(id) {
+        const row = state.versions.find(entry => entry.id === id)
+        if (row === undefined) throw Object.assign(new Error('unknown'), { code: 'UNKNOWN_VERSION' })
+        row.status = 'ok'
+        return { id: row.id, status: 'ok', sizeBytes: row.sizeBytes ?? 0 }
+      },
       async validateImport(bytes) {
         if (bytes.toString('utf8') !== 'sealed-envelope') return { ok: false, code: 'MALFORMED_ARCHIVE', issues: ['bad'], preview: null, applyPlan: null }
         return { ok: true, code: 'ok', issues: [], preview: { source: 'dsh-desktop', schema: 'dshsync/1', itemCount: 3, fileCount: 1, entries: [{ private: true }], snapshot: { private: true } }, applyPlan: null }
@@ -119,6 +125,17 @@ test('directory, passphrase, settings, list, now, export and import preview stay
   const bad = await service.backupImportPreview({ path: join(backing, 'bad.dshbackup') })
   assert.equal(bad.ok, false)
   assert.equal(bad.code, 'MALFORMED_ARCHIVE')
+})
+
+test('an unclassified row can be verified on demand without deleting or exporting it first', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule({ versions: [{ id: 'unclassified-1', createdAtIso: '2025-01-01T00:00:00.000Z', sizeBytes: 9, status: 'unclassified' }] })
+  const { service } = await harness({ module, directory: backing, passphrase: 'blccgagvbk-hgjjnwvf-zwrbn-4' })
+  const status = await service.backupStatus()
+  assert.equal(status.versions[0].status, 'unclassified')
+  const verified = await service.backupVerifyVersion({ id: 'unclassified-1' })
+  assert.deepEqual(verified.verified, { id: 'unclassified-1', status: 'ok', sizeBytes: 9 })
+  assert.equal(verified.versions[0].status, 'ok')
 })
 
 test('one backup timer polls the owner service only when enabled and configured', async () => {

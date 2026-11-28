@@ -75,7 +75,7 @@ test('undo history survives noop polls and blocked undo, clears only on confirme
 })
 
 test('resumeFollow is a field-level Remote action and forwards key(s)', async () => {
-  assert.equal(REMOTE_ENDPOINTS.length, 27)
+  assert.equal(REMOTE_ENDPOINTS.length, 28)
   assert.ok(REMOTE_ENDPOINTS.includes('resumeFollow'))
   const coordinator = automaticCoordinator({ async resumeFollow(input) { return { status: 'noop', released: input.keys ?? [input.key], code: 'resume-follow-queued' } } })
   const { service } = await harness(coordinator)

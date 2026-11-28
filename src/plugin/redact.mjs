@@ -282,6 +282,7 @@ export function projectBackupPayload(value, secrets = []) {
   }
   if (isPlainObject(value.error)) out.error = pickKeys(value.error, ['code', 'message'], secrets, 2)
   if (Array.isArray(value.issues)) out.issues = value.issues.slice(0, 20).filter(issue => typeof issue === 'string').map(issue => redactText(issue, secrets))
+  if (isPlainObject(value.verified)) out.verified = pickKeys(value.verified, ['id', 'status', 'reason', 'sizeBytes', 'dshVersion'], secrets, 2)
   if (isPlainObject(value.preview)) out.preview = pickKeys(value.preview, ['source', 'schema', 'itemCount', 'fileCount', 'entriesCount'], secrets, 2)
   return out
 }
@@ -344,7 +345,8 @@ export function projectForAction(action, value, secrets = []) {
     case 'backupNow':
     case 'backupList':
     case 'backupExport':
-    case 'backupImportPreview': return projectBackupPayload(value, secrets)
+    case 'backupImportPreview':
+    case 'backupVerifyVersion': return projectBackupPayload(value, secrets)
     case 'updateSettings': return projectSettingsResponse(value, secrets)
     case 'clearLastResult': return projectAction(value, secrets)
     default: return projectAction(value, secrets)
