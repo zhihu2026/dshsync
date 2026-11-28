@@ -1353,6 +1353,47 @@ bundle order.
 The M6 pending-digest gate remains a separate integration dependency; these
 checks make no claim that it is resolved.
 
+## Reviewer-p follow-up
+
+The exact parent was `8a50fad923c7119114f6fc192538a1d40e5d7a19`. In a clean
+archive of that parent, the final `r15-regressions.test.mjs` overlay failed
+both cases: the linked-skill case changed the manifest before refusing, and
+`assert.doesNotReject` caught the deferred-set writer exception. The final
+`r15-driver.test.mjs` overlay also failed both relative-tarball cases, at the
+first layout each exercised. Each driver test uses an explicitly configured,
+initially absent pnpm store, and checks pnpm's reported configuration.
+
+- Portable inverse preflight now checks the planned removal group, including
+  the residual contents of each materialized linked ancestor and the link
+  backup. The inverse writer calls the same precheck. A local note beside two
+  approved skill files leaves the original journal, controls, both approved
+  files and link source untouched; moving the note allows the same bound
+  quit-rollback request to restore the link. This is a synthetic fixture.
+- Staging resolves all non-absolute `file:` manifest specs relative to the
+  target profile, including `file:archives/keep.tgz`. Original importer
+  specifiers are restored as quoted YAML scalars, so an existing
+  `file:../../fixtures/keep #2.tgz` survives target frozen install. The
+  unmodified full product driver tests both spellings in space/comma shared
+  roots with hoisted and isolated linkers. Its local-keep and v1/v2 archives
+  are generated from isolated local source; it checks target manifest spelling,
+  both installed fingerprints, selected version, complete bundle order and
+  identical control digest after the deliberately failed update. These are
+  real bundled-pnpm disk proofs, not Host activation proofs.
+- Deferred set and unset now share a typed before-leaf predicate, including
+  the writer's scalar-ancestor check. A local scalar produces a structured
+  conflict before an in-flight effect is recorded; restoring the container
+  permits retry. The stale residue comment was corrected.
+
+The updated full Desktop suite passed 221 tests with no failures or skips,
+including both full-driver tests and the earlier shared-root tests. On product
+commit `39dbf29`, the rebuilt isolated packaged rc.5 Host smoke fixture had SHA-256
+`bd74b01f91caa233b4d9f2149a16a332cbc92bf255ff907b4813d2b7a3a111ba`.
+The owner endpoint returned HTTP 200; v1 and its same-version reinstall
+committed, and the deliberately failing v2 install rolled back with
+previousUsable true and base/web/fixture order. This real Host smoke is
+separate from the synthetic recovery tests above. The current M6 pending
+recovery gate remains a separate dependency and was not verified here.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is

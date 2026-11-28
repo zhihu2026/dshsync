@@ -45,8 +45,13 @@ for (const variant of ['profile', 'hash']) test(`full offline transaction preser
       await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'profile', private: true, dependencies: { 'local-keep': keepSpec }, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'local-keep'] } } }, null, 2) + '\n')
       await writeFile(join(profile, 'pnpm-workspace.yaml'), `packages:\n  - .\nnodeLinker: ${linker}\n`)
       await writeFile(join(profile, 'cordis.patch.yml'), '[]\n')
-      const env = { ...process.env, HOME: home, CI: 'true', npm_config_store_dir: join(shared, 'pnpm-store') }
+      const store = join(shared, 'pnpm-store')
+      const env = { ...process.env, HOME: home, CI: 'true', pnpm_config_store_dir: store }
+      const configuredStore = execFileSync(node, [pnpm, 'config', 'get', 'store-dir'], { cwd: profile, env, encoding: 'utf8' }).trim()
+      assert.equal(configuredStore, store)
+      await assert.rejects(access(store))
       execFileSync(node, [pnpm, 'install', '--ignore-scripts'], { cwd: profile, env, encoding: 'utf8', timeout: 60000 })
+      await access(store)
       const beforeFingerprint = await stagedPackageFingerprint(join(profile, 'node_modules', 'local-keep'))
       const args = JSON.stringify({ profileDir: profile, home, agents: join(home, '.agents'), appPath: app, cliPath: cli, stageRoot, packageTarballs: [join(fixtures, v1), join(fixtures, v2)] })
       let output
@@ -63,7 +68,9 @@ for (const variant of ['profile', 'hash']) test(`full offline transaction preser
       assert.deepEqual(result.enabledOrderBefore, result.enabledOrderAfter, output)
       assert.equal(JSON.parse(await readFile(join(profile, 'package.json'), 'utf8')).dependencies['local-keep'], keepSpec)
       assert.equal(await stagedPackageFingerprint(join(profile, 'node_modules', 'local-keep')), beforeFingerprint)
-      assert.ok(JSON.parse(await readFile(join(profile, 'package.json'), 'utf8')).dsh.profile.bundles.includes('local-keep'))
+      const finalManifest = JSON.parse(await readFile(join(profile, 'package.json'), 'utf8'))
+      const fixtureName = JSON.parse(await readFile(join(here, 'host-fixture', 'fixture-packages', 'v1', 'package.json'), 'utf8')).name
+      assert.deepEqual(finalManifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'local-keep', fixtureName])
     }
   }
 })
