@@ -75,7 +75,7 @@ test('undo history survives noop polls and blocked undo, clears only on confirme
 })
 
 test('resumeFollow is a field-level Remote action and forwards key(s)', async () => {
-  assert.equal(REMOTE_ENDPOINTS.length, 17)
+  assert.equal(REMOTE_ENDPOINTS.length, 18)
   assert.ok(REMOTE_ENDPOINTS.includes('resumeFollow'))
   const coordinator = automaticCoordinator({ async resumeFollow(input) { return { status: 'noop', released: input.keys ?? [input.key], code: 'resume-follow-queued' } } })
   const { service } = await harness(coordinator)
@@ -95,4 +95,96 @@ test('a coordinator status failure degrades the status DTO instead of failing th
   assert.equal(status.sync.code, 'not-configured')
   assert.equal(status.sync.connected, false)
   assert.equal(status.sync.devices.length, 0)
+})
+
+test('an automatic tick mirrors the latest persisted settings before any write', async () => {
+  const coordinator = automaticCoordinator({
+    async updateSettings(input) { this.calls.push(['updateSettings', input]); return input },
+  })
+  const { service, settings } = await harness(coordinator)
+  await settings.update({ mode: 'bidirectional', autoIntervalMinutes: 15, follow: true, categories: { plugins: true, instructions: true, skills: false } })
+  const result = await service.pollScheduled()
+  assert.equal(result.status, 'noop')
+  assert.deepEqual(coordinator.calls[0], ['updateSettings', {
+    mode: 'bidirectional',
+    follow: true,
+    intervalMinutes: 15,
+    categories: ['plugin', 'instruction'],
+  }])
+  assert.deepEqual(coordinator.calls[1], ['automaticTick', {}], 'the reconciled settings land before the tick')
+})
+
+test('a failed settings rebind pauses the tick and retries only after credentials return', async () => {
+  let credentials = false
+  const calls = []
+  const coordinator = {
+    calls,
+    async updateSettings(input) {
+      calls.push(['updateSettings', input])
+      if (!credentials) throw Object.assign(new Error('passphrase missing'), { code: 'passphrase' })
+      return input
+    },
+    async automaticTick() { calls.push(['automaticTick', {}]); return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
+  const { service, settings } = await harness(coordinator)
+  await settings.update({ mode: 'bidirectional', autoIntervalMinutes: 3, follow: true, categories: { plugins: true, instructions: true, skills: false } })
+  const blocked = await service.pollScheduled()
+  assert.equal(blocked.status, 'blocked')
+  assert.equal(blocked.code, 'settings-reconcile-failed')
+  assert.equal(blocked.cause, 'passphrase')
+  assert.equal(calls.some(([method]) => method === 'automaticTick'), false, 'no automatic write runs on stale settings')
+  assert.equal(settings.get().lastResult.code, 'settings-reconcile-failed')
+
+  credentials = true
+  const ticked = await service.pollScheduled()
+  assert.equal(ticked.status, 'noop')
+  assert.deepEqual(calls.filter(([method]) => method === 'updateSettings').at(-1), ['updateSettings', {
+    mode: 'bidirectional', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction'],
+  }])
+  assert.deepEqual(calls.at(-1), ['automaticTick', {}])
+})
+
+test('settings edits and automatic ticks are serialized, including a restart', async () => {
+  const calls = []
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let first = true
+  const coordinator = {
+    calls,
+    async updateSettings(input) {
+      calls.push(['updateSettings', input])
+      if (first) { first = false; await gate }
+      return input
+    },
+    async follow(input) { calls.push(['follow', input]); return input },
+    async automaticTick() { calls.push(['automaticTick', {}]); return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
+  const { service, settings } = await harness(coordinator)
+  await settings.update({ autoIntervalMinutes: 3, follow: true })
+  const poll = service.pollScheduled()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const update = service.updateSettings({ mode: 'bidirectional' })
+  release()
+  await Promise.all([poll, update])
+
+  const tickIndex = calls.findIndex(([method]) => method === 'automaticTick')
+  const secondSettings = calls.map(([method], index) => [method, index]).filter(([method, index]) => method === 'updateSettings' && index > tickIndex)
+  assert.ok(tickIndex >= 0)
+  assert.ok(secondSettings.length >= 1, 'the concurrent settings update ran after the tick, never inside it')
+
+  const persisted = createLocalSettings({ file: join((await tempDir()), 'settings.json') })
+  const stored = settings.get()
+  await persisted.update({ mode: stored.mode, follow: stored.follow, autoIntervalMinutes: stored.autoIntervalMinutes, categories: stored.categories, approvedSourceRoots: stored.approvedSourceRoots })
+  const restarted = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings: persisted,
+    secrets: createSecretStore({ credentials: createMemoryCredentials() }),
+    desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator },
+  })
+  await restarted.pollScheduled()
+  assert.deepEqual(calls.filter(([method]) => method === 'updateSettings').at(-1), ['updateSettings', {
+    mode: 'bidirectional', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'],
+  }], 'a restarted Host reconciles the persisted mode before its first tick')
 })

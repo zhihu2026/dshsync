@@ -25,11 +25,11 @@ function methodOf(name) {
 }
 
 test('every Remote method is a default-free signature rc.5 SRC reflection accepts', () => {
-  assert.equal(REMOTE_ENDPOINTS.length, 17)
+  assert.equal(REMOTE_ENDPOINTS.length, 18)
   for (const name of REMOTE_ENDPOINTS) {
     const parameters = parameterList(methodOf(name))
     assert.equal(parameters.includes('='), false, `${name} must not declare a default parameter (rc.5 rejects defaults)`)
-    if (name !== 'status' && name !== 'devices' && name !== 'forgetPassphrase' && name !== 'forgetWebDav' && name !== 'clearLastResult') {
+    if (name !== 'status' && name !== 'devices' && name !== 'forgetPassphrase' && name !== 'forgetWebDav' && name !== 'clearLastResult' && name !== 'recover') {
       assert.ok(parameters.trim().length > 0, `${name} must declare its named input parameter`)
     }
   }

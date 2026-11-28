@@ -120,3 +120,17 @@ test('last result and last restore are redacted summaries with an explicit clear
   assert.equal(parsed.lastRestore.revision, 'rev-restore')
   assert.equal(JSON.stringify(parsed).includes('secret'), false)
 })
+
+test('the coordinator settings mirror maps back to the device-local shape', async () => {
+  const { localSettingsPatchFromCoordinator } = await import('../../src/plugin/settings.mjs')
+  assert.deepEqual(localSettingsPatchFromCoordinator({
+    mode: 'bidirectional', follow: false, intervalMinutes: 15, categories: ['plugin', 'instruction'],
+  }), {
+    mode: 'bidirectional', follow: false, autoIntervalMinutes: 15,
+    categories: { plugins: true, instructions: true, skills: false },
+  })
+  assert.deepEqual(localSettingsPatchFromCoordinator({ categories: [] }), {
+    categories: { plugins: false, instructions: false, skills: false },
+  })
+  assert.deepEqual(localSettingsPatchFromCoordinator({ unknown: true }), {})
+})

@@ -370,7 +370,7 @@ test('undo and undo-restore use recorded revisions; clear result removes the sum
   await controller.undo()
   assert.deepEqual(calls.find(([method]) => method === 'undo'), ['undo', { revision: 'undo-1' }])
   await controller.restoreUndo()
-  assert.deepEqual(calls.find(([method]) => method === 'restoreUndo'), ['restoreUndo', { restoreRevision: undefined }])
+  assert.deepEqual(calls.find(([method]) => method === 'restoreUndo'), ['restoreUndo', {}])
 
   await controller.clearLastResult()
   assert.equal(calls.at(-1)[0], 'clearLastResult')

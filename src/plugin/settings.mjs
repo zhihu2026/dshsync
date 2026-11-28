@@ -80,7 +80,7 @@ export class SettingsError extends Error {
 const SECRET_FIELD = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
 const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots'])
 const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction', 'code', 'message'])
-const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision'])
+const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision', 'restoreRevision'])
 
 function clone(value) {
   return structuredClone(value)
@@ -166,6 +166,10 @@ function normalizeResult(entry, keys) {
     if (typeof entry.undoRevision !== 'string') throw new SettingsError('DSHSYNC_INVALID_RESULT', 'undoRevision must be a string')
     result.undoRevision = entry.undoRevision
   }
+  if (entry.restoreRevision !== undefined) {
+    if (typeof entry.restoreRevision !== 'string' || entry.restoreRevision.length === 0) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'restoreRevision must be a non-empty string')
+    result.restoreRevision = entry.restoreRevision
+  }
   const summary = normalizeSummary(entry.summary)
   if (summary !== undefined) result.summary = summary
   const replacement = normalizeReplacement(entry.replacement)
@@ -178,11 +182,11 @@ function normalizeResult(entry, keys) {
     if (typeof entry.message !== 'string' || entry.message.length > 1000) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'result message must be a bounded string')
     result.message = entry.message
   }
-  if (entry.restartRequired !== undefined) {
+  if (entry.restartRequired !== undefined && entry.restartRequired !== null) {
     if (typeof entry.restartRequired !== 'boolean') throw new SettingsError('DSHSYNC_INVALID_RESULT', 'restartRequired must be a boolean')
     result.restartRequired = entry.restartRequired
   }
-  if (entry.transaction !== undefined) {
+  if (entry.transaction !== undefined && entry.transaction !== null) {
     if (!isPlainObject(entry.transaction)) throw new SettingsError('DSHSYNC_INVALID_RESULT', 'transaction must be an object')
     const transaction = {}
     for (const [key, value] of Object.entries(entry.transaction)) {
@@ -263,6 +267,23 @@ function applyPatch(base, patch) {
     throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')
   }
   return candidate
+}
+
+/** Map one coordinator settings mirror patch back to M7's device-local shape. */
+export function localSettingsPatchFromCoordinator(patch) {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return {}
+  const local = {}
+  if (patch.mode !== undefined) local.mode = patch.mode
+  if (patch.follow !== undefined) local.follow = patch.follow
+  if (patch.intervalMinutes !== undefined) local.autoIntervalMinutes = patch.intervalMinutes
+  if (Array.isArray(patch.categories)) {
+    local.categories = {
+      plugins: patch.categories.includes('plugin'),
+      instructions: patch.categories.includes('instruction'),
+      skills: patch.categories.includes('skill'),
+    }
+  }
+  return local
 }
 
 /**

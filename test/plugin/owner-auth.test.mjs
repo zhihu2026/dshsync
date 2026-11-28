@@ -50,6 +50,7 @@ test('every public action is a declared Remote endpoint with an owner-only surfa
     'restore',
     'restoreUndo',
     'repairRemote',
+    'recover',
     'resumeFollow',
     'devices',
     'savePassphrase',

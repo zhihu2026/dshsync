@@ -358,3 +358,74 @@ test('the default preview sends follow-server mode and all three M6 categories',
   assert.equal(coordinator.calls[0][1].mode, 'follow-server')
   assert.deepEqual(coordinator.calls[0][1].categories, ['plugin', 'instruction', 'skill'])
 })
+
+test('an ordinary success with transaction:null persists across a settings reload', async () => {
+  const coordinator = createFakeCoordinator({
+    async apply(input) {
+      this.calls.push(['apply', input])
+      return { status: 'applied', transaction: null, undoRevision: 'undo-null', revision: 'rev-1', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
+    },
+  })
+  const { service, settings, file } = await harness(coordinator)
+  const result = await service.apply({ revision: 'rev-1', choices: [], seed: false })
+  assert.equal(result.status, 'applied')
+  assert.equal(result.transaction, null, 'the M6 null transaction stays visible in the action DTO')
+  assert.equal(settings.get().lastResult.status, 'applied')
+  assert.equal(Object.hasOwn(settings.get().lastResult, 'transaction'), false, 'null is normalized, not rejected')
+  const reloaded = createLocalSettings({ file })
+  await reloaded.load()
+  assert.equal(reloaded.get().lastResult.status, 'applied', 'a normal success survives restart')
+  assert.equal(reloaded.get().undoRevision, 'undo-null')
+})
+
+test('guarded recover does nothing unless a transaction is pending or unknown', async () => {
+  let recoverCalls = 0
+  const coordinator = createFakeCoordinator({
+    async status() { return { transaction: { state: 'confirmed', reason: null, restartRequired: false }, devices: [] } },
+    async recover() { recoverCalls += 1; return { status: 'applied' } },
+  })
+  const { service } = await harness(coordinator)
+  const result = await service.recover()
+  assert.equal(result.status, 'noop')
+  assert.equal(result.code, 'nothing-to-recover')
+  assert.equal(recoverCalls, 0, 'an explicit recover never replays with no pending operation')
+
+  coordinator.status = async () => ({ transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true }, devices: [] })
+  const pending = await service.recover()
+  assert.equal(recoverCalls, 1)
+  assert.equal(pending.status, 'applied')
+})
+
+test('a submitted draft secret stays local to its own request during concurrent work', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const draft = 'draft-secret-xqwm'
+  const stored = 'stored-secret-zhkg'
+  const secrets = {
+    async secretValues() { return [stored] },
+    async describe() { return { passphrase: { configured: true }, webdav: { configured: false } } },
+    async savePassphrase(input) {
+      await gate
+      throw new Error(`provider rejected ${input.passphrase} and ${stored}`)
+    },
+  }
+  const coordinator = createFakeCoordinator()
+  const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator },
+  })
+  const pending = service.savePassphrase({ passphrase: draft })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await service.status()
+  release()
+  await assert.rejects(
+    () => pending,
+    (error) => {
+      assert.equal(String(error.message).includes(draft), false, 'the submitted draft never appears in the failure')
+      assert.equal(String(error.message).includes(stored), false, 'the stored secret never appears in the failure')
+      return error.code === 'dshsync/action-failed'
+    },
+  )
+})

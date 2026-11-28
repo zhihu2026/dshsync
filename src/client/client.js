@@ -95,6 +95,13 @@ window.__ModuleLoader__.load({
       firstJoin: '首次加入：服务器快照将替换本机；本机独有内容会先备份。',
       firstPullConfirm: '首次采用服务器快照需要显式确认；确认后本机独有内容会先备份。',
       seed: '首次发布本机状态',
+      firstAdoption: '采用服务器快照',
+      recover: '恢复未完成的同步',
+      recoverHint: '仅在存在待确认或结果未知的写入时可用；由协调器核对服务器与本机状态后继续或回滚，不会重复上传。',
+      upgradePeerFirst: '请先升级 {device}：对端版本较低，升级并重新同步前本机不会继续自动同步。',
+      upgradeSelfRow: '请先升级本机',
+      upgradePeerRow: '需先升级 {device}',
+      versionUnknown: '两端版本不一致或无法比较；请确认运行同一版本后再同步。',
       firstSeedModeRequired: '服务器快照为空。跟随模式只读取；若要把本机状态首次上传，请把模式切换为双向，重新预览后在此显式确认发布。本页不会替你更改模式。',
       deviceLocal: '仅本机',
       conflictsHeading: '需要选择',
@@ -206,6 +213,13 @@ window.__ModuleLoader__.load({
       firstJoin: 'First join: the server snapshot replaces this device; local-only content is backed up first.',
       firstPullConfirm: 'Adopting the existing server snapshot needs explicit confirmation; local-only content is backed up first.',
       seed: 'Publish this device state for the first time',
+      firstAdoption: 'Adopt the server snapshot',
+      recover: 'Recover the unfinished sync',
+      recoverHint: 'Available only while a write is pending or its outcome is unknown; the coordinator verifies the server and local state before continuing or rolling back, and never uploads twice.',
+      upgradePeerFirst: 'Ask {device} to upgrade first: the peer is on an older release and automatic sync stays paused until both match.',
+      upgradeSelfRow: 'Upgrade this device first',
+      upgradePeerRow: '{device} must upgrade first',
+      versionUnknown: 'The two versions differ or cannot be compared; confirm both devices run the same release.',
       firstSeedModeRequired: 'The server snapshot is empty. Follow mode only reads; to publish this device state for the first time, switch Mode to Two-way, preview again, then confirm the seed here. The configured mode is not changed for you.',
       deviceLocal: 'device-local',
       conflictsHeading: 'Choose',
@@ -277,7 +291,7 @@ window.__ModuleLoader__.load({
       return text
     }
 
-    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult'])
+    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover'])
 
     function rpcCall(ctx, method, args) {
       const payload = NO_INPUT.has(method) ? { args: {} } : { args: { input: args ?? {} } }
@@ -585,8 +599,9 @@ window.__ModuleLoader__.load({
               return
             }
             const seedRequired = confirmation.seedRequired === true
+              || confirmation.requiredInput === 'seed'
               || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
-            const firstPull = confirmation.firstPullConfirmationRequired === true
+            const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
             if ((seedRequired || firstPull) && state.seed !== true) {
               publish({ notice: { kind: 'error', message: 'First use needs the explicit confirmation shown in the preview' } })
               return
@@ -661,7 +676,7 @@ window.__ModuleLoader__.load({
             if (result?.status === 'restored') {
               const data = state.data
               if (data !== null) {
-                publish({ data: { ...data, lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision } } })
+                publish({ data: { ...data, lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision, restoreRevision: result.restoreRevision ?? result.undoRevision } } })
               }
             } else {
               resetConsent()
@@ -676,13 +691,25 @@ window.__ModuleLoader__.load({
 
         async restoreUndo() {
           await controller.run('restoreUndo', async () => {
-            const restoreRevision = state.data?.lastRestore?.revision
-            const result = await call('restoreUndo', { restoreRevision })
+            const stored = state.data?.lastRestore
+            const restoreRevision = state.data?.sync?.restoreRevision
+              ?? stored?.restoreRevision
+              ?? stored?.undoRevision
+            const result = await call('restoreUndo', typeof restoreRevision === 'string' ? { restoreRevision } : {})
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
             if (result?.status === 'undone') {
               const data = state.data
               if (data !== null) publish({ data: { ...data, lastRestore: null } })
             }
+            await controller.refreshStatus()
+          })
+        },
+
+        async recover() {
+          await controller.run('recover', async () => {
+            const result = await call('recover', {})
+            publish({ notice: noticeForStatus(result?.status === 'applied' ? 'applied' : result?.status, result) })
+            resetConsent()
             await controller.refreshStatus()
           })
         },
@@ -1026,8 +1053,9 @@ window.__ModuleLoader__.load({
         const modeBlocked = firstSeed?.modeChangeRequired === true
         const waiting = confirmation.waitingForInitialSnapshot === true
         const seedRequired = !modeBlocked && (confirmation.seedRequired === true
+          || confirmation.requiredInput === 'seed'
           || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0)))
-        const firstPull = !modeBlocked && confirmation.firstPullConfirmationRequired === true
+        const firstPull = !modeBlocked && (confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull')
         const firstUse = waiting || modeBlocked
           ? null
           : confirmation.kind !== undefined
@@ -1051,8 +1079,8 @@ window.__ModuleLoader__.load({
             h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`),
             (seedRequired || firstPull)
               ? h('div', { className: 'dshsync-row' },
-                h(Switch, { checked: snapshot.seed, label: t('seed'), onChange: value => controller.setSeed(value) }),
-                h('span', null, seedRequired ? t('seed') : t('firstJoin')))
+                h(Switch, { checked: snapshot.seed, label: seedRequired ? t('seed') : t('firstAdoption'), onChange: value => controller.setSeed(value) }),
+                h('span', null, seedRequired ? t('seed') : t('firstAdoption')))
               : null),
           firstUse,
           modeBlocked || waiting
@@ -1135,14 +1163,19 @@ window.__ModuleLoader__.load({
         const undoRevision = snapshot.data?.undoRevision ?? snapshot.data?.lastResult?.undoRevision
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
-        const restoreUndoAvailable = typeof snapshot.data?.lastRestore?.revision === 'string'
+        const restoreUndoAvailable = typeof snapshot.data?.sync?.restoreRevision === 'string'
+          || typeof snapshot.data?.lastRestore?.restoreRevision === 'string'
+          || typeof snapshot.data?.lastRestore?.undoRevision === 'string'
         const invalid = snapshot.data?.sync?.remote?.invalid
 
+        const transaction = snapshot.data?.sync?.transaction ?? snapshot.data?.transaction
+        const recoverAvailable = transaction?.state !== undefined && transaction.state !== 'confirmed'
         const actions = h('div', { className: 'dshsync-row' },
           h(Button, { variant: 'primary', disabled: applyDisabled, onClick: () => { void controller.apply() } }, t('apply')),
           h(Button, { variant: 'outline', disabled: !(typeof undoRevision === 'string'), onClick: () => { void controller.undo() } }, t('undo')),
           h(Button, { variant: 'outline', disabled: !restoreAvailable, onClick: () => { void controller.restore() } }, t('restore')),
-          h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')))
+          h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')),
+          h(Button, { variant: 'outline', disabled: !recoverAvailable, onClick: () => { void controller.recover() } }, t('recover')))
 
         const repairPanel = invalid === undefined ? null : h('div', { className: 'dshsync-section' },
           h('p', { className: 'dshsync-hint' }, t('repairHint')),
@@ -1160,6 +1193,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dshsync-hint' }, t('applyHint')),
           unsupported,
           actions,
+          recoverAvailable ? h('p', { className: 'dshsync-hint' }, t('recoverHint')) : null,
           repairPanel)
       }
 
@@ -1167,13 +1201,24 @@ window.__ModuleLoader__.load({
         const sync = snapshot.data?.sync
         if (sync === null || sync === undefined) return null
         const devices = sync.devices ?? []
-        const upgrade = typeof sync.upgradeFirst === 'string'
-          ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
-          : null
+        const lower = sync.version?.lowerDevice
+        const peer = devices.find(device => device.current !== true)
+        const peerName = peer?.name ?? peer?.id
+        const upgrade = lower === 'local'
+          ? h('p', { className: 'dshsync-hint' }, t('upgradeSelfRow'))
+          : lower === 'remote' && typeof peerName === 'string'
+            ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradePeerFirst', { device: peerName }))
+            : sync.upgradeFirst === true
+              ? h('p', { className: 'dshsync-hint' }, t('versionUnknown'))
+              : typeof sync.upgradeFirst === 'string'
+                ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
+                : null
         const deviceRows = devices.map((device) => {
           const tags = []
           if (device.current === true) tags.push(h(Tag, { key: 'current', tone: 'info' }, t('deviceCurrent')))
-          if (device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade', tone: 'warning' }, tr(t, 'upgradeFirst', { device: device.id })))
+          if (lower === 'local' && device.current === true) tags.push(h(Tag, { key: 'upgrade-self', tone: 'warning' }, t('upgradeSelfRow')))
+          if (lower === 'remote' && device.current !== true && device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade-peer', tone: 'warning' }, tr(t, 'upgradePeerRow', { device: device.name ?? device.id })))
+          if (lower !== 'local' && lower !== 'remote' && device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade-unknown', tone: 'warning' }, t('versionUnknown')))
           if (device.trusted === true) tags.push(h(Tag, { key: 'trusted', tone: 'success' }, t('deviceTrusted')))
           return h('li', { key: device.id },
             h('div', { className: 'dshsync-item' },

@@ -58,6 +58,7 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'restore',
   'restoreUndo',
   'repairRemote',
+  'recover',
   'resumeFollow',
   'devices',
   'savePassphrase',
@@ -143,7 +144,14 @@ export class DshSyncService extends ServiceBase {
     this.lastPreview = null
     this.stateEpoch = 0
     this.lastPreviewEpoch = 0
-    this.operationSecrets = []
+    this.queue = Promise.resolve()
+  }
+
+  /** Serialize settings-affecting work with automatic effects. */
+  serialize(work) {
+    const run = this.queue.then(work, work)
+    this.queue = run.then(() => undefined, () => undefined)
+    return run
   }
 
   /** Refuse every non-owner remote principal; in-process local calls have no invocation. */
@@ -159,29 +167,28 @@ export class DshSyncService extends ServiceBase {
     }
   }
 
-  async secretValues() {
+  async secretValues(extra = []) {
     let values = []
     try {
       values = await this.secrets.secretValues()
     } catch {
       values = []
     }
-    return [...values, ...this.operationSecrets].filter(value => typeof value === 'string' && value.length > 0)
+    return [...values, ...extra].filter(value => typeof value === 'string' && value.length > 0)
   }
 
-  async redact(error) {
-    return redactText(error instanceof Error ? error.message : String(error), await this.secretValues())
+  async redact(error, extra = []) {
+    return redactText(error instanceof Error ? error.message : String(error), await this.secretValues(extra))
   }
 
   async run(action, operation, extraSecrets = []) {
     if (!ACTIONS.has(action)) throw new RemoteError('dshsync/unknown-action', `unknown action: ${action}`, {})
-    this.operationSecrets = extraSecrets.filter(value => typeof value === 'string' && value.length > 0)
+    const submitted = extraSecrets.filter(value => typeof value === 'string' && value.length > 0)
+    const values = await this.secretValues(submitted)
     try {
-      const values = await this.secretValues()
       const value = await operation()
       return projectForAction(action, value, values)
     } catch (error) {
-      const values = await this.secretValues()
       if (error?.isDSHRemoteError === true) {
         throw new RemoteError(
           error.code,
@@ -197,8 +204,6 @@ export class DshSyncService extends ServiceBase {
         throw new RemoteError(code, redactText(error.message, values), sanitizeValue(isPlainObject(error.details) ? error.details : {}, values))
       }
       throw new RemoteError('dshsync/action-failed', redactText(error instanceof Error ? error.message : String(error), values), { action })
-    } finally {
-      this.operationSecrets = []
     }
   }
 
@@ -350,7 +355,7 @@ export class DshSyncService extends ServiceBase {
 
   async follow(input) {
     this.owner()
-    return await this.run('follow', async () => {
+    return await this.serialize(() => this.run('follow', async () => {
       const coordinator = this.coordinatorOrThrow('follow')
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'follow input must be an object', {})
       if (typeof input.enabled !== 'boolean') throw new RemoteError('DSHSYNC_INVALID_INPUT', 'enabled must be a boolean', {})
@@ -361,7 +366,7 @@ export class DshSyncService extends ServiceBase {
       this.lastPreview = null
       this.configureScheduler(settings)
       return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
-    })
+    }))
   }
 
   async undo(input) {
@@ -419,15 +424,19 @@ export class DshSyncService extends ServiceBase {
       const coordinator = this.coordinatorOrThrow('restore')
       const binding = this.confirmation(input === undefined ? {} : input, 'restore')
       const result = await coordinator.restore(binding)
-      if (isPlainObject(result)) {
+      if (isPlainObject(result) && result.status === 'restored') {
         try {
+          const receipt = typeof result.restoreRevision === 'string' && result.restoreRevision.length > 0
+            ? result.restoreRevision
+            : (typeof result.undoRevision === 'string' && result.undoRevision.length > 0 ? result.undoRevision : undefined)
           await this.settings.recordLastRestore({
-            status: typeof result.status === 'string' ? result.status : 'unknown',
+            status: 'restored',
             revision: typeof result.revision === 'string' ? result.revision : undefined,
             undoRevision: typeof result.undoRevision === 'string' ? result.undoRevision : undefined,
+            restoreRevision: receipt,
           })
         } catch {
-          // Advisory summary only.
+          // Advisory summary only; a failed/noop restore never replaces the last successful receipt.
         }
       }
       return result
@@ -439,10 +448,22 @@ export class DshSyncService extends ServiceBase {
     return await this.run('restoreUndo', async () => {
       const coordinator = this.coordinatorOrThrow('restoreUndo')
       const request = input === undefined ? {} : input
-      const restoreRevision = typeof request.restoreRevision === 'string' && request.restoreRevision.length > 0
-        ? input.restoreRevision
-        : this.settings.get().lastRestore?.revision
-      const result = await coordinator.restoreUndo({ restoreRevision })
+      let restoreRevision = typeof request.restoreRevision === 'string' && request.restoreRevision.length > 0
+        ? request.restoreRevision
+        : null
+      if (restoreRevision === null) {
+        try {
+          const status = await coordinator.status()
+          if (typeof status?.restoreRevision === 'string' && status.restoreRevision.length > 0) restoreRevision = status.restoreRevision
+        } catch {
+          // Fall back to the retained local receipt below.
+        }
+      }
+      const stored = this.settings.get().lastRestore
+      restoreRevision = restoreRevision
+        ?? (typeof stored?.restoreRevision === 'string' && stored.restoreRevision.length > 0 ? stored.restoreRevision : null)
+        ?? (typeof stored?.undoRevision === 'string' && stored.undoRevision.length > 0 ? stored.undoRevision : null)
+      const result = await coordinator.restoreUndo(restoreRevision === null ? {} : { restoreRevision })
       if (isPlainObject(result) && result.status === 'undone') {
         try {
           await this.settings.clearLastRestore()
@@ -460,6 +481,47 @@ export class DshSyncService extends ServiceBase {
       const coordinator = this.coordinatorOrThrow('repairRemote')
       const binding = this.confirmation(input === undefined ? {} : input, 'repairRemote')
       return await coordinator.repairRemote(binding)
+    })
+  }
+
+  /**
+   * Owner-only, explicit recovery of one durable pending/unknown operation.
+   * M6 owns every safety check (vault/device, head, peer version, journal); M7
+   * never retries an ambiguous write automatically and refuses to call recover
+   * when no operation is pending.
+   */
+  async recover() {
+    this.owner()
+    return await this.run('recover', async () => {
+      const coordinator = this.coordinatorOrThrow('recover')
+      if (typeof coordinator.recover !== 'function') {
+        throw new RemoteError('DSHSYNC_ACTION_UNSUPPORTED', 'The coordinator does not support recover', {})
+      }
+      const before = await coordinator.status()
+      const state = before?.transaction?.state
+      if (state === 'confirmed' || state === undefined) {
+        return { status: 'noop', operation: 'recover', code: 'nothing-to-recover', transaction: before?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false } }
+      }
+      const result = await coordinator.recover()
+      let status = null
+      try {
+        status = await coordinator.status()
+      } catch {
+        status = null
+      }
+      if (isPlainObject(result)) {
+        try {
+          const receipt = typeof status?.undoRevision === 'string' && status.undoRevision.length > 0 ? status.undoRevision : null
+          if (receipt !== null) await this.settings.setUndoRevision(receipt)
+          if (typeof status?.restoreRevision === 'string' && status.restoreRevision.length > 0) {
+            await this.settings.recordLastRestore({ status: 'recovered', restoreRevision: status.restoreRevision })
+          }
+        } catch {
+          // The recovery outcome is already decided; receipt persistence is advisory.
+        }
+        await this.recordOutcome(result)
+      }
+      return { ...result, ...(typeof status?.restoreRevision === 'string' ? { restoreRevision: status.restoreRevision } : {}) }
     })
   }
 
@@ -490,7 +552,7 @@ export class DshSyncService extends ServiceBase {
 
   async updateSettings(input) {
     this.owner()
-    return await this.run('updateSettings', async () => {
+    return await this.serialize(() => this.run('updateSettings', async () => {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
       const patch = { ...input }
@@ -525,7 +587,7 @@ export class DshSyncService extends ServiceBase {
         }
       }
       return { settings, status: await this.status(), ...(followError === null ? {} : { followError }) }
-    })
+    }))
   }
 
   /** Align the poll timer with the device-local follow settings. */
@@ -550,8 +612,8 @@ export class DshSyncService extends ServiceBase {
         revision: typeof safe.planRevision === 'string' ? safe.planRevision : extra.revision,
         code: typeof safe.code === 'string' ? safe.code : (typeof safe.pending?.kind === 'string' ? safe.pending.kind : undefined),
         message: typeof safe.message === 'string' ? safe.message : (typeof safe.pending?.reason === 'string' ? safe.pending.reason : undefined),
-        restartRequired: safe.restartRequired,
-        transaction: safe.transaction,
+        restartRequired: typeof safe.restartRequired === 'boolean' ? safe.restartRequired : undefined,
+        transaction: isPlainObject(safe.transaction) ? safe.transaction : undefined,
       })
     } catch {
       // A summary that cannot be stored must not turn a confirmed outcome into a failed one.
@@ -565,6 +627,10 @@ export class DshSyncService extends ServiceBase {
    * @returns {Promise<unknown>} the coordinator result or a failed outcome.
    */
   async pollScheduled() {
+    return await this.serialize(() => this.pollOnce())
+  }
+
+  async pollOnce() {
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) {
       const result = { status: 'blocked', code: 'coordinator-unavailable', message: 'The sync coordinator is unavailable' }
       await this.recordOutcome(result)
@@ -575,6 +641,17 @@ export class DshSyncService extends ServiceBase {
       const result = { status: 'blocked', code: 'automatic-sync-unavailable', message: 'The coordinator does not provide an automatic tick' }
       await this.recordOutcome(result)
       return result
+    }
+    if (typeof coordinator.updateSettings === 'function') {
+      try {
+        await coordinator.updateSettings(coordinatorSettingsOf(this.settings.get()))
+      } catch (error) {
+        const message = await this.redact(error)
+        const code = typeof error?.code === 'string' ? error.code : 'settings-reconcile-failed'
+        const result = { status: 'blocked', code: 'settings-reconcile-failed', message, cause: code }
+        await this.recordOutcome(result)
+        return result
+      }
     }
     try {
       const tick = typeof coordinator.automaticTick === 'function' ? coordinator.automaticTick : coordinator.autoSyncTick

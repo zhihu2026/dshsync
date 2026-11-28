@@ -89,7 +89,10 @@ export async function apply(ctx, config = {}) {
     desktop,
     settings: {
       get: () => coordinatorSettingsOf(settings.get()),
-      update: patch => settings.update(patch),
+      update: patch => {
+        const local = localSettingsPatchFromCoordinator(patch)
+        return Object.keys(local).length === 0 ? settings.get() : settings.update(local)
+      },
     },
     secrets: {
       passphrase: () => secrets.readPassphrase(),
