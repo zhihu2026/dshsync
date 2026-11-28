@@ -1048,8 +1048,12 @@ revalidation) was removed.
 ## R11 review fixes (reviewer-l 6 P1 + P2)
 
 The R11 suite is 196/196 at product commit `3312243`;
-`test/desktop/r11-regressions.test.mjs` holds nine focused tests, each written
-against exact-parent RED first.
+`test/desktop/r11-regressions.test.mjs` holds nine focused tests. Provenance
+correction (reviewer-m): the committed exact-parent overlay at `5f4ee261`
+failed 7 of the 9 and passed 2 (`R11-3` and `R11-6` were already green on the
+parent); `R11-2` first failed on the new version marker and `R11-P2` on its
+reconstructed journal gate, with separate public-flow probes covering their
+underlying behaviors before the fixes.
 
 1. **Every inverse path proves the physical slot; a byte backup is not ownership.**
    Offline undo no longer skips removed slots (`R11-1a`: a committed removal whose
@@ -1126,6 +1130,92 @@ RED cases correctly.
   linker — same v1 commit and v2 rollback, `targetUntouched:true`, digest
   identical. Plain paths under both linkers; the spaced/comma grammar was
   verified with the direct pnpm round-trip probe described in finding 6.
+
+## R12 review fixes (reviewer-m 6 P1 + P2)
+
+The R12 suite is 204/204 at product commit `4f2d89e`;
+`test/desktop/r12-regressions.test.mjs` holds seven focused tests, each
+confirmed RED at the exact parent `3af697f` before the fix.
+
+1. **Compensation replaces a newer package / interruption strands the old slot.**
+   The physical guard now covers undo-direction compensation too: `rollbackTo`
+   matches every slot against the committed after image (or the recorded
+   absence for clean installs) regardless of direction (`R12-1a`: a v9 package
+   and note under the emptied slot refuse `rollbackAfterQuit` of a pending
+   undo, note kept). The mutation boundary is durable: `effects.dependencies`
+   records `removalBoundary` before the mid-apply slot removals and the journal
+   records `frozenInstallStarted`, so quit recovery of an interrupted
+   same-version replacement treats the temporarily empty slot as the
+   transaction's own in-flight work and completes the verified rollback
+   (`R12-1b`); the same boundary does not excuse a post-apply drift
+   (`R9-1b` still refuses).
+2. **M6 pending digest semantics** — coordinated, not claimed: the M5 side
+   publishes a verified control image at deferred-replay completion (R11-2b)
+   and `rawAfterDigest` stays null until then; the pending-digest gate and
+   versioned binding were sent to M6 via TowerSend before landing. M6's own
+   engine gate change is theirs to land; the integrated E2E proof stays a
+   recorded known limit until then.
+3. **File-only activation from a bare pid/version observation.** The
+   observation must carry loaded-origin evidence independent of the
+   after-proof's package list: an inventory with every loaded field stripped
+   is refused `restart-not-observed` even with the pinned version
+   (`R12-3`); the adapter-shaped inventory commits.
+4. **Approving two keys in one pass dropped sibling workspace settings.** The
+   multi-key loop reused parsed offsets against an already-collapsed document;
+   each key now re-parses the current text (`R12-4`: `nodeLinker`,
+   `autoInstallPeers` and trailing settings survive a two-key approval, and
+   the span rewrite consumes exactly the allowBuilds block). The residual
+   duplicated local `stripLineComment` shadow was removed.
+5. **Deferred replay adopted a newer local leaf edit as its baseline.** The
+   deferred plan persists the approved `beforeConfig` for every row at
+   deferral time; replay rechecks the approved before-image leaf-by-leaf and
+   returns `deferred-conflict`/`rows` with the pending journal intact and the
+   local value preserved (`R12-5`). The equivalent unset path derives its
+   image from the same persisted row record.
+6. **Frozen install still failed on space/comma folders.** The real failure
+   was pnpm's emitted grammar: unquoted plain-scalar keys even with spaces or
+   commas, and flow values single-quoted only for flow indicators. The rebase
+   keeps keys as pnpm emits them and single-quotes comma values; a quote
+   after `file:` is never emitted (`R12-6b` drives the actual bundled pnpm add
+   on `run, local` and `run local` paths, rebases the REAL emitted lockfile,
+   and frozen-installs at a deeper target profile). The full committed driver
+   was additionally exercised with a comma-containing stage path under both
+   linkers (v1 commit, v2 rollback, prior usable). No handcrafted fragment is
+   used as the sole evidence.
+P2. **Pending-undo package absence and compensation direction.** The typed
+   undo proof now carries `pluginsAbsent` for clean-install slots, so an
+   observation still listing the removed slot (even inactive) fails
+   `undo-verify-failed` (`R12-P2a`); `rowsAbsent` applies only to the undo
+   target phase, leaving the compensation (`after`) proof expecting created
+   rows present; and a one-time `removeBundle` refusal during live undo of a
+   committed created row now surfaces the structured `undo-failed` result and
+   keeps the committed record retryable instead of blocking the journal
+   (`R12-P2b`).
+
+### R12 exact-tip real runs
+
+- Fixture rebuilt from product `4f2d89e`: tarball SHA-256
+  `dcb6e057a3dcd536da46f897accb5dc459084f468fc85b234bc4bfbfa5d6dc9d`
+  (`/tmp/m5-host-r24/m5hostsmoke-1.0.0-rc.1.tgz`).
+- Real isolated packaged rc.5 fixed owner endpoint `{args:{}}`, HTTP 200: v1
+  committed (verification ok), v1b same-version reinstall committed
+  (verification ok), broken v2 `install-failed` rolled back
+  `previousUsable:true`; final active order `base, web, m5host-fixture`. Real
+  packaged rc.5 evidence is distinct from the live fake-Host suites, which
+  prove transaction semantics only. No user profiles, credentials, NAS/DAV or
+  adversarial scenarios touched; ordinary sequential isolated fixtures only.
+- Bundled-pnpm offline driver at M8 ordinary depth `home/state/acceptance-stage`
+  (isolated fresh HOME, bundled pnpm 11.28.5) at `4f2d89e`: hoisted linker —
+  v1 committed; v2 `verify-failed` rolled back `previousUsable:true`,
+  `targetUntouched:true`, identical profile digest, order preserved. Isolated
+  linker — same v1 commit and v2 rollback, `targetUntouched:true`, digest
+  identical. The comma/space lockfile grammar was additionally verified with
+  the real-emitted-lock frozen round-trip (`R12-6b`) and a comma-containing
+  stage path under both linkers.
+- The M6 integrated deferred path remains unverified end-to-end: the pending
+  digest gate and versioned binding are coordinated via TowerSend, and the M6
+  engine change at d9aca146 is theirs to land. No M5 commit claims M6
+  completion.
 
 ## Known limits
 
