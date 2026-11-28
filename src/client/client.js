@@ -437,12 +437,17 @@ window.__ModuleLoader__.load({
       function reconcilePreviewValidity(data) {
         const validity = data?.preview
         if (state.preview === null) return
-        if (validity?.invalidated === true) {
+        if (!validity || typeof validity !== 'object' || Array.isArray(validity)) return
+        if (Object.hasOwn(validity, 'valid') && validity.valid === false) {
+          clearPreviewConsent()
+          return
+        }
+        if (validity.invalidated === true) {
           clearPreviewConsent()
           return
         }
         const currentRevision = state.preview?.observation?.planRevision
-        if (typeof currentRevision === 'string' && typeof validity?.planRevision === 'string' && currentRevision !== validity.planRevision) {
+        if (validity.valid === true && typeof currentRevision === 'string' && typeof validity.planRevision === 'string' && currentRevision !== validity.planRevision) {
           clearPreviewConsent()
         }
       }
@@ -766,6 +771,12 @@ window.__ModuleLoader__.load({
               return
             }
             const result = await call('restore', binding)
+            if (result?.status === 'stale-preview') {
+              clearPreviewConsent()
+              publish({ notice: noticeForStatus(result.status, result) })
+              await controller.refreshStatus()
+              return
+            }
             publish({ notice: noticeForStatus(result?.status === 'restored' ? 'applied' : result?.status, result) })
             if (result?.status === 'restored') {
               await controller.refreshStatus()
@@ -977,8 +988,9 @@ window.__ModuleLoader__.load({
             }
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...clearReceipts(data), sync: { ...data.sync, ...result, undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
+              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
               clearPreviewConsent()
+              await controller.refreshStatus()
             }
           })
         },

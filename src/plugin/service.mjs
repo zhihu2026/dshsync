@@ -366,8 +366,21 @@ export class DshSyncService extends ServiceBase {
         }
         payload.pairWith = request.pairWith.map(id => id.trim())
       }
+      let before = null
+      try { before = await coordinator.status() } catch { before = null }
       const result = await coordinator.connect(payload)
-      await this.invalidateBindingState()
+      const beforeVault = typeof before?.vaultId === 'string' ? before.vaultId : null
+      const afterVault = typeof result?.vaultId === 'string' ? result.vaultId : null
+      const bindingChanged = beforeVault !== null && afterVault !== null && beforeVault !== afterVault
+      if (bindingChanged) {
+        await this.invalidateBindingState()
+      } else {
+        this.stateEpoch += 1
+        this.lastPreview = null
+        this.lastPreviewSilent = null
+        this.lastPreviewSignature = null
+        this.previewInvalidated = true
+      }
       return result
     })
   }

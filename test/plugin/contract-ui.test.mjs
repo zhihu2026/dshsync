@@ -111,7 +111,16 @@ function makeCoordinator() {
     async recover() { state.calls.push(['recover']); return state.recover },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
     async automaticTick() { state.calls.push(['automaticTick']); return state.tick ?? { status: 'noop' } },
-    async connect(input) { state.calls.push(['connect', input]); return { ...(state.connectResult ?? {}), paired: true, deviceId: 'device-local', vaultId: 'vault-2' } },
+    async connect(input) {
+      state.calls.push(['connect', input])
+      const result = { ...(state.connectResult ?? {}), paired: true, deviceId: 'device-local', vaultId: state.connectResult?.vaultId ?? 'vault-1' }
+      if (state.status.vaultId !== result.vaultId) {
+        state.status = coordinatorStatus({ vaultId: result.vaultId, deviceId: result.deviceId, paired: true, undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null })
+      } else {
+        state.status = { ...state.status, paired: true, deviceId: result.deviceId }
+      }
+      return result
+    },
     async follow(input) { state.calls.push(['follow', input]); return input },
     async devices() { state.calls.push(['devices']); return state.status.devices },
   }
@@ -337,6 +346,7 @@ test('consecutive restores send the newest local receipt, not the previous statu
   coordinator.state.status = { ...coordinatorStatus(), restoreAvailable: true, restoreRevision: 'receipt-1' }
   await controller.restore()
   assert.equal(controller.getSnapshot().data.sync.restoreRevision, 'receipt-1')
+  await controller.preview({ silent: false })
   coordinator.state.restore = { status: 'restored', revision: 'server-head-2', restoreRevision: 'receipt-2', undoRevision: 'undo-r2', replacement: { local: 1 } }
   coordinator.state.status = { ...coordinatorStatus(), restoreAvailable: true, restoreRevision: 'receipt-2' }
   await controller.restore()
@@ -492,6 +502,62 @@ test('a fresh reload never lets historical lastResult re-enable a cleared undo',
   assert.equal(undoButton.props.disabled, true)
   await controller.undo()
   assert.equal(coordinator.state.calls.some(([method]) => method === 'undo'), false, 'old history is not an action handle')
+})
+
+test('turning Follow off or consuming an observation disarms the old page view on refresh', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  await service.follow({ enabled: false, intervalMinutes: 3 })
+  await controller.refreshStatus()
+  const { Page } = loadPlugin().__test
+  const applyButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'apply')
+  assert.equal(controller.getSnapshot().preview, null)
+  assert.equal(applyButton.props.disabled, true)
+})
+
+test('a successful Restore consumes the preview; a stale Restore clears it for an unbound Preview', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  coordinator.state.restore = { status: 'restored', revision: 'server-head-r', restoreRevision: 'receipt-r', undoRevision: 'receipt-r', replacement: { local: 1 } }
+  await controller.restore()
+  assert.equal(controller.getSnapshot().preview, null, 'Restore consumes the observation and refresh surfaces valid:false')
+  assert.equal(controller.getSnapshot().data.sync.restoreAvailable, true)
+  await controller.preview({ silent: false })
+  coordinator.state.restore = { status: 'stale-preview', code: 'preview-missing' }
+  await controller.restore()
+  assert.equal(controller.getSnapshot().preview, null, 'stale Restore clears the stale view')
+  const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
+})
+
+test('same-binding Pair retains both independent receipts after its automatic refresh; changed binding clears', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoRevision: 'undo-current', undoAvailable: true, restoreAvailable: true, restoreRevision: 'restore-current' })
+  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-1' }
+  const { service, settings } = await makeService(coordinator)
+  await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-current' })
+  const controller = makeController(service)
+  await controller.load()
+  controller.setDraft('pairWith', 'device-peer')
+  await controller.pairDevice()
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(controller.getSnapshot().data.sync.undoRevision, 'undo-current')
+  assert.equal(controller.getSnapshot().data.sync.restoreRevision, 'restore-current')
+  assert.equal(buttons.find(node => node.props.children === 'undo').props.disabled, false)
+  assert.equal(buttons.find(node => node.props.children === 'restoreUndo').props.disabled, false)
+
+  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-2' }
+  controller.setDraft('pairWith', 'device-peer')
+  await controller.pairDevice()
+  assert.equal(controller.getSnapshot().data.sync.undoAvailable, false)
+  assert.equal(controller.getSnapshot().data.sync.restoreAvailable, false)
+  assert.equal(controller.getSnapshot().data.lastRestore, null)
 })
 
 test('the page names the lower version peer instead of this device', async () => {
