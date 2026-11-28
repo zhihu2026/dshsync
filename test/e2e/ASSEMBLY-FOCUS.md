@@ -564,3 +564,13 @@ planned for test cleanup.
   concrete reason. `assertNoLifecycleActions` rejects launch/quit/kill/relaunch/
   install/upgrade/profile-cleanup/forget actions, so the attach path cannot
   stop, install into or clean an attached profile.
+- Attach-only acceptance entry is now runnable: `scripts/acceptance/run-attach.mjs`
+  takes explicit descriptors (`--a-root/--a-pid/--a-host-pid/--a-port` and the
+  same for B), a case list and the approved package content digest. The profile
+  path is resolved from the observed trusted Host argv, never from a label
+  alone; the installed `dshsync` package content is digested over its real
+  files (relative path, mode, bytes) and must equal the approved digest — a
+  same-semver label or a copied tarball hash is not accepted. The entry graph
+  imports no install/launch/desktop-cleanup code and has no delete/forget path;
+  a test asserts that. Ordinary cases are planned for the attached pair and
+  lifecycle cases (P7/P8/P15/P20/N0) are reported blocked.
