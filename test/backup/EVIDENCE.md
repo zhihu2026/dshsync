@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 9)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 10)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -382,6 +382,70 @@ node --test 'test/*/*.test.mjs'        # 595 tests, 592 pass, 3 pre-existing ski
 
 (`/tmp/m11-tip10-scoped.log`, `/tmp/m11-tip10-full.log`.)
 
+### review-i RED on exact parent 9e3dbe4
+
+`review-i.test.mjs` was authored first and run against
+`9e3dbe46b683f4bafc1f75350770ae9f4e2e2c76` (working tree stashed to the parent
+content for the run):
+
+```sh
+node --test 'test/backup/review-i.test.mjs'
+```
+
+`/tmp/m11-reviewi-red.log`: **0 pass / 3 fail**.
+
+```
+not ok 1 - direct lookup of an absent archive invalidates its cached observation
+  after verifyVersion UNKNOWN_VERSION and return under unchanged identity,
+  the parent still listed the warm 'ok' instead of re-reading
+not ok 2 - a complete empty listing invalidates observations and pauses a due tick
+  after listVersions() === [] the parent still listed the returned archive 'ok'
+not ok 3 - a readable return is re-read fresh even though it was observed before
+  parent cadence consumed a stale cached fact (scanned 0) instead of re-reading
+```
+
+## GREEN
+
+Final scoped run:
+
+```sh
+node --test 'test/backup/*.test.mjs'
+```
+
+```
+1..69
+# tests 69
+# pass 69
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+```
+
+(`/tmp/m11-scoped-reviewi1.log`.)
+
+Full available suite:
+
+```sh
+node --test 'test/*/*.test.mjs'
+```
+
+```
+1..598
+# tests 598
+# pass 595
+# fail 0
+# cancelled 0
+# skipped 3
+# todo 0
+```
+
+(`/tmp/m11-full-reviewi.log`.) The 3 skips are the pre-existing stock Apache
+mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
+`test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
+
+Committed-tip verification is recorded after the final review-i commit below.
+
 ## review-b fixes and their regressions
 
 1. **Raw writer removed from the public surface; retention verifies the actual
@@ -622,6 +686,40 @@ node --test 'test/*/*.test.mjs'        # 595 tests, 592 pass, 3 pre-existing ski
    `nextDueAt` 07:59:40, both rows reopen), and "direct export read failure also
    invalidates the cached ok" (export EACCES → cadence inconclusive → recovery →
    not-due).
+
+## review-i fixes and their regressions
+
+1. **Observed absence/nonregular state invalidates cached observations.**
+   Reconciliation audit across lookup, enumeration and retention:
+   - `inspectVersion` now invalidates the row's cached fact (`forgetClassification`)
+     before throwing the existing public `UNKNOWN_VERSION` when the archive is
+     missing or no longer a regular file/symlink — covering Verify, open and
+     export.
+   - `collectCandidates` treats a complete successful directory listing as
+     authoritative: it invalidates cached facts for own-named entries that are now
+     symlinks/non-regular, and reconciles the whole cache afterwards by dropping
+     every cached row absent from the listing. An incomplete/failed scan never
+     performs this reconciliation (only a successful `readdir` reaches it), so
+     partial visibility cannot masquerade as absence.
+   - Retention already re-checks identity before unlink and deletes only fresh
+     `ok` rows; no change needed there.
+   Together this guarantees the fundamental observed-absence invalidation
+   irrespective of identity match, and the existing identity metadata keeps
+   ordinary in-place content changes re-checking reliably.
+   Regressions (owner moves a backup to a holding directory and restores it):
+   "direct lookup of an absent archive invalidates its cached observation"
+   (Verify `UNKNOWN_VERSION` while away; returned temporarily unread → list
+   `unclassified/temporarily-unreadable`, cadence `inconclusive`, due tick
+   deferred; after permission recovery list `ok` at the original whole-second
+   timestamp and the due tick publishes with the correct next deadline; original
+   archive preserved and reopenable), "a complete empty listing invalidates
+   observations and pauses a due tick" (`listVersions() === []` observed, cadence
+   `empty`, returned unread → deferred tick, recovered → `ok` and the due tick
+   publishes), and "a readable return is re-read fresh even though it was
+   observed before" (fresh read happens on the returning probe without manual
+   Verify; the follow-up probe consumes the completed observation).
+   The earlier EVIDENCE claim that a re-appearing file "is re-read fresh" is now
+   actually true and covered by these regressions.
 
 ## Changed behavior covered by ordinary tests
 

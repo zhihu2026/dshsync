@@ -182,14 +182,24 @@ export function createBackupArchiveStore({
   async function collectCandidates() {
     const dirents = await readdir(directory, { withFileTypes: true });
     const candidates = [];
+    const present = new Set();
     for (const dirent of dirents) {
       if (dirent.name === LOCK_NAME) continue;
       const parsed = parseVersionId(dirent.name);
       if (parsed === null) continue;
-      if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
+      if (dirent.isSymbolicLink() || !dirent.isFile()) {
+        // A complete successful scan observes the entry is no longer a regular
+        // own-named file: any cached fact for it is stale.
+        forgetClassification({ id: dirent.name });
+        continue;
+      }
       const path = join(directory, dirent.name);
       const info = await lstatOrNull(path);
-      if (info === null || !info.isFile()) continue;
+      if (info === null || !info.isFile()) {
+        forgetClassification({ id: dirent.name });
+        continue;
+      }
+      present.add(dirent.name);
       candidates.push({
         id: dirent.name,
         path,
@@ -206,6 +216,11 @@ export function createBackupArchiveStore({
     candidates.sort((left, right) => (
       right.createdAt - left.createdAt || right.sequence - left.sequence
     ));
+    // Reconcile the observation cache with this complete successful listing:
+    // every still-cached row that is now absent was observed missing.
+    for (const id of classificationCache.keys()) {
+      if (!present.has(id)) classificationCache.delete(id);
+    }
     return candidates;
   }
 
@@ -243,6 +258,10 @@ export function createBackupArchiveStore({
     const path = join(directory, id);
     const info = await lstatOrNull(path);
     if (info === null || !info.isFile() || info.isSymbolicLink()) {
+      // The archive was previously observed but is now absent or no longer a
+      // regular file: invalidate any cached fact at the same shared boundary
+      // before surfacing the existing public error.
+      forgetClassification({ id });
       throw new BackupError('UNKNOWN_VERSION', 'backup version does not exist', { id });
     }
     const identity = {
