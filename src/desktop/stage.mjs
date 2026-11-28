@@ -154,8 +154,16 @@ export async function stageInstall({
     return { ok: false, code: 'profile-missing', message: 'the Desktop profile has no package.json; open DeepSeek Harness once to initialize it' }
   }
   return await withStageDirectory(stageRoot, async (stageDir) => {
-    await writeFile(join(stageDir, 'package.json'), manifestText, { mode: 0o600 })
-    if (currentLockfile !== undefined) await writeFile(join(stageDir, 'pnpm-lock.yaml'), currentLockfile, { mode: 0o600 })
+    const stagedManifest = JSON.parse(manifestText)
+    const relativeSpecs = new Map()
+    for (const [name, spec] of Object.entries(stagedManifest.dependencies ?? {})) {
+      if (typeof spec === 'string' && /^file:\.{1,2}\//.test(spec)) {
+        relativeSpecs.set(name, spec)
+        stagedManifest.dependencies[name] = `file:${resolve(profileDir, spec.slice(5))}`
+      }
+    }
+    await writeFile(join(stageDir, 'package.json'), `${JSON.stringify(stagedManifest, null, 2)}\n`, { mode: 0o600 })
+    if (currentLockfile !== undefined) await writeFile(join(stageDir, 'pnpm-lock.yaml'), absolutizeStagedLockfile(currentLockfile, profileDir), { mode: 0o600 })
     const baseWorkspace = currentWorkspace ?? 'packages:\n  - .\n'
     await writeFile(join(stageDir, 'pnpm-workspace.yaml'), baseWorkspace, { mode: 0o600 })
     const runOnce = async (approvals) => {
@@ -208,7 +216,16 @@ export async function stageInstall({
       if (verified.ok === false) return verified
       evidence.push({ slot: plan.slot ?? plan.name, name: plan.name, version: verified.version, fingerprint: verified.fingerprint })
     }
-    const lockfileText = absolutizeStagedLockfile(await readFile(join(stageDir, 'pnpm-lock.yaml'), 'utf8').catch(() => currentLockfile ?? ''), stageDir)
+    let lockfileText = absolutizeStagedLockfile(await readFile(join(stageDir, 'pnpm-lock.yaml'), 'utf8').catch(() => currentLockfile ?? ''), stageDir)
+    let importerDependency
+    lockfileText = lockfileText.split('\n').map((line) => {
+      const dependency = /^ {6}(['"]?)([^:'"]+)\1:\s*$/.exec(line)
+      if (dependency !== null) importerDependency = dependency[2]
+      const match = /^( {8}specifier:\s*)(.*)$/.exec(line)
+      if (match === null || !relativeSpecs.has(importerDependency)) return line
+      const value = match[2].replace(/^['"]|['"]$/g, '')
+      return value === stagedManifest.dependencies[importerDependency] ? `${match[1]}${relativeSpecs.get(importerDependency)}` : line
+    }).join('\n')
     return {
       ok: true, installPlans, evidence,
       approvals: requestedApprovals,

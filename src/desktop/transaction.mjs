@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
-import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
+import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
 import { verifyPackageAction } from './provenance.mjs'
@@ -998,7 +998,7 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
       return expected === undefined
     }
   }
-  if (expected === undefined) return false
+  if (expected === undefined || typeof expected.fingerprint !== 'string') return false
   let fingerprint
   try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
   const plugin = (inventory?.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
@@ -1030,11 +1030,9 @@ async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDi
   try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
   if (afterExpected !== undefined && fingerprint === afterExpected.fingerprint) return false
   if (beforeExpected !== undefined) {
-    return manifest.version !== beforeExpected.version || (beforeExpected.fingerprint !== undefined && fingerprint !== beforeExpected.fingerprint)
-      ? false
-      : true
+    return manifest.version === beforeExpected.version && typeof beforeExpected.fingerprint === 'string' && fingerprint === beforeExpected.fingerprint
   }
-  return true
+  return false
 }
 
 async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, readInventory, reason, requireLoadedOrigin = true, fingerprintPackage = undefined }) {
@@ -1062,7 +1060,9 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
         const beforeOk = ownBoundary
           && await slotMatchesOwnResidue(slot, afterExpected, { inventory: packageInventory, profileDir, fingerprintPackage, beforeExpected })
           || await slotMatchesEffect(slot, beforeExpected, proof)
-        matches = afterOk || beforeOk
+        const ownedOk = effect.installerImage?.fingerprint !== undefined
+          && await slotMatchesEffect(slot, effect.installerImage, proof)
+        matches = afterOk || beforeOk || ownedOk
       }
       if (!matches) {
         return {
@@ -1079,7 +1079,6 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
       previousUsable: false,
     }
   }
-  await writeJournal(profileDir, { ...journal, state: 'rolling-back', rollbackReason: reason })
   try {
     const currentControl = await readStateFiles(profileDir)
     let controlConflict = false
@@ -1093,9 +1092,6 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
       const afterMode = journal.after?.modes?.[name]
       if (afterText === undefined || currentText !== afterText
         || (afterMode !== undefined && currentMode !== afterMode)) { controlConflict = true; break }
-      const path = join(profileDir, name)
-      if (beforeText === undefined) await rm(path, { force: true })
-      else await writeFileAtomic(path, beforeText, { mode: beforeMode })
     }
     if (controlConflict) {
       return {
@@ -1106,6 +1102,20 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
     }
     const fileEffects = hydrateFileEffects(journal.effects.files ?? [])
       .filter((effect) => effect.inflight === true || effect.applied === true || effect.applied === undefined)
+    try {
+      await precheckPortableRestoration(fileEffects)
+    } catch (error) {
+      return { ok: false, status: 'rollback-failed', code: 'rollback-failed', message: String(error.message ?? error), previousUsable: false }
+    }
+    await writeJournal(profileDir, { ...journal, state: 'rolling-back', rollbackReason: reason })
+    for (const name of PROFILE_FILES) {
+      const beforeText = journal.before.files?.[name]
+      const beforeMode = journal.before.modes?.[name] ?? 0o600
+      if (currentControl.files?.[name] === beforeText && (beforeText === undefined || currentControl.modes?.[name] === beforeMode)) continue
+      const path = join(profileDir, name)
+      if (beforeText === undefined) await rm(path, { force: true })
+      else await writeFileAtomic(path, beforeText, { mode: beforeMode })
+    }
     if (journal.direction === 'undo') {
       await restorePortableWritesAfter(fileEffects)
     } else {
@@ -1661,6 +1671,12 @@ export function createDesktopTransaction(options = {}) {
           rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence,
         }
       }
+      const installedInventory = await inventoryNow()
+      for (const effect of journal.effects.dependencies ?? []) {
+        const image = await diskSlotIdentity(effect.slot ?? effect.name, installedInventory)
+        if (image?.fingerprint !== undefined) effect.installerImage = image
+      }
+      await writeJournal(profileDir, { ...journal, state: 'applied' })
       if (testHooks.interruptAfter === 'install') {
         await writeJournal(profileDir, { ...journal, state: 'applied' })
         return { ok: false, status: 'failed', code: 'interrupted', targetUntouched: false, transactionId, evidence }
@@ -2453,6 +2469,7 @@ export function createDesktopTransaction(options = {}) {
         }
         const currentConfig = cloneJson(entry.options?.config ?? {})
         const matches = unset.beforeLeaves.every((leaf) => {
+          if (leafShapeCollision(currentConfig, leaf.segments)) return false
           let cursor = currentConfig
           let present = true
           for (const segment of leaf.segments) {

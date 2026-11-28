@@ -403,6 +403,13 @@ async function assertRestorable(effect) {
   }
 }
 
+export async function precheckPortableRestoration(effects) {
+  for (const effect of effects) {
+    await assertRestorable(effect)
+    await assertCurrentState(effect, ['after', 'before'])
+  }
+}
+
 /** Undo/rollback restore; removes only files/directories this transaction created. */
 export async function restorePortableWrites(effects, { allowInflightBefore = true } = {}) {
   for (const effect of [...effects].reverse()) {

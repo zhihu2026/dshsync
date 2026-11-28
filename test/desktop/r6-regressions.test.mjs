@@ -176,7 +176,7 @@ test('R6-8 offline recovery preserves a newer control-file edit and keeps the jo
   assert.equal(recovered.code, 'control-file-third-state')
   assert.match(await readFile(patchPath, 'utf8'), /# newer local comment/)
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
-  assert.equal(journal.state, 'rolling-back')
+  assert.equal(journal.state, 'applied')
 })
 
 test('R6-9 restart-pending needs a running compatible Host, not an arbitrary label', async () => {

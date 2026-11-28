@@ -1295,6 +1295,53 @@ P2. **Self-contained fixtures and corrected provenance.** `R12-6b` now packs
 - M6's string-only pending digest gate remains a separately tracked integration
   dependency at M6 tip `d9aca146`; this M5 branch does not claim M6 completion.
 
+## R14 review fixes (reviewer-o 3 P1 + P2)
+
+The starting point was `bfb8d837c1ba54ec482808dbbab4e9d234157732`. A clean
+archive of that parent with `r14-regressions.test.mjs` overlaid produced four
+failures: the interrupted first-install occupant, partial control rollback,
+scalar ancestor during deferred unset, and partial rollback on a portable-file
+conflict. The full product-driver relative-dependency test also failed against
+that parent, at its first `run local` / hoisted case. These are ordinary
+sequential isolated fixtures; no DAV service or real profile was used.
+
+- Interrupted rollback no longer treats an arbitrary mismatching occupied
+  slot as owned residue. Genuine absence, matching before/after bytes, and a
+  fingerprinted image recorded immediately after the transaction's installer
+  are distinguished. The later-package test retains the file and journal.
+- Rollback prechecks all profile control files and their modes before the
+  first control write. It also prechecks portable inverse conflicts before
+  those writes. The workspace conflict case retries successfully after the
+  local edit is reverted.
+- Staging rewrites existing target-relative `file:` dependency references to
+  target-based absolute paths in its temporary manifest and lockfile before
+  invoking pnpm. It restores the original dependency's manifest specifier in
+  the returned target lockfile; the target manifest keeps its original text.
+  The full unmodified product driver runs with a separately packed existing
+  local dependency in `run local` and `run, local` shared roots under both
+  hoisted and isolated linkers. It verifies the existing manifest spelling,
+  installed fingerprint, v1 selected fingerprint and version, order, and the
+  v2 verification-failure rollback digest. It requires the packaged rc.5
+  Desktop runtime, bundled pnpm 11.28.5 and npm; the test skips when the
+  Desktop runtime is unavailable and builds all tarballs from this checkout.
+- Deferred unset checks the same typed-path shape predicate used by the
+  writer; a scalar ancestor is reported as `deferred-conflict`, with pending
+  progress and local value preserved. Restoring the container permits retry.
+
+Verification on the R14 product tree: `node --test test/desktop/*.test.mjs`
+passed 216 tests with no failures or skips, including the four-layout product
+matrix. A separately rebuilt isolated packaged rc.5 Host fixture had SHA-256
+`47d1ab0f43292b63cd1abf02747bdb6b185f507d0700896c33ede83dde97aa21`;
+its owner endpoint returned HTTP 200, v1 and same-version v1 reinstall
+committed, and the deliberate v2 failure rolled back with previousUsable true
+and base/web/fixture order. This Host smoke is distinct from the synthetic
+Host test for deferred unset. Reviewer-o independently verified the genuine
+two-boot built-in Host positive on the parent; the retained Desktop suite also
+covers the built-in case, but the genuine two-boot probe was not repeated here.
+
+The M6 pending-digest gate remains a separate integration dependency; these
+checks make no claim that it is resolved.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
