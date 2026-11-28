@@ -147,3 +147,19 @@ test('one backup timer polls the owner service only when enabled and configured'
   assert.equal(timers[0].cleared, true)
   assert.equal(timers.length, 1)
 })
+
+test('M11 BackupError codes stay visible to the owner instead of generic action-failed', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { enabled: true, frequency: '1h', retain: 7 } },
+    async captureAndBackup() { throw Object.assign(new Error('folder is busy'), { name: 'BackupError', code: 'BACKUP_BUSY' }) },
+    async listVersions() { return [] },
+    planSchedule() { return null },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'lock-test-passphrase-7' })
+  await assert.rejects(
+    () => service.backupNow(),
+    (error) => error.code === 'dshsync/BACKUP_BUSY',
+  )
+})

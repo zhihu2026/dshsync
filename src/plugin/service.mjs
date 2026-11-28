@@ -263,6 +263,9 @@ export class DshSyncService extends ServiceBase {
       if (typeof error?.code === 'string' && error.code.startsWith('DSHSYNC_')) {
         throw new RemoteError(error.code, redactText(error.message, values), {})
       }
+      if (error?.name === 'BackupError' && typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/u.test(error.code)) {
+        throw new RemoteError(`dshsync/${error.code}`, redactText(error.message, values), {})
+      }
       if (typeof error?.code === 'string' && error.code.length > 0 && (error?.name === 'SyncError' || error?.details !== undefined)) {
         const code = error.code.startsWith('dshsync/') ? error.code : `dshsync/${error.code}`
         throw new RemoteError(code, redactText(error.message, values), sanitizeValue(isPlainObject(error.details) ? error.details : {}, values))
