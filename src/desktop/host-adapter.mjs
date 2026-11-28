@@ -170,6 +170,14 @@ export function createDesktopHostAdapter(options = {}) {
   }
 
   const moduleObservations = new Map()
+  const moduleSerials = new WeakMap()
+  let moduleSerial = 0
+
+  function activationToken(namespace, location) {
+    if (namespace === null || typeof namespace !== 'object') return undefined
+    if (!moduleSerials.has(namespace)) moduleSerials.set(namespace, ++moduleSerial)
+    return `${String(moduleSerials.get(namespace))}:${String(location)}`
+  }
 
   function namespaceUrl(loader, namespace) {
     if (namespace === undefined || namespace === null || typeof namespace !== 'object') return undefined
@@ -263,6 +271,7 @@ export function createDesktopHostAdapter(options = {}) {
       const enabled = record.enabled === true && active
       let loaded
       let loadedGeneration
+      const activationRows = []
       let loadedEvidenceComplete = completeRows && requiredEntries.length > 0 && !builtIn
       let loadedEvidence = builtIn ? 'built-in' : 'complete'
       if (!builtIn) {
@@ -302,6 +311,9 @@ export function createDesktopHostAdapter(options = {}) {
             })
             continue
           }
+          const token = activationToken(namespace, namespaceLocation)
+          if (token === undefined) { loadedEvidence = 'namespace-token-unavailable'; loadedEvidenceComplete = false; continue }
+          activationRows.push({ entryId: entry.entryId, token, version: candidate.version })
           moduleObservations.set(entry.entryId, { namespace, namespaceVersion: candidate.version, namespaceLocation })
           loaded = loaded ?? { name: candidate.name, version: previous !== undefined && !generationAdvanced ? previous.namespaceVersion : candidate.version, dir: candidateDir }
           if (previous !== undefined && generationAdvanced) loadedGeneration = 'advanced'
@@ -317,6 +329,7 @@ export function createDesktopHostAdapter(options = {}) {
         loadedPackageName: loadedOriginVerified ? loaded?.name : undefined,
         loadedOriginVerified,
         loadedEvidence,
+        ...(activationRows.length === 0 ? {} : { activationRows }),
         ...(loadedGeneration === undefined ? {} : { loadedGeneration }),
         source: builtIn ? { kind: 'built-in' } : sourceFromDependencySpec(record.source, slot),
         enabled, active, fiberPhase: active ? 'active' : entriesForBundle.find((entry) => entry?.fiberPhase)?.fiberPhase ?? null,

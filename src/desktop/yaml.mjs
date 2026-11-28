@@ -477,53 +477,143 @@ function yamlKey(key) {
   return /^[A-Za-z0-9_.@/-]+$/.test(key) ? key : JSON.stringify(key)
 }
 
-/** Add exact pnpm build approvals under `allowBuilds`, preserving policy and denials. */
-export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
-  if (keys.length === 0) return { ok: true, text, added: [] }
-  const { lines, trailing } = splitLines(text)
-  let buildLine = -1
-  let blockEnd = lines.length
-  for (let index = 0; index < lines.length; index++) {
-    if (/^allowBuilds:\s*$/.test(lines[index])) {
-      buildLine = index
-      for (let look = index + 1; look < lines.length; look++) {
-        if (isSkippable(lines[look])) continue
-        if (leadingSpaces(lines[look]) <= 0) { blockEnd = look; break }
-      }
+const UNDECIDED_BUILD_VALUE = 'set this to true or false'
+
+function yamlScalarValue(raw) {
+  if (typeof raw !== 'string') return undefined
+  let value = raw.trim()
+  let comment = ''
+  let inSingle = false
+  let inDouble = false
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index]
+    if (character === "'" && !inDouble) inSingle = !inSingle
+    else if (character === '"' && !inSingle && (index === 0 || value[index - 1] !== '\\')) inDouble = !inDouble
+    else if (character === '#' && !inSingle && !inDouble && (index === 0 || /\s/.test(value[index - 1]))) {
+      comment = value.slice(index).trim()
+      value = value.slice(0, index).trim()
       break
     }
   }
-  const added = []
-  let working = lines
-  if (buildLine === -1) {
-    if (!allowAdd) return { ok: false, code: 'stale-approval', message: 'no pending build approvals exist in this profile' }
-    while (working.length > 0 && working[working.length - 1] === '') working = working.slice(0, -1)
-    working = [...working, 'allowBuilds:', ...keys.map((key) => `  ${yamlKey(key)}: true`), '']
-    added.push(...keys)
-  } else {
-    for (const key of keys) {
-      const escaped = escapeRegExp(key)
-      const existing = working.findIndex((line, index) => index > buildLine && index < blockEnd
-        && new RegExp(`^  (?:${escaped}|${escapeRegExp(JSON.stringify(key))}):\\s*(.*)$`).test(line))
-      if (existing !== -1) {
-        const value = working[existing].slice(working[existing].indexOf(':') + 1).trim()
-        if (value === 'true') continue
-        if (value === 'false' || value === 'null') {
-          return { ok: false, code: 'build-approval-denied', message: `build approval ${key} is explicitly denied in this profile` }
-        }
-        working = [...working.slice(0, existing), `  ${yamlKey(key)}: true`, ...working.slice(existing + 1)]
-        added.push(key)
-        continue
-      }
-      if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
-      let insertion = blockEnd
-      while (insertion > buildLine + 1 && working[insertion - 1] === '') insertion--
-      working = [...working.slice(0, insertion), `  ${yamlKey(key)}: true`, ...working.slice(insertion)]
-      added.push(key)
-      blockEnd += 1
-    }
+  if ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"'))) value = value.slice(1, -1)
+  return { value, raw: value, comment }
+}
+
+function yamlPolicyKey(raw) {
+  let value = raw.trim()
+  if (/^".*"$/.test(value)) {
+    try { value = JSON.parse(value) } catch { value = value.slice(1, -1) }
+  } else if (/^'.*'$/.test(value)) value = value.slice(1, -1)
+  return value
+}
+
+function splitYamlKeyValue(line) {
+  let inSingle = false
+  let inDouble = false
+  for (let index = 0; index < line.length; index++) {
+    const character = line[index]
+    if (character === "'" && !inDouble) inSingle = !inSingle
+    else if (character === '"' && !inSingle && (index === 0 || line[index - 1] !== '\\')) inDouble = !inDouble
+    else if (character === ':' && !inSingle && !inDouble) return { key: line.slice(0, index).trim(), value: line.slice(index + 1).trim() }
   }
-  return { ok: true, text: joinLines(working, trailing), added }
+  return { key: line.trim(), value: '' }
+}
+
+/** Parse `allowBuilds` with the pinned Host's YAML semantics: block/flow map, quoted scalars, comments, duplicate detection. */
+export function parseAllowBuildsPolicy(text) {
+  const lines = text.split('\n')
+  const entries = []
+  for (let index = 0; index < lines.length; index++) {
+    if (!/^allowBuilds:\s*(.*)$/.test(lines[index])) continue
+    const rest = lines[index].slice(lines[index].indexOf(':') + 1).trim()
+    if (rest.startsWith('{')) {
+      let body = rest.slice(1, rest.endsWith('}') ? -1 : undefined)
+      const items = body.split(',')
+      for (const item of items) {
+        const match = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']*)'|[^:]+?)\s*:\s*(.*?)\s*$/.exec(item)
+        if (match === null) continue
+        const parsed = yamlScalarValue(match[2])
+        entries.push({ key: yamlPolicyKey(match[1]), value: parsed?.value, valueRaw: parsed?.raw, style: 'flow', index })
+      }
+    } else {
+      for (let look = index + 1; look < lines.length; look++) {
+        const line = lines[look]
+        if (line.trim().length === 0 || /^\s*#/.test(line)) continue
+        if (!/^\s/.test(line)) break
+        const indent = /^\s+/.exec(line)?.[0] ?? ''
+        if (indent.length === 0) continue
+        const pair = splitYamlKeyValue(line.slice(indent.length))
+        if (pair.key.length === 0) continue
+        const parsed = yamlScalarValue(pair.value)
+        entries.push({ key: yamlPolicyKey(pair.key), value: parsed?.value, valueRaw: parsed?.raw, comment: parsed?.comment,
+          style: 'block', index: look, indent })
+      }
+    }
+    break
+  }
+  const counts = new Map()
+  for (const entry of entries) counts.set(entry.key, (counts.get(entry.key) ?? 0) + 1)
+  return { entries, duplicates: [...counts.values()].some((count) => count > 1), keys: entries.map((entry) => entry.key) }
+}
+
+/** Exact keys the pinned Host still treats as an undecided build decision. */
+export function pendingBuildKeys(text) {
+  return parseAllowBuildsPolicy(text).entries
+    .filter((entry) => entry.key !== undefined && !/[*?]/.test(entry.key) && entry.value === UNDECIDED_BUILD_VALUE)
+    .map((entry) => entry.key)
+}
+
+/** Add exact pnpm build approvals under `allowBuilds`, preserving policy and denials. */
+export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
+  if (keys.length === 0) return { ok: true, text, added: [] }
+  const policy = parseAllowBuildsPolicy(text)
+  if (policy.duplicates) return { ok: false, code: 'duplicate-approval', message: 'allowBuilds contains duplicate keys' }
+  let working = text
+  const added = []
+  for (const key of keys) {
+    const matches = policy.entries.filter((entry) => entry.key === key)
+    const entry = matches[0]
+    if (entry !== undefined) {
+      if (entry.value === 'true') continue
+      if (entry.value === 'false' || entry.value === 'null' || entry.value === '~') {
+        return { ok: false, code: 'build-approval-denied', message: `build approval ${key} is explicitly denied in this profile` }
+      }
+      if (entry.value !== UNDECIDED_BUILD_VALUE) {
+        return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
+      }
+      if (entry.style === 'flow') {
+        working = working.replace(/allowBuilds:\s*\{[^}]*\}/, (flow) => {
+          const body = flow.slice(flow.indexOf('{') + 1, flow.lastIndexOf('}')).trim()
+          const items = body.length === 0 ? [] : body.split(',')
+          const replaced = items.map((item) => {
+            const match = /^\s*(.+?)\s*:\s*.*$/.exec(item)
+            return match !== null && yamlPolicyKey(match[1]) === key ? ` ${match[1]}: true` : item
+          })
+          return `allowBuilds: {${replaced.join(',')}}`
+        })
+      } else {
+        working = working.split('\n').map((line, index) => index === entry.index
+          ? `${entry.indent}${yamlKey(key)}: true${entry.comment === undefined || entry.comment === '' ? '' : ` ${entry.comment}`}`
+          : line).join('\n')
+      }
+      added.push(key)
+      continue
+    }
+    if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
+    const flowLine = working.split('\n').findIndex((line) => /^allowBuilds:\s*\{/.test(line))
+    if (flowLine !== -1) {
+      working = working.split('\n').map((line, index) => index === flowLine
+        ? line.replace(/\}\s*$/, `${line.replace(/^.*\{/, '').trim().length === 0 ? '' : ', '}${yamlKey(key)}: true}`)
+        : line).join('\n')
+    } else {
+      const lines = working.split('\n')
+      const header = lines.findIndex((line) => /^allowBuilds:\s*$/.test(line))
+      if (header === -1) working = `${working.replace(/\n*$/, '')}\nallowBuilds:\n  ${yamlKey(key)}: true\n`
+      else working = [...lines.slice(0, header + 1), `  ${yamlKey(key)}: true`, ...lines.slice(header + 1)].join('\n')
+    }
+    added.push(key)
+  }
+  return { ok: true, text: working, added }
 }
 
 export function removeBuildApprovals(text, keys) {

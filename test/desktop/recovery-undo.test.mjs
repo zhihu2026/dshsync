@@ -83,7 +83,7 @@ test('an undo without an in-app verifier stays undo-pending and recovery commits
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
   assert.equal(journal.state, 'restart-pending')
 
-  const recovered = await later.recover({ bootId: 'boot-after-undo' })
+  const recovered = await later.recover({ runningHost: { bootId: 'boot-after-undo', inventory: await fixture.inventory() } })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   assert.equal(recovered.status, 'committed')
   const inventory = await fixture.inventory()
@@ -126,7 +126,7 @@ test('status exposes the pending transaction and undo availability without apply
   }))
   const pending = await tx.status()
   assert.equal(pending.transaction.state, 'restart-pending')
-  await tx.recover({ bootId: 'boot-after-status' })
+  await tx.recover({ runningHost: { bootId: 'boot-after-status', inventory: await fixture.inventory() } })
   const committed = await tx.status()
   assert.equal(committed.transaction, null)
   assert.equal(committed.undoAvailable, true)
@@ -205,7 +205,7 @@ test('R3-3 offline recovery verifies a compatible later Host read-only before qu
     isProcessAlive: () => true,
     scanProcesses: async () => [{ pid: 4321, command: fixture.profileDir }],
   })
-  const recovered = await second.recover({ bootId: 'boot-later' })
+  const recovered = await second.recover({ runningHost: { bootId: 'boot-later', inventory: await fixture.inventory() } })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   assert.equal(recovered.status, 'committed')
 })

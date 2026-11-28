@@ -55,17 +55,21 @@ function rowOf(inventory, id) {
   return (inventory?.rows ?? []).find((row) => row.id === id)
 }
 
-export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder }) {
+export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder, inventory }) {
   const plugins = actionPlans
     .filter((plan) => plan.action === 'install' || plan.action === 'keep' || plan.action === 'keep-local')
     .filter((plan) => plan.family !== 'built-in')
-    .map((plan) => ({
-      slot: plan.slot, name: plan.name, version: plan.version,
-      family: plan.family, fingerprint: plan.fingerprint,
-      source: plan.source, enabled: true, active: true,
-      ...(plan.action === 'install' && plan.replacesVersion !== undefined && plan.replacesVersion === plan.version
-        ? { generationRequired: true } : {}),
-    }))
+    .map((plan) => {
+      const baseline = (inventory?.plugins ?? []).find((plugin) => slotOf(plugin) === (plan.slot ?? plan.name))
+      return {
+        slot: plan.slot, name: plan.name, version: plan.version,
+        family: plan.family, fingerprint: plan.fingerprint,
+        source: plan.source, enabled: true, active: true,
+        ...(baseline?.activationRows === undefined ? {} : { activationBaseline: baseline.activationRows }),
+        ...(plan.action === 'install' && plan.replacesVersion !== undefined && plan.replacesVersion === plan.version
+          ? { generationRequired: true } : {}),
+      }
+    })
   return {
     dshVersion: expectedRelease.version,
     plugins,
@@ -97,6 +101,7 @@ export function proofFromInventory(inventory, managedNames) {
       family: plugin.source?.kind ?? null, fingerprint: plugin.contentFingerprint,
       source: plugin.source, enabled: plugin.enabled === true, active: plugin.active === true,
       loadedOriginVerified: plugin.loadedOriginVerified === true, loadedVersion: plugin.loadedVersion,
+      ...(plugin.activationRows === undefined ? {} : { activationRows: plugin.activationRows }),
       ...(plugin.error === undefined ? {} : { error: plugin.error }),
     }))
   return {
@@ -160,8 +165,16 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     } else if (expected.version !== undefined && actual.loadedVersion !== undefined && actual.loadedVersion !== expected.version) {
       mismatches.push({ code: 'loaded-version-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.version, actual: actual.loadedVersion })
     }
-    if (expected.generationRequired === true && actual.loadedEvidence !== undefined && actual.loadedGeneration !== 'advanced') {
-      mismatches.push({ code: 'loaded-generation-unverified', slot: expected.slot, plugin: expected.name })
+    if (expected.generationRequired === true) {
+      const baseline = expected.activationBaseline ?? []
+      const current = actual.activationRows ?? []
+      const complete = baseline.length > 0
+        && baseline.every((row) => current.some((actualRow) => actualRow.entryId === row.entryId))
+      const advanced = complete && baseline.every((row) => {
+        const actualRow = current.find((candidate) => candidate.entryId === row.entryId)
+        return actualRow !== undefined && actualRow.token !== row.token
+      })
+      if (!advanced) mismatches.push({ code: 'loaded-generation-unverified', slot: expected.slot, plugin: expected.name })
     }
     const actualFamily = actual.source?.kind
     if (expected.family !== null) {
