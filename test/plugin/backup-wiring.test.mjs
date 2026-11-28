@@ -155,6 +155,45 @@ test('one backup timer polls the owner service only when enabled and configured'
   assert.equal(timers.length, 1)
 })
 
+test('an owner turning backups on arms the timer and its delivered callback runs eligible work', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: false, frequency: 'off', retain: 7 }
+  const timers = []
+  const work = []
+  let serviceRef = null
+  let resolveTick = null
+  const ticked = new Promise((resolve) => { resolveTick = resolve })
+  const scheduler = createBackupScheduler({
+    // Production wires the timer straight to the owner tick.
+    tick: async () => { await serviceRef?.backupTick(); work.push('tick'); resolveTick() },
+    setIntervalImpl: (callback, ms) => { const handle = { callback, ms }; timers.push(handle); return handle },
+    clearIntervalImpl: handle => { handle.cleared = true },
+  })
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { ...module.state.settings } },
+    async listVersions() { return [] },
+    async updateSettings(patch) { module.state.settings = { ...module.state.settings, ...patch }; return module.state.settings },
+    async runScheduledBackup() { work.push('scheduled'); return { ran: false, reason: 'not-due', nextDueAt: Date.parse('2026-01-02T00:00:00.000Z') } },
+    planSchedule() { return { enabled: true, frequency: '1h', intervalMs: 3_600_000, due: false, nextDueAt: null } },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'rhtoan-gjlujo-4', scheduler })
+  serviceRef = service
+  await service.backupSetDirectory({ path: backing })
+  await service.backupSavePassphrase({ passphrase: 'rhtoan-gjlujo-4' })
+  const off = await service.backupUpdateSettings({ enabled: false, frequency: 'off', retain: 7 })
+  assert.equal(off.schedule?.enabled, false)
+  assert.equal(timers.filter(handle => handle.cleared !== true).length, 0, 'a disabled backup configuration arms no timer')
+
+  const on = await service.backupUpdateSettings({ enabled: true, frequency: '1h', retain: 7 })
+  assert.equal(on.schedule?.enabled, true)
+  assert.equal(timers.filter(handle => handle.cleared !== true).length, 1, 'turning backups on arms the timer')
+  const armed = timers.filter(handle => handle.cleared !== true).at(-1)
+  armed.callback()
+  await ticked
+  assert.deepEqual([...work].sort(), ['scheduled', 'tick'], 'the delivered timer callback runs eligible backup work')
+})
+
 test('M11 BackupError codes stay visible to the owner instead of generic action-failed', async () => {
   const backing = await tempDir()
   const module = fakeBackupModule()
