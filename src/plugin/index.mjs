@@ -114,8 +114,8 @@ export async function apply(ctx, config = {}) {
 
   const service = new DshSyncService(ctx, {
     settings, secrets, desktop, coordinator, stateDir, scheduler: null,
-    runningHost: ports.available && typeof ports.hostAdapter?.readInventory === 'function'
-      ? async () => ({ pid: process.pid, bootId: hostBootId(), inventory: await ports.hostAdapter.readInventory() })
+    runningHostProvider: ports.available && typeof ports.hostAdapter?.readInventory === 'function'
+      ? async () => ({ pid: process.pid, bootId: hostBootId(), profileDir: profile.dir, inventory: await ports.hostAdapter.readInventory() })
       : null,
     roots: { 'dsh-home': profile.home, 'agents-home': process.env.DSH_AGENTS_HOME ?? join(homedir(), '.agents') },
     profileDir: profile.dir,

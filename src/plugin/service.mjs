@@ -140,6 +140,7 @@ export class DshSyncService extends ServiceBase {
     this.stateDir = options.stateDir
     this.scheduler = options.scheduler ?? null
     this.runningHost = options.runningHost ?? null
+    this.runningHostProvider = options.runningHostProvider ?? null
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
@@ -157,6 +158,15 @@ export class DshSyncService extends ServiceBase {
     this.previewInvalidated = true
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
+    this.lastPreviewEpoch = this.stateEpoch + 1
+  }
+
+  /** One source of truth: a consumed/invalidated observation disarms the page view. */
+  markObservationConsumed() {
+    this.lastPreview = null
+    this.lastPreviewSilent = null
+    this.lastPreviewSignature = null
+    this.previewInvalidated = true
     this.lastPreviewEpoch = this.stateEpoch + 1
   }
 
@@ -443,10 +453,7 @@ export class DshSyncService extends ServiceBase {
       })
       await this.recordOutcome(result, { revision })
       if (isPlainObject(result) && (result.status === 'applied' || result.status === 'noop')) {
-        this.lastPreview = null
-        this.lastPreviewSilent = null
-        this.lastPreviewSignature = null
-        this.previewInvalidated = false
+        this.markObservationConsumed()
       }
       return result
     })
@@ -462,7 +469,7 @@ export class DshSyncService extends ServiceBase {
       const enabled = input.enabled && intervalMinutes !== 0
       const settings = await this.settings.update({ follow: enabled, autoIntervalMinutes: intervalMinutes })
       this.stateEpoch += 1
-      this.lastPreview = null
+      this.markObservationConsumed()
       this.configureScheduler(settings)
       return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
     }))
@@ -476,11 +483,12 @@ export class DshSyncService extends ServiceBase {
       const stored = this.settings.get()
       const revision = typeof request.revision === 'string' && request.revision.length > 0
         ? request.revision
-        : stored.undoRevision ?? stored.lastResult?.undoRevision
+        : stored.undoRevision
       if (typeof revision !== 'string' || revision.length === 0) {
         throw new RemoteError('DSHSYNC_UNDO_UNAVAILABLE', 'There is no recorded change to undo', {})
       }
       const result = await coordinator.undo({ revision })
+      if (isPlainObject(result) && (result.status === 'undone' || result.status === 'applied')) this.markObservationConsumed()
       if (isPlainObject(result)) {
         try {
           if (result.status === 'undone') {
@@ -523,9 +531,10 @@ export class DshSyncService extends ServiceBase {
       const coordinator = this.coordinatorOrThrow('restore')
       const binding = this.confirmation(input === undefined ? {} : input, 'restore')
       const result = await coordinator.restore(binding)
+      if (isPlainObject(result) && (result.status === 'restored' || result.status === 'noop')) {
+        this.markObservationConsumed()
+      }
       if (isPlainObject(result) && result.status === 'restored') {
-        this.lastPreview = null
-        this.lastPreviewSilent = null
         try {
           const receipt = typeof result.restoreRevision === 'string' && result.restoreRevision.length > 0
             ? result.restoreRevision
@@ -565,6 +574,7 @@ export class DshSyncService extends ServiceBase {
         ?? (typeof stored?.restoreRevision === 'string' && stored.restoreRevision.length > 0 ? stored.restoreRevision : null)
         ?? (typeof stored?.undoRevision === 'string' && stored.undoRevision.length > 0 ? stored.undoRevision : null)
       const result = await coordinator.restoreUndo(restoreRevision === null ? {} : { restoreRevision })
+      if (isPlainObject(result) && result.status === 'undone') this.markObservationConsumed()
       if (isPlainObject(result) && result.status === 'undone') {
         try {
           await this.settings.clearLastRestore()
@@ -604,12 +614,14 @@ export class DshSyncService extends ServiceBase {
         return { status: 'noop', operation: 'recover', code: 'nothing-to-recover', transaction: before?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false } }
       }
       let recoverOptions = {}
-      if (before?.transaction?.restartRequired === true && typeof this.runningHost === 'function') {
+      const provider = this.runningHostProvider ?? this.runningHost
+      if (before?.transaction?.restartRequired === true && typeof provider === 'function') {
         try {
-          const runningHost = await this.runningHost()
+          const runningHost = await provider()
           if (isPlainObject(runningHost)
             && Number.isSafeInteger(runningHost.pid) && runningHost.pid > 0
             && typeof runningHost.bootId === 'string' && runningHost.bootId.length > 0
+            && typeof runningHost.profileDir === 'string' && runningHost.profileDir.startsWith('/')
             && isPlainObject(runningHost.inventory)) {
             recoverOptions = { runningHost }
           }
@@ -643,6 +655,7 @@ export class DshSyncService extends ServiceBase {
           // The recovery outcome is already decided; receipt persistence is advisory.
         }
         await this.recordOutcome(result)
+        if (['applied', 'noop', 'stale-preview'].includes(result.status)) this.markObservationConsumed()
       }
       return { ...result, ...(typeof status?.restoreRevision === 'string' ? { restoreRevision: status.restoreRevision } : {}) }
     })
@@ -688,7 +701,7 @@ export class DshSyncService extends ServiceBase {
       }
       const settings = await this.settings.update(patch)
       this.stateEpoch += 1
-      this.lastPreview = null
+      this.markObservationConsumed()
       this.configureScheduler(settings)
       let followError = null
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null && typeof this.coordinator.coordinator.updateSettings === 'function') {
@@ -839,7 +852,7 @@ export class DshSyncService extends ServiceBase {
       if (changed) await this.invalidateBindingState()
       else this.settingsEpoch += 1
       this.stateEpoch += 1
-      this.lastPreview = null
+      this.markObservationConsumed()
       return { baseUrl: connection.baseUrl, username: connection.username, vaultId: connection.vaultId, namespace: connection.namespace }
     }, [input?.password])
   }

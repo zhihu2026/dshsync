@@ -578,7 +578,7 @@ window.__ModuleLoader__.load({
                 drafts: { ...state.drafts, password: '' },
                 notice: { kind: 'ok', message: 'WebDAV connection saved' },
               })
-              if (bindingChanged) clearPreviewConsent()
+              clearPreviewConsent()
               reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
@@ -748,6 +748,7 @@ window.__ModuleLoader__.load({
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
             if (result?.status === 'undone') {
               const data = state.data
+              clearPreviewConsent()
               if (data !== null) publish({ data: { ...data, undoRevision: null, lastResult: { at: new Date().toISOString(), status: 'undone' } } })
             }
             await controller.refreshStatus()
@@ -770,7 +771,18 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: 'The preview has no validated head generation to restore' } })
               return
             }
-            const result = await call('restore', binding)
+            let result
+            try {
+              result = await call('restore', binding)
+            } catch (error) {
+              if (error?.code === 'dshsync/stale-preview' || error?.code === 'DSHSYNC_RECONNECT_REQUIRED' || error?.code === 'stale-preview') {
+                clearPreviewConsent()
+                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The preview is no longer valid; run Preview again.' } })
+                await controller.refreshStatus()
+                return
+              }
+              throw error
+            }
             if (result?.status === 'stale-preview') {
               clearPreviewConsent()
               publish({ notice: noticeForStatus(result.status, result) })
@@ -790,7 +802,7 @@ window.__ModuleLoader__.load({
                 } })
               }
             } else {
-              resetConsent()
+              clearPreviewConsent()
               await controller.refreshStatus()
               const data = state.data
               if (data !== null && result?.transaction !== undefined) {
@@ -811,6 +823,7 @@ window.__ModuleLoader__.load({
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
             if (result?.status === 'undone') {
               const data = state.data
+              clearPreviewConsent()
               if (data !== null) publish({ data: { ...data, lastRestore: null } })
             }
             await controller.refreshStatus()
@@ -821,7 +834,7 @@ window.__ModuleLoader__.load({
           await controller.run('recover', async () => {
             const result = await call('recover', {})
             publish({ notice: noticeForStatus(result?.status === 'applied' ? 'applied' : result?.status, result) })
-            resetConsent()
+            clearPreviewConsent()
             await controller.refreshStatus()
           })
         },
@@ -839,10 +852,8 @@ window.__ModuleLoader__.load({
             }
             const result = await call('repairRemote', binding)
             publish({ notice: noticeForStatus(result?.status === 'repaired' ? 'applied' : result?.status, result) })
-            if (result?.status === 'repaired') {
-              resetConsent()
-              await controller.refreshStatus()
-            } else if (result?.status === 'pending' || result?.status === 'unknown') {
+            if (result?.status === 'repaired' || result?.status === 'pending' || result?.status === 'unknown') {
+              clearPreviewConsent()
               await controller.refreshStatus()
             }
           })
@@ -944,7 +955,12 @@ window.__ModuleLoader__.load({
         async setFollow(enabled) {
           await controller.run('setFollow', async () => {
             const intervalMinutes = state.data?.settings?.autoIntervalMinutes ?? 3
-            const result = await call('follow', { enabled, intervalMinutes })
+            let result
+            try {
+              result = await call('follow', { enabled, intervalMinutes })
+            } finally {
+              clearPreviewConsent()
+            }
             const data = state.data
             if (data !== null) {
               publish({ data: { ...data, settings: { ...data.settings, follow: result.enabled }, mode: result.mode ?? data.settings.mode } })

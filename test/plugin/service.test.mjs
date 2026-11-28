@@ -442,11 +442,11 @@ test('recover forwards only trusted runningHost for restart-pending and never a 
   })
   const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
     settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator },
-    runningHost: async () => ({ pid: process.pid, bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } }),
+    runningHostProvider: async () => ({ pid: process.pid, bootId: 'boot-test', profileDir: '/tmp/profile', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } }),
   })
   await service.recover()
   assert.equal(recoverInputs.length, 1)
-  assert.deepEqual(recoverInputs[0], { runningHost: { pid: process.pid, bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } } })
+  assert.deepEqual(recoverInputs[0], { runningHost: { pid: process.pid, bootId: 'boot-test', profileDir: '/tmp/profile', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } } })
   assert.equal(Object.hasOwn(recoverInputs[0], 'expectedTransaction'), false, 'no raw journal identity crosses from the owner')
 
   const plainCalls = []
@@ -456,7 +456,7 @@ test('recover forwards only trusted runningHost for restart-pending and never a 
   })
   const plain = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
     settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator: plainCoordinator },
-    runningHost: async () => { throw new Error('must not be called') },
+    runningHostProvider: async () => { throw new Error('must not be called') },
   })
   await plain.recover()
   assert.deepEqual(plainCalls, [undefined], 'non-restart recovery omits runningHost and calls recover() without input')
@@ -513,4 +513,39 @@ test('a vault rebind clears cached ordinary and restore receipts and the preview
   assert.equal(settings.get().lastRestore, null, 'a rebind drops the restore receipt cache')
   const status = await service.status()
   assert.equal(status.undoAvailable, false)
+})
+
+test('an owner Undo without a revision never elects a historical lastResult receipt', async () => {
+  const coordinator = createFakeCoordinator({
+    async undo(input) { this.calls.push(['undo', input]); return { status: 'undone' } },
+  })
+  const { service, settings } = await harness(coordinator)
+  await settings.recordLastResult({ status: 'applied', undoRevision: 'undo-historical' })
+  await assert.rejects(
+    () => service.undo({}),
+    (error) => error.code === 'DSHSYNC_UNDO_UNAVAILABLE',
+  )
+  assert.deepEqual(coordinator.calls, [], 'history is display-only and never reaches the coordinator')
+  assert.equal(settings.get().lastResult.undoRevision, 'undo-historical', 'the display history remains available')
+})
+
+test('every ordinary consuming action reports an invalid observation through one status rule', async () => {
+  const coordinator = createFakeCoordinator({
+    async status() { return { transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true }, devices: [], undoAvailable: true, undoRevision: 'undo-live', restoreAvailable: false, restoreRevision: null } },
+    async recover() { return { status: 'applied', code: 'local-verified-applied' } },
+  })
+  const { service } = await harness(coordinator)
+  await service.preview({ silent: false })
+  assert.equal((await service.status()).preview.valid, true)
+  await service.updateSettings({ mode: 'bidirectional' })
+  assert.equal((await service.status()).preview.valid, false, 'settings consumption invalidates the observation')
+  await service.preview({ silent: false })
+  await service.follow({ enabled: false, intervalMinutes: 3 })
+  assert.equal((await service.status()).preview.valid, false, 'Follow consumption invalidates the observation')
+  await service.preview({ silent: false })
+  await service.undo({})
+  assert.equal((await service.status()).preview.valid, false, 'Undo consumption invalidates the observation')
+  await service.preview({ silent: false })
+  await service.recover()
+  assert.equal((await service.status()).preview.valid, false, 'verified recovery consumption invalidates the observation')
 })

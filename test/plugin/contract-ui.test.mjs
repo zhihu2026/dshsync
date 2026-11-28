@@ -532,7 +532,10 @@ test('a successful Restore consumes the preview; a stale Restore clears it for a
   coordinator.state.restore = { status: 'stale-preview', code: 'preview-missing' }
   await controller.restore()
   assert.equal(controller.getSnapshot().preview, null, 'stale Restore clears the stale view')
+  await controller.preview({ silent: false })
   const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
+  assert.equal(Object.hasOwn(lastPreview[1], 'planRevision'), false, 'the retry Preview is unbound')
+  assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
 })
 
 test('same-binding Pair retains both independent receipts after its automatic refresh; changed binding clears', async () => {
@@ -558,6 +561,47 @@ test('same-binding Pair retains both independent receipts after its automatic re
   assert.equal(controller.getSnapshot().data.sync.undoAvailable, false)
   assert.equal(controller.getSnapshot().data.sync.restoreAvailable, false)
   assert.equal(controller.getSnapshot().data.lastRestore, null)
+})
+
+test('the Follow action immediately disarms the current preview without a separate Refresh', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  await controller.setFollow(false)
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(controller.getSnapshot().preview, null, 'Follow discards the observation immediately')
+  assert.equal(buttons.find(node => node.props.children === 'apply').props.disabled, true)
+  assert.equal(buttons.find(node => node.props.children === 'restore').props.disabled, true)
+  await controller.preview({ silent: false })
+  const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
+  assert.equal(Object.hasOwn(lastPreview[1], 'planRevision'), false, 'the next Preview is unbound')
+  assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
+})
+
+test('a noop Restore consumes the observation and disarms the page; a thrown stale Restore does the same', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  coordinator.state.restore = { status: 'noop', transaction: null, replacement: { local: 0, remote: 0 } }
+  await controller.restore()
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(controller.getSnapshot().preview, null, 'a noop Restore still consumes the observation')
+  assert.equal(buttons.find(node => node.props.children === 'restore').props.disabled, true)
+
+  await controller.preview({ silent: false })
+  service.restore = async () => { const error = new Error('stale'); error.code = 'dshsync/stale-preview'; throw error }
+  await controller.restore()
+  assert.equal(controller.getSnapshot().preview, null, 'a thrown ordinary stale Restore clears the view')
+  await controller.preview({ silent: false })
+  const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
+  assert.equal(Object.hasOwn(lastPreview[1], 'planRevision'), false)
+  assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
 })
 
 test('the page names the lower version peer instead of this device', async () => {
