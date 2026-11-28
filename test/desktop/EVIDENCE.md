@@ -1328,10 +1328,10 @@ sequential isolated fixtures; no DAV service or real profile was used.
   writer; a scalar ancestor is reported as `deferred-conflict`, with pending
   progress and local value preserved. Restoring the container permits retry.
 
-Verification on the R14 product tree: `node --test test/desktop/*.test.mjs`
+Verification on R14 product commit `a58b019`: `node --test test/desktop/*.test.mjs`
 passed 216 tests with no failures or skips, including the four-layout product
 matrix. A separately rebuilt isolated packaged rc.5 Host fixture had SHA-256
-`47d1ab0f43292b63cd1abf02747bdb6b185f507d0700896c33ede83dde97aa21`;
+`3ebd8acd0c0fba5982e41ef91a87b5445fc2906faf054da95ab418cb52ab2cc9`;
 its owner endpoint returned HTTP 200, v1 and same-version v1 reinstall
 committed, and the deliberate v2 failure rolled back with previousUsable true
 and base/web/fixture order. This Host smoke is distinct from the synthetic
