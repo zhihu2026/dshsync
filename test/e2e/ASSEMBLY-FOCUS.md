@@ -497,3 +497,11 @@ planned for test cleanup.
   and 207 after the first publish. Credential rotation approves the exact child
   endpoint before the password rule is consulted, compares canonical UTF-8
   paths, stores configuration only, and restores the original binding.
+- External runner integration fixes: `runProductLayer` receives the folder as
+  an explicit parameter, external runs resolve their drivers through
+  `externalRunPlan` (so a selected F3 really executes), the first-publish
+  proof must precede every publication case and the version-skew case, and the
+  binding-changing cases run last and separately. The invalid-head repair
+  preparation proves on a disposable synthetic fixture that the exact replaced
+  bytes reach quarantine and the replacement revision stays readable; the live
+  repair case stays blocked until the exact contract and package exist.

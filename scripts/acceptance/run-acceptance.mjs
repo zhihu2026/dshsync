@@ -9,7 +9,8 @@ import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
 import { externalPrivacyScenario, externalRestoreScenario, externalUnsupportedScenario } from './lib/external-scenarios.mjs'
-import { assertEmptyNamedChild, externalCredentialRotationScenario, externalFirstPublishScenario, externalRollbackMeasurementScenario, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
+import { assertEmptyNamedChild, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
+import { externalRunPlan } from './lib/external-run.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
@@ -265,7 +266,7 @@ function davTargets({ run, dav, apache }) {
   return targets
 }
 
-async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null }) {
+async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null, externalFolder = null }) {
   if (tarball === null) {
     for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
       recordScenario(report, {
@@ -532,23 +533,21 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
 
   const requested = drivers
   const orderFor = id => (requested === null ? DRIVER_ORDER.indexOf(id) : requested.indexOf(id))
-  const runnable = PRODUCT_SCENARIO_DRIVERS.filter(scenario => (requested === null
-    ? DRIVER_ORDER.includes(scenario.id)
-    : requested.includes(scenario.id)))
-    .sort((left, right) => orderFor(left.id) - orderFor(right.id))
-    .map(scenario => dav?.mode !== 'external' ? scenario
-      : scenario.id === 'P12' ? externalRestoreScenario
-        : scenario.id === 'P14' ? externalCredentialRotationScenario
-          : scenario.id === 'P21' ? externalPrivacyScenario(scenario)
-            : scenario.id === 'F3' ? externalFirstPublishScenario
-              : scenario.id === 'P8' ? externalRollbackMeasurementScenario
-                : externalUnsupportedScenario(scenario.id) ?? scenario)
+  const externalPlan = dav?.mode === 'external'
+    ? externalRunPlan({ requested, baseScenarios: PRODUCT_SCENARIO_DRIVERS, origin: dav.origin, namespace: dav.namespace, folder: externalFolder })
+    : null
+  const runnable = externalPlan !== null
+    ? externalPlan.drivers
+    : PRODUCT_SCENARIO_DRIVERS.filter(scenario => (requested === null
+      ? DRIVER_ORDER.includes(scenario.id)
+      : requested.includes(scenario.id)))
+      .sort((left, right) => orderFor(left.id) - orderFor(right.id))
   for (const target of davTargets({ run, dav, apache })) {
     const request = target.mode === 'external' || target.mode === 'strong' ? dav.request : apache.request
     if (target.mode !== 'external') await mkcolIfNeeded(request, `/${target.namespace}`)
     const vaultBaseUrl = `${target.origin}/${target.namespace}`
-    const folder = target.mode === 'external' ? options.externalFolder : null
-    const productBaseUrl = productBaseUrlFor({ origin: target.origin, namespace: target.namespace, folder })
+    const folder = target.mode === 'external' ? externalFolder : null
+    const productBaseUrl = externalPlan !== null ? externalPlan.baseUrl : productBaseUrlFor({ origin: target.origin, namespace: target.namespace, folder })
     if (preinitVault) {
       await preinitVaultNamespace({ request, baseUrl: vaultBaseUrl, vaultId: 'default' })
       report.notes.push(`preinitialized synthetic DAV collections under ${vaultBaseUrl}/dshsync/v1/default (no product records)`)
@@ -594,7 +593,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
         const empty = await assertEmptyNamedChild({ request, baseUrl: productBaseUrl })
         report.notes.push(`named child checked empty before the product connected (${empty.path})`)
       }
-      await approveExternalHttp([session.rpcA, session.rpcB], plainHttpEndpointFor(productBaseUrl))
+      await approveExternalHttp([session.rpcA, session.rpcB], externalPlan.endpoint)
       recordScenario(report, { id: 'S2', title: 'External DAV test collection', status: 'pass', evidence: [{ source: 'observed', detail: 'Unique collection created and ownership marker independently verified' }] })
     }
     await session.rpcA.saveConnection(session.connection)
@@ -663,7 +662,7 @@ async function main() {
       instances = await launchIsolatedDesktops({ run, appPaths: options.lowerApp === null ? [] : [undefined, options.lowerApp] })
       await assertDesktopLayer(report, instances, run, before)
       if (options.layers.includes('product')) {
-        await runProductLayer(report, run, instances, { ...options, dav, apache })
+        await runProductLayer(report, run, instances, { ...options, dav, apache, externalFolder: options.externalFolder ?? null })
       }
     } else if (options.layers.includes('product')) {
       recordScenario(report, {
