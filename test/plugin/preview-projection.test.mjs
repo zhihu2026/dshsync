@@ -77,9 +77,9 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
           reason: 'unsafe-omission',
           transaction: { state: 'confirmed', reason: null, restartRequired: false },
           changed: { local: 2, remote: 0 },
+          request: { writes: 2, deletes: 1, blobs: 3, roots: ['/Users/private/secret'], changedLocalItems: 4, expectedFileActions: 5 },
           raw: { path: '/Users/private/secret' },
         },
-        requestSummary: { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5, keys: ['/Users/private/secret'] },
       }
     },
   })
@@ -103,8 +103,9 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
     reason: 'unsafe-omission',
     transaction: { state: 'confirmed', restartRequired: false },
     changed: { local: 2, remote: 0 },
-  }, 'only the bounded desktop outcome is exposed')
-  assert.deepEqual(value.requestSummary, { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5 }, 'request summary is counts only')
+    request: { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5 },
+  }, 'only the bounded desktop outcome is exposed, with nested request counts')
+  assert.deepEqual(value.requestSummary, { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5 }, 'nested request counts are normalized into the validated summary')
 
   assert.equal(JSON.stringify(value).includes('/Users/private'), false)
   assert.deepEqual(coordinator.calls.at(-1), ['apply', { revision: 'rev-1', choices: [], seed: false, confirmFirstPull: false }])

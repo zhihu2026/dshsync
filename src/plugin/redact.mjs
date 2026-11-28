@@ -140,6 +140,14 @@ function projectDesktopOutcome(value, secrets) {
     }
     if (Object.keys(changed).length > 0) out.changed = changed
   }
+  if (isPlainObject(value.request)) {
+    const request = {}
+    for (const field of REQUEST_SUMMARY_KEYS) {
+      const count = value.request[field]
+      if (Number.isSafeInteger(count) && count >= 0) request[field] = count
+    }
+    if (Object.keys(request).length > 0) out.request = request
+  }
   return Object.keys(out).length > 0 ? out : null
 }
 
@@ -168,6 +176,7 @@ export function projectResult(result, secrets = []) {
   if (desktopOutcome !== null) out.desktopOutcome = desktopOutcome
   const requestSummary = projectRequestSummary(result.requestSummary)
   if (requestSummary !== null) out.requestSummary = requestSummary
+  else if (desktopOutcome?.request !== undefined) out.requestSummary = { ...desktopOutcome.request }
   if (Array.isArray(result.keys)) out.keys = result.keys.map(key => redactText(String(key), secrets))
   return out
 }
