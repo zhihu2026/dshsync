@@ -166,3 +166,76 @@ test('a href outside the base path is refused', () => {
     (error) => error.code === 'DAV_DISCOVERY_INVALID',
   );
 });
+
+/**
+ * A response whose href is relative to the requested path, as some servers
+ * (SabreDAV among them) emit it.
+ */
+function relativeHref(href) {
+  return [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<D:multistatus xmlns:D="DAV:">',
+    '<D:response>',
+    `<D:href>${href}</D:href>`,
+    '<D:propstat>',
+    '<D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>',
+    '<D:status>HTTP/1.1 200 OK</D:status>',
+    '</D:propstat>',
+    '</D:response>',
+    '</D:multistatus>',
+  ].join('');
+}
+
+test('a relative collection href resolves against the server origin', () => {
+  const result = verifyRequestedCollection(relativeHref('dsh/'), {
+    origin: 'http://dav.example.test:8080',
+    basePath: '/owned',
+    requestedPath: '/dsh',
+  });
+  assert.deepEqual(result, { status: 'collection', collection: true });
+});
+
+test('a relative collection href cannot be resolved without an origin', () => {
+  assert.throws(
+    () => verifyRequestedCollection(relativeHref('dsh/'), { basePath: '/owned', requestedPath: '/dsh' }),
+    (error) => error.code === 'DAV_DISCOVERY_INVALID',
+  );
+});
+
+test('an absolute collection href for the same server is accepted', () => {
+  const result = verifyRequestedCollection(apacheDirectory('http://dav.example.test:8080/owned/dsh/'), {
+    origin: 'http://dav.example.test:8080',
+    basePath: '/owned',
+    requestedPath: '/dsh',
+  });
+  assert.deepEqual(result, { status: 'collection', collection: true });
+});
+
+test('an absolute collection href for another server is refused', () => {
+  assert.throws(
+    () => verifyRequestedCollection(apacheDirectory('http://other.example.test:8080/owned/dsh/'), {
+      origin: 'http://dav.example.test:8080',
+      basePath: '/owned',
+      requestedPath: '/dsh',
+    }),
+    (error) => error.code === 'DAV_DISCOVERY_INVALID',
+  );
+});
+
+test('a root-relative collection href is accepted', () => {
+  const result = verifyRequestedCollection(apacheDirectory('/owned/dsh/'), {
+    origin: 'http://dav.example.test:8080',
+    basePath: '/owned',
+    requestedPath: '/dsh',
+  });
+  assert.deepEqual(result, { status: 'collection', collection: true });
+});
+
+test('the wrong-resource check still holds with an origin', () => {
+  const other = verifyRequestedCollection(apacheDirectory('/owned/other/'), {
+    origin: 'http://dav.example.test:8080',
+    basePath: '/owned',
+    requestedPath: '/dsh',
+  });
+  assert.deepEqual(other, { status: 'unknown', collection: false });
+});

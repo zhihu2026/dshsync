@@ -2,11 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { describesCollection, provisionCollection } from '../../src/plugin/webdav-provision.mjs'
 
-function recordingTransport(responses, { basePath = '/owned' } = {}) {
+function recordingTransport(responses, { basePath = '/owned', origin = 'http://dav.example.test:8080' } = {}) {
   const calls = []
   return {
     calls,
     basePath,
+    origin,
     async mkcol(path) {
       calls.push({ method: 'MKCOL', path })
       const next = responses.shift()
@@ -142,4 +143,73 @@ test('a PROPFIND body without a DAV collection resourcetype is not a collection'
   assert.equal(describesCollection(NOT_COLLECTION_BODY, requested, base), false)
   assert.equal(describesCollection(FAILED_PROPSTAT_BODY, requested, base), false)
   assert.equal(describesCollection(Buffer.alloc(0), requested, base), false)
+})
+
+test('provisioning accepts a relative collection href through the real transport shape', async () => {
+  const relative = Buffer.from(
+    '<?xml version="1.0" encoding="utf-8"?>'
+    + '<D:multistatus xmlns:D="DAV:"><D:response><D:href>dsh备份/</D:href>'
+    + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+    'utf8',
+  )
+  const transport = recordingTransport([
+    { status: 201, ok: true },
+    { status: 207, ok: true, bytes: relative },
+  ])
+  const result = await provisionCollection({ transport, collection: 'dsh备份' })
+  assert.equal(result.created, true)
+})
+
+test('provisioning accepts a same-origin absolute collection href', async () => {
+  const absolute = Buffer.from(
+    '<?xml version="1.0" encoding="utf-8"?>'
+    + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>http://dav.example.test:8080/owned/${HREF}/</D:href>`
+    + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+    'utf8',
+  )
+  const transport = recordingTransport([
+    { status: 405, ok: false },
+    { status: 207, ok: true, bytes: absolute },
+  ])
+  const result = await provisionCollection({ transport, collection: 'dsh备份' })
+  assert.equal(result.created, false)
+  assert.equal(result.alreadyExisted, true)
+})
+
+test('provisioning refuses a collection href for another server', async () => {
+  const foreign = Buffer.from(
+    '<?xml version="1.0" encoding="utf-8"?>'
+    + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>http://other.example.test:8080/owned/${HREF}/</D:href>`
+    + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+    'utf8',
+  )
+  const transport = recordingTransport([
+    { status: 201, ok: true },
+    { status: 207, ok: true, bytes: foreign },
+  ])
+  await assert.rejects(
+    () => provisionCollection({ transport, collection: 'dsh备份' }),
+    (error) => error.code === 'DSHSYNC_WEBDAV_NOT_A_COLLECTION',
+  )
+})
+
+test('provisioning refuses a response about another resource through the real transport shape', async () => {
+  const other = Buffer.from(
+    '<?xml version="1.0" encoding="utf-8"?>'
+    + '<D:multistatus xmlns:D="DAV:"><D:response><D:href>other/</D:href>'
+    + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+    'utf8',
+  )
+  const transport = recordingTransport([
+    { status: 201, ok: true },
+    { status: 207, ok: true, bytes: other },
+  ])
+  await assert.rejects(
+    () => provisionCollection({ transport, collection: 'dsh备份' }),
+    (error) => error.code === 'DSHSYNC_WEBDAV_NOT_A_COLLECTION',
+  )
 })

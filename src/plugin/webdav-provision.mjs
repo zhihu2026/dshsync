@@ -52,9 +52,11 @@ const CONFLICT = 409
  * @param {Buffer} bytes - the PROPFIND response body.
  * @param {string} [requestedPath] - the requested path, relative to the base.
  * @param {string} [basePath] - the transport base path, the resource's parent.
+ * @param {string} [origin] - the server origin, needed to resolve a relative
+ *   DAV href and to check that an absolute href names the same server.
  * @returns {boolean} true when the response proves a collection.
  */
-export function describesCollection(bytes, requestedPath = null, basePath = null) {
+export function describesCollection(bytes, requestedPath = null, basePath = null, origin = null) {
   if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) return false
   const text = Buffer.from(bytes).toString('utf8')
   if (text.length === 0) return false
@@ -62,6 +64,7 @@ export function describesCollection(bytes, requestedPath = null, basePath = null
   try {
     result = verifyRequestedCollection(text, {
       basePath: typeof basePath === 'string' && basePath.length > 0 ? basePath : '/',
+      ...(typeof origin === 'string' && origin.length > 0 ? { origin } : {}),
       ...(requestedPath === null ? {} : { requestedPath }),
     })
   } catch {
@@ -133,7 +136,7 @@ export async function provisionCollection({ transport, collection }) {
   if (probeStatus !== OK && probeStatus !== MULTI_STATUS) {
     throw new ProvisionError('DSHSYNC_WEBDAV_REQUEST_FAILED', `The backup collection could not be verified (HTTP ${probeStatus})`, { status: probeStatus })
   }
-  if (!describesCollection(probe?.bytes, requestedPath, transport.basePath ?? null)) {
+  if (!describesCollection(probe?.bytes, requestedPath, transport.basePath ?? null, transport.origin ?? null)) {
     throw new ProvisionError('DSHSYNC_WEBDAV_NOT_A_COLLECTION', 'The backup path exists but is not a collection')
   }
   return { created, alreadyExisted: created === false, collection: true }
