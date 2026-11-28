@@ -1209,6 +1209,65 @@ function committedReceipt(record) {
   } catch { return undefined }
 }
 
+function ordinaryCommittedProof(record) {
+  if (record?.reason === 'row-not-yet-addressable' || record?.receiptApproval !== undefined || record?.receiptReplay !== undefined) return undefined
+  const unverified = { verificationState: 'unverified' }
+  if (!isPlainObject(record) || record.state !== 'committed' || record.direction !== 'apply') return unverified
+  try {
+    const identity = journalIdentity(record)
+    const digest = /^sha256:[0-9a-f]{64}$/
+    const semantic = record.requestSummary?.semanticIdentity
+    if (![identity.id, identity.planRevision, identity.dshVersion].every((value) => typeof value === 'string' && value.length > 0)
+      || record.requestSummary?.planRevision !== identity.planRevision
+      || !isPlainObject(semantic)
+      || ![identity.approvedSnapshotDigest, identity.approvedLocalDigest, identity.expectedAfterSnapshotDigest]
+        .every((value) => typeof value === 'string' && digest.test(value))
+      || !digest.test(identity.rawBeforeDigest) || !digest.test(identity.rawAfterDigest)
+      || !isPlainObject(record.before) || filesDigest(record.before.files) !== identity.rawBeforeDigest
+      || !isPlainObject(record.after) || filesDigest(record.after.files) !== identity.rawAfterDigest
+      || record.after.digest !== identity.rawAfterDigest
+      || !isPlainObject(record.verification) || record.verification.ok !== true
+      || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
+      || !isPlainObject(record.after.inventory) || !isPlainObject(record.verification.actual)) return unverified
+    const projectedProof = {
+      ...record.after.inventory,
+      plugins: Array.isArray(record.after.inventory.plugins)
+        ? record.after.inventory.plugins.map(({ source, ...entry }) => ({
+          ...entry,
+          ...(source === undefined ? {} : { source: source === null ? null : { kind: source.kind } }),
+        }))
+        : record.after.inventory.plugins,
+    }
+    const projectedInventory = {
+      ...record.verification.actual,
+      plugins: Array.isArray(record.verification.actual.plugins)
+        ? record.verification.actual.plugins.map((entry) => ({
+          ...entry,
+          source: entry.family === undefined ? undefined : { kind: entry.family },
+          contentFingerprint: entry.fingerprint,
+        }))
+        : record.verification.actual.plugins,
+    }
+    const verified = verifyInventoryProof(projectedProof, projectedInventory, {
+      requireLoadedOrigin: record.mode === 'live', activationMode: 'loaded',
+    })
+    if (verified.ok !== true) return unverified
+    return {
+      identityVersion: identity.identityVersion,
+      id: identity.id,
+      direction: identity.direction,
+      planRevision: identity.planRevision,
+      dshVersion: identity.dshVersion,
+      approvedSnapshotDigest: identity.approvedSnapshotDigest,
+      approvedLocalDigest: identity.approvedLocalDigest,
+      expectedAfterSnapshotDigest: identity.expectedAfterSnapshotDigest,
+      rawBeforeDigest: identity.rawBeforeDigest,
+      rawAfterDigest: identity.rawAfterDigest,
+      verificationState: 'verified',
+    }
+  } catch { return unverified }
+}
+
 function expectedTransactionRefusal(journal, expected) {
   if (expected === null || expected === undefined) return undefined
   if (typeof expected !== 'object') return refusal('invalid-request', 'expectedTransaction must be an object')
@@ -3730,13 +3789,21 @@ export function createDesktopTransaction(options = {}) {
     const committed = await readRecord(profileDir, 'committed')
     const receipt = committedReceipt(committed)
     const undoRecord = await readRecord(profileDir, 'undo')
+    const ordinaryProof = receipt === undefined ? ordinaryCommittedProof(committed) : undefined
     return {
       transaction: journal === null
         ? null
         : { ...journalIdentity(journal), state: invalid ? 'invalid-journal' : journal.state, reason: journal.reason ?? null },
       invalidJournal: invalid,
       undoAvailable: committed !== null,
-      lastCommitted: committed === null ? null : { state: committed.state, transactionId: committed.id, committedAt: committed.committedAt ?? null, ...(receipt === undefined ? {} : { receipt }) },
+      lastCommitted: committed === null ? null : {
+        state: committed.state,
+        transactionId: committed.id,
+        committedAt: committed.committedAt ?? null,
+        ...(receipt === undefined
+          ? (ordinaryProof === undefined ? {} : { proof: ordinaryProof })
+          : { receipt }),
+      },
       lastUndo: undoRecord === null ? null : { state: undoRecord.state, transactionId: undoRecord.id },
       transactionDirectory: transactionDirectory(profileDir),
     }

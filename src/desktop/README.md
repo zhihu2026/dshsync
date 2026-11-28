@@ -41,6 +41,28 @@ Methods:
   (`desktop-transaction-mismatch` / `desktop-transaction-unverified`,
   `targetUntouched:true`).
 
+For a verified ordinary apply, internal `status().lastCommitted` retains
+`state`, `transactionId` and `committedAt` and adds a read-only proof when the
+persisted before/after images and verification are complete:
+
+```js
+proof: {
+  identityVersion: 1,
+  id, direction: 'apply', planRevision, dshVersion,
+  approvedSnapshotDigest, approvedLocalDigest, expectedAfterSnapshotDigest,
+  rawBeforeDigest, rawAfterDigest, verificationState: 'verified',
+}
+```
+
+`rawBeforeDigest` and `rawAfterDigest` are derived only from the committed
+record's persisted images. The status adapter does not relabel current disk
+bytes as proof; callers must compare `rawAfterDigest` with a fresh
+`localDigest()` and bind the other identity fields to their own attempt. Old
+or malformed records with partial proof-bearing fields return
+`proof: { verificationState: 'unverified' }`; older records without proof
+inputs retain the legacy commit summary. This proof is internal status data and
+is not included in user-facing status projections.
+
 For a verified deferred live apply, internal `status().lastCommitted` retains
 `state`, `transactionId` and `committedAt` and adds:
 
