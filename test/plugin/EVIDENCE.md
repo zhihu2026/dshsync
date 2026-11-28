@@ -1139,3 +1139,59 @@ Deliverables at `4fd5fa2`:
   `85b5285d…21`, both slices minos 12.0, arm64 signed/x86_64 unsigned.
 - Exact suite **141/141**. M5 exact journal/restart-activation proof, final M8
   merged package and Intel runtime remain open.
+
+## 25. Reviewer-f round: page preview validity and current-binding action receipts
+
+Reviewed exact tip `f3663c4`; fixes at `c2ff3b2` (docs after). RED is the
+ordinary controller/refresh case; GREEN is the scoped controller suite plus an
+actual M6 `83341ab` facade + M7 controller proof on an ordinary loopback world.
+
+1. **Automatic invalidation is surfaced and clears the page (P2).** Service
+   status now carries a safe `preview` state (`invalidated`, `valid`,
+   `planRevision`, `headGeneration`), projected by redaction. `refreshStatus`
+  /`load` consume it: when an automatic writing/head-changing tick invalidated
+   the cached preview, the page clears the preview, conflict choices, seed and
+   consent and renders Apply disabled; Restore likewise has no observation.
+   Preview can then request a fresh unbound observation (no
+   `planRevision`/`expectedHeadGeneration`). A stale/reconnect Apply error
+   (`DSHSYNC_RECONNECT_REQUIRED` or `stale-preview`) clears the same state and
+   refreshes before any M6 apply. A HEAD-identical automatic pull (same
+   generation) is covered because invalidation is driven by the tick result,
+   not only head comparison.
+2. **Only current-binding receipts are actionable (P2).** Status reconciles the
+   active binding: explicit undo/restore false/null clears caches,
+   `connection-changed` clears old-binding caches, degraded/omitted status stays
+   distinguishable. Binding edits (changed WebDAV base/user/vault) and successful
+   pairing immediately clear ordinary undo, restore undo and preview on the open
+   page before a separate Refresh; `forgetConnection` likewise. Historical
+   `lastResult.undoRevision` can no longer supply an action handle; ordinary
+   Undo/Undo Restore render and request from the current top-level/sync receipt
+   only. Optimistic first-Apply receipt and the independent restore receipt
+   remain.
+
+Actual M6 `83341ab` facade + M7 controller proof (ordinary synthetic world,
+M6 `test/sync/helpers/world.mjs`, loopback DAV, nondefault interval 15, no user
+data):
+- Explicit preview `ready` first-pull; two automatic ticks blocked
+  confirmation; original Apply `confirmFirstPull` applied with receipt
+  `sha256:63d7…96d7`.
+- Successful pairing through the native controller immediately cleared ordinary
+  undo (`null`), `sync.undoAvailable:false`, restore receipt `null` and preview
+  `null` before any refresh.
+- Device A published a new instruction; B's fresh preview + one automatic tick
+  applied it. Refresh then cleared the page preview, Apply became disabled,
+  local value became `green`, upstream head stayed identical (zero upstream
+  mutation). The outdated explicit plan could not apply.
+- A subsequent Preview sent no `planRevision`/`expectedHeadGeneration`
+  (unbound fresh observation).
+
+Deliverables at `c2ff3b2`:
+- Dependency-free M7 pack: **16 files, 47,113 bytes**, SHA-256
+  `f9be8ad2ff8c55ae32db593436490faeec685435814ced45f544715a363bc380`.
+- Full diagnostic assembly (M7 `c2ff3b2`, M4 merged `33d717e`, M5 `2284bfc`,
+  M6 `83341ab`, M10 `f727960`, plan `ff10882`): **77 files, 289,843 bytes**,
+  SHA-256 `194e58b1d1dfe6b75422e1594a9ee7f2af318d89f097506ff7e9ac3323c23c5e`; helper
+  unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0, arm64
+  signed/x86_64 unsigned. Exact suite **145/145**.
+- M5 restart journal proof, final M8 merged package and Intel runtime remain
+  open.
