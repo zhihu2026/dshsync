@@ -777,7 +777,7 @@ export class DshSyncService extends ServiceBase {
       const safeVersions = this.projectVersions(versions)
       const lastOk = safeVersions.find(entry => entry.status === 'ok')
       const schedule = typeof service.planSchedule === 'function'
-        ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ?? null })
+        ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ? new Date(lastOk.createdAtIso) : null })
         : null
       return {
         ...base,
@@ -876,7 +876,12 @@ export class DshSyncService extends ServiceBase {
         createdAtIso: typeof version?.createdAtIso === 'string' ? version.createdAtIso : null,
         durable: version?.durable === true,
         retention: isPlainObject(version?.retention)
-          ? { pruned: version.retention.pruned ?? 0, retained: version.retention.retained ?? 0, failures: version.retention.failures ?? 0, skipped: version.retention.skipped ?? null }
+          ? {
+            pruned: Array.isArray(version.retention.pruned) ? version.retention.pruned.length : (Number.isSafeInteger(version.retention.pruned) ? version.retention.pruned : 0),
+            retained: Array.isArray(version.retention.retained) ? version.retention.retained.length : (Number.isSafeInteger(version.retention.retained) ? version.retention.retained : 0),
+            failures: Array.isArray(version.retention.failures) ? version.retention.failures.length : (Number.isSafeInteger(version.retention.failures) ? version.retention.failures : 0),
+            skipped: version.retention.skipped ?? null,
+          }
           : null,
       }
       const status = await this.backupStatusValue()
@@ -928,8 +933,15 @@ export class DshSyncService extends ServiceBase {
       if (info.size > 536_870_981) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_TOO_LARGE', 'The backup file exceeds the sealed envelope bound', {})
       const bytes = await readFile(input.path)
       const result = await service.validateImport(bytes)
+      const source = result?.preview?.source
       const preview = isPlainObject(result?.preview)
-        ? { source: result.preview.source ?? null, schema: result.preview.schema ?? null, itemCount: result.preview.itemCount ?? 0, fileCount: result.preview.fileCount ?? 0, entriesCount: Array.isArray(result.preview.entries) ? result.preview.entries.length : 0 }
+        ? {
+          source: typeof source === 'string' ? source : (isPlainObject(source) && typeof source.kind === 'string' ? source.kind : null),
+          schema: result.preview.schema ?? null,
+          itemCount: result.preview.itemCount ?? 0,
+          fileCount: result.preview.fileCount ?? 0,
+          entriesCount: Array.isArray(result.preview.entries) ? result.preview.entries.length : 0,
+        }
         : null
       return {
         ok: result?.ok === true,

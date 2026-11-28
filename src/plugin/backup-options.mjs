@@ -70,9 +70,9 @@ export function projectBackupRunSummary(result) {
     durable: result.durable === true,
     retention: isObject(result.retention)
       ? {
-        pruned: count(result.retention.pruned),
-        retained: count(result.retention.retained),
-        failures: count(result.retention.failures),
+        pruned: Array.isArray(result.retention.pruned) ? result.retention.pruned.length : count(result.retention.pruned),
+        retained: Array.isArray(result.retention.retained) ? result.retention.retained.length : count(result.retention.retained),
+        failures: Array.isArray(result.retention.failures) ? result.retention.failures.length : count(result.retention.failures),
         skipped: typeof result.retention.skipped === 'string' ? result.retention.skipped.slice(0, 64) : null,
       }
       : null,
