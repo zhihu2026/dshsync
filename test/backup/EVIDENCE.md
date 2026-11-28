@@ -526,6 +526,19 @@ mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 
 Committed-tip verification is recorded after the final review-j commit below.
 
+### Final committed-tip verification (`git archive` of docs tip **42e3ee2**
+extracted to `/tmp/m11-tip13`, no `.git`, no build outputs):
+
+```sh
+cd /tmp/m11-tip13
+node --test 'test/backup/*.test.mjs'   # 72 pass, 0 fail, 0 skipped
+node --test 'test/*/*.test.mjs'        # 601 tests, 598 pass, 3 pre-existing skips, 0 fail
+```
+
+(`/tmp/m11-tip13-scoped.log`, `/tmp/m11-tip13-full.log`.) Code tip **07c502f**
+was verified earlier in this round with the same results
+(`/tmp/m11-tip12-scoped.log`, `/tmp/m11-tip12-full.log`).
+
 ## review-b fixes and their regressions
 
 1. **Raw writer removed from the public surface; retention verifies the actual
