@@ -1,0 +1,13 @@
+{
+  "name": "m5hostsmoke",
+  "version": "1.0.0-rc.1",
+  "type": "module",
+  "main": "index.mjs",
+  "files": ["index.mjs", "cordis.patch.yml", "fixture.json", "fixtures", "desktop"],
+  "engines": { "dsh": "^0.2.2-rc.5" },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.4 <=0.2.2-rc.5"
+  },
+  "dsh": { "bundle": { "platforms": ["darwin"], "patch": "./cordis.patch.yml" } }
+}

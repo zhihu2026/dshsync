@@ -1,0 +1,1 @@
+{"name":"m5host-fixture","version":"1.0.0","type":"module","main":"index.mjs","files":["index.mjs","cordis.patch.yml"],"engines":{"dsh":"^0.2.2-rc.5"},"dsh":{"bundle":{"platforms":["darwin"],"patch":"./cordis.patch.yml"}}}

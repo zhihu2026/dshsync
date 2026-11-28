@@ -1,0 +1,210 @@
+# Desktop transaction (M5)
+
+`createDesktopTransaction` owns exact package installs and profile writes for the
+DSHSYNC Desktop target. It never captures snapshots (M4) or talks to a remote
+vault (M6).
+
+```js
+import { createDesktopTransaction, PINNED_RELEASE } from './src/desktop/index.mjs'
+
+const tx = createDesktopTransaction({
+  profileDir,                // <DSH_HOME>/profiles/desktop
+  roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
+  release: { cliPath, pnpmPath, descriptorPath, expected: PINNED_RELEASE },
+  stageRoot,                  // isolated package staging
+  runner,                     // ({command,args,cwd,env}) -> {exitCode,stdout,stderr}
+  readInventory,              // trusted Host inventory (M4 shape), never PATH dsh
+  fingerprintPackage,         // M4 stagedPackageFingerprint (or identical default)
+  host,                       // optional in-Host adapter: { inventory, hmr, pluginManager, configEditor }
+})
+```
+
+Methods:
+
+- `preflight(request)` — read-only; `{ok, code, refusals, evidence}`.
+- `apply(request)` — `{ok, status: 'committed'|'rejected'|'restart-pending'|'activation-deferred'|'failed', code?, verification?, rollback?}`.
+  `rejected`/stage failures are `targetUntouched: true`; a rolled-back failure
+  carries `rollback.previousUsable`.
+- `recover()` — call after relaunch; verifies inventory + control files and
+  commits or rolls back the durable journal.
+- `undo()` — local-only inverse of the last committed transaction.
+- `status()` — read-only pending identity (`id`, `direction`, `state`,
+  `planRevision`, `mode`, `reason`, `approvedSnapshotDigest`,
+  `approvedLocalDigest`, `expectedAfterSnapshotDigest`, `envelopeDigest`,
+  `startedAt`, plus raw `rawBeforeDigest`/`rawAfterDigest`), `invalidJournal`,
+  `undoAvailable`, last commit/undo. Callers supply `semanticIdentity` on
+  `apply`; those three caller digests are persisted separately from the raw
+  profile digest. `recover()` accepts `expectedTransaction` with the same
+  fields, including `mode`, `reason`, `approvedLocalDigest`, `state`,
+  `startedAt`, `rawBeforeDigest` and `rawAfterDigest`; every supplied field is
+  compared with strict equality before and inside the writer lock
+  (`desktop-transaction-mismatch` / `desktop-transaction-unverified`,
+  `targetUntouched:true`).
+
+`request` (M6 builds it from M4 projections):
+
+```
+{ planRevision, expectedLocalDigest|localDigest, dshVersion,
+  packages: { actions:[{ slot, name, action:'install'|'keep'|'keep-local'|'remove',
+                         version, source, contentFingerprint, ... }], blocked },
+  rows: { rows:[{ id, name, config, disabled? }], changes:[{ id, changed, patch }],
+          applied:[{ rowId, field, value, changed }],
+          unset:[{ rowId, field }] },
+  order: { bundles:[package names], rows:[stable patchIds], managedSlots?:[slots] } | null,
+  approvals: { builds:[exact allowBuilds keys] },
+  files: { writes:[{ root, path, data|contentDigest, mode }],
+           deletes:[{ key, category, root, path, expectedContentDigest? }],
+           blobs?: Map },
+  target: { installed:[], localMappings:[], protectedPackages?:[], rows? },
+  affected: [{ key, kind, action, before:{ digest?, mode?, absent? }, after:{...} }] }
+```
+
+Production mount (M7) uses `createDesktopHostAdapter`, which consumes the real
+`ctx` services and validated facts:
+
+```js
+import { createDesktopHostAdapter } from './src/desktop/index.mjs'
+
+const adapter = createDesktopHostAdapter({
+  services: { pluginManager, configEditor, pluginInventory, loader, pluginPackages }, // actual ctx services
+  profileContext,                                            // ctx.profileContext
+  dshVersion,                                                // exact validated runtime fact
+  hostProtocolVersion,                                       // validated descriptor (4)
+  hmr: ctx.get('hmr') !== undefined,
+  bootId,                                                    // required validated boot generation for restart proof
+  hostCwd, hostHome,                                         // trusted absolute facts for M4 credentials-local
+  roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
+  fingerprintPackage: stagedPackageFingerprint,              // M4 export
+})
+
+adapter.readInventory()   // trusted M4 inventory shape + rowOmissions
+await adapter.pluginConfigs() // [{id: patchId, name, config, disabled?}]
+const tx = createDesktopTransaction(adapter.transactionOptions({ stageRoot }))
+```
+
+`readInventory().bundleOrder` filters the sync plugin itself; `rowOrder` is
+enabled rows only while `rows`/`pluginConfigs` include resolvable disabled rows.
+`rowOmissions` lists entries whose `patchId` could not be resolved. Rows carry
+`disabledRaw`/other raw Cordis condition fields when the loader exposes them;
+projected enablement is refused rather than flattening a conditional row.
+Package records carry `loadedVersion`, `loadedPackageName`,
+`loadedOriginVerified` and `loadedEvidence`: verification fails closed unless
+the Loader entry exposes a real `moduleNamespace`, that namespace maps to a
+loaded module URL inside the installed slot, and `pluginPackages.packageOf` names
+the same slot. Resolver publication alone is not activation: if the package
+version moves while the observed module-namespace identity stays unchanged, the
+record is reported unverified (`stale-module-namespace`) and keeps the older
+bound version across repeated reads; a same-version reinstall must additionally
+show `loadedGeneration:'advanced'` before it can verify. Verification compares
+per-row activation tokens against the transaction-start baseline, so one stale
+row or a partial reload cannot pass, and later policy inventories keep the same
+baseline.
+
+Every config row effect is a presence-aware typed leaf list (`segments`,
+`before`, `after`) used by apply, undo, rollback and recovery, so nested
+siblings and keys containing dots are preserved. A leaf whose ancestor is an
+existing scalar is refused as `invalid-config` before any write, and post-
+rollback verification checks only transaction-owned leaves. Package effects journal the
+slot's manifest spec (`before`/`after`) separately from its physical installed
+identity (`beforeVersion`/`afterVersion` with fingerprint and source); undo,
+rollback and interrupted-undo recovery compare the current slot identity against
+the physical fields, while offline affected-state checks compare the manifest
+spec. A slot whose fingerprint is unknown is recorded as present (never as
+`beforeAbsent`), so a later clean-install proof cannot remove newer bytes. Successful live replacement/removal keeps a symlink-preserving
+(`verbatimSymlinks`) byte backup of the previous slot through the committed
+record, so local undo can restore exact prior bytes after a reinstall that the
+source would not reproduce; offline frozen-install failures use the same backup
+route. The backup resolves the slot's real payload, preserves its internal relative
+symlink text, and refuses payloads outside the profile. Offline install/undo
+use the same direction-specific byte images. The backup is cleared only when
+undo completes or a newer commit supersedes it. Order toggles are journaled in-flight and the full prior order is recorded
+before the first package mutator, including package-only replacements with no
+explicit order input. A non-last replacement is allowed when the Host can
+restore the managed subsequence, and the transaction recomposes the expected
+order before verification; otherwise it refuses `bundle-order-unrecoverable`
+before mutation. The inverse order is concrete even when the request carried no
+explicit bundle list (the planned expected order is journaled), so a failed
+local undo restores the whole committed managed order instead of leaving every
+slot deselected. Portable file effects record their expected after digest/mode before the
+write, so in-flight recovery distinguishes an unwritten before state from a
+newer third state. Portable inverses refuse current bytes/modes/links that match
+neither the recorded before nor after state.
+
+An `activation-deferred` created row does not journal only that row: the
+remaining plan (every row change, unsets, enablement, portable file effects,
+expected order and per-unit progress) is persisted in
+`effects.deferredPlan`. After the Host restart, recovery applies the units in
+order, persists progress after each one, and stays `restart-pending` with
+`row-not-yet-addressable` while any row is still missing instead of rolling the
+verified install back.
+
+The staged profile lives at a different depth than the final profile, so relative
+`file:` tarball references in the staged lockfile are rebased to absolute paths
+before the lockfile is moved — both the resolution values and the mapping keys
+that embed a `file:` reference, each serialized with the quoting pnpm's YAML
+reader requires; the frozen install then reads the same archive the staged
+install verified.
+
+Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
+journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
+`setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
+rc.5 has no restart RPC, so a successful offline/restart-requiring change is
+`restart-pending` until a trusted running-Host observation — supplied as a
+`runningHost` DTO (the M6 port argument) or a `runningHostProvider` function on
+the transaction or the recover call — observes
+the real running Host for this profile: alive pid, matching profileDir, pinned
+version, loaded inventory (every slot the after-proof expects active must report
+`loadedOriginVerified`; a disk-only inventory is refused) and a different boot. That observation is re-taken inside the writer
+lock and the observed inventory must differ in boot identity from the
+transaction, so a stale pre-lock proof cannot commit. Arbitrary labels,
+caller/disk facts alone or a live/offline writer-mode mismatch stay
+`restart-not-observed`/`host-mode-mismatch`. An observation is required even for config- and file-only changes: the
+after-proof has no plugin entries there, so the pinned `dshVersion` and boot
+difference carry the proof. A pending undo re-verifies its committed record's
+typed undo proof at commit time, including whole-row absence for created rows.
+
+`recover({rollbackAfterQuit:true})`
+performs a disk-restoration rollback without a loaded origin: before any
+package inverse it re-reads the actual slot on disk (beyond the inventory) and
+refuses `package-third-state` unless the slot matches the recorded after or
+before physical identity (version, fingerprint, source, or recorded absence).
+The same guard runs on every offline inverse entry — apply failure, undo
+failure and recovery — including slots a committed transaction removed, and a
+refusal happens before the journal flips, so retrying keeps the preserved
+bytes. A historical byte backup is never accepted as evidence of current
+ownership; only a mid-apply rollback may clear the transaction's own install
+residue.
+
+`facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
+credentials-local resolution when supplied (otherwise the real Host cwd and HOME
+are used when absolute). A live adapter requires a non-empty `bootId` and
+`pluginPackages.packageOf`; a Host that cannot prove both refuses at construction
+before any mutation.
+
+Build approvals are bound to exactly one planned install
+(`build-approval-ambiguous` otherwise). Each install receives only its own keys,
+a key is never resent to a later install, and the consumed keys are journaled
+with the exact prior pending/absent workspace line so rollback restores that
+value (not blanket `true`) and verifies it. A quoted or commented
+`allowBuilds` header is detected for insertion instead of appending a duplicate
+header, flow maps keep trailing comments, and scoped keys are emitted as
+quoted YAML. The approval parser treats a
+zero-indent comment inside `allowBuilds` as a YAML comment, removes duplicate
+lines, and refuses to overwrite a newer explicit value. Live undo restores those consumed approval lines from the recorded prior
+policy image after the inventory proof passes, so a refused undo keeps the
+committed policy. The live path still requires the target workspace to already
+hold those exact undecided pending keys (`build-approval-not-pending`);
+recording a brand-new pending approval through a failure remains an M7
+integration follow-up.
+
+Live and offline unsets share the same shape/secret/target-row
+protection/device-local checks against the trusted inventory after each read,
+before any staging; live also requires the row to be addressable and re-checks
+policy from the post-staging inventory; `target.protectedRowIds` and inventory
+`protectedRowIds` are enforced as well. A rejection after any effect runs the
+recorded rollback and is never reported as targetUntouched. Undo verifies approved typed leaves (nested siblings preserved),
+and its in-lock transform refuses a value that is newer than the committed
+after-image. Whole patch-row deletion is not a supported effect: `rows.deletes` or a
+`patch:'delete'|'remove'` change returns `row-deletion-unsupported` before any
+write. Removing approved config leaves with `rows.unset` is the supported
+row-content operation.
