@@ -18,19 +18,30 @@ static void fail(const char *reason) {
   exit(2);
 }
 
-static int parse_id(const char *text, uint64_t *dev, uint64_t *ino) {
+static int parse_u64(const char *text, uint64_t *value) {
   if (text == NULL || text[0] == '\0') return 0;
-  char copy[128];
-  if (strlen(text) >= sizeof(copy)) return 0;
-  strcpy(copy, text);
-  char *colon = strchr(copy, ':');
-  if (colon == NULL) return 0;
-  *colon = '\0';
-  char *end = NULL;
-  *dev = strtoull(copy, &end, 10);
-  if (end == NULL || *end != '\0') return 0;
-  *ino = strtoull(colon + 1, &end, 10);
-  return end != NULL && *end == '\0';
+  if (text[0] == '0' && text[1] != '\0') return 0;
+  uint64_t result = 0;
+  for (const char *cursor = text; *cursor != '\0'; cursor++) {
+    if (*cursor < '0' || *cursor > '9') return 0;
+    uint64_t digit = (uint64_t)(*cursor - '0');
+    if (result > (UINT64_MAX - digit) / 10) return 0;
+    result = result * 10 + digit;
+  }
+  *value = result;
+  return 1;
+}
+
+static int parse_id(const char *text, uint64_t *dev, uint64_t *ino) {
+  if (text == NULL) return 0;
+  const char *colon = strchr(text, ':');
+  if (colon == NULL || colon == text || colon[1] == '\0' || strchr(colon + 1, ':') != NULL) return 0;
+  char device[128];
+  size_t length = (size_t)(colon - text);
+  if (length >= sizeof(device)) return 0;
+  memcpy(device, text, length);
+  device[length] = '\0';
+  return parse_u64(device, dev) && parse_u64(colon + 1, ino);
 }
 
 static int valid_component(const char *name) {
@@ -52,16 +63,56 @@ static char *read_request(size_t *length) {
   char *buffer = malloc(MAX_REQUEST + 1);
   if (buffer == NULL) fail("unavailable");
   size_t total = 0;
-  while (total < MAX_REQUEST) {
-    ssize_t got = read(STDIN_FILENO, buffer + total, MAX_REQUEST - total);
+  while (total < (size_t)MAX_REQUEST + 1) {
+    ssize_t got = read(STDIN_FILENO, buffer + total, (size_t)MAX_REQUEST + 1 - total);
     if (got < 0) fail("unavailable");
     if (got == 0) break;
     total += (size_t)got;
   }
-  if (total >= MAX_REQUEST) fail("unavailable");
-  buffer[total] = '\0';
+  if (total > (size_t)MAX_REQUEST) fail("unavailable");
+  if (total == 0 || buffer[total - 1] != '\0') fail("unavailable");
   *length = total;
   return buffer;
+}
+
+/* Resolve the approved canonical root through no-follow directory components
+ * from the process root. The final descriptor must match the identity captured
+ * when the root was approved. */
+static int open_approved_anchor(const char *path, uint64_t dev, uint64_t ino) {
+  if (path[0] != '/') fail("unavailable");
+  int current = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (current < 0) fail("approved-directory-unavailable");
+  const char *cursor = path;
+  while (*cursor == '/') cursor++;
+  while (*cursor != '\0') {
+    const char *slash = strchr(cursor, '/');
+    size_t length = slash == NULL ? strlen(cursor) : (size_t)(slash - cursor);
+    if (length == 0 || length > MAX_COMPONENT) {
+      close(current);
+      fail("unavailable");
+    }
+    char component[MAX_COMPONENT + 1];
+    memcpy(component, cursor, length);
+    component[length] = '\0';
+    if (!valid_component(component)) {
+      close(current);
+      fail("unavailable");
+    }
+    int next = openat(current, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (next < 0) {
+      close(current);
+      fail("approved-directory-unavailable");
+    }
+    close(current);
+    current = next;
+    cursor = slash == NULL ? cursor + length : slash + 1;
+    if (slash != NULL && *cursor == '\0') {
+      close(current);
+      fail("unavailable");
+    }
+  }
+  require_directory(current, dev, ino);
+  return current;
 }
 
 int main(void) {
@@ -69,48 +120,46 @@ int main(void) {
   char *request = read_request(&length);
   const char *fields[MAX_FIELDS];
   int count = 0;
-  const char *cursor = request;
-  while ((size_t)(cursor - request) < length && count < MAX_FIELDS) {
-    fields[count++] = cursor;
-    cursor += strlen(cursor) + 1;
+  size_t position = 0;
+  while (position < length) {
+    if (count >= MAX_FIELDS) fail("unavailable");
+    const char *field = request + position;
+    const char *nul = memchr(field, '\0', length - position);
+    if (nul == NULL) fail("unavailable");
+    fields[count++] = field;
+    position += (size_t)(nul - field) + 1;
   }
-  if (count < 4) fail("unavailable");
+  if (count < 6) fail("unavailable");
 
   int index = 0;
   const char *anchor = fields[index++];
   uint64_t anchor_dev = 0, anchor_ino = 0;
   if (!parse_id(fields[index++], &anchor_dev, &anchor_ino)) fail("unavailable");
-  if (anchor[0] != '/') fail("unavailable");
-
-  char *end = NULL;
-  unsigned long dir_count = strtoul(fields[index++], &end, 10);
-  if (end == NULL || *end != '\0' || dir_count > MAX_DIRS) fail("unavailable");
-  if ((size_t)count < (size_t)index + dir_count * 2 + 4) fail("unavailable");
-
+  uint64_t dir_count = 0;
+  if (!parse_u64(fields[index++], &dir_count) || dir_count > MAX_DIRS) fail("unavailable");
+  if (dir_count > (uint64_t)(count - index - 4) / 2) fail("unavailable");
   const char *dir_names[MAX_DIRS];
   uint64_t dir_dev[MAX_DIRS], dir_ino[MAX_DIRS];
-  for (unsigned long i = 0; i < dir_count; i++) {
+  for (uint64_t i = 0; i < dir_count; i++) {
     dir_names[i] = fields[index++];
     if (!parse_id(fields[index++], &dir_dev[i], &dir_ino[i])) fail("unavailable");
   }
   const char *leaf = fields[index++];
   uint64_t leaf_dev = 0, leaf_ino = 0;
   if (!parse_id(fields[index++], &leaf_dev, &leaf_ino)) fail("unavailable");
-  uint64_t max_bytes = strtoull(fields[index++], &end, 10);
-  if (end == NULL || *end != '\0' || max_bytes == 0) fail("unavailable");
-  unsigned long deny_count = strtoul(fields[index++], &end, 10);
-  if (end == NULL || *end != '\0' || deny_count > MAX_DENY) fail("unavailable");
-  if ((size_t)count != (size_t)index + deny_count) fail("unavailable");
+  uint64_t file_max = 0, total_max = 0;
+  if (!parse_u64(fields[index++], &file_max)) fail("unavailable");
+  if (!parse_u64(fields[index++], &total_max)) fail("unavailable");
+  uint64_t deny_count = 0;
+  if (!parse_u64(fields[index++], &deny_count) || deny_count > MAX_DENY) fail("unavailable");
+  if ((uint64_t)(count - index) != deny_count) fail("unavailable");
   uint64_t deny_dev[MAX_DENY], deny_ino[MAX_DENY];
-  for (unsigned long i = 0; i < deny_count; i++) {
+  for (uint64_t i = 0; i < deny_count; i++) {
     if (!parse_id(fields[index++], &deny_dev[i], &deny_ino[i])) fail("unavailable");
   }
 
-  int current = open(anchor, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (current < 0) fail("approved-directory-unavailable");
-  require_directory(current, anchor_dev, anchor_ino);
-
-  for (unsigned long i = 0; i < dir_count; i++) {
+  int current = open_approved_anchor(anchor, anchor_dev, anchor_ino);
+  for (uint64_t i = 0; i < dir_count; i++) {
     if (!valid_component(dir_names[i])) fail("approved-directory-unavailable");
     int next = openat(current, dir_names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (next < 0) fail("approved-directory-changed");
@@ -126,11 +175,12 @@ int main(void) {
   if (fstat(file, &st) != 0) fail("approved-object-mismatch");
   if (!S_ISREG(st.st_mode)) fail("not-regular-file");
   if ((uint64_t)st.st_dev != leaf_dev || (uint64_t)st.st_ino != leaf_ino) fail("approved-object-mismatch");
-  for (unsigned long i = 0; i < deny_count; i++) {
+  for (uint64_t i = 0; i < deny_count; i++) {
     if (deny_dev[i] == (uint64_t)st.st_dev && deny_ino[i] == (uint64_t)st.st_ino) fail("private-profile");
   }
   if (st.st_nlink > 1) fail("hardlink-unverified");
-  if ((uint64_t)st.st_size > max_bytes) fail("file-too-large");
+  if ((uint64_t)st.st_size > file_max) fail("file-too-large");
+  if ((uint64_t)st.st_size > total_max) fail("total-too-large");
 
   if (st.st_size > 0) {
     unsigned char *payload = malloc((size_t)st.st_size);
@@ -150,7 +200,6 @@ int main(void) {
   fprintf(stderr, "OK mode=%o size=%llu\n", (unsigned)(st.st_mode & 07777), (unsigned long long)st.st_size);
   close(file);
   close(current);
-  close(STDIN_FILENO);
   free(request);
   return 0;
 }

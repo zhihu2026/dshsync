@@ -137,9 +137,10 @@ function privateBoundaryReason(realPath, privateRoots) {
 }
 
 async function canonicalApprovedRoots(paths) {
-  if (paths === undefined) return [];
+  if (paths === undefined) return { roots: [], bindings: new Map() };
   if (!Array.isArray(paths)) throw new SnapshotError('INVALID_APPROVED_ROOT', 'approvedSourceRoots must be an array');
   const roots = [];
+  const bindings = new Map();
   for (const path of paths) {
     if (typeof path !== 'string' || !isAbsolute(path)) {
       throw new SnapshotError('INVALID_APPROVED_ROOT', 'approved source roots must be absolute paths');
@@ -150,11 +151,12 @@ async function canonicalApprovedRoots(paths) {
     } catch {
       throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root does not exist');
     }
-    const info = await stat(real);
+    const info = await stat(real, { bigint: true });
     if (!info.isDirectory()) throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root is not a directory');
     if (!roots.includes(real)) roots.push(real);
+    bindings.set(real, identityKey(info));
   }
-  return roots;
+  return { roots, bindings };
 }
 
 function containingRoot(roots, candidate) {
@@ -268,9 +270,11 @@ function validComponentName(name) {
  * native helper must re-establish through descriptor-relative opens. A missing
  * or non-directory observation fails closed before a subprocess is started.
  */
-async function observeAnchoredTarget(roots, realPath, expectedInfo) {
+async function observeAnchoredTarget(roots, rootBindings, realPath, expectedInfo) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
+  const anchorIdentity = rootBindings.get(rootReal);
+  if (typeof anchorIdentity !== 'string') return { reason: 'approved-boundary-unavailable' };
   const relativePath = relative(rootReal, realPath);
   if (relativePath.length === 0 || isAbsolute(relativePath)) {
     return { reason: 'approved-boundary-unavailable' };
@@ -279,14 +283,6 @@ async function observeAnchoredTarget(roots, realPath, expectedInfo) {
   if (components.length === 0 || components.some((name) => !validComponentName(name))) {
     return { reason: 'approved-boundary-unavailable' };
   }
-
-  let anchorInfo;
-  try {
-    anchorInfo = await stat(rootReal, { bigint: true });
-  } catch {
-    return { reason: 'approved-directory-unavailable' };
-  }
-  if (!anchorInfo.isDirectory()) return { reason: 'approved-directory-changed' };
 
   const directories = [];
   let current = rootReal;
@@ -307,7 +303,7 @@ async function observeAnchoredTarget(roots, realPath, expectedInfo) {
   }
   return {
     anchor: rootReal,
-    anchorIdentity: identityKey(anchorInfo),
+    anchorIdentity,
     directories,
     leaf: { name: components[components.length - 1], identity: identityKey(expectedInfo) },
   };
@@ -336,13 +332,12 @@ async function captureFile(state, options) {
     state.outputExhausted = true;
     return false;
   }
-  const cap = Math.min(state.limits.maxFileBytes, remainingTotal);
   if (state.privateIdentities.uncertain) {
     addOmission(state, category, rootId, logicalPath, 'file-identity-unavailable');
     return false;
   }
   const roots = Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots;
-  const observed = await observeAnchoredTarget(roots, realPath, options.info);
+  const observed = await observeAnchoredTarget(roots, state.rootBindings, realPath, options.info);
   if (observed.reason !== undefined) {
     addOmission(state, category, rootId, logicalPath, observed.reason);
     return false;
@@ -352,14 +347,14 @@ async function captureFile(state, options) {
     anchorIdentity: observed.anchorIdentity,
     directories: observed.directories,
     leaf: observed.leaf,
-    maxBytes: cap,
+    maxFileBytes: state.limits.maxFileBytes,
+    totalBytes: remainingTotal,
     denyIdentities: [...state.privateIdentities.identities],
   });
   if (read.reason !== undefined) {
-    if (read.reason === 'file-too-large') {
-      const reason = cap < state.limits.maxFileBytes ? 'total-too-large' : 'file-too-large';
-      addOmission(state, category, rootId, logicalPath, reason);
-      if (reason === 'total-too-large') state.outputExhausted = true;
+    if (read.reason === 'total-too-large') {
+      addOmission(state, category, rootId, logicalPath, 'total-too-large');
+      state.outputExhausted = true;
       return false;
     }
     addOmission(state, category, rootId, logicalPath, read.reason);
@@ -506,11 +501,12 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-outside-approved');
     return;
   }
-  const info = await stat(rootReal);
+  const info = await stat(rootReal, { bigint: true });
   if (!info.isDirectory()) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
+  state.rootBindings.set(rootReal, identityKey(info));
   const privateRootReason = privateBoundaryReason(rootReal, state.privateRoots);
   if (privateRootReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', privateRootReason);
@@ -665,6 +661,18 @@ async function captureInstruction(state, options) {
   }
   const info = await lstatOrNull(path);
   if (info === null) return;
+  let homeInfo;
+  try {
+    homeInfo = await stat(homeReal, { bigint: true });
+  } catch {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'approved-boundary-unavailable');
+    return;
+  }
+  if (!homeInfo.isDirectory()) {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'approved-boundary-unavailable');
+    return;
+  }
+  state.rootBindings.set(homeReal, identityKey(homeInfo));
   const privateHome = privateBoundaryReason(homeReal, state.privateRoots);
   if (privateHome !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', privateHome);
@@ -778,7 +786,9 @@ export async function captureGlobalFiles(options) {
       stats: { fileCount: 0, totalBytes: 0 },
     };
   }
-  const approvedRoots = await canonicalApprovedRoots(options.approvedSourceRoots);
+  const approved = await canonicalApprovedRoots(options.approvedSourceRoots);
+  const approvedRoots = approved.roots;
+  const rootBindings = approved.bindings;
   const privateRoots = await canonicalPrivateRoots(options.privateRoots);
   const privateIdentities = await privateIdentityState(privateRoots);
   const state = {
@@ -790,6 +800,7 @@ export async function captureGlobalFiles(options) {
     traversedDirectories: new Set(),
     allowedRoots: [],
     approvedRoots,
+    rootBindings,
     privateRoots,
     privateIdentities,
     limits,

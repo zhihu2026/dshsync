@@ -15,6 +15,7 @@ const REASONS = new Set([
   'hardlink-unverified',
   'private-profile',
   'file-too-large',
+  'total-too-large',
   'read-failed',
 ]);
 
@@ -27,13 +28,14 @@ function validId(value) {
   return typeof value === 'string' && ID_PATTERN.test(value);
 }
 
-function encodeRequest({ anchor, anchorIdentity, directories, leaf, maxBytes, denyIdentities }) {
+function encodeRequest({ anchor, anchorIdentity, directories, leaf, maxFileBytes, totalBytes, denyIdentities }) {
   if (typeof anchor !== 'string' || !isAbsolute(anchor) || anchor.includes('\0')) return undefined;
   if (!validId(anchorIdentity) || !Array.isArray(directories) || directories.length > 4096) return undefined;
   if (leaf === null || typeof leaf !== 'object' || !validComponent(leaf.name) || !validId(leaf.identity)) {
     return undefined;
   }
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return undefined;
+  if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0 || maxFileBytes > Number.MAX_SAFE_INTEGER) return undefined;
+  if (!Number.isSafeInteger(totalBytes) || totalBytes < 0 || totalBytes > Number.MAX_SAFE_INTEGER) return undefined;
   if (!Array.isArray(denyIdentities) || denyIdentities.length > 1024
     || !denyIdentities.every(validId)) return undefined;
 
@@ -43,12 +45,19 @@ function encodeRequest({ anchor, anchorIdentity, directories, leaf, maxBytes, de
       || !validComponent(directory.name) || !validId(directory.identity)) return undefined;
     fields.push(directory.name, directory.identity);
   }
-  fields.push(leaf.name, leaf.identity, String(maxBytes), String(denyIdentities.length), ...denyIdentities);
+  fields.push(
+    leaf.name,
+    leaf.identity,
+    String(maxFileBytes),
+    String(totalBytes),
+    String(denyIdentities.length),
+    ...denyIdentities,
+  );
   const request = Buffer.from(`${fields.join('\0')}\0`, 'utf8');
   return request.length <= MAX_REQUEST_BYTES ? request : undefined;
 }
 
-function parseOutcome(code, stdout, stderr, maxBytes) {
+function parseOutcome(code, stdout, stderr, maxFileBytes, totalBytes) {
   if (code !== 0) {
     const match = /^\s*ERR reason=([a-z-]+)\s*$/.exec(stderr);
     if (match === null || !REASONS.has(match[1])) return { reason: 'anchored-read-unavailable' };
@@ -58,7 +67,8 @@ function parseOutcome(code, stdout, stderr, maxBytes) {
   if (match === null) return { reason: 'read-failed' };
   const mode = Number.parseInt(match[1], 8);
   const size = Number(match[2]);
-  if (!Number.isSafeInteger(size) || size !== stdout.length || size > maxBytes) return { reason: 'read-failed' };
+  if (!Number.isSafeInteger(size) || size !== stdout.length
+    || size > maxFileBytes || size > totalBytes) return { reason: 'read-failed' };
   return { bytes: stdout, mode, size };
 }
 
@@ -69,25 +79,28 @@ function parseOutcome(code, stdout, stderr, maxBytes) {
  * bounded bytes are returned only after the helper's regular/identity/size
  * checks. Request data travels on stdin so no path is exposed on argv.
  */
-export function readAnchoredFile(options) {
+export function readAnchoredFile(options, deps = {}) {
   const request = encodeRequest(options);
   if (request === undefined) return Promise.resolve({ reason: 'anchored-read-unavailable' });
+  const spawnImpl = typeof deps.spawn === 'function' ? deps.spawn : spawn;
+  const maxOutput = Math.min(options.maxFileBytes, options.totalBytes);
   return new Promise((resolve) => {
     let settled = false;
+    let timer;
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       resolve(result);
     };
     let child;
     try {
-      child = spawn(BINARY, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawnImpl(BINARY, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch {
       finish({ reason: 'anchored-read-unavailable' });
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish({ reason: 'anchored-read-unavailable' });
     }, TIMEOUT_MS);
@@ -97,7 +110,7 @@ export function readAnchoredFile(options) {
     child.stdout.on('data', (chunk) => {
       if (overflow) return;
       stdout = Buffer.concat([stdout, Buffer.from(chunk)]);
-      if (stdout.length > options.maxBytes) {
+      if (stdout.length > maxOutput) {
         overflow = true;
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
       }
@@ -112,9 +125,13 @@ export function readAnchoredFile(options) {
         finish({ reason: 'read-failed' });
         return;
       }
-      finish(parseOutcome(code, stdout, stderr, options.maxBytes));
+      finish(parseOutcome(code, stdout, stderr, options.maxFileBytes, options.totalBytes));
     });
     child.stdin.on('error', () => finish({ reason: 'anchored-read-unavailable' }));
-    child.stdin.end(request);
+    try {
+      child.stdin.end(request);
+    } catch {
+      finish({ reason: 'anchored-read-unavailable' });
+    }
   });
 }

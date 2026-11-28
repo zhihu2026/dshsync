@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 17)
+# M4 evidence — portable snapshot and privacy boundary (review round 18)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -150,14 +150,29 @@ node --test 'test/snapshot/*.test.mjs'
    artifact/module existed at the parent (spawn/import failure), not as assertion-level
    replays; they cover the universal executable + ordinary anchored read, a FIFO leaf
    refused without waiting, and anchor-identity disagreement through the launcher.
-18. Existing tests were updated only for intentional API/reason shifts; failures
+18. After reviewer-q, `test/snapshot/review-q.test.mjs` added 5 tests and was run at the
+   exact reviewed tip **9134e44** (`/tmp/m4-reviewq-913-red.log`): **2 pass, 3 fail**.
+   The actual first failures were: the anchor no-follow test read through a synthetic
+   intermediate symlink instead of refusing with `approved-directory-unavailable`; the
+   byte-budget test's first subcase (empty file at per-file limit zero) returned exit 2
+   instead of success, so its later file-vs-total cases were not reached; and the empty
+   eligible AGENTS file was omitted at `maxFileBytes:0`. The two baseline passes are not
+   first-RED evidence for their intended conditions: the synchronous-launch test passed
+   because the old encoder rejected the new option shape before `spawn`, and the framing
+   test passed because the old parser rejected the new field count. A separately checked
+   baseline adapter replay with the legacy `maxBytes` option returned
+   `approved-directory-unavailable` rather than the redacted launch omission, and the
+   final-NUL/framing condition was exercised after the protocol update. The remaining
+   byte-budget branches and the launcher agreement path were separately verified on the
+   fix.
+19. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **130 tests, 130 pass, 0 fail** (`/tmp/m4-reviewp-scoped.log`).
-Combined vault/plan/snapshot suite: **370 tests, 370 pass, 0 fail**
-(`/tmp/m4-reviewp-combined.log`).
+Final run: **135 tests, 135 pass, 0 fail** (`/tmp/m4-reviewq-scoped.log`).
+Combined vault/plan/snapshot suite: **375 tests, 375 pass, 0 fail**
+(`/tmp/m4-reviewq-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -174,6 +189,7 @@ Combined vault/plan/snapshot suite: **370 tests, 370 pass, 0 fail**
 | `review-n.test.mjs` | 1 | round-14 reviewer: unit-level comparator only (not the production containment proof) for regular-file identity disagreement, non-regular object and a missing approved observation, using inert stat-shaped objects |
 | `review-o.test.mjs` | 1 | round-15 reviewer: unit-level comparator only (not the production containment proof) for a replaced nested directory, a missing chain and an incomplete observation, using inert chain/identity records |
 | `review-p.test.mjs` | 4 | round-16 reviewer: root-level AGENTS plus a valid `..assets` skill directory capture; shipped universal helper reads ordinary anchored bytes; FIFO leaf refused without blocking; launcher refuses anchor identity disagreement; synthetic dirs/ids only |
+| `review-q.test.mjs` | 5 | round-17 reviewer: native anchor is a no-follow canonical-component walk; distinct per-file/total outcomes incl. empty file at limit zero; synchronous launch failure returns the redacted omission; exact final-NUL framing; empty eligible AGENTS file with `maxFileBytes:0`; contained synthetic inputs only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -221,7 +237,8 @@ Evidence highlights:
   Row identity is persisted `patchId`; `entryId` is never serialized.
 - Items (M3-compatible `{key,kind,category?,value?,fingerprint?,ref?}`, categories
   `plugin|instruction|skill`):
-  - `plugin:<packageName>` → `{name,version,source,contentFingerprint,alias?}`.
+  - `plugin:<slot>` → `{name,version,slot,source,contentFingerprint,alias?}` where
+    `name` is the canonical package and `slot` is the dependency identity.
     `source` is `{kind:'registry',name,version,alias?}`,
     `{kind:'git',url,commit,subdirectory?,alias?}`, `{kind:'tarball',url,
     requiresContentVerification:true,alias?}` or `{kind:'local',alias?}`; extra
@@ -307,24 +324,35 @@ Evidence highlights:
   `read-failed` omission (no partial bytes, no raw error or absolute path) while other
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
+- Every explicit approved root records its BigInt `dev`/`ino` at approval
+  (`canonicalApprovedRoots`), and each implicit skill root and both AGENTS home roots
+  record the same binding before traversal. Capture carries those bindings instead of
+  re-deriving the anchor from a later pathname lookup.
 - File bytes are read only through the committed macOS helper
   `src/snapshot/native/anchor-read`, launched by `src/snapshot/native-read.mjs`. The
-  helper opens the approved canonical root with `O_DIRECTORY|O_NOFOLLOW`, verifies its
-  `dev`/`ino` against the observation, walks every validated component with
-  `openat(parent, name, O_DIRECTORY|O_NOFOLLOW)`, then opens the leaf
-  `openat(parent, leaf, O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` and fstats the **same
+  helper resolves the approved canonical root through a component-by-component
+  `O_NOFOLLOW` directory walk from `/`, then requires the final descriptor identity to
+  equal the binding captured at root approval. From that verified anchor it walks every
+  validated component with `openat(parent, name, O_DIRECTORY|O_NOFOLLOW)`, opens the leaf
+  `openat(parent, leaf, O_RDONLY|O_NOFOLLOW|O_NONBLOCK)`, and fstats the **same
   descriptor** for regular type, expected identity, known-private identity, `nlink`
-  and size before a bounded read. A replaced directory, missing chain or mismatch emits
-  `approved-directory-changed`/`approved-directory-unavailable`/`approved-object-mismatch`;
-  a non-regular object `not-regular-file`; known private identity `private-profile`;
-  links `hardlink-unverified`. Stable approved links, both AGENTS roots, root-level
-  files, valid `..assets` names and modes still capture.
-- The helper request is NUL-separated on bounded stdin (max 65536 bytes), never argv;
-  stdout is capped at the file byte budget and the launcher kills an over-budget or
-  timed-out child. Missing/not-executable helper maps to redacted
-  `anchored-read-unavailable`, so there is no path-based fallback. The pure
-  `approvedHandleReason`/`approvedDirectoryReason` comparators and their inert tests are
-  unit-level contracts only; they are not claimed as the production ancestry proof.
+  and both byte budgets before a bounded read. A changed/unverifiable root or nested
+  directory emits `approved-directory-changed`/`approved-directory-unavailable`; a
+  mismatch `approved-object-mismatch`; a non-regular object `not-regular-file`; known
+  private identity `private-profile`; links `hardlink-unverified`. Stable approved links,
+  both AGENTS roots, root-level files, valid `..assets` names and modes still capture.
+- Per-file and remaining-total limits are distinct end to end: the helper classifies
+  `file-too-large` separately from `total-too-large`, supports a per-file limit of zero
+  for empty files, and the capture layer only exhausts output on the total outcome.
+- The helper request is NUL-separated on bounded stdin (at most 65536 bytes including
+  the final NUL), never argv; both sides validate exact final-NUL framing, exact field
+  count and canonical decimal numbers, and reject unterminated/overflowing frames.
+  stdout is capped at `min(per-file, remaining-total)` and the launcher kills an
+  over-budget or timed-out child. A synchronous `spawn` failure is caught before the
+  timer exists and becomes the same redacted `anchored-read-unavailable` omission;
+  missing/not-executable helper maps there too, so there is no path-based fallback. The
+  pure `approvedHandleReason`/`approvedDirectoryReason` comparators and their inert tests
+  are unit-level contracts only; they are not claimed as the production ancestry proof.
 - Native artifact/build record: `src/snapshot/native/BUILD.txt`, `BUILD.sha256`,
   `build-native.sh` (build-time only), `verify-native.sh`. Built with Apple clang
   21.0.0 against the macOS SDK, universal `arm64`+`x86_64`, minimum macOS 12.0, file

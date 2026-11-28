@@ -14,10 +14,16 @@ async function identity(path) {
   return `${info.dev}:${info.ino}`;
 }
 
-function request({ anchor, anchorIdentity, directories = [], leaf, maxBytes, denyIdentities = [] }) {
+function request({ anchor, anchorIdentity, directories = [], leaf, maxFileBytes, totalBytes, denyIdentities = [] }) {
   const fields = [anchor, anchorIdentity, String(directories.length)];
   for (const directory of directories) fields.push(directory.name, directory.identity);
-  fields.push(leaf.name, leaf.identity, String(maxBytes), String(denyIdentities.length));
+  fields.push(
+    leaf.name,
+    leaf.identity,
+    String(maxFileBytes),
+    String(totalBytes),
+    String(denyIdentities.length),
+  );
   for (const deny of denyIdentities) fields.push(deny);
   return Buffer.from(`${fields.join('\0')}\0`, 'utf8');
 }
@@ -100,7 +106,8 @@ test('the shipped helper is a universal macOS executable that reads an ordinary 
     anchor: root,
     anchorIdentity: await identity(root),
     leaf: { name: 'ordinary.txt', identity: await identity(file) },
-    maxBytes: 4096,
+    maxFileBytes: 4096,
+    totalBytes: 4096,
   }));
   assert.equal(result.code, 0);
   assert.equal(result.stdout.toString('utf8'), 'ordinary anchored bytes\n');
@@ -117,7 +124,8 @@ test('the helper refuses a FIFO leaf without waiting for a writer', async (t) =>
     anchor: root,
     anchorIdentity: await identity(root),
     leaf: { name: 'pipe', identity: await identity(fifo) },
-    maxBytes: 4096,
+    maxFileBytes: 4096,
+    totalBytes: 4096,
   }));
   assert.equal(result.code, 2);
   assert.equal(result.stdout.length, 0);
@@ -139,7 +147,8 @@ test('the anchored reader refuses an anchor identity disagreement and returns by
     anchorIdentity,
     directories,
     leaf: { name: 'ordinary.txt', identity: leafIdentity },
-    maxBytes: 4096,
+    maxFileBytes: 4096,
+    totalBytes: 4096,
     denyIdentities: [],
   };
 
