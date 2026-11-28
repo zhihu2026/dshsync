@@ -672,3 +672,122 @@ authority). M7 does not switch the user's follow mode implicitly.
 
 No user DSH/DAV; M8's real launch and F0/connect stayed green. F1 remains
 blocked pending the M6 fix; real capture fixture follows after unblock.
+
+## 19. First-join mode contract, plain-preview precondition, and real M4 helper proof
+
+Pins for the disposable proof: M7 `5206605`, M4
+`fd049defff52b0ebcfb9c0eaf81435fd386ce177`, M5 `c377b5f`, M6 `ca1c596`,
+M10 `f727960`, plan `ff10882`. Unmerged source is referenced diagnostically;
+only M7 files are in this branch.
+
+### 19.1 Follow waits, Two-way seeds (M6 ca1c596)
+
+Tower selected the product behavior: an empty server in follow mode waits and
+never seeds; the first upload requires the owner to switch Mode to Two-way and
+preview again. M6 `ca1c596` supplies
+`confirmation.kind:'waiting-for-initial-snapshot'`,
+`waitingForInitialSnapshot:true`, `seedRequired:false`, and top-level
+`guidance.code:'waiting-for-initial-snapshot'`; bidirectional remains
+`initialize-publish` with `seedRequired:true`.
+
+M7 changes:
+- `src/plugin/first-seed.mjs` derives a safe `firstSeed` fact from
+  `plan.firstJoin===true`, `plan.digests.remote===null`, and a `ready|noop`
+  status: `{code, serverEmpty, configuredMode, requiredMode:'bidirectional',
+  modeChangeRequired, seedAllowed}`. It never mutates settings.
+- `service.preview` attaches the fact to every preview (including silent) and
+  `redact.mjs` allowlists it plus `waitingForInitialSnapshot`/`requiredInput`
+  in the confirmation.
+- The page shows the localized switch guidance whenever the plan waits or the
+  mode is blocked, even with a noop plan object, and renders **no seed switch**
+  in follow mode; M6's waiting guidance is handled without duplicating it.
+- `service.apply` refuses `seed:true` outside bidirectional with
+  `DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL` before any M6 call. `confirmFirstPull`
+  in follow mode is unchanged. `updateSettings({mode})` still bumps the epoch,
+  so a stale follow-mode preview cannot be applied; the client refreshes the
+  preview after any settings change.
+- README step 4 now documents "follow waits, switch to Two-way, preview, then
+  explicitly seed".
+
+Tests (actual Remote wrapper + M6-shaped fake): follow empty preview carries
+the waiting fact and refuses a follow seed; bidirectional preview allows and
+forwards the seed; client render shows the guidance and no seed switch in
+follow, shows the switch and applies the seed in bidirectional; mode remains
+unchanged by preview. Suite **105/105**.
+
+### 19.2 Plain preview omits optional preconditions (M8 blocker)
+
+M8's B first-adoption preview returned
+`stale-preview/head-generation-mismatch` because M7 converted an absent
+`expectedHeadGeneration` into `null`. M6 treats a present member as an
+assertion; an explicit `null` is not "no head".
+
+M7 changes (`5bd2b8e`, then `5206605`):
+- The client builds the preview payload without `planRevision` /
+  `expectedHeadGeneration` unless the current preview observation has string
+  values.
+- The service forwards those members only when the request owns a non-empty
+  string; absent/undefined means plain preview. An explicitly supplied `null`,
+  empty string, or non-string is `DSHSYNC_INVALID_INPUT` before any coordinator
+  call. No migration shim: M7's own client was the only source of the null
+  sentinel, and it now omits it.
+- Regression through the actual wrapper joined to a coordinator with an
+  existing head: plain preview `ready` with first-adoption confirmation and the
+  key absent; supplied matching generation preserved; wrong supplied generation
+  `stale-preview/head-generation-mismatch`; supplied null rejected with zero
+  coordinator calls; empty/number rejected. Client payload assertions updated.
+Suite **105/105**.
+
+### 19.3 M5 R4 activation evidence
+
+M5 `c377b5f` inventories add `loadedEvidence` (`complete`,
+`stale-module-namespace`, ...) and keep `loadedOriginVerified`/`loadedVersion`;
+no service signature changed. The mount regression now asserts the real
+`loader` object (including its `internal.loadCache`) and the installed-action
+`pluginPackages.packageOf`/`replace` identities reach M5 unchanged, with a
+non-empty, trimmed `bootId`; absent services are not fabricated. M7 surfaces no
+new DTO for loaded evidence.
+
+### 19.4 Real M4 `fd049de` helper: pack, install, execute, owner capture
+
+Assembly built from git objects (M8 assembler, read-only), then a normal
+`npm pack --ignore-scripts` (no build step):
+77 files, 263,954 bytes, SHA-256
+`1feb3ae04fa4ac5929ac5e2b9318093e8c772729faf4269cf62260a9bf69d47d`.
+
+Tarball and binary:
+- `package/src/snapshot/native/anchor-read` is `-rwxr-xr-x`, 68,648 bytes;
+  `anchor_read.c`, `BUILD.sha256`, `BUILD.txt`, build/verify scripts ship beside
+  it.
+- `file`: Mach-O universal, `x86_64` + `arm64`; `lipo -info` lists both slices;
+  both `LC_BUILD_VERSION` entries report `minos 12.0`.
+- `codesign -dv`: ad-hoc/linker-signed, `Signature=adhoc`; `xattr` shows only
+  `com.apple.provenance`, no `com.apple.quarantine`.
+- `verify-native.sh`: executable, both slices present, `BUILD.sha256` matches
+  `anchor_read.c` (`ba42d510…22`) and `anchor-read` (`3e981e68…df`), matching
+  M4's reported hashes. Rebuild reproducibility is M4's claim; M7 verified the
+  committed artifact and record, not a rebuild.
+
+Disposable isolated rc.5 proof (two fresh instances, own homes/agents/user-data,
+loopback WsgiDAV, no user profile/credential/workspace):
+- Exact tarball installed through the bundled CLI on both instances;
+  profile dependency + `dsh.profile.bundles` present, version `0.1.0-rc.1`.
+- Installed helper on disk mode `755`; `verify-native.sh` from the installed
+  path OK. A real bounded-stdin execution of the installed helper returned
+  exact bytes with mode `0644` and rejected a `totalBytes` limit with
+  `total-too-large`; no compiler or install script ran.
+- Owner pairing of the two real device IDs succeeded.
+- Follow-mode preview: `noop`, `waiting-for-initial-snapshot`,
+  `seedRequired:false`, `firstSeed.modeChangeRequired:true`; `apply(seed:true)`
+  refused `DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL`.
+- After an explicit Two-way switch and fresh preview: `ready`,
+  `initialize-publish`, `seedRequired:true`, `firstSeed.modeChangeRequired:false`;
+  preview listed the approved skill's logical paths with no profile canary,
+  credential value or physical path.
+- Seed apply `applied`; independent remote read found the sealed revision;
+  3 archive entries; the approved `SKILL.md` marker and `notes.txt` bytes were
+  present and the profile canary absent.
+
+Limits: this is a focused two-device capture/seed proof, not full product
+acceptance (F2/P2/P21 and full merged acceptance remain M8). The disposable run
+root was removed; no user DSH/DAV/profile was read or written.
