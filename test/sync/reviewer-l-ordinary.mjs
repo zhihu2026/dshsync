@@ -40,6 +40,13 @@ function makeEngine(w, desktop, store = w.stores[B]) {
   });
 }
 
+/** Whether the pinned Desktop can correlate an ordinary commit with a call. */
+async function correlatableProof(tx) {
+  const status = await tx.status();
+  const proof = status.lastCommitted?.proof ?? null;
+  return Boolean(proof && proof.verificationState === 'verified');
+}
+
 async function publishFile(w, contents, root = 'agents-home') {
   const remote = await w.readRemoteItems();
   const current = remote ?? await w.desktops[B].capture();
@@ -115,24 +122,25 @@ for (const [entry, moved] of [['apply', false], ['apply', true], ['replay', fals
     const after = entry === 'undo' || entry === 'restoreUndo' ? 'original\n' : 'server\n';
     assert.equal(await readFile(file, 'utf8'), after);
     if (entry === 'replay') {
-      // The replayed write's reply was lost as well, and the current Desktop
-      // contract reports no wire identity for an ordinary commit, so the
-      // operation must not claim the committed transaction.
-      assert.equal((await w.stateOf(B)).operation.desktopTransactionId, undefined);
+      // The replayed write's reply was lost as well. When the pinned Desktop
+      // cannot correlate it, nothing may be claimed. When it can, the
+      // settlement below is what proves the commit, so no identity is bound
+      // at this intermediate point.
+      if (!(await correlatableProof(tx))) assert.equal((await w.stateOf(B)).operation.desktopTransactionId, undefined);
     } else {
       assert.equal((await w.stateOf(B)).operation.desktopTransactionId, actual.transactionId);
     }
     if (moved) await publishFile(w, 'unrelated changed instruction\n', 'dsh-home');
     const recovered = await makeEngine(w, wrapped).recover();
-    if (entry === 'replay') {
+    if (entry === 'replay' && !(await correlatableProof(tx))) {
       // The replayed write committed, but its reply was lost as well and the
-      // current Desktop contract cannot correlate an ordinary commit with
-      // this call, so the operation stays pending until it can be proven.
+      // pinned Desktop cannot correlate an ordinary commit with this call, so
+      // the operation stays pending until it can be proven.
       assert.ok(['unknown', 'blocked'].includes(recovered.status), JSON.stringify(recovered));
       assert.ok((await w.stateOf(B)).operation, 'an unproven commit keeps the operation pending');
     } else {
       assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
-      assert.equal(recovered.code, 'desktop-commit-verified');
+      assert.ok(['desktop-commit-verified', 'desktop-commit-proof-verified'].includes(recovered.code), JSON.stringify(recovered));
       assert.equal((await w.stateOf(B)).operation, null);
     }
     assert.equal(writeCalls, entry === 'replay' ? 2 : 1);
@@ -184,10 +192,17 @@ for (const variant of ['known', 'empty', 'unobservable', 'mismatch', 'missing'])
     const op = (await w.stateOf(B)).operation;
     if (variant === 'empty') {
       assert.equal(known, null);
-      // The write committed, but the current Desktop contract cannot
-      // correlate an ordinary commit with this call, so nothing is claimed.
-      assert.equal(op.desktopTransactionId, undefined);
-      assert.equal((await makeEngine(w, wrapped).recover()).code, 'desktop-commit-unproven');
+      // The write committed. Whether the operation may claim it depends on
+      // whether the pinned Desktop can correlate an ordinary commit.
+      if (await correlatableProof(tx)) {
+        // The settlement below proves the commit; the operation itself does
+        // not need to bind the transaction id.
+        const settled = await makeEngine(w, wrapped).recover();
+        assert.ok(['desktop-commit-verified', 'desktop-commit-proof-verified'].includes(settled.code), JSON.stringify(settled));
+      } else {
+        assert.equal(op.desktopTransactionId, undefined);
+        assert.equal((await makeEngine(w, wrapped).recover()).code, 'desktop-commit-unproven');
+      }
     } else {
       assert.equal(op.desktopTransactionId, undefined);
       assert.equal((await tx.status()).lastCommitted?.transactionId, known?.transactionId);

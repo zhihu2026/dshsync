@@ -706,3 +706,29 @@ GREEN：同一文件 7/7，覆盖「缺失 / 抛错 / 空值 / 无效值 / 陈�
 结果：隔离 harness 222 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 103 项通过、0 项失败、0 项跳过；reviewer-p 独立用例 9/9、reviewer-n 独立用例 12/12。
 
 M13 依赖：M13 仍在返工，本轮只完成 M6 侧独立消费方检查；正式联调与送审等 M13 精确合并提交。
+
+## R25（真实 M4→M6→M13 集成准备）证据
+
+本轮的集成矩阵放在 `test/sync/m25-m13-integration.harness.mjs`，全部使用真实 M4/M5 端口、真实 loopback DAV 与普通顺序 fixture。矩阵断言的是**规则**：普通提交只有在 pinned Desktop 能把它与本次调用关联时才结案（writer 直接 ID 或可关联的 ordinary proof），否则保持待确认。因此同一套用例可以在不同 pin 上运行并给出可复现的行为差异。
+
+三个 pin 的实测（每处均为 `bash test/sync/harness.sh`，命中 exact 归档）：
+
+| Desktop pin | 套件结果 | 普通丢回执 file-only | registry 行启停 | 离线 guarded 激活 | 独立尝试 | 陈旧 raw |
+| --- | --- | --- | --- | --- | --- | --- |
+| M5 `9b9af955`（出厂） | 229/229 | pending（无 proof 字段） | pending | applied/`desktop-commit-verified` | 未认领 | pending |
+| M13 `f9dbfca`（旧候选） | 229/229 | pending（`proof.verificationState = 'unverified'`） | pending | applied | 未认领 | pending |
+| M13 `7b8ffec`（新候选） | 229/229 | **applied**（可关联证明） | **applied** | applied | 未认领 | `desktop-after-image-unverified` 且保持 pending |
+
+原始 status 佐证（同一 fixture，直接读真实 `transaction.status()`）：
+
+- `9b9af955`：`lastCommitted` 有 `state`/`transactionId`，**无** `proof`、**无** `receipt`。
+- `f9dbfca`：`lastCommitted.proof = { verificationState: 'unverified' }`（每一例，含 file-only 与 registry 行启停）。
+- `7b8ffec`：`lastCommitted.proof.verificationState = 'verified'`，普通 file-only 与 registry 行启停都能结案。
+
+失败记录保留：`f9dbfca` 下普通场景全部无法收齐（`unverified`），这是该候选的固有限制；新候选 `7b8ffec` 已能产出证明。两者都**未合并**，本轮的 pending 结果一律不作为验收通过。
+
+fixture 更正：stale-raw 用例原先误用不存在的 `port.profileDir`；现在改用 `files.profileDir` 编辑**真实控制文件**并保留**真实 `localDigest()`**，因此在 `7b8ffec` 下可精确验证 `desktop-after-image-unverified` 且 operation 持续 pending、基线与撤销都不推进。
+
+既有正例保持：真实 file-only 与 registry 行启停的丢回执结案、重建协调器的结案、恢复后的撤销与下一次真实同步、独立本机尝试不被认领、旧版已绑定记录仍按原路径结案。
+
+依赖：M13 仍在修持久化完成证据问题，`7b8ffec` 不是已合并依赖；等最终合并的精确 pin 到位后用同一套件复跑，再提交正式完成报告。
