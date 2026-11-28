@@ -72,7 +72,7 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
         ],
         message: 'the projection omitted a changed protected file',
         desktopOutcome: {
-          status: 'rejected',
+          status: 'committed',
           code: 'projection-incomplete',
           reason: 'unsafe-omission',
           transaction: { state: 'confirmed', reason: null, restartRequired: false },
@@ -98,7 +98,7 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
     { area: 'file', reason: 'hardlink-unverified' },
   ], 'safe codes/categories/identifiers only; malformed code/key/name and unknown area are dropped')
   assert.deepEqual(value.desktopOutcome, {
-    status: 'rejected',
+    status: 'committed',
     code: 'projection-incomplete',
     reason: 'unsafe-omission',
     transaction: { state: 'confirmed', restartRequired: false },

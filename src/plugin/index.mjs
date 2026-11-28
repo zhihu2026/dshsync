@@ -12,7 +12,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
-import { createLocalSettings, coordinatorSettingsOf } from './settings.mjs'
+import { createLocalSettings, coordinatorSettingsOf, localSettingsPatchFromCoordinator } from './settings.mjs'
 import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
 import { loadDesktopPort } from './ports.mjs'
@@ -29,6 +29,17 @@ export { DshSyncService, SERVICE_KEY }
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** The live settings port the coordinator uses to mirror Follow/updateSettings patches. */
+export function createSettingsPort(settings) {
+  return {
+    get: () => coordinatorSettingsOf(settings.get()),
+    update: patch => {
+      const local = localSettingsPatchFromCoordinator(patch)
+      return Object.keys(local).length === 0 ? settings.get() : settings.update(local)
+    },
+  }
 }
 
 function profileContextOf(ctx) {
@@ -87,13 +98,7 @@ export async function apply(ctx, config = {}) {
     profileDir: profile.dir,
     stateDir,
     desktop,
-    settings: {
-      get: () => coordinatorSettingsOf(settings.get()),
-      update: patch => {
-        const local = localSettingsPatchFromCoordinator(patch)
-        return Object.keys(local).length === 0 ? settings.get() : settings.update(local)
-      },
-    },
+    settings: createSettingsPort(settings),
     secrets: {
       passphrase: () => secrets.readPassphrase(),
       webdav: () => secrets.readWebDav(),

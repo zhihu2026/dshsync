@@ -352,7 +352,7 @@ test('restore and repair send the validated head generation and opaque tag', asy
   await controller.load()
   calls.length = 0
   await controller.restore()
-  assert.deepEqual(calls.at(-1), ['restore', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+  assert.deepEqual(calls.find(([method]) => method === 'restore'), ['restore', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
   assert.equal(controller.getSnapshot().notice.kind, 'ok')
 
   controller.setRepairConfirmed(false)
@@ -361,6 +361,18 @@ test('restore and repair send the validated head generation and opaque tag', asy
   controller.setRepairConfirmed(true)
   await controller.repair()
   assert.deepEqual(calls.find(([method]) => method === 'repairRemote'), ['repairRemote', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+})
+
+test('a pending repair refreshes status so the recovery control appears immediately', async () => {
+  const { controller, calls, table } = harness()
+  await controller.load()
+  table.repairRemote = { status: 'pending', transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } }
+  controller.setRepairConfirmed(true)
+  calls.length = 0
+  await controller.repair()
+  assert.equal(calls[0][0], 'repairRemote')
+  assert.ok(calls.some(([method]) => method === 'status'), 'pending repair refreshes authoritative status')
+  assert.notEqual(controller.getSnapshot().data.transaction.state, 'confirmed')
 })
 
 test('undo and undo-restore use recorded revisions; clear result removes the summary', async () => {

@@ -334,6 +334,7 @@ window.__ModuleLoader__.load({
         notice: null,
         drafts: { baseUrl: '', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '' },
         conflicts: {},
+        resolvedChoices: null,
         seed: false,
         repairConfirmed: false,
         consentKey: null,
@@ -393,6 +394,7 @@ window.__ModuleLoader__.load({
         if (key !== state.consentKey) {
           patch.consentKey = key
           patch.conflicts = {}
+          patch.resolvedChoices = null
           patch.seed = false
           patch.repairConsentKey = repairKey
           patch.repairConfirmed = false
@@ -404,7 +406,7 @@ window.__ModuleLoader__.load({
       }
 
       function resetConsent() {
-        publish({ conflicts: {}, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+        publish({ conflicts: {}, resolvedChoices: null, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
       }
 
       function bindingOf() {
@@ -577,7 +579,14 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: 'Run Preview before syncing' } })
               return
             }
-            if (plan.status !== 'ready' && plan.status !== 'conflict') {
+            const confirmation = state.preview?.confirmation ?? {}
+            const modeBlocked = state.preview?.firstSeed?.modeChangeRequired === true
+            const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
+            const seedRequired = confirmation.seedRequired === true
+              || confirmation.requiredInput === 'seed'
+              || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
+            const confirmableNoop = plan.status === 'noop' && firstPull
+            if (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop) {
               publish({ notice: { kind: 'error', message: `The plan is ${plan.status}; nothing was applied` } })
               return
             }
@@ -592,21 +601,17 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: 'Choose an option for every conflict before syncing' } })
               return
             }
-            const confirmation = state.preview?.confirmation ?? {}
-            const modeBlocked = state.preview?.firstSeed?.modeChangeRequired === true
             if (modeBlocked) {
               publish({ notice: { kind: 'error', message: 'The server snapshot is empty. Follow mode only reads; switch Mode to Two-way, preview again, then confirm the seed.' } })
               return
             }
-            const seedRequired = confirmation.seedRequired === true
-              || confirmation.requiredInput === 'seed'
-              || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
-            const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
             if ((seedRequired || firstPull) && state.seed !== true) {
               publish({ notice: { kind: 'error', message: 'First use needs the explicit confirmation shown in the preview' } })
               return
             }
-            const choices = planConflicts.map(conflict => ({ key: conflict.key, choice: state.conflicts[conflict.key] }))
+            const choices = Array.isArray(state.resolvedChoices)
+              ? state.resolvedChoices
+              : planConflicts.map(conflict => ({ key: conflict.key, choice: state.conflicts[conflict.key] }))
             const seed = seedRequired && state.seed === true
             const confirmFirstPull = firstPull && state.seed === true
             const result = await call('apply', { revision: plan.revision, choices, seed, confirmFirstPull })
@@ -627,6 +632,25 @@ window.__ModuleLoader__.load({
                 })
               }
               resetConsent()
+            } else if (result?.plan !== undefined && result.plan !== null) {
+              const nextPlan = { ...result.plan, revision: result.plan.revision ?? result.planRevision ?? result.observation?.planRevision }
+              const nextPreview = {
+                plan: nextPlan,
+                observation: result.observation,
+                confirmation: result.confirmation,
+                localOnly: result.localOnly,
+                status: result.status,
+                code: result.code,
+                message: result.message,
+              }
+              publish({
+                preview: nextPreview,
+                consentKey: observationKey(nextPreview),
+                conflicts: {},
+                resolvedChoices: choices,
+                seed: false,
+                repairConfirmed: false,
+              })
             } else {
               resetConsent()
               await controller.refreshStatus()
@@ -674,9 +698,16 @@ window.__ModuleLoader__.load({
             const result = await call('restore', binding)
             publish({ notice: noticeForStatus(result?.status === 'restored' ? 'applied' : result?.status, result) })
             if (result?.status === 'restored') {
+              await controller.refreshStatus()
               const data = state.data
+              const receipt = result.restoreRevision ?? result.undoRevision
               if (data !== null) {
-                publish({ data: { ...data, lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision, restoreRevision: result.restoreRevision ?? result.undoRevision } } })
+                publish({ data: {
+                  ...data,
+                  lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision, restoreRevision: receipt },
+                  sync: data.sync === null || data.sync === undefined ? data.sync : { ...data.sync, restoreAvailable: true, restoreRevision: receipt },
+                  undoRevision: result.undoRevision ?? data.undoRevision,
+                } })
               }
             } else {
               resetConsent()
@@ -692,9 +723,10 @@ window.__ModuleLoader__.load({
         async restoreUndo() {
           await controller.run('restoreUndo', async () => {
             const stored = state.data?.lastRestore
-            const restoreRevision = state.data?.sync?.restoreRevision
-              ?? stored?.restoreRevision
-              ?? stored?.undoRevision
+            const restoreAvailable = state.data?.sync?.restoreAvailable
+            const restoreRevision = restoreAvailable === false
+              ? null
+              : (state.data?.sync?.restoreRevision ?? stored?.restoreRevision ?? stored?.undoRevision)
             const result = await call('restoreUndo', typeof restoreRevision === 'string' ? { restoreRevision } : {})
             publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
             if (result?.status === 'undone') {
@@ -729,6 +761,8 @@ window.__ModuleLoader__.load({
             publish({ notice: noticeForStatus(result?.status === 'repaired' ? 'applied' : result?.status, result) })
             if (result?.status === 'repaired') {
               resetConsent()
+              await controller.refreshStatus()
+            } else if (result?.status === 'pending' || result?.status === 'unknown') {
               await controller.refreshStatus()
             }
           })
@@ -1159,13 +1193,21 @@ window.__ModuleLoader__.load({
         const preview = snapshot.preview
         const plan = preview?.plan
         const conflictsUnresolved = (plan?.conflicts ?? []).some(conflict => snapshot.conflicts[conflict.key] === undefined)
-        const applyDisabled = plan === undefined || plan === null || conflictsUnresolved || (plan.status !== 'ready' && plan.status !== 'conflict')
-        const undoRevision = snapshot.data?.undoRevision ?? snapshot.data?.lastResult?.undoRevision
+        const confirmation = snapshot.preview?.confirmation ?? {}
+        const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
+        const confirmableNoop = plan?.status === 'noop' && firstPull
+        const applyDisabled = plan === undefined || plan === null || conflictsUnresolved
+          || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
+        const undoRevision = snapshot.data?.sync?.undoAvailable === false
+          ? undefined
+          : (snapshot.data?.undoRevision ?? snapshot.data?.sync?.undoRevision ?? snapshot.data?.lastResult?.undoRevision)
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
-        const restoreUndoAvailable = typeof snapshot.data?.sync?.restoreRevision === 'string'
-          || typeof snapshot.data?.lastRestore?.restoreRevision === 'string'
-          || typeof snapshot.data?.lastRestore?.undoRevision === 'string'
+        const restoreUndoAvailable = snapshot.data?.sync?.restoreAvailable === false
+          ? false
+          : typeof snapshot.data?.sync?.restoreRevision === 'string'
+            || typeof snapshot.data?.lastRestore?.restoreRevision === 'string'
+            || typeof snapshot.data?.lastRestore?.undoRevision === 'string'
         const invalid = snapshot.data?.sync?.remote?.invalid
 
         const transaction = snapshot.data?.sync?.transaction ?? snapshot.data?.transaction
@@ -1201,14 +1243,25 @@ window.__ModuleLoader__.load({
         const sync = snapshot.data?.sync
         if (sync === null || sync === undefined) return null
         const devices = sync.devices ?? []
+        const comparison = sync.version?.comparison
         const lower = sync.version?.lowerDevice
-        const peer = devices.find(device => device.current !== true)
+        const remoteVersion = sync.version?.remote
+        const peer = devices.find(device => device.current !== true
+          && device.trusted === true
+          && typeof device.version === 'string'
+          && device.version === remoteVersion)
         const peerName = peer?.name ?? peer?.id
-        const upgrade = lower === 'local'
+        const localLower = lower === 'local' && typeof comparison === 'number' && comparison < 0
+        const remoteLower = lower === 'remote' && typeof comparison === 'number' && comparison > 0
+          && typeof peerName === 'string'
+        const identityDifference = sync.version?.equal === false
+          && typeof comparison === 'number' && comparison === 0
+        const unknownDirection = sync.upgradeFirst === true && !localLower && !remoteLower
+        const upgrade = localLower
           ? h('p', { className: 'dshsync-hint' }, t('upgradeSelfRow'))
-          : lower === 'remote' && typeof peerName === 'string'
+          : remoteLower
             ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradePeerFirst', { device: peerName }))
-            : sync.upgradeFirst === true
+            : identityDifference || unknownDirection
               ? h('p', { className: 'dshsync-hint' }, t('versionUnknown'))
               : typeof sync.upgradeFirst === 'string'
                 ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
@@ -1216,9 +1269,8 @@ window.__ModuleLoader__.load({
         const deviceRows = devices.map((device) => {
           const tags = []
           if (device.current === true) tags.push(h(Tag, { key: 'current', tone: 'info' }, t('deviceCurrent')))
-          if (lower === 'local' && device.current === true) tags.push(h(Tag, { key: 'upgrade-self', tone: 'warning' }, t('upgradeSelfRow')))
-          if (lower === 'remote' && device.current !== true && device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade-peer', tone: 'warning' }, tr(t, 'upgradePeerRow', { device: device.name ?? device.id })))
-          if (lower !== 'local' && lower !== 'remote' && device.upgradeRequired === true) tags.push(h(Tag, { key: 'upgrade-unknown', tone: 'warning' }, t('versionUnknown')))
+          if (localLower && device.current === true) tags.push(h(Tag, { key: 'upgrade-self', tone: 'warning' }, t('upgradeSelfRow')))
+          if (remoteLower && device === peer) tags.push(h(Tag, { key: 'upgrade-peer', tone: 'warning' }, tr(t, 'upgradePeerRow', { device: peerName })))
           if (device.trusted === true) tags.push(h(Tag, { key: 'trusted', tone: 'success' }, t('deviceTrusted')))
           return h('li', { key: device.id },
             h('div', { className: 'dshsync-item' },

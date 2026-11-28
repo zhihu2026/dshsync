@@ -113,7 +113,7 @@ function projectRefusal(entry, secrets) {
   return out
 }
 
-const OUTCOME_STATUSES = new Set(['applied', 'confirmed', 'restart-pending', 'unknown', 'rolled-back', 'rejected', 'failed', 'needs-attention', 'invalid-journal', 'noop', 'pending'])
+const OUTCOME_STATUSES = new Set(['applied', 'committed', 'confirmed', 'restart-pending', 'unknown', 'rolled-back', 'rejected', 'failed', 'needs-attention', 'invalid-journal', 'noop', 'pending'])
 const TRANSACTION_STATES = new Set(['confirmed', 'pending', 'unknown', 'restart-required'])
 const OUTCOME_CODE = /^[a-z0-9][a-z0-9._-]{0,63}$/u
 const OUTCOME_REASON = /^[a-z0-9][a-z0-9._-]{0,63}$/u
@@ -270,7 +270,10 @@ export function projectAction(value, secrets = []) {
   const out = projectResult(value, secrets)
   if (Array.isArray(value.devices)) out.devices = projectDevices(value.devices, secrets)
   if (isPlainObject(value.lastResult)) out.lastResult = projectResult(value.lastResult, secrets)
-  if (isPlainObject(value.confirmation)) out.confirmation = pickKeys(value.confirmation, ['required', 'reasons', 'kind', 'seedRequired', 'headGeneration', 'tag', 'confirmationTag'], secrets, 2)
+  if (isPlainObject(value.plan)) out.plan = projectPlan(value.plan, secrets)
+  if (isPlainObject(value.observation)) out.observation = pickKeys(value.observation, ['planRevision', 'headGeneration', 'confirmationTag', 'categories', 'mode', 'firstJoin', 'observedAt', 'schemaVersion'], secrets, 2)
+  if (Array.isArray(value.localOnly)) out.localOnly = value.localOnly.map(entry => pickKeys(entry, LOCAL_ONLY_KEYS, secrets, 2))
+  if (isPlainObject(value.confirmation)) out.confirmation = pickKeys(value.confirmation, ['required', 'reasons', 'kind', 'firstJoin', 'needsInitialPublication', 'seedRequired', 'firstPullConfirmationRequired', 'waitingForInitialSnapshot', 'requiredInput', 'headGeneration', 'tag', 'confirmationTag'], secrets, 2)
   if (Array.isArray(value.localOverrides)) out.localOverrides = value.localOverrides.map(entry => pickKeys(entry, LOCAL_ONLY_KEYS, secrets, 2))
   return out
 }

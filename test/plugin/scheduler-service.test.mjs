@@ -175,6 +175,7 @@ test('settings edits and automatic ticks are serialized, including a restart', a
   assert.ok(secondSettings.length >= 1, 'the concurrent settings update ran after the tick, never inside it')
 
   const persisted = createLocalSettings({ file: join((await tempDir()), 'settings.json') })
+  await persisted.load()
   const stored = settings.get()
   await persisted.update({ mode: stored.mode, follow: stored.follow, autoIntervalMinutes: stored.autoIntervalMinutes, categories: stored.categories, approvedSourceRoots: stored.approvedSourceRoots })
   const restarted = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
