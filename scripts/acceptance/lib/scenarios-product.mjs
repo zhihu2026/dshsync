@@ -379,7 +379,29 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           'follower preview has no confirmation tag')
         assert(compareScopes(localBeforeB.scopes, session.stateOf(session.b).scopes).equal,
           'follower preview mutated local bytes')
+        const logicalWrites = (adopt.plan.items ?? []).filter(item => item.kind === 'file'
+          && ['pull', 'push', 'keep'].includes(item.action)).length
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
+        const journalPath = join(session.b.profilePath, '.dshsync', 'transaction.json')
+        let journal = null
+        try {
+          if (existsSync(journalPath)) {
+            const parsed = JSON.parse(readFileSync(journalPath, 'utf8'))
+            const transaction = parsed.transaction ?? parsed
+            journal = {
+              present: true,
+              status: typeof transaction.status === 'string' ? transaction.status : null,
+              phase: typeof transaction.phase === 'string' ? transaction.phase : null,
+              reason: typeof transaction.reason === 'string' ? transaction.reason : null,
+              writes: (transaction.request?.writes ?? transaction.request?.files?.writes ?? []).length,
+              deletes: (transaction.request?.deletes ?? transaction.request?.files?.deletes ?? []).length,
+            }
+          } else {
+            journal = { present: false }
+          }
+        } catch {
+          journal = { present: true, sanitized: 'unreadable' }
+        }
         const materialized = {
           agents: join(session.b.agents, 'AGENTS.md'),
           dshHome: join(session.b.home, 'AGENTS.md'),
@@ -393,7 +415,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
             return [label, { present: false }]
           }
         }))
-        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)} local=${JSON.stringify(bState)}: ${JSON.stringify(pulled ?? null).slice(0, 1200)}`)
+        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)} logicalWrites=${String(logicalWrites)} local=${JSON.stringify(bState)} journal=${JSON.stringify(journal)} refusals=${JSON.stringify(pulled?.refusals ?? null)} desktopOutcome=${JSON.stringify(pulled?.desktopOutcome ?? null)}: ${JSON.stringify(pulled ?? null).slice(0, 1500)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
         const afterA = await session.rpcA.status()
         const afterB = await session.rpcB.status()
