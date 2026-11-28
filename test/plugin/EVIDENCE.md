@@ -1720,3 +1720,45 @@ inconclusive, a second probe resolves it to `ok`, and a warm service continues
 from the cached identity-checked observation. The proof therefore uses
 **unreadable** rows for the unresolved state, because determined-corrupt rows do
 not keep the result inconclusive in the merged library.
+
+## 35. Collection proof origin, native Connect destination and pack prerequisites
+
+At code tip `5a4ca76` on main `9b9af955`.
+
+**Origin passed to the collection proof.** `provisionCollection` now passes the
+transport's `origin` alongside `basePath`. The origin is needed for two
+reasons: a relative DAV href can only be resolved against it, and an absolute
+href naming a different server must be refused rather than accepted as the
+requested resource. Covered with deterministic synthetic responses in
+`test/vault/webdav-collection-proof.test.mjs` (relative href, same-origin
+absolute href, root-relative href, cross-origin href, plus the existing
+wrong-resource check) and through the real transport shape in
+`test/plugin/webdav-provision.test.mjs`. RED→GREEN verified: without the
+origin, the relative-href case fails and the cross-origin check is bypassed.
+
+**Native Connect destination (real defect, fixed).** The saved base URL already
+ends with the collection segment, so deriving the destination by appending the
+name again produced a **doubled path** naming a different resource. The Connect
+flow asserted that doubled destination, which the service refuses as
+`DSHSYNC_WEBDAV_COLLECTION_MISMATCH`, so a fresh connection could never
+finish. The destination is now taken as it is when the address already names
+the collection. RED→GREEN verified: with the client mock corrected to return
+the effective base URL the real service stores, reverting the fix fails both
+Connect tests.
+
+**A saved connection is not a working sync.** The page now says plainly that
+sync still needs the device-local seal passphrase and a paired second device,
+and drops that hint once both are in place. RED→GREEN verified.
+
+**Pack prerequisites (a candidate, not a finalized package).**
+`npm pack --ignore-scripts` → 85 entries, 291,596 bytes packed,
+SHA-256 `4058aea9f8e6368fb2d6654f4d0c4f489ed76333e0b92ecb859c6e3c4b53e83d`.
+The tarball contains `src/backup`, `src/vault`, `src/plugin`, `src/client`
+(and the other merged modules); the extracted package loads, the backup module
+resolves as available, the vault exports `verifyRequestedCollection`, the
+service exports 29 remote endpoints including `provisionWebDavCollection`, and
+the disposable merged-M11 cadence proof **runs green against the extracted
+package** rather than only against the source tree.
+
+Finality is still pending M6 review; no live DAV, no real credentials or
+profile, no DSH launch, quit or profile swap was performed.
