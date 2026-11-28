@@ -532,18 +532,41 @@ export function createSyncEngine(ports = {}) {
     }
   }
 
+  /**
+   * The identity of one writer call.
+   *
+   * The approved preview plan revision stays in the durable operation, but
+   * the Desktop writer receives a per-call identity that is persisted before
+   * the write and read back from the real Desktop state. M5's `planRevision`
+   * is an opaque non-empty string, so it carries this identity without any
+   * change to M5: a journal that belongs to another call — even one with the
+   * same plan and the same semantic digests — cannot be mistaken for this
+   * operation's transaction.
+   */
+  function attemptPlanRevision(op) {
+    if (!op || typeof op !== 'object') return null;
+    const attempt = typeof op.desktopAttemptId === 'string' && op.desktopAttemptId.length > 0
+      ? op.desktopAttemptId
+      : null;
+    if (attempt === null) return typeof op.planRevision === 'string' ? op.planRevision : null;
+    if (typeof op.planRevision !== 'string' || op.planRevision.length === 0) return null;
+    return `${op.planRevision}#${attempt}`;
+  }
+
   async function writeThroughDesktop(op, request, planRevision) {
     const priorCommittedId = await readPriorCommittedId();
+    // The writer receives this call's identity, not just the approved plan.
+    const wirePlanRevision = attemptPlanRevision(op) ?? planRevision;
     let result;
     try {
-      result = await desktop.apply(request);
+      result = await desktop.apply({ ...request, planRevision: wirePlanRevision });
     } catch (error) {
       result = { status: 'unknown', code: describeError(error).code };
     }
     const returnedId = typeof result?.transactionId === 'string' ? result.transactionId : null;
     // The journal identity also carries the deferred proof fields, so it is
     // captured first; the writer's own id wins when it names one.
-    await captureDesktopTransactionId(op, planRevision, { priorCommittedId });
+    await captureDesktopTransactionId(op, wirePlanRevision, { priorCommittedId });
     if (returnedId !== null) op.desktopTransactionId = returnedId;
     return result;
   }
@@ -1787,6 +1810,7 @@ export function createSyncEngine(ports = {}) {
       deviceId,
       phase: 'prepared',
       planRevision: planObject.revision,
+      desktopAttemptId: `attempt-${randomUUID()}`,
       mode,
       categories: Array.isArray(categories) ? [...categories] : null,
       excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
@@ -2183,7 +2207,8 @@ export function createSyncEngine(ports = {}) {
     if (bound) {
       if (journal.id !== op.desktopTransactionId) return { state: 'none' };
     } else {
-      if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return { state: 'none' };
+      const wirePlanRevision = attemptPlanRevision(op);
+      if (typeof wirePlanRevision !== 'string' || journal.planRevision !== wirePlanRevision) return { state: 'none' };
     }
     if (journal.state === 'committed') return { state: 'none' };
     return { state: 'journal', journal };
@@ -2744,6 +2769,7 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: record.planRevision,
+          desktopAttemptId: `attempt-${randomUUID()}`,
           mode: null,
           categories: null,
           excludedKeys: [],
@@ -2940,6 +2966,7 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: planObject.revision,
+          desktopAttemptId: `attempt-${randomUUID()}`,
           mode: 'follow-server',
           categories: Array.isArray(categories) ? [...categories] : null,
           excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
@@ -3123,6 +3150,7 @@ export function createSyncEngine(ports = {}) {
         }
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
+          desktopAttemptId: `attempt-${randomUUID()}`,
           mode: null, categories: null, excludedKeys: [],
           localDshVersion: local.dshVersion,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
@@ -3540,6 +3568,15 @@ export function createSyncEngine(ports = {}) {
     const before = op.remoteBefore ?? null;
     const unchanged = Boolean(before) && sameHeadObservation(before, headObservation(headRead));
     if (!unchanged) {
+      // The pointer evidence that needs no history comes first: a root head,
+      // and a direct child of the pre-attempt head this operation recorded.
+      // Both prove the conditional write was superseded, whatever the older
+      // history looks like.
+      if (head.parent === null) return notLanded('root-head-created-from-no-head');
+      if (before && typeof before.revision === 'string' && before.revision !== candidate
+        && head.parent === before.revision) {
+        return notLanded('child-built-on-pre-attempt-head');
+      }
       // The published revision may be an ancestor further up the committed
       // chain. The search is targeted: it starts at the head this call read
       // and stops as soon as an intermediate committed head's parent is the
@@ -3552,15 +3589,9 @@ export function createSyncEngine(ports = {}) {
       if (ancestry.status === 'inconclusive') {
         return { status: 'unknown', reason: ancestry.reason };
       }
-      if (head.parent === null) return notLanded('root-head-created-from-no-head');
-      if (before && typeof before.revision === 'string' && before.revision !== candidate
-        && head.parent === before.revision) {
-        return notLanded('child-built-on-pre-attempt-head');
-      }
       return notLanded('target-not-in-committed-ancestry');
     }
     return notLanded('head-unchanged');
-    return { status: 'unknown', reason: 'ancestry-unverified' };
   }
 
   function isRemoteOnlyPublish(op) {
@@ -3801,21 +3832,29 @@ export function createSyncEngine(ports = {}) {
    * Whether a Desktop journal belongs to this operation and may be bound to
    * it.
    *
-   * The journal must carry this operation's plan, direction, DSH version and
+   * The journal must carry this call's identity, direction, DSH version and
    * the pre-approved semantic digests, and it must be a complete identity
-   * record. A journal that does not match is never adopted.
+   * record. The raw before-image must be the one this operation approved:
+   * a journal that was written against a different local control image
+   * belongs to another call, however well the semantic digests match. A
+   * journal that does not match is never adopted.
    */
   function journalMatchesOperation(op, journal) {
     if (!journal || typeof journal !== 'object') return false;
     if (typeof journal.id !== 'string' || journal.id.length === 0) return false;
     if (journal.direction !== 'apply') return false;
-    if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return false;
+    const wirePlanRevision = attemptPlanRevision(op);
+    if (typeof wirePlanRevision !== 'string' || journal.planRevision !== wirePlanRevision) return false;
     if (typeof journal.dshVersion !== 'string' || typeof op.localDshVersion !== 'string') return false;
     if (journal.dshVersion !== op.localDshVersion) return false;
     const semantic = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
     if (!semantic.every((field) => typeof journal[field] === 'string' && journal[field] === op[field])) return false;
     if (typeof journal.startedAt !== 'string' || typeof journal.envelopeDigest !== 'string') return false;
     if (typeof journal.rawBeforeDigest !== 'string') return false;
+    // The approved raw before-image: without it the journal cannot be shown
+    // to be this operation's transaction.
+    if (typeof op.approvedTransactionDigest !== 'string' || op.approvedTransactionDigest.length === 0) return false;
+    if (journal.rawBeforeDigest !== op.approvedTransactionDigest) return false;
     if (journal.rawAfterDigest !== null && typeof journal.rawAfterDigest !== 'string') return false;
     return true;
   }
@@ -3905,7 +3944,7 @@ export function createSyncEngine(ports = {}) {
       && typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
       && typeof op.planRevision === 'string' && typeof op.localDshVersion === 'string'
       && receipt.id === op.desktopTransactionId && last.transactionId === receipt.id
-      && receipt.planRevision === op.planRevision && receipt.dshVersion === op.localDshVersion
+      && receipt.planRevision === attemptPlanRevision(op) && receipt.dshVersion === op.localDshVersion
       && typeof op.approvedSnapshotDigest === 'string' && digest.test(op.approvedSnapshotDigest)
       && typeof op.approvedLocalDigest === 'string' && digest.test(op.approvedLocalDigest)
       && typeof op.expectedAfterSnapshotDigest === 'string' && digest.test(op.expectedAfterSnapshotDigest)
@@ -4211,7 +4250,7 @@ export function createSyncEngine(ports = {}) {
             }
             const identityMismatch = journal.id !== op.desktopTransactionId
               || journal.direction !== 'apply'
-              || journal.planRevision !== op.planRevision
+              || journal.planRevision !== attemptPlanRevision(op)
               || (typeof journal.dshVersion === 'string' && typeof op.localDshVersion === 'string' && journal.dshVersion !== op.localDshVersion)
               || (typeof journal.mode === 'string' && typeof op.desktopTransactionMode === 'string' && journal.mode !== op.desktopTransactionMode)
               || (typeof journal.reason === 'string' && typeof op.desktopTransactionReason === 'string' && journal.reason !== op.desktopTransactionReason)

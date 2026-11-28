@@ -240,7 +240,10 @@ for (const failFirstStatus of [false, true]) {
     assert.equal(first.code, 'desktop-status-unreadable');
     const journal = (await transaction.status()).transaction;
     assert.equal(await readFile(profileFile, 'utf8'), 'server file pending activation\n');
-    assert.equal(journal.planRevision, first.planRevision);
+    // The Desktop journal carries this call's identity: the approved preview
+    // plan revision plus the attempt id that was persisted before the write.
+    const attempt = (await world.stateOf(B)).operation.desktopAttemptId;
+    assert.equal(journal.planRevision, `${first.planRevision}#${attempt}`);
     const operation = (await world.stateOf(B)).operation;
     assert.equal(operation.desktopTransactionId ?? null, failFirstStatus ? null : journal.id);
     assert.equal((await world.stateOf(B)).baseRevisionId, null);

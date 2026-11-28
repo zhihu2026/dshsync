@@ -125,7 +125,10 @@ for (const boundary of ['after-call status throws', 'later status read throws'])
     assert.equal(actual.status, 'restart-pending');
     const disk = await transaction.status();
     assert.equal(disk.transaction.state, 'restart-pending');
-    assert.equal(disk.transaction.planRevision, applied.planRevision);
+    // The Desktop journal carries this call's identity: the approved preview
+    // plan revision plus the attempt id persisted before the write.
+    const attemptId = (await world.stateOf(B)).operation.desktopAttemptId;
+    assert.equal(disk.transaction.planRevision, `${applied.planRevision}#${attemptId}`);
     assert.equal(await readFile(profileFile, 'utf8'), 'server pending\n');
     const state = await world.stateOf(B);
     const evidence = {

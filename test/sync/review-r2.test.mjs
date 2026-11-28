@@ -147,25 +147,31 @@ test('a pending restore undo binds the desktop journal identity', { skip: SKIP }
   });
   assert.equal(restored.status, 'restored', JSON.stringify(restored));
   const restoreRecord = (await world.stateOf(DEVICE_B)).restoreUndo;
-  const journal = {
-    id: 'journal-restore-undo',
-    direction: 'apply',
-    planRevision: restoreRecord.planRevision,
-    state: 'restart-pending',
-    mode: 'live',
-    reason: 'row-not-yet-addressable',
-    startedAt: '2026-01-01T00:00:00.000Z',
-    envelopeDigest: 'sha256:envelope',
-    rawBeforeDigest: 'sha256:before',
-    rawAfterDigest: null,
+  // The journal carries this call's identity: the approved plan revision plus
+  // the attempt id the coordinator persisted before the write.
+  const journal = async () => {
+    const op = (await world.states[DEVICE_B].read()).operation ?? null;
+    const attempt = typeof op?.desktopAttemptId === 'string' && op.desktopAttemptId.length > 0 ? op.desktopAttemptId : null;
+    return {
+      id: 'journal-restore-undo',
+      direction: 'apply',
+      planRevision: attempt === null ? restoreRecord.planRevision : `${restoreRecord.planRevision}#${attempt}`,
+      state: 'restart-pending',
+      mode: 'live',
+      reason: 'row-not-yet-addressable',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      envelopeDigest: 'sha256:envelope',
+      rawBeforeDigest: 'sha256:before',
+      rawAfterDigest: null,
+    };
   };
-  const desktop = recordingDesktop(world.desktops[DEVICE_B], [], { status: async () => ({ transaction: journal }) });
+  const desktop = recordingDesktop(world.desktops[DEVICE_B], [], { status: async () => ({ transaction: await journal() }) });
   const engine = engineFor(world, DEVICE_B, { desktop, stateStore: world.states[DEVICE_B] });
   world.desktops[DEVICE_B].failNextApply({ status: 'restart-pending' });
   const undone = await engine.restoreUndo({});
   assert.equal(undone.status, 'pending', JSON.stringify(undone));
   const op = (await world.stateOf(DEVICE_B)).operation;
-  assert.equal(op?.desktopTransactionId, journal.id, 'a pending restore undo must bind the journal identity');
+  assert.equal(op?.desktopTransactionId, (await journal()).id, 'a pending restore undo must bind the journal identity');
 });
 
 test('a published mixed operation with unchanged local bytes and no desktop journal settles', { skip: SKIP }, async (t) => {

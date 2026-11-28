@@ -279,7 +279,9 @@ test('real M4 → M6 → M5 pending-journal binding or verified rollback after a
   assert.ok(journal, JSON.stringify(journalStatus));
   const state = await w.states[B].read();
   assert.equal(journal.id, state.operation.desktopTransactionId);
-  assert.equal(journal.planRevision, state.operation.planRevision);
+  // The Desktop journal carries this call's identity: the approved preview
+  // plan revision plus the attempt id persisted before the write.
+  assert.equal(journal.planRevision, `${state.operation.planRevision}#${state.operation.desktopAttemptId}`);
   assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
   assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
   assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
@@ -347,7 +349,9 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   const state = await w.states[B].read();
   assert.equal(journal.id, state.operation.desktopTransactionId);
   assert.equal(journal.direction, 'apply');
-  assert.equal(journal.planRevision, state.operation.planRevision);
+  // The Desktop journal carries this call's identity: the approved preview
+  // plan revision plus the attempt id persisted before the write.
+  assert.equal(journal.planRevision, `${state.operation.planRevision}#${state.operation.desktopAttemptId}`);
   assert.equal(journal.dshVersion, state.operation.localDshVersion);
   assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
   assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);

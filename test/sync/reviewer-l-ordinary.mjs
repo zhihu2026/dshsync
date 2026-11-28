@@ -298,7 +298,8 @@ test('lost reply from real offline pending M5 write keeps the bound journal even
   assert.equal(await readFile(file, 'utf8'), 'server\n');
   const journal = (await tx.status()).transaction;
   assert.equal(journal.state, 'restart-pending');
-  assert.equal(journal.planRevision, result.planRevision);
+  const attemptId = (await w.stateOf(B)).operation.desktopAttemptId;
+  assert.equal(journal.planRevision, `${result.planRevision}#${attemptId}`);
   const state = await w.stateOf(B);
   const actualState = { status: result.status, bound: state.operation?.desktopTransactionId === journal.id, adoptedBase: state.baseRevisionId !== null, exposedUndo: state.undo !== null };
   assert.notEqual(result.status, 'applied', JSON.stringify(actualState));

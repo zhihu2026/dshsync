@@ -35,7 +35,7 @@ test('M6 consumes a genuine M5 deferred receipt after a lost response without re
   const data = '# receipt fixture\n';
   const applied = await tx.apply({
     ...requestWith({
-      planRevision: op.planRevision,
+      planRevision: `${op.planRevision}#${op.desktopAttemptId}`,
       packages: [installAction(portableName, portableVersion, { kind: 'registry', name: portableName, version: portableVersion }, { contentFingerprint: await fixture.packageFingerprint(portableName, portableVersion) })],
       rows: [{ row: { id: 'receipt-row', name: portableName, config: { watch: true } }, change: { id: 'receipt-row', name: portableName, changed: true, patch: 'create' } }],
       files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },

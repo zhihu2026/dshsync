@@ -635,3 +635,27 @@ Vault 契约：仍只用既有 `readHead().head.parent` 与 `store.listHistory()
 P2 回归补齐：m21 覆盖「恢复状态可读后结案」「缺失历史保持待核对」「兼容观察走同一路径」「多级成功后的下一次真实 apply」「远端写请求计数不变」「本机捕获与写入均为零」。
 
 结果：隔离 harness 197 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R22（reviewer-o 两条 P1 与 P2）修复证据
+
+精确父提交 `654e2a4481319c25c81c6fd57a4eb02b9bec028b`。先用 reviewer-o 的独立 ordinary fixture 复现：其 `independent-o.mjs` 在该父提交上 **4/6**，两条失败与报告逐条一致（`/tmp/dshsync-m21-parent` 一类的干净归档；engine 校验和 `cebf7cb…` 与父提交一致）。
+
+RED 记录：同一套场景写成 `test/sync/m22-attempt-identity.harness.mjs`，在精确父提交上 **3 条失败 / 3 条通过**：
+
+- 「同计划、不同 raw 批准的真实 M5 日志」→ 父提交把这次独立调用认作本次事务，推进基线、生成撤销并清掉两个日志。
+- 「同计划、同 raw 的独立正常 M5 调用」→ 父提交同样误认（这正是语义摘要与控制镜像都相同时无法区分的情形）。
+- 「已知直接后继取代了本次尝试」→ 父提交持续 `remote-commit-unverified`，被无关的旧历史缺失拖住。
+
+通过的 3 条（既有正路径未被破坏）：不同计划的对照仍安全拒绝；已激活的普通 M5 写入恢复后可以撤销并继续同步；已证明的多级祖先仍被读回。
+
+修复：
+
+- **每次调用的身份**：`desktopAttemptId` 在写前持久化进 WAL；`writeThroughDesktop` 把 `planRevision` 覆盖为「已批准预览 plan 修订 + 调用标识」后再交给 writer，五个写入口（apply/replay/restore/undo/restoreUndo）统一经它，因此普通提交、live deferred receipt 与兼容已绑定 WAL 的比较都用同一身份。M5 的 `planRevision` 是不透明的非空字符串（`src/desktop/transaction.mjs:283/1039/1048`，从不结构化解析），事务 ID 由 M5 自己生成、M6 无法指定，因此**现有合同即可承载该身份，未改动 M5，也不存在跨使命 API 缺口**。M6 自己的 WAL 与返回值仍保留已批准的预览 plan 修订。
+- **原批准 raw before-image**：`journalMatchesOperation` 现在要求日志的 `rawBeforeDigest` 等于 WAL 的 `approvedTransactionDigest`；写的是另一份本机控制镜像的日志不再被认领。
+- **判定顺序**：根指针与已知 pre-attempt 指针的直接后继移回需要查历史之前，直接后继即足以证明条件写被取代；兼容观察与指针冲突、必要中间记录缺失仍保留 pending。
+
+契约影响：Desktop 日志的 `planRevision` 现在含调用标识，因此仓库内构造日志的用例改为按本次操作构造该标识（`review-r1`、`review-r2`、`m12`、`m20`、`m21`、`review-m4-m5-effects`、`reviewer-l-ordinary`）；reviewer-n 的独立 fixture 中同样有一处等值断言需要按新格式比较，只改该断言后 12/12 通过，行为无回归。
+
+P2 回归补齐：`m22` 增加「同计划同 raw 的独立调用」对照、恢复后的撤销与下一次实际同步断言，以及 DAV 修改请求计数与本机后续字节不变的断言。
+
+结果：隔离 harness 203 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
