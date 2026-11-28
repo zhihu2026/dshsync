@@ -790,6 +790,11 @@ loopback WsgiDAV, no user profile/credential/workspace):
   3 archive entries; the approved `SKILL.md` marker and `notes.txt` bytes were
   present and the profile canary absent.
 
+The final candidate assembly (M7 `bf96b3f`, M4 `67dd952`, M5 `6a80e4c`,
+M6 `cfd7a88`) is 77 files, 269,531 bytes, SHA-256
+`b86cd4c5d2f18e79a9d0468bc043caabd0920c6c161ffe77e11199eb46e24bcc`; the
+native path/mode/hash are identical (the M7 delta is refusal projection only).
+
 Limits: this is a focused two-device capture/seed proof, not full product
 acceptance (F2/P2/P21 and full merged acceptance remain M8). The disposable run
 root was removed; no user DSH/DAV/profile was read or written.
