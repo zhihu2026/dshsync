@@ -18,6 +18,7 @@ import {
   assertCapturedSnapshotShape,
   assertDshVersion,
   DESKTOP_PROFILE,
+  inspectSnapshotMetadata,
   SOURCE_OS,
 } from './shape.mjs';
 import { createBackupArchiveStore } from './store.mjs';
@@ -150,6 +151,12 @@ export async function createLocalBackupService(options = {}) {
     const snapshot = await captureSnapshot(sanitized);
     assertCapturedSnapshotShape(snapshot, { dshVersion });
     const entries = snapshotEntries(snapshot);
+    const metadata = inspectSnapshotMetadata(snapshot, entries);
+    if (!metadata.ok) {
+      throw new BackupError('INVALID_SNAPSHOT', `captured snapshot metadata is invalid: ${metadata.reason}`, {
+        reason: metadata.reason,
+      });
+    }
     return { snapshot, entries };
   }
 
@@ -163,7 +170,7 @@ export async function createLocalBackupService(options = {}) {
     return Object.freeze({
       id: record.id,
       path: record.path,
-      createdAt: createdAt.getTime(),
+      createdAt: record.createdAt,
       createdAtIso: record.createdAtIso,
       sizeBytes: record.sizeBytes,
       envelopeSha256: record.envelopeSha256,
@@ -190,6 +197,14 @@ export async function createLocalBackupService(options = {}) {
 
   async function runScheduledBackup({ captureOptions, now, lastBackupAt } = {}) {
     const nowMs = normalizeTime(now ?? currentDate(), 'now');
+    const disabledPlan = planBackupSchedule({
+      settings: currentSettings,
+      now: nowMs,
+      lastBackupAt: null,
+    });
+    if (!currentSettings.enabled || disabledPlan.intervalMs === null) {
+      return { ran: false, reason: disabledPlan.reason, nextDueAt: disabledPlan.nextDueAt, plan: disabledPlan };
+    }
     const last = lastBackupAt === undefined ? await store.latestCreatedAt() : lastBackupAt;
     const plan = planBackupSchedule({ settings: currentSettings, now: nowMs, lastBackupAt: last });
     if (!plan.due) {
@@ -201,7 +216,7 @@ export async function createLocalBackupService(options = {}) {
       ran: true,
       reason: 'due',
       version,
-      nextDueAt: nowMs + plan.intervalMs,
+      nextDueAt: version.createdAt + plan.intervalMs,
       plan,
     };
   }
@@ -244,6 +259,10 @@ export async function createLocalBackupService(options = {}) {
     return store.exportVersion(id);
   }
 
+  async function verifyVersion(id) {
+    return store.classifyVersion(id);
+  }
+
   function planSchedule({ now, lastBackupAt = null } = {}) {
     return planBackupSchedule({
       settings: currentSettings,
@@ -280,6 +299,7 @@ export async function createLocalBackupService(options = {}) {
     listVersions,
     openVersion,
     exportVersion,
+    verifyVersion,
     planSchedule,
     updateSettings,
     validateImport,

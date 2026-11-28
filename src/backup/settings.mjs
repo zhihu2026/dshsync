@@ -1,6 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { replaceFileDurable } from './atomic.mjs';
+import { publishFileExclusive, replaceFileDurable } from './atomic.mjs';
 import { BackupError } from './errors.mjs';
 
 export const BACKUP_SETTINGS_SCHEMA = 'dshsync/backup-settings@1';
@@ -152,18 +153,34 @@ export function planBackupSchedule({ settings, now, lastBackupAt = null } = {}) 
 
 /**
  * Settings ownership is part of the folder contract: a foreign or malformed
- * `backup-settings.json` is never adopted and never overwritten.
+ * `backup-settings.json` is never adopted and never overwritten. The file must
+ * be a verified regular file (no symlink) with exactly `schema` + `settings`.
  */
 export async function loadBackupSettings(directory) {
   const path = join(directory, BACKUP_SETTINGS_FILE);
+  let handle;
   let text;
   try {
-    text = await readFile(path, 'utf8');
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (error) {
     if (error?.code === 'ENOENT') return { found: false, settings: DEFAULT_BACKUP_SETTINGS };
-    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings could not be read', {
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings could not be read safely', {
       cause: error?.code,
     });
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings must be a regular file');
+    }
+    text = await handle.readFile({ encoding: 'utf8' });
+  } catch (error) {
+    if (error instanceof BackupError) throw error;
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings could not be read safely', {
+      cause: error?.code,
+    });
+  } finally {
+    await handle.close();
   }
   let raw;
   try {
@@ -171,8 +188,20 @@ export async function loadBackupSettings(directory) {
   } catch {
     throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings are not valid JSON');
   }
-  if (!isPlainObject(raw) || raw.schema !== BACKUP_SETTINGS_SCHEMA) {
+  const keys = isPlainObject(raw) ? Object.keys(raw) : [];
+  if (keys.length !== 2 || !keys.includes('schema') || !keys.includes('settings')) {
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings file shape is not owned by this service');
+  }
+  if (raw.schema !== BACKUP_SETTINGS_SCHEMA) {
     throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings schema is not owned by this service');
+  }
+  if (!isPlainObject(raw.settings)) {
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings payload is missing');
+  }
+  const settingKeys = Object.keys(raw.settings);
+  if (settingKeys.length !== SETTINGS_KEYS.size
+    || settingKeys.some((key) => !SETTINGS_KEYS.has(key))) {
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings payload is incomplete or not owned');
   }
   try {
     return { found: true, settings: validateBackupSettings(raw.settings) };
@@ -189,11 +218,24 @@ export async function readBackupSettings(directory) {
 
 export async function writeBackupSettings(directory, settings) {
   const validated = validateBackupSettings(settings);
+  const path = join(directory, BACKUP_SETTINGS_FILE);
   const body = Buffer.from(
     `${JSON.stringify({ schema: BACKUP_SETTINGS_SCHEMA, settings: validated }, null, 2)}\n`,
     'utf8',
   );
-  await loadBackupSettings(directory);
-  await replaceFileDurable(join(directory, BACKUP_SETTINGS_FILE), body, { mode: 0o600 });
+  const state = await loadBackupSettings(directory);
+  if (!state.found) {
+    try {
+      await publishFileExclusive(path, body, { mode: 0o600 });
+      return validated;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      const raced = await loadBackupSettings(directory);
+      if (!raced.found) {
+        throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings ownership could not be established');
+      }
+    }
+  }
+  await replaceFileDurable(path, body, { mode: 0o600 });
   return validated;
 }

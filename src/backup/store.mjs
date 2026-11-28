@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { lstat, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { publishFileExclusive, syncDirectory } from './atomic.mjs';
@@ -7,8 +7,8 @@ import { BackupError } from './errors.mjs';
 import { digestPrefix, formatVersionTimestamp, parseVersionId, sha256Hex, versionFileName } from './versions.mjs';
 
 const LOCK_NAME = '.dshsync-backup.lock';
-const CLASSIFICATION_LIMIT = 200;
-const STALE_LOCK_MS = 120000;
+const DEFAULT_CLASSIFICATION_LIMIT = 200;
+const MAX_CLASSIFICATION_CACHE = 512;
 const DEFAULT_LOCK_WAIT_MS = 1000;
 const LOCK_POLL_MS = 25;
 const MAX_SEQUENCE_ATTEMPTS = 256;
@@ -43,16 +43,17 @@ function classificationFailure(status, details = {}) {
 }
 
 /**
- * Device-local archive directory. Every own-named file is classified once
- * through the shared bounded authenticated check before list/read/export/
- * cadence/retention decisions. Publications and retention are serialized by a
- * same-directory lock; retention additionally requires confirmed directory
- * fsync durability.
+ * Internal device-local archive store. It is not exported from the public
+ * module: only `createLocalBackupService` owns publication, capture policy and
+ * the classifier. Every own-named file is authenticated before it can be read,
+ * exported, counted for cadence or deleted; retention additionally verifies the
+ * just-published replacement and keeps it protected against clock rollback.
  */
 export function createBackupArchiveStore({
   directory,
   classify = classifyBackupArchive,
   lockWaitMs = DEFAULT_LOCK_WAIT_MS,
+  classificationLimit = DEFAULT_CLASSIFICATION_LIMIT,
   syncDirectory: syncImpl = syncDirectory,
 } = {}) {
   if (typeof directory !== 'string' || directory.length === 0) {
@@ -64,13 +65,16 @@ export function createBackupArchiveStore({
   if (!Number.isSafeInteger(lockWaitMs) || lockWaitMs < 0) {
     throw new BackupError('INVALID_OPTION', 'lockWaitMs must be a non-negative integer');
   }
+  if (!Number.isSafeInteger(classificationLimit) || classificationLimit < 1) {
+    throw new BackupError('INVALID_OPTION', 'classificationLimit must be a positive integer');
+  }
 
   const lockPath = join(directory, LOCK_NAME);
+  const classificationCache = new Map();
 
   async function acquireCoordinator() {
     const token = randomBytes(16).toString('hex');
     const deadline = Date.now() + lockWaitMs;
-    let recovered = false;
     while (true) {
       let handle;
       try {
@@ -83,33 +87,67 @@ export function createBackupArchiveStore({
         }
         return {
           token,
-          recovered,
           async release() {
             try {
               const text = await readFile(lockPath, 'utf8');
               if (text.trim() === token) await unlink(lockPath);
             } catch {
-              // A missing or replaced lock cannot be removed safely; a later
-              // stale-lock pass will recover it.
+              // Never remove an entry we cannot prove is our own token; a
+              // foreign or ambiguous lock is left for the owner to resolve.
             }
           },
         };
       } catch (error) {
         if (handle !== undefined) await handle.close().catch(() => {});
-        if (error?.code !== 'EEXIST') throw error;
-        const info = await lstatOrNull(lockPath);
-        if (info !== null && Date.now() - info.mtimeMs > STALE_LOCK_MS) {
-          await unlink(lockPath).catch(() => {});
-          recovered = true;
-          continue;
-        }
+        if (error?.code !== 'EEXIST' && error?.code !== 'EISDIR') throw error;
         if (Date.now() >= deadline) return null;
-        await delay(LOCK_POLL_MS);
+        await delay(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())));
       }
     }
   }
 
-  async function list() {
+  function cacheKey(entry) {
+    return `${entry.id}\u0000${entry.mtimeMs}\u0000${entry.sizeBytes}`;
+  }
+
+  function cachedClassification(candidate) {
+    const entry = classificationCache.get(candidate.id);
+    if (entry === undefined) return null;
+    if (entry.key !== cacheKey(candidate)) {
+      classificationCache.delete(candidate.id);
+      return null;
+    }
+    return entry.value;
+  }
+
+  function rememberClassification(candidate, value) {
+    if (classificationCache.size >= MAX_CLASSIFICATION_CACHE) classificationCache.clear();
+    classificationCache.set(candidate.id, { key: cacheKey(candidate), value });
+  }
+
+  async function classifyCandidate(candidate, { cache = false } = {}) {
+    const cached = cache ? cachedClassification(candidate) : null;
+    if (cached !== null) return cached;
+    if (candidate.sizeBytes > MAX_BACKUP_ARCHIVE_BYTES) {
+      return { status: 'corrupt', reason: 'archive-too-large' };
+    }
+    let bytes;
+    try {
+      bytes = await readFile(candidate.path);
+    } catch {
+      return { status: 'corrupt', reason: 'unreadable' };
+    }
+    const classification = await classify({ bytes, name: candidate.id });
+    const value = {
+      status: classification.status,
+      reason: classification.reason,
+      ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
+    };
+    if (cache) rememberClassification(candidate, value);
+    return value;
+  }
+
+  async function collectCandidates() {
     const dirents = await readdir(directory, { withFileTypes: true });
     const candidates = [];
     for (const dirent of dirents) {
@@ -128,40 +166,68 @@ export function createBackupArchiveStore({
         sequence: parsed.sequence,
         digest8: parsed.digest8,
         sizeBytes: info.size,
+        mtimeMs: info.mtimeMs,
       });
     }
     candidates.sort((left, right) => (
       right.createdAt - left.createdAt || right.sequence - left.sequence
     ));
+    return candidates;
+  }
 
+  async function list() {
+    const candidates = await collectCandidates();
     const entries = [];
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index];
-      if (index >= CLASSIFICATION_LIMIT) {
+      if (index >= classificationLimit) {
         entries.push({ ...candidate, status: 'unclassified', reason: 'classification-limit' });
         continue;
       }
-      if (candidate.sizeBytes > MAX_BACKUP_ARCHIVE_BYTES) {
-        entries.push({ ...candidate, status: 'corrupt', reason: 'archive-too-large' });
-        continue;
-      }
-      let bytes;
-      try {
-        bytes = await readFile(candidate.path);
-      } catch {
-        entries.push({ ...candidate, status: 'corrupt', reason: 'unreadable' });
-        continue;
-      }
-      const classification = await classify({ bytes, name: candidate.id });
-      entries.push({
-        ...candidate,
-        sizeBytes: bytes.length,
-        status: classification.status,
-        reason: classification.reason,
-        ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
-      });
+      const classification = await classifyCandidate(candidate, { cache: true });
+      entries.push({ ...candidate, ...classification });
     }
     return entries;
+  }
+
+  async function inspectVersion(id) {
+    const parsed = parseVersionId(id);
+    if (parsed === null) {
+      throw new BackupError('INVALID_VERSION_ID', 'backup version id is not recognized', { id });
+    }
+    const path = join(directory, id);
+    const info = await lstatOrNull(path);
+    if (info === null || !info.isFile() || info.isSymbolicLink()) {
+      throw new BackupError('UNKNOWN_VERSION', 'backup version does not exist', { id });
+    }
+    if (info.size > MAX_BACKUP_ARCHIVE_BYTES) {
+      throw new BackupError('CORRUPT_ARCHIVE', 'backup version exceeds the sealed envelope bound', {
+        id,
+        reason: 'archive-too-large',
+      });
+    }
+    const bytes = await readFile(path);
+    const classification = await classify({ bytes, name: id });
+    return {
+      ...parsed,
+      path,
+      bytes,
+      sizeBytes: bytes.length,
+      classification,
+    };
+  }
+
+  async function classifyVersion(id) {
+    const inspected = await inspectVersion(id);
+    return {
+      id: inspected.id,
+      status: inspected.classification.status,
+      reason: inspected.classification.reason,
+      sizeBytes: inspected.sizeBytes,
+      ...inspected.classification.dshVersion === undefined
+        ? {}
+        : { dshVersion: inspected.classification.dshVersion },
+    };
   }
 
   async function nextSequence(createdAt) {
@@ -185,11 +251,14 @@ export function createBackupArchiveStore({
     if (!(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())) {
       throw new BackupError('INVALID_TIME', 'backup creation time must be a valid Date');
     }
+    // One durable timestamp representation: whole UTC seconds, matching the
+    // filename and therefore list/reopen/cadence reconstruction.
+    const canonical = new Date(Math.floor(createdAt.getTime() / 1000) * 1000);
     const digest8 = digestPrefix(body);
     const digest = sha256Hex(body);
-    let sequence = await nextSequence(createdAt);
+    let sequence = await nextSequence(canonical);
     for (let attempt = 0; attempt < MAX_SEQUENCE_ATTEMPTS; attempt += 1) {
-      const id = versionFileName({ createdAt, sequence, digest8 });
+      const id = versionFileName({ createdAt: canonical, sequence, digest8 });
       const path = join(directory, id);
       try {
         const durability = await publishFileExclusive(path, body, {
@@ -199,7 +268,8 @@ export function createBackupArchiveStore({
         return {
           id,
           path,
-          createdAtIso: createdAt.toISOString(),
+          createdAt: canonical.getTime(),
+          createdAtIso: canonical.toISOString(),
           sequence,
           digest8,
           envelopeSha256: digest,
@@ -214,7 +284,7 @@ export function createBackupArchiveStore({
     throw new BackupError('BACKUP_NAME_EXHAUSTED', 'could not find a free backup version name');
   }
 
-  async function pruneOwned(retain) {
+  async function pruneOwned(retain, protectId) {
     if (!Number.isSafeInteger(retain) || retain < 1) {
       throw new BackupError('INVALID_RETENTION', 'backup retention must be a positive integer');
     }
@@ -223,8 +293,18 @@ export function createBackupArchiveStore({
       return { pruned: [], retained: 0, failures: [], skipped: 'classification-limit' };
     }
     const identified = entries.filter((entry) => entry.status === 'ok');
-    const kept = identified.slice(0, retain);
-    const removed = identified.slice(retain);
+    const protectedEntry = protectId === undefined
+      ? undefined
+      : identified.find((entry) => entry.id === protectId);
+    let kept;
+    if (protectedEntry !== undefined) {
+      const others = identified.filter((entry) => entry.id !== protectId);
+      kept = [protectedEntry, ...others.slice(0, Math.max(0, retain - 1))];
+    } else {
+      kept = identified.slice(0, retain);
+    }
+    const keptIds = new Set(kept.map((entry) => entry.id));
+    const removed = identified.filter((entry) => !keptIds.has(entry.id));
     const pruned = [];
     const failures = [];
     for (const entry of removed) {
@@ -237,6 +317,7 @@ export function createBackupArchiveStore({
       }
     }
     if (pruned.length > 0) {
+      for (const id of pruned) classificationCache.delete(id);
       try {
         await syncImpl(directory);
       } catch {
@@ -244,7 +325,13 @@ export function createBackupArchiveStore({
         // as a bounded failure instead of rolling back the new version.
       }
     }
-    return { pruned, retained: kept.length, failures, skipped: null };
+    return {
+      pruned,
+      retained: kept.length,
+      failures,
+      skipped: null,
+      ...protectedEntry === undefined ? {} : { protected: protectedEntry.id },
+    };
   }
 
   async function commit(bytes, { createdAt, retain }) {
@@ -254,15 +341,18 @@ export function createBackupArchiveStore({
     }
     try {
       const record = await publish(bytes, { createdAt });
-      let prune = { pruned: [], retained: 0, failures: [] };
+      let prune = { pruned: [], retained: 0, failures: [], skipped: null };
       let skipped = null;
       if (!record.durability.durable) {
         skipped = 'durability-unconfirmed';
-      } else if (guard.recovered) {
-        skipped = 'coordinator-recovered';
       } else {
-        prune = await pruneOwned(retain);
-        skipped = prune.skipped;
+        const replacement = await classifyVersion(record.id);
+        if (replacement.status !== 'ok') {
+          skipped = 'replacement-unverified';
+        } else {
+          prune = await pruneOwned(retain, record.id);
+          skipped = prune.skipped;
+        }
       }
       return { record, durability: record.durability, prune, skipped };
     } finally {
@@ -271,23 +361,8 @@ export function createBackupArchiveStore({
   }
 
   async function readEnvelope(id) {
-    const parsed = parseVersionId(id);
-    if (parsed === null) {
-      throw new BackupError('INVALID_VERSION_ID', 'backup version id is not recognized', { id });
-    }
-    const path = join(directory, id);
-    const info = await lstatOrNull(path);
-    if (info === null || !info.isFile() || info.isSymbolicLink()) {
-      throw new BackupError('UNKNOWN_VERSION', 'backup version does not exist', { id });
-    }
-    if (info.size > MAX_BACKUP_ARCHIVE_BYTES) {
-      throw new BackupError('CORRUPT_ARCHIVE', 'backup version exceeds the sealed envelope bound', {
-        id,
-        reason: 'archive-too-large',
-      });
-    }
-    const bytes = await readFile(path);
-    const classification = await classify({ bytes, name: id });
+    const inspected = await inspectVersion(id);
+    const classification = inspected.classification;
     if (classification.status !== 'ok') {
       throw classificationFailure(classification.status, {
         id,
@@ -296,13 +371,12 @@ export function createBackupArchiveStore({
       });
     }
     return {
-      ...parsed,
-      path,
-      bytes,
-      sizeBytes: bytes.length,
+      ...inspected,
+      classification: undefined,
       envelopeSha256: classification.envelopeSha256,
       snapshot: classification.snapshot,
       entries: classification.entries,
+      derived: classification.derived,
     };
   }
 
@@ -319,15 +393,20 @@ export function createBackupArchiveStore({
   }
 
   async function latestCreatedAt() {
-    const entries = await list();
-    const valid = entries.find((entry) => entry.status === 'ok');
-    return valid === undefined ? null : valid.createdAt;
+    const candidates = await collectCandidates();
+    const bound = Math.min(candidates.length, classificationLimit);
+    for (let index = 0; index < bound; index += 1) {
+      const classification = await classifyCandidate(candidates[index], { cache: true });
+      if (classification.status === 'ok') return candidates[index].createdAt;
+    }
+    return null;
   }
 
   return Object.freeze({
     directory,
     list,
     commit,
+    classifyVersion,
     readEnvelope,
     exportVersion,
     latestCreatedAt,

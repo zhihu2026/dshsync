@@ -161,11 +161,11 @@ test('same-directory coordination makes a busy write bounded and retention-safe'
   assert.equal((await service.listVersions()).length, 0);
 });
 
-test('a recovered stale coordinator skips pruning and keeps the prior restore point', async (t) => {
+test('an abandoned stale lock is refused without deleting the entry', async (t) => {
   const profile = await makeCaptureProfile(t);
   const { service, directory, clock } = await makeBackupService(t, {
     settings: { enabled: false, frequency: 'off', retain: 3 },
-    lockWaitMs: 50,
+    lockWaitMs: 10,
   });
   let prior;
   for (let index = 0; index < 4; index += 1) {
@@ -176,17 +176,17 @@ test('a recovered stale coordinator skips pruning and keeps the prior restore po
   assert.equal((await service.listVersions()).length, 3);
 
   const lockPath = join(directory, '.dshsync-backup.lock');
-  await writeText(lockPath, 'abandoned writer\n');
+  const content = 'abandoned writer, unresolved ownership\n';
+  await writeText(lockPath, content);
   const old = new Date(Date.now() - 5 * 60 * 1000);
   await utimes(lockPath, old, old);
 
-  await profile.setAgents('# after recovered coordinator\n');
+  await profile.setAgents('# after abandoned lock\n');
   clock.current = BASE_TIME + 4 * HOUR;
-  const version = await service.captureAndBackup(profile.captureOptions);
-  assert.equal(version.durable, true);
-  assert.equal(version.retention.skipped, 'coordinator-recovered');
+  await assert.rejects(service.captureAndBackup(profile.captureOptions), isBackupError('BACKUP_BUSY'));
+  assert.equal(await readFile(lockPath, 'utf8'), content);
   assert.equal(await exists(prior.path), true);
-  assert.equal((await service.listVersions()).length, 4);
+  assert.equal((await service.listVersions()).length, 3);
 });
 
 test('production writes only from internal bounded portable capture', async (t) => {

@@ -6,13 +6,40 @@ formats (`src/vault/zip.mjs`, `src/vault/seal.mjs`, `src/vault/snapshot.mjs`).
 This module never talks to WebDAV, never reads the live DSH data root, never
 writes target configuration and never reads or writes Magpie archives.
 
-## Version/restore groups
+The raw archive store is internal. The public module exposes only the service
+and its pure helpers; there is no public raw-writer or caller-supplied
+classifier entry point.
+
+## Restore groups and version status
 
 Each version is one `DSHSEAL1` envelope (PBKDF2-SHA256 + AES-256-GCM) around an
 M4 portable snapshot ZIP. A restore group is the pair of the independent backup
 passphrase and the exact DSH build (`dshVersion`). Versions from another
 passphrase (`locked`) or another DSH build (`foreign`) are preserved and listed
 but are never opened, exported, counted for cadence or deleted by retention.
+
+One bounded authenticated classification is shared by list, read, export,
+cadence and retention: envelope size/magic, seal authentication, M2 ZIP limits,
+full snapshot layout/fingerprints, bounded source/omission/stat metadata and the
+filename sha256 prefix. Authentication uses `crypto.pbkdf2` asynchronously with
+M2's exported header/parameters, so routine list/cadence scans do not occupy the
+Desktop event loop; M2 itself is unchanged. Results are cached per
+id/mtime/size for routine scans.
+
+`listVersions` statuses:
+
+- `ok` — authenticated, filename digest matches, valid snapshot, same passphrase
+  and same DSH build; the only normally usable restore point.
+- `locked` — sealed with another passphrase; preserved, not counted/deleted.
+- `foreign` — authentic but from another DSH build; carries `dshVersion`.
+- `corrupt` — bad name/digest, authentication/format/snapshot/metadata failure or
+  oversize; preserved and never exported/opened.
+- `unclassified` — beyond the bounded classification scan (200 own-named files);
+  preserved. `verifyVersion(id)` performs one on-demand authenticated
+  verification, and `openVersion`/`exportVersion` perform their own single
+  verification, so a capped row can become usable when requested. The UI should
+  show `unclassified` with a Verify action rather than offering open/export
+  unconditionally. Retention is skipped while any such row remains.
 
 ## Service
 
@@ -30,27 +57,29 @@ const service = await createLocalBackupService({
 });
 ```
 
-There is exactly one production writer, `captureAndBackup`. It captures
-internally with M4 `captureSnapshot` using the default trusted portability policy
-and fixed `os`/`profile`; callers never supply a snapshot object, renderer profile
-values, `policy`, `dshVersion`, `source` or `snapshot`. Allowed capture options:
+The only production writer is `captureAndBackup`. It captures internally with M4
+`captureSnapshot` using the default trusted portability policy and fixed
+`os`/`profile`; callers never supply a snapshot object, renderer profile values,
+`policy`, `dshVersion`, `source` or `snapshot`. Allowed capture options:
 
 `profileDir, dshHome, agentsHome, inventory, pluginConfigs, approvedSourceRoots,
 privatePaths, hostCwd, hostHome, limits, excludePackages`
 
-The captured source is checked against the positive schema
+The captured source must match
 `{kind:'dsh-desktop', dshVersion, os, profile:'desktop'}`, item/omission counts
-are bounded and the snapshot layout/fingerprints are revalidated before sealing.
+are bounded, omission/stat metadata must be internally consistent, and the
+snapshot layout/fingerprints are revalidated before sealing.
 
 ### Calls
 
 | Call | Result |
 | ---- | ------ |
 | `service.captureAndBackup(captureOptions)` | Version object (below). |
-| `service.runScheduledBackup({ captureOptions, now, lastBackupAt })` | `{ran:false,reason,nextDueAt}` or `{ran:true,version,nextDueAt}`; captures internally. |
+| `service.runScheduledBackup({ captureOptions, now, lastBackupAt })` | `{ran:false,reason,nextDueAt,plan}` or `{ran:true,version,nextDueAt,plan}`; captures internally. |
 | `service.listVersions()` | Newest first, bounded projection: `{id, createdAt, createdAtIso, sequence, sizeBytes, status, reason?, dshVersion?}`. No paths/private data. |
-| `service.openVersion(id)` | `{snapshot, metadata}` only for `ok`. |
-| `service.exportVersion(id)` | `{filename, bytes, createdAtIso, envelopeSha256, sizeBytes}` only for `ok`; sealed envelope, no re-seal, no plaintext. |
+| `service.verifyVersion(id)` | Single authenticated classification: `{id,status,reason,sizeBytes,dshVersion?}`. |
+| `service.openVersion(id)` | `{snapshot, metadata}` after one authenticated classification; `ok` only. |
+| `service.exportVersion(id)` | `{filename, bytes, createdAtIso, envelopeSha256, sizeBytes}`; sealed envelope, `ok` only. |
 | `service.updateSettings(patch)` | Validated settings persisted atomically and returned. |
 | `service.settings` | Current validated settings. |
 | `service.planSchedule({ now, lastBackupAt })` | Pure `{enabled, frequency, intervalMs, due, nextDueAt, lastBackupAt, reason}`. |
@@ -60,16 +89,11 @@ Version object: `{id, path, createdAt, createdAtIso, sizeBytes, envelopeSha256,
 schema, dshVersion, itemCount, fileCount, totalFileBytes, durable, durability,
 retention:{pruned,retained,failures,skipped}}`.
 
-`listVersions` statuses:
-
-- `ok` — authenticated with this passphrase, full snapshot valid, filename digest
-  matches the bytes, same DSH build; the only usable restore point.
-- `locked` — sealed with another passphrase; preserved, not counted/deleted.
-- `foreign` — authentic but from another DSH build; carries `dshVersion`; preserved.
-- `corrupt` — bad name/digest, authentication/format/snapshot failure or oversize;
-  preserved and never exported/opened.
-- `unclassified` — beyond the bounded classification scan (200 own-named files);
-  preserved, and retention is skipped while any remain.
+`createdAt`/`createdAtIso` are canonical whole UTC seconds, identical after
+publication, reopen, list and cadence reconstruction. A manual or scheduled
+backup requested at `now` with subsecond precision is stamped at the enclosing
+whole second; `nextDueAt` is computed from that committed value
+(`committed createdAt + interval`), never from a stale pre-commit plan.
 
 ## Settings and folder ownership
 
@@ -78,42 +102,55 @@ retention:{pruned,retained,failures,skipped}}`.
   `BACKUP_RETENTION_OPTIONS = [3,7,14,30]`; strict validation, no coercion.
 - Stored only in `<directory>/backup-settings.json` (0600):
   `{ "schema": "dshsync/backup-settings@1", "settings": { "enabled", "frequency", "retain" } }`,
-  with no passphrase/remote fields. `readBackupSettings(folder)` and
-  `loadBackupSettings(folder)` work without WebDAV state.
-- A foreign or malformed settings file is never adopted or overwritten
+  with no passphrase/remote fields. The file must be a verified regular file
+  (symlinks and non-regular entries are refused), must contain exactly `schema`
+  and `settings`, and the payload must contain exactly the three settings keys.
+  First publication is exclusive; later replacements only happen over an owned
+  file. `readBackupSettings(folder)`/`loadBackupSettings(folder)` work without
+  WebDAV state.
+- A foreign, partial or malformed settings file is never adopted or overwritten
   (`INVALID_SETTINGS_FILE`). With an owned file present, an explicit `settings`
   option must match it (`SETTINGS_CONFLICT`), otherwise the file is authoritative.
-  `updateSettings` re-checks ownership before replacing.
 
 ## Cadence
 
 `planBackupSchedule` is pure; M11 never starts timers. If no valid `ok` version
-exists, the first tick after enabling is due immediately. If a manual or automatic
-`ok` version exists (including one made just before enabling), the first automatic
-run is due one full interval after that version; manual backup therefore defers
-the first automatic run. After a successful run `nextDueAt = committed createdAt +
-interval`, and the explicit `now` stamps the committed version. Disabled or `off`
-scheduling captures and prunes nothing.
+exists, the first tick after enabling is due immediately. If a manual or
+automatic `ok` version exists (including one made just before enabling), the
+first automatic run is due one full interval after that version; manual backup
+therefore defers the first automatic run. `runScheduledBackup` short-circuits
+disabled and `frequency:'off'` polling before any folder scan, captures at most
+once and returns a post-commit deadline. Disabled/off scheduling captures and
+prunes nothing.
 
 ## Publication, durability and coordination
 
 1. Capture/validate the snapshot, build the ZIP and seal it.
-2. Acquire the same-directory coordinator lock `.dshsync-backup.lock` (bounded
-   `lockWaitMs`); if it cannot be acquired, fail `BACKUP_BUSY` without publishing.
+2. Acquire the same-directory coordinator entry `.dshsync-backup.lock` with a
+   bounded wait (`lockWaitMs`). Every wait path is deadline-bounded.
 3. Write a dot-prefixed temporary file, fsync it, hard-link it to the final
    collision-free version name and fsync the directory.
-4. Retention runs only inside the same lock and only with positive directory
-   fsync evidence. If durability cannot be confirmed, the new version is kept and
-   retention is skipped (`skipped:'durability-unconfirmed'`). If a stale
-   coordinator was recovered, retention is also skipped
-   (`skipped:'coordinator-recovered'`). If the bounded classification cannot cover
-   every candidate, retention is skipped (`skipped:'classification-limit'`).
-5. Retention keeps the newest `retain` `ok` versions of the same restore group and
-   deletes only those; `locked`, `foreign`, `corrupt`, `unclassified` and
-   unrelated files are never deleted. Deletion failures are reported in
+4. Verify the actual sealed replacement through the same authenticated
+   classifier; if it is not a valid `ok` same-group version, retention is skipped
+   (`skipped:'replacement-unverified'`).
+5. Retention runs only inside the same lock and only with positive directory
+   fsync evidence, and always keeps the just-committed version even if the local
+   clock moved backward. Outcomes: `skipped:null` (ran),
+   `'durability-unconfirmed'`, `'replacement-unverified'`,
+   `'classification-limit'`. Deletion failures are reported in
    `retention.failures`.
+6. Retention keeps up to `retain` `ok` versions of the same restore group,
+   including the just-committed version, and deletes only those; `locked`,
+   `foreign`, `corrupt`, `unclassified` and unrelated files are never deleted.
 
-Version names remain
+The coordinator is never force-recovered: a pre-existing lock file or directory
+is treated as an ambiguous foreign entry and is left byte-for-byte intact. If
+the lock cannot be acquired within the bounded wait, the call fails
+`BACKUP_BUSY` without publishing. An abandoned lock created by a crashed writer
+therefore requires explicit user/owner removal; M11 never deletes it
+automatically. There is no lease that another writer can outlive.
+
+Version names:
 `dshsync-backup-<YYYYMMDDTHHMMSSZ>-<sequence>-<sha256-prefix-8>.dshbackup`.
 Shared M2/M4 archives dropped into the folder under such a name are classified
 and opened when they belong to the current restore group.
@@ -121,7 +158,9 @@ and opened when they belong to the current restore group.
 ## Import preflight (no apply path)
 
 `validateBackupImport(bytes, {passphrase, dshVersion})` shares the same bounded
-authenticated inspection as the store:
+authenticated inspection as the store. Preview counts and total file bytes are
+derived from the verified archive entries, never copied from untrusted manifest
+stats; omission/stat metadata must pass the same bounded consistency check.
 
 - success: `{ok:true, code:'ok', issues:[], preview, applyPlan:null}`, where
   `preview` is `{format, schema, source, itemCount, fileCount, omissionCount,
@@ -140,11 +179,13 @@ import; ZIP and snapshot limits from M2/M4 apply inside.
 ## Desktop integration
 
 1. Folder picker → `validateBackupDirectory` → `createLocalBackupService`.
-2. Settings UI → `updateSettings` (defaults are already off/7).
+2. Settings UI → `updateSettings` (defaults are already off/7); surface
+   `SETTINGS_CONFLICT`/`INVALID_SETTINGS_FILE` as folder-owned refusal.
 3. Manual backup and scheduled backup → `captureAndBackup` /
    `runScheduledBackup` with owner-only M4 capture options.
 4. Version list → `listVersions`; enable `openVersion`/`exportVersion` only for
-   `ok`; show `locked`/`foreign`/`corrupt`/`unclassified` with explanations.
+   `ok`; for `unclassified` offer `verifyVersion` first. Show `locked`/`foreign`/
+   `corrupt` with explanations and never delete/export their bytes.
 5. Export destination writing is Desktop's job; import is preview-only here.
 6. M7 owns one backup timer (separate from the WebDAV timer) and passes the real
    clock; M11 stays timer-free.

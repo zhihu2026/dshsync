@@ -64,6 +64,7 @@ export async function validateBackupImport(bytes, options = {}) {
   }
 
   const snapshot = inspected.snapshot;
+  const derived = inspected.derived;
   return {
     ok: true,
     code: 'ok',
@@ -73,10 +74,10 @@ export async function validateBackupImport(bytes, options = {}) {
       format: SNAPSHOT_SCHEMA,
       schema: snapshot.schema,
       source: snapshot.source,
-      itemCount: snapshot.items.length,
-      fileCount: snapshot.items.filter((item) => item.kind === 'file').length,
-      omissionCount: snapshot.omissions.length,
-      totalFileBytes: snapshot.stats?.totalFileBytes ?? 0,
+      itemCount: derived.itemCount,
+      fileCount: derived.fileCount,
+      omissionCount: derived.omissionCount,
+      totalFileBytes: derived.totalFileBytes,
       entries: inspected.entries.map(entrySummary),
       snapshot,
     },

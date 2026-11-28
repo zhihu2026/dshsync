@@ -8,6 +8,10 @@ export const SOURCE_OS = Object.freeze(['darwin', 'win32', 'linux']);
 export const SNAPSHOT_SOURCE_KEYS = Object.freeze(['kind', 'dshVersion', 'os', 'profile']);
 export const MAX_SNAPSHOT_ITEMS = 20000;
 export const MAX_SNAPSHOT_OMISSIONS = 4096;
+export const SNAPSHOT_STAT_KEYS = Object.freeze(['itemCount', 'fileCount', 'totalFileBytes', 'omissionCount']);
+const OMISSION_KEYS = Object.freeze(['category', 'scope', 'path', 'reason']);
+const MAX_OMISSION_TEXT = 256;
+const MAX_OMISSION_PATH = 1024;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -40,6 +44,65 @@ export function assertDshVersion(value, label = 'dshVersion') {
     throw new BackupError('INVALID_DSH_VERSION', `${label} must be the exact trusted Desktop version`);
   }
   return value;
+}
+
+function boundedString(value, maxBytes) {
+  return typeof value === 'string'
+    && value.length > 0
+    && Buffer.byteLength(value, 'utf8') <= maxBytes;
+}
+
+/**
+ * Bounded, exact metadata shape for archive/capture inspection. Counts and
+ * total file bytes are derived from verified entries, never trusted from the
+ * manifest; a present stats block must agree with those derived values.
+ */
+export function inspectSnapshotMetadata(snapshot, entries) {
+  if (!Array.isArray(snapshot.omissions) || snapshot.omissions.length > MAX_SNAPSHOT_OMISSIONS) {
+    return { ok: false, reason: 'omissions-bounds' };
+  }
+  for (const omission of snapshot.omissions) {
+    if (!isPlainObject(omission)) return { ok: false, reason: 'omission-shape' };
+    const keys = Object.keys(omission);
+    if (keys.some((key) => !OMISSION_KEYS.includes(key))) {
+      return { ok: false, reason: 'omission-keys' };
+    }
+    if (!boundedString(omission.category, MAX_OMISSION_TEXT)
+      || !boundedString(omission.scope, MAX_OMISSION_TEXT)
+      || !boundedString(omission.reason, MAX_OMISSION_TEXT)) {
+      return { ok: false, reason: 'omission-text' };
+    }
+    if (omission.path !== undefined && !boundedString(omission.path, MAX_OMISSION_PATH)) {
+      return { ok: false, reason: 'omission-path' };
+    }
+  }
+
+  const fileItems = snapshot.items.filter((item) => item.kind === 'file');
+  const derived = {
+    itemCount: snapshot.items.length,
+    fileCount: fileItems.length,
+    totalFileBytes: entries
+      .filter((entry) => entry.path !== 'snapshot.json')
+      .reduce((total, entry) => total + Buffer.from(entry.data).length, 0),
+    omissionCount: snapshot.omissions.length,
+  };
+  if (snapshot.stats !== undefined) {
+    if (!isPlainObject(snapshot.stats)) return { ok: false, reason: 'stats-shape' };
+    const keys = Object.keys(snapshot.stats);
+    if (keys.length !== SNAPSHOT_STAT_KEYS.length
+      || keys.some((key) => !SNAPSHOT_STAT_KEYS.includes(key))) {
+      return { ok: false, reason: 'stats-keys' };
+    }
+    for (const key of SNAPSHOT_STAT_KEYS) {
+      if (!Number.isSafeInteger(snapshot.stats[key]) || snapshot.stats[key] < 0) {
+        return { ok: false, reason: 'stats-value' };
+      }
+      if (snapshot.stats[key] !== derived[key]) {
+        return { ok: false, reason: 'stats-mismatch' };
+      }
+    }
+  }
+  return { ok: true, derived };
 }
 
 export function assertCapturedSnapshotShape(snapshot, { dshVersion }) {

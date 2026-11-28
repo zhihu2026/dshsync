@@ -23,6 +23,5 @@ export {
   versionFileName,
 } from './versions.mjs';
 
-export { createBackupArchiveStore } from './store.mjs';
 export { validateBackupImport } from './import.mjs';
 export { createLocalBackupService, validateBackupDirectory } from './service.mjs';

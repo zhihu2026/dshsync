@@ -1,24 +1,81 @@
+import { createDecipheriv, pbkdf2 } from 'node:crypto';
+import { promisify } from 'node:util';
 import { SnapshotError, snapshotFromEntries } from '../snapshot/index.mjs';
-import { SEAL_LIMITS, SealError, unseal } from '../vault/seal.mjs';
+import { inspectSealHeader, SEAL_LIMITS, SEAL_PARAMETERS, SealError } from '../vault/seal.mjs';
 import { ZipError, readZip } from '../vault/zip.mjs';
-import { inspectSnapshotSource, SNAPSHOT_SCHEMA } from './shape.mjs';
+import { inspectSnapshotMetadata, inspectSnapshotSource, SNAPSHOT_SCHEMA } from './shape.mjs';
 import { digestPrefix, parseVersionId, sha256Hex } from './versions.mjs';
 
 export const SEAL_MAGIC = 'DSHSEAL1';
 export const MAX_BACKUP_ARCHIVE_BYTES = SEAL_LIMITS.maxEnvelopeBytes;
+const MAX_PASSPHRASE_BYTES = 1024;
+const pbkdf2Async = promisify(pbkdf2);
 
 function malformed(code, message) {
   return { ok: false, reason: 'malformed', code, message };
 }
 
+function validPassphrase(passphrase) {
+  return typeof passphrase === 'string'
+    && passphrase.length > 0
+    && Buffer.byteLength(passphrase, 'utf8') <= MAX_PASSPHRASE_BYTES;
+}
+
+/**
+ * Asynchronous envelope authentication using M2's exported seal header,
+ * parameters and limits but the non-blocking crypto.pbkdf2 API, so routine
+ * Desktop list/cadence scans do not occupy the event loop for each version.
+ * The M2 seal module itself is not modified.
+ */
+async function unsealAsync(buffer, passphrase) {
+  const header = inspectSealHeader(buffer);
+  if (header.ciphertextLength !== header.plaintextLength) {
+    throw new SealError('BAD_ENVELOPE', 'sealed envelope ciphertext length does not match its declared plaintext length');
+  }
+  if (header.plaintextLength > SEAL_LIMITS.maxPlaintextBytes) {
+    throw new SealError('PAYLOAD_TOO_LARGE', 'sealed payload exceeds the supported size');
+  }
+  const headerBytes = buffer.subarray(0, header.headerLength);
+  const tagStart = buffer.length - SEAL_PARAMETERS.tagBytes;
+  const ciphertext = buffer.subarray(header.headerLength, tagStart);
+  const tag = buffer.subarray(tagStart);
+  const key = await pbkdf2Async(
+    passphrase,
+    header.salt,
+    header.iterations,
+    SEAL_PARAMETERS.keyBytes,
+    'sha256',
+  );
+  try {
+    const decipher = createDecipheriv(SEAL_PARAMETERS.cipher, key, header.iv);
+    decipher.setAAD(headerBytes);
+    decipher.setAuthTag(tag);
+    let plaintext;
+    try {
+      plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    } catch {
+      throw new SealError('AUTH_FAILED', 'sealed envelope authentication failed');
+    }
+    if (plaintext.length !== header.plaintextLength) {
+      throw new SealError('AUTH_FAILED', 'sealed envelope plaintext length does not match its header');
+    }
+    return plaintext;
+  } finally {
+    key.fill(0);
+  }
+}
+
 /**
  * Bounded authenticated classification shared by list, read, export, cadence
  * and retention: envelope size/magic, seal authentication, ZIP limits, full
- * snapshot layout/fingerprint validation and the positive source schema.
+ * snapshot layout/fingerprints and bounded source/omission/stat metadata.
  */
 export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
   if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
     return malformed('INVALID_ARCHIVE_INPUT', 'archive bytes must be a Buffer or Uint8Array');
+  }
+  if (!validPassphrase(passphrase)) {
+    return malformed('BAD_PASSPHRASE', 'a valid passphrase is required to inspect an archive');
   }
   const buffer = Buffer.from(bytes);
   if (buffer.length < SEAL_MAGIC.length
@@ -31,7 +88,7 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
 
   let entries;
   try {
-    const zipBytes = unseal(buffer, passphrase);
+    const zipBytes = await unsealAsync(buffer, passphrase);
     entries = readZip(zipBytes);
   } catch (error) {
     if (error instanceof SealError) {
@@ -63,11 +120,16 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
   if (!source.ok) {
     return malformed('INVALID_SOURCE', `snapshot source is invalid: ${source.reason}`);
   }
+  const metadata = inspectSnapshotMetadata(snapshot, entries);
+  if (!metadata.ok) {
+    return malformed('INVALID_METADATA', `snapshot metadata is invalid: ${metadata.reason}`);
+  }
 
   return {
     ok: true,
     snapshot,
     entries,
+    derived: metadata.derived,
     dshVersion: source.dshVersion,
     envelopeSha256: sha256Hex(buffer),
     sizeBytes: buffer.length,
@@ -110,6 +172,7 @@ export async function classifyBackupArchive({
     dshVersion: inspected.dshVersion,
     snapshot: inspected.snapshot,
     entries: inspected.entries,
+    derived: inspected.derived,
     envelopeSha256: inspected.envelopeSha256,
     sizeBytes: inspected.sizeBytes,
   };

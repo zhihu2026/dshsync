@@ -1,13 +1,13 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 2)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 3)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
 Only `src/backup/**` and `test/backup/**` change; no M2/M4/M5/M6/M7 source was
 modified and no real DSH, Magpie or WebDAV data/credentials were used.
 
-## RED provenance (corrected after reviewer-a)
+## RED provenance
 
-### Original implementation RED (parent before `src/backup` existed)
+### Original implementation RED (before `src/backup` existed)
 
 ```sh
 node --test 'test/backup/*.test.mjs'
@@ -17,10 +17,10 @@ node --test 'test/backup/*.test.mjs'
 with `ERR_MODULE_NOT_FOUND` for `src/backup/index.mjs`; **zero assertions were
 reached**. At that moment the files contained **21 authored cases** (6 options,
 11 service, 4 privacy). The first implementation run registered 21 tests
-(`/tmp/m11-green-1.log`), and a 22nd wrong-passphrase case was added during
-hardening before the final 22-case GREEN (`/tmp/m11-green-4.log`). The previous
-evidence text incorrectly claimed all 22 final cases existed before
-implementation; this section replaces that claim.
+(`/tmp/m11-green-1.log`); `/tmp/m11-green-4.log` also passed **21**. A 22nd
+wrong-passphrase case was added during hardening, and `/tmp/m11-green-5.log` /
+`/tmp/m11-green-6.log` show the 22-case GREEN. The earlier evidence claim that
+all 22 final cases existed before implementation is corrected here.
 
 ### review-a RED on exact parent 2745d66
 
@@ -31,8 +31,8 @@ implementation; this section replaces that claim.
 node --test 'test/backup/review-a.test.mjs'
 ```
 
-`/tmp/m11-reviewa-red2.log`: **0 pass / 8 fail**. Two cases failed on ordinary
-classification assertions before any review fix:
+`/tmp/m11-reviewa-red2.log`: **0 pass / 8 fail**. Two failed on ordinary
+classification assertions:
 
 ```
 not ok 1 - truncated versions are corrupt and never exported, opened or scheduled
@@ -41,14 +41,53 @@ not ok 2 - a version whose filename digest disagrees with its bytes is corrupt e
   'ok' !== 'corrupt'
 ```
 
-The remaining six failed on the parent contract the review requires: cross-group
-retention and durability cases stopped at the missing service-level trusted
-`dshVersion` (`'dshVersion must be the exact trusted Desktop version'`), the
-settings case on `'Missing expected rejection.'` (foreign settings file was
-overwritten), and the scheduler case on `'scheduled backups require a capture
-function'` (old callback signature). A ninth stale-coordinator case was added
-while implementing the fix; it is covered by the final GREEN only. No failure
-was a missing module export.
+The other six stopped on the then-current contract: cross-group retention and
+durability cases at the missing service-level trusted `dshVersion`, the
+`backupNow` assertion in the producer case, the scheduler case on the old
+`capture` callback signature, and the settings case with successful construction
+followed by the separate overwrite fixture. No failure was a missing module
+export. A ninth stale-coordinator case was added while fixing; its successor in
+round 3 is the abandoned-lock refusal case.
+
+### review-b RED on exact parent a2ab7d7
+
+`review-b.test.mjs` was authored first and run against the reviewed tip
+`a2ab7d713d53d6b63883e13b2c173687db9cc3bd` using a `git archive` checkout with
+the current test/helper overlay (the ambiguous-lock-directory case was added
+after RED because the parent hangs on that fixture):
+
+```sh
+node --test --test-name-pattern='public backup|retention requires|abandoned lock entry|settings files|clock rollback|subsecond|disabled scheduling|bounded list|import rejects|async classification' test/backup/review-b.test.mjs
+```
+
+`/tmp/m11-reviewb-red-final.log`: **1 pass / 9 fail**. The one pass is the
+async-reader/Synchronous-M2 compatibility case (expected to pass before and after).
+The nine ordinary failures were:
+
+```
+not ok 1 - the public backup module exposes no raw archive store or writer
+  + [Function: createBackupArchiveStore] - undefined
+not ok 2 - retention requires the sealed replacement to verify before pruning
+  + null - 'replacement-unverified'
+not ok 3 - an abandoned lock entry is never deleted and busy remains bounded
+  'Missing expected rejection.' (parent removed the old lock and backed up)
+not ok 4 - settings files need the complete owned shape and a regular file
+  'Missing expected rejection.' (schema+note file accepted; symlink followed)
+not ok 5 - a clock rollback never deletes the just-committed restore point
+  (corrected fixture places the new version before all existing ones)
+not ok 6 - subsecond writes reopen with the same durable timestamp and deadline
+  + 1795845600987 - 1795845600000
+not ok 7 - disabled scheduling returns without scanning the folder
+  EACCES from the parent's folder scan
+not ok 8 - bounded list marks overflow rows unclassified while on-demand verification works
+  + 'ok' - 'unclassified'
+not ok 9 - import rejects malformed omission and stat metadata and derives preview counts
+  parent accepted `omissions:[42]` and `totalFileBytes:'unknown'`
+```
+
+The ambiguous lock-directory case (old directory at `.dshsync-backup.lock`)
+is covered by the final GREEN with a bounded test timeout; it was not part of the
+contemporaneous parent run because the parent loops past its deadline there.
 
 ## GREEN
 
@@ -59,16 +98,16 @@ node --test 'test/backup/*.test.mjs'
 ```
 
 ```
-1..32
-# tests 32
-# pass 32
+1..43
+# tests 43
+# pass 43
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
 ```
 
-(`/tmp/m11-scoped-green2.log`.)
+(`/tmp/m11-scoped-reviewb2.log`.)
 
 Full available suite:
 
@@ -77,106 +116,113 @@ node --test 'test/*/*.test.mjs'
 ```
 
 ```
-1..561
-# tests 561
-# pass 558
+1..572
+# tests 572
+# pass 569
 # fail 0
 # cancelled 0
 # skipped 3
 # todo 0
 ```
 
-(`/tmp/m11-full-reviewa.log`.) The 3 skips are the pre-existing stock Apache
+(`/tmp/m11-full-reviewb.log`.) The 3 skips are the pre-existing stock Apache
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification (`git archive` of **de8f25a** extracted to
-`/tmp/m11-tip3`, no `.git`, no build outputs):
+## review-b fixes and their regressions
 
-```sh
-cd /tmp/m11-tip3
-node --test 'test/backup/*.test.mjs'   # 32 pass, 0 fail, 0 skipped
-node --test 'test/*/*.test.mjs'        # 561 tests, 558 pass, 3 pre-existing skips, 0 fail
-```
-
-(`/tmp/m11-tip3-scoped.log`, `/tmp/m11-tip3-full.log`.)
-
-## review-a fixes and their regressions
-
-1. **One bounded authenticated classification for list/read/export/cadence/
-   retention, restore-group ownership.**
-   `src/backup/classify.mjs` performs one bounded inspection (envelope size/magic,
-   PBKDF2-GCM authentication, M2 ZIP limits, full `snapshotFromEntries` layout/
-   fingerprints, positive source schema) and binds the filename sha256 prefix to
-   the bytes. `src/backup/store.mjs` uses it for `list`, `readEnvelope`/
-   `exportVersion`, `latestCreatedAt` (cadence) and `pruneOwned`. Statuses are
-   `ok/locked/foreign/corrupt/unclassified`; only `ok` (same passphrase and same
-   DSH build) can be opened/exported, counted for cadence or deleted. Classification
-   is bounded to 200 own-named versions; any `unclassified` remainder causes
-   retention to be skipped. Regressions: `review-a.test.mjs` "truncated versions
-   ...", "filename digest disagrees ...", "retention preserves restore points from
-   another passphrase or DSH build" (also asserts `LOCKED_ARCHIVE`/`FOREIGN_VERSION`
-   for open/export), and the corrupt/foreign preservation case in
-   `service.test.mjs`.
-2. **Durability and same-directory coordination before retention.**
-   `src/backup/atomic.mjs` no longer treats directory-fsync errors as success:
-   `publishFileExclusive` returns positive durability evidence, and `store.commit`
-   acquires `.dshsync-backup.lock` (bounded wait, stale recovery) before publishing
-   and pruning. Fsync failure keeps the new version and skips retention
-   (`durability-unconfirmed`); unavailable lock fails `BACKUP_BUSY` without
-   publishing; a recovered stale coordinator skips retention
-   (`coordinator-recovered`). Regressions: "retention waits for confirmed
-   durability ...", "same-directory coordination makes a busy write bounded ...",
-   "a recovered stale coordinator skips pruning and keeps the prior restore point".
-3. **Public producer constrained to trusted portable capture.**
-   The public `backupNow({snapshot})` writer was removed. `captureAndBackup` and
-   `runScheduledBackup` capture internally with M4 using the default portability
-   policy and fixed `os`/`profile`; capture options are a strict allowlist and
-   reject `os/profile/policy/dshVersion/source/snapshot`. The captured source must
-   match `{kind:'dsh-desktop', dshVersion, os, profile:'desktop'}` with bounded
-   item/omission counts before sealing. Regression: "production writes only from
-   internal bounded portable capture" (asserts `service.backupNow === undefined`,
-   rejections, and no archive written) plus the managed-plugin privacy capture case.
-4. **Settings ownership.**
-   `loadBackupSettings` refuses foreign/malformed files; construction with an
-   explicit `settings` option against an owned file must match it
-   (`SETTINGS_CONFLICT`); `writeBackupSettings` re-checks ownership before replacing.
-   Regression: "foreign or conflicting settings files are never overwritten".
-5. **P2 scheduler deadline and first-enable semantics.**
-   `runScheduledBackup` stamps the explicit `now` into the committed version and
-   returns `nextDueAt = committed createdAt + interval`. A recent manual version
-   defers the first automatic run by one interval (README + options regression
-   "a recent manual version defers the first automatic run by one interval"). The
-   late-run regression is "scheduled runs stamp the explicit now and return a
-   post-commit deadline".
-6. **P2 evidence provenance / whitespace.** This file was rewritten from the
-   observed logs above; `git diff --check` is clean at the final tip.
+1. **Raw writer removed from the public surface; retention verifies the actual
+   sealed replacement.**
+   `src/backup/index.mjs` no longer exports `createBackupArchiveStore`; only the
+   service owns publication, capture policy and classification. Internal
+   `store.commit` classifies the just-published file through the same bounded
+   authenticated reader and skips retention when it is not an `ok` same-group
+   version (`skipped:'replacement-unverified'`).
+   Regression: "the public backup module exposes no raw archive store or writer"
+   and "retention requires the sealed replacement to verify before pruning".
+2. **Coordinator never deletes entries; every wait bounded.**
+   `src/backup/store.mjs` treats any pre-existing `.dshsync-backup.lock` file or
+   directory as ambiguous foreign data. It never unlinks or recovers it, never
+   past a deadline, and fails `BACKUP_BUSY` without publishing. Release removes
+   only a lock whose content token is our own. There is no lease a live writer
+   can outlive.
+   Regressions: "an abandoned lock entry is never deleted and busy remains
+   bounded", "an ambiguous lock directory is refused within the bounded wait",
+   and the replaced round-2 stale-coordinator test now expects refusal with the
+   old entry intact.
+3. **Settings complete owned shape and regular-file verification.**
+   `loadBackupSettings` opens with `O_NOFOLLOW`, requires a regular file, exactly
+   `schema` + `settings`, and exactly the three settings keys; missing/partial
+   payloads are refused. Initial publication uses exclusive create; later
+   replacement only happens over an owned file. Foreign/incomplete/symlink files
+   are never overwritten.
+   Regression: "settings files need the complete owned shape and a regular file".
+4. **Just-committed restore point survives clock rollback.**
+   `pruneOwned(retain, protectId)` always keeps the just-published `ok` version
+   and takes at most `retain-1` newest others, deleting only excess `ok` versions.
+   Regression: "a clock rollback never deletes the just-committed restore point"
+   (new version exists, opens, lists `ok`, and is not in `retention.pruned`).
+5. **One durable timestamp representation and spent-free deadline.**
+   Publication canonicalizes `createdAt` to whole UTC seconds; filenames,
+   reopen/list, cadence and returned version objects all use the same value.
+   `runScheduledBackup` returns `nextDueAt = committed createdAt + interval`,
+   so a subsecond `now` cannot produce a deadline that a reopened service then
+   undercuts.
+   Regression: "subsecond writes reopen with the same durable timestamp and
+   deadline".
+6. **Disabled scheduling avoids the expensive scan; bounded async scans; capped
+   rows are verified on demand.**
+   `runScheduledBackup` short-circuits disabled/off before `latestCreatedAt` or
+   any folder scan. Authentication now uses asynchronous PBKDF2 with
+   M2's exported header/parameters (M2 itself unchanged), status results are
+   cached per id/mtime/size, and the 200-entry classification cap yields
+   `unclassified` rows. `service.verifyVersion(id)` and open/export perform a
+   single on-demand authenticated verification for such rows; README/UI contract
+   says to show Verify rather than disable permanently. Internal store
+   `classificationLimit` lets tests exercise the cap.
+   Regressions: "disabled scheduling returns without scanning the folder",
+   "bounded list marks overflow rows unclassified while on-demand verification
+   works", and "async classification matches the synchronous M2 reader".
+7. **Bounded import metadata; derived preview counts.**
+   The shared inspection validates omission members (plain object, allowed keys,
+   bounded strings) and, when present, a stats block with exactly the four
+   non-negative integer keys matching counts/bytes derived from verified entries.
+   Preview item/file/byte/omission values are derived from the verified archive,
+   not copied from manifest stats.
+   Regression: "import rejects malformed omission and stat metadata and derives
+   preview counts".
+8. **Evidence labels corrected.** The green-4 label is 21 tests, green-5/6 are 22;
+   review-a RED description now matches `m11-reviewa-red2.log`; this file records
+   the review-b RED separately.
 
 ## Changed behavior covered by ordinary tests
 
 - Options: frequency `0/1h/6h/1d/1w`, retention `3/7/14/30`, strict null/unknown
   rejection, defaults off/7, interval mapping, schedule math incl. manual defer.
 - Service: capture-only durable write + cross-instance reopen; collision-free
-  same-second versions; corrupt/foreign/unrelated file handling; retention of the
-  newest 3 same-group versions; disabled scheduling leaves everything intact;
-  failed write preserves the previous archive and removes temp files; settings
-  persistence/ownership; folder/passphrase/dshVersion refusals; scheduled run
-  cadence; wrong-passphrase `LOCKED_ARCHIVE`; traversal/unknown ids; shared
-  M2/M4 archive compatibility; static no-WebDAV scan.
+  same-second versions; corrupt/foreign/unrelated handling; newest-3 same-group
+  retention; disabled scheduling; failed write preservation; settings
+  persistence/ownership; folder/passphrase/dshVersion refusals; scheduled cadence;
+  wrong-passphrase `LOCKED_ARCHIVE`; traversal/unknown ids; shared M2/M4 archive
+  compatibility; static no-WebDAV scan.
 - Privacy/import: synthetic API key/login/device-Profile/credential markers absent
   from ZIP entries, manifest and raw envelope; sealed portable export and
   revalidation; wrong passphrase/DSH mismatch/malformed/raw-ZIP/extra-entry/
-  foreign-source all return `preview:null` and `applyPlan:null`; target profile
-  files byte-identical before/after; `service.applyImport` undefined.
+  foreign-source/metadata failures all return `preview:null` and
+  `applyPlan:null`; target profile files byte-identical before/after;
+  `service.applyImport` undefined.
 
 ## Independently reviewable effects
 
-- Version name `dshsync-backup-<YYYYMMDDTHHMMSSZ>-<sequence>-<sha8>.dshbackup`.
-- Pruning requires `status:'ok'` from the shared classifier (authentication +
-  valid snapshot + matching filename digest + same passphrase/DSH group).
-- Publication uses dot-prefixed temp + file fsync + exclusive hard link + directory
-  fsync; retention only after positive durability, inside the same-directory lock.
-- Settings file `backup-settings.json` mode 0600, schema
-  `dshsync/backup-settings@1`, no passphrase/remote keys.
+- Public module has no raw store/commit or caller classifier.
+- Retention requires verified `ok` same-group entries and always protects the
+  just-committed version; `locked/foreign/corrupt/unclassified/unrelated` are
+  never deleted.
+- Lock entries are never removed unless their content token is our own; no stale
+  recovery, no unbounded wait.
+- Version name `dshsync-backup-<YYYYMMDDTHHMMSSZ>-<sequence>-<sha8>.dshbackup`,
+  timestamp canonical whole seconds everywhere.
+- Settings file mode 0600, exact `schema`+`settings` shape, regular file only,
+  exclusive first creation.
 - All fixtures are temporary synthetic profiles; no actual DSH, Magpie or WebDAV
   endpoint is read or written.
