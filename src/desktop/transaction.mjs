@@ -7,7 +7,7 @@ import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
-import { verifyPackageAction } from './provenance.mjs'
+import { normalizeSource, verifyPackageAction } from './provenance.mjs'
 import { stageInstall } from './stage.mjs'
 import { verifyReleaseToolchain } from './toolchain.mjs'
 import { buildExpectedProof, proofFromInventory, verifyInventoryProof } from './verify.mjs'
@@ -934,7 +934,7 @@ function receiptTargetProof(proof, dshVersion) {
     && Array.isArray(proof.plugins) && proof.plugins.every((entry) => packageIdentity(entry)
       && typeof entry.version === 'string' && typeof entry.family === 'string' && typeof entry.fingerprint === 'string'
       && typeof entry.enabled === 'boolean' && typeof entry.active === 'boolean'
-      && (entry.source === undefined || entry.source === null || isPlainObject(entry.source))
+      && (entry.source === undefined || entry.source === null || (isPlainObject(entry.source) && normalizeSource(entry.source, entry).ok === true))
       && (entry.activationBaseline === undefined || Array.isArray(entry.activationBaseline))
       && (entry.generationRequired === undefined || typeof entry.generationRequired === 'boolean'))
     && Array.isArray(proof.pluginsAbsent) && proof.pluginsAbsent.every(packageIdentity)
@@ -943,11 +943,32 @@ function receiptTargetProof(proof, dshVersion) {
     && Array.isArray(proof.rowUnsets) && proof.rowUnsets.every((entry) => rowIdentity(entry) && typeof entry.field === 'string')
 }
 
-function receiptVerifiedInventory(inventory, dshVersion) {
-  return isPlainObject(inventory) && inventory.dshVersion === dshVersion
-    && Array.isArray(inventory.plugins) && inventory.plugins.every(isPlainObject)
-    && stringList(inventory.bundleOrder) && stringList(inventory.rowOrder)
-    && Array.isArray(inventory.rows) && inventory.rows.every(isPlainObject)
+function receiptVerifiedInventory(inventory, dshVersion, proof) {
+  if (!isPlainObject(inventory) || inventory.dshVersion !== dshVersion
+    || !Array.isArray(inventory.plugins) || !inventory.plugins.every(isPlainObject)
+    || !stringList(inventory.bundleOrder) || !stringList(inventory.rowOrder)
+    || !Array.isArray(inventory.rows) || !inventory.rows.every(isPlainObject)) return false
+
+  // The persisted verification retains the source kind and fingerprint, but
+  // not the full source descriptor. Its original ok result remains required.
+  const projectedProof = {
+    ...proof,
+    plugins: proof.plugins.map(({ source, ...entry }) => ({
+      ...entry,
+      ...(source === undefined ? {} : { source: source === null ? null : { kind: source.kind } }),
+    })),
+  }
+  const projectedInventory = {
+    ...inventory,
+    plugins: inventory.plugins.map((entry) => ({
+      ...entry,
+      source: entry.family === undefined ? undefined : { kind: entry.family },
+      contentFingerprint: entry.fingerprint,
+    })),
+  }
+  try {
+    return verifyInventoryProof(projectedProof, projectedInventory, { requireLoadedOrigin: true, activationMode: 'loaded' }).ok === true
+  } catch { return false }
 }
 
 function committedReceipt(record) {
@@ -959,7 +980,7 @@ function committedReceipt(record) {
     || !Object.entries(record.after.files).every(([name, text]) => PROFILE_FILES.includes(name) && typeof text === 'string')
     || !isPlainObject(record.verification) || record.verification.ok !== true
     || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
-    || !receiptVerifiedInventory(record.verification.actual, record.dshVersion)) return undefined
+    || !receiptVerifiedInventory(record.verification.actual, record.dshVersion, record.after.inventory)) return undefined
 
   const identity = journalIdentity(record)
   const digest = /^sha256:[0-9a-f]{64}$/
