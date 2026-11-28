@@ -1341,11 +1341,14 @@ Host test for deferred unset. Reviewer-o independently verified the genuine
 two-boot built-in Host positive on the parent; the retained Desktop suite also
 covers the built-in case, but the genuine two-boot probe was not repeated here.
 
-A follow-up physical-absence check and removal of unused staging serializers
-were verified with `node --test test/desktop/*.test.mjs`: 217 passed, zero
-failed or skipped. The packaged Host smoke above was rebuilt at `a58b019`,
-before this follow-up; the follow-up changes the offline physical check, not
-the fixture's live Host write path.
+The follow-up physical-absence check and removal of unused staging serializers
+were verified at product commit `1327050` with
+`node --test test/desktop/*.test.mjs`: 217 passed, zero failed or skipped. A
+fresh packaged rc.5 Host fixture rebuilt at that product commit had SHA-256
+`d5829555a15a7b77c93db1be37b4821cd0eab393b20a4b9bf5f2b38e29a659b6`;
+its owner endpoint returned HTTP 200, both v1 installs committed, and the v2
+install failure rolled back with previousUsable true and the original active
+bundle order.
 
 The M6 pending-digest gate remains a separate integration dependency; these
 checks make no claim that it is resolved.
