@@ -1237,10 +1237,14 @@ an actual M6 `83341ab` facade + M7 controller proof on ordinary loopback.
    `sha256:e7ff…5244`, ordinary undo unchanged); a same-binding Pair then
    restored both buttons via its automatic refresh (`undoDisabled:false`,
    `restoreUndoDisabled:false`) while a changed-vault Pair clears (scoped test).
-4. R8 trusted `runningHostProvider` target profile/boot/inventory shape is being
-   coordinated with M6; M7 continues to send trusted values only on the internal
-   restart-pending path, never to the renderer, and makes no restart-activation
-   claim before actual app verification.
+4. R8 trusted `runningHostProvider` is an **internal function**
+   `async () => ({pid, bootId, profileDir, inventory})`, kept inside the
+   M7 Host/mount adapter; `profileDir` must be the mounted absolute profile
+   directory and inventory carries `dshVersion`. M7 resolves it only on the
+   internal restart-pending recover path and never exposes it in owner DTOs,
+   renderer inputs or serialized output. M5 review-i deferred trusted provider
+   to R9; M6 (`d9aca14`) still forwards the resolved fields but labels restart
+   activation unverified. No genuine restart/Intel claim is made.
 
 Deliverables at `7dd3c23`:
 - Dependency-free M7 pack: **16 files, 47,253 bytes**, SHA-256
@@ -1255,3 +1259,52 @@ Deliverables at `7dd3c23`:
   arm64 signed/x86_64 unsigned. Exact suite **148/148**.
 - M5 restart journal activation, final M8 merged package and Intel runtime remain
   open.
+
+
+## 27. Reviewer-h round: immediate action disarm, Restore consumption, authoritative Undo
+
+Reviewed exact tip `1598fe5`; fixes at `c6347d8` (docs after). RED is the
+ordinary controller action interval; GREEN is the scoped controller/service
+suite plus the actual M6 `83341ab` facade + native controller proof.
+
+1. **Follow action disarms immediately (P2).** Service Follow marks the
+   observation consumed through the same invalidation helper; the native
+   controller clears preview/choices/consent in the Follow action itself, with
+   no separate Refresh. The actual facade/controller proof turned Follow off
+   after a ready preview and observed, immediately: `preview:null`, Apply
+   disabled, Restore disabled; the next Preview sent neither `planRevision` nor
+   `expectedHeadGeneration`.
+2. **Restore consumption and stale paths (P2).** M7 marks the observation
+   consumed for Restore `restored` **and** `noop` (M6 consumes lastPreview when a
+   valid Restore finds identical contents). The controller clears preview and
+   consent on a returned stale result and on a thrown ordinary
+   `dshsync/stale-preview`/reconnect error, refreshes, and a subsequent Preview
+   is unbound. Actual facade/controller proof of identical-content Restore
+   returned `noop`: page preview `null`, Restore disabled, retry Preview sent no
+   old preconditions.
+3. **Owner Undo without a revision (P2).** Service Undo resolves an omitted
+   revision only from the current binding's authoritative `undoRevision`; it
+   never uses `lastResult.undoRevision` and fails `DSHSYNC_UNDO_UNAVAILABLE`
+   before any coordinator call. The historical result remains display data.
+   Regression asserts zero coordinator calls and retained display history.
+4. **One source of truth for consuming actions.** `markObservationConsumed`
+   now covers Follow, settings save, WebDAV connection save (same/changed),
+   Apply success/noop, Restore restored/noop, Undo, Restore-undo, Repair
+   (repaired/pending/unknown) and verified Recovery; changed binding still uses
+   the explicit cache-clearing path. Status exposes `preview.valid:false`
+   (explicit invalid/consumed) while an omitted/degraded `preview` object stays
+   distinct; controller clears on explicit false and on its own action paths.
+   Independent ordinary/restore receipts and stale-refusal safety remain.
+
+Deliverables at `c6347d8`:
+- Dependency-free M7 pack: **16 files, 47,448 bytes**, SHA-256
+  `04d97676e7c1e7599c0c8376ea484bba7f62fee90bf3968d75584596a434ab5a`.
+- Proof-pin full (M7 `c6347d8`, M4 `33d717e`, M5 `2284bfc`, M6 `83341ab`,
+  M10 `f727960`, plan `ff10882`): **77 files, 290,172 bytes**, SHA-256
+  `ce62fb472cc4046bff092c6fb0af90d4f27c99a0ad02374c3463871800fadf38`.
+- M6 branch `069775a` diagnostic: **77 files, 290,192 bytes**, SHA-256
+  `c6eb8f721b5625661458e11f8c73476d34ef6a5d8fa865f74373d672f54675a1`.
+  Helper unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0,
+  arm64 signed/x86_64 unsigned. Exact suite **152/152**.
+- M5 R9 trusted-provider/restart activation, final M8 merged package and Intel
+  runtime remain open.
