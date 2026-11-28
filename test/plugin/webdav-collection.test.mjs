@@ -48,3 +48,37 @@ test('collection URLs refuse unsafe or unusable input', () => {
   }
   assert.throws(() => splitCollectionUrl('http://host/'), (error) => error.code === 'DSHSYNC_INVALID_COLLECTION')
 })
+
+test('a name containing a percent sign is encoded exactly once and round-trips', () => {
+  const resolved = resolveCollection({ baseUrl: 'http://192.168.1.10:8080/owned', collection: 'a%b' })
+  assert.equal(resolved.collection, 'a%b')
+  assert.equal(resolved.baseUrl, 'http://192.168.1.10:8080/owned/a%25b')
+  const split = splitCollectionUrl(resolved.baseUrl)
+  assert.equal(split.collection, 'a%b')
+  assert.equal(split.collectionUrl, 'http://192.168.1.10:8080/owned/a%25b')
+})
+
+test('the collection name is carried decoded into the provisioning layer', async () => {
+  const { provisionCollection } = await import('../../src/plugin/webdav-provision.mjs')
+  const requests = []
+  const transport = {
+    basePath: '/owned',
+    async mkcol(path) { requests.push(path); return { status: 201 } },
+    async propfind(path) {
+      requests.push(path)
+      return {
+        status: 207,
+        bytes: Buffer.from(
+          '<?xml version="1.0" encoding="utf-8"?>'
+          + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/${encodeURIComponent('a%b')}/</D:href>`
+          + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+          + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+          'utf8',
+        ),
+      }
+    },
+  }
+  const result = await provisionCollection({ transport, collection: 'a%b' })
+  assert.equal(result.created, true)
+  assert.deepEqual(requests, ['/a%b', '/a%b'], 'the transport receives the decoded name and encodes it once')
+})

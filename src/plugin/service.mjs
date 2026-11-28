@@ -13,7 +13,7 @@ import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { firstSeedOf } from './first-seed.mjs'
 import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
-import { resolveCollection } from './webdav-collection.mjs'
+import { normalizeCollectionName, resolveCollection, splitCollectionUrl } from './webdav-collection.mjs'
 import { provisionCollection } from './webdav-provision.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
@@ -1282,11 +1282,26 @@ export class DshSyncService extends ServiceBase {
     return await this.run('saveWebDav', async () => {
       let before = null
       try { before = await this.secrets.describe() } catch { before = null }
-      const policy = plainHttpPolicy(input?.baseUrl, this.settings.get().allowPlainHttpEndpoints)
+      // The named collection is the last segment of the effective base URL.
+      // With an explicit collection the base URL is a server root and the
+      // segment is appended; without one the caller's URL is stored exactly
+      // as sent, so existing callers keep working unchanged.
+      let effective = input?.baseUrl
+      let collection = null
+      if (input?.collection !== undefined && input?.collection !== null && input?.collection !== '') {
+        try {
+          const resolved = resolveCollection({ baseUrl: input?.baseUrl, collection: input.collection })
+          effective = resolved.baseUrl
+          collection = resolved.collection
+        } catch (error) {
+          throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The WebDAV address is not usable', {})
+        }
+      }
+      const policy = plainHttpPolicy(effective, this.settings.get().allowPlainHttpEndpoints)
       if (policy.code !== undefined) {
         throw new RemoteError(policy.code, policy.message ?? 'this plain-HTTP endpoint is not allowed', {})
       }
-      const connection = await this.secrets.saveWebDav({ ...input, allowInsecureHttp: policy.allowInsecureHttp })
+      const connection = await this.secrets.saveWebDav({ ...input, baseUrl: effective, allowInsecureHttp: policy.allowInsecureHttp })
       const old = before?.webdav
       const changed = old?.configured === true
         && (old.baseUrl !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
@@ -1299,6 +1314,7 @@ export class DshSyncService extends ServiceBase {
         username: connection.username,
         vaultId: connection.vaultId,
         namespace: connection.namespace,
+        ...(collection === null ? {} : { collection }),
         ...(connection.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
       }
     }, [input?.password])
@@ -1316,10 +1332,17 @@ export class DshSyncService extends ServiceBase {
   /**
    * Provision exactly one WebDAV backup collection for the owner.
    *
-   * The collection is the last segment of the effective base URL. The call
-   * issues a MKCOL and a depth-0 PROPFIND against that child only; the parent
-   * and any sibling are never touched. The credentials stay device-local and
-   * are used for this call alone.
+   * The sole target is derived from the **saved** binding: the collection is
+   * the last segment of the saved base URL. A requested collection is only a
+   * consistency check against that binding, never a second destination, and a
+   * request that does not match the saved binding is refused before any
+   * transport is constructed. Scheme, origin and path all bind, so an ordinary
+   * edit has to be saved first, with the credentials, as the existing rule
+   * requires.
+   *
+   * The call issues a MKCOL and a depth-0 PROPFIND against that child only;
+   * the parent and any sibling are never touched. The credentials stay
+   * device-local and are used for this call alone.
    */
   async provisionWebDavCollection(input) {
     this.owner()
@@ -1330,26 +1353,39 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input)) {
         throw new RemoteError('DSHSYNC_INVALID_COLLECTION', 'A WebDAV collection is required', {})
       }
-      let resolved
-      try {
-        resolved = resolveCollection({ baseUrl: input.baseUrl, collection: input.collection })
-      } catch (error) {
-        throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_COLLECTION', error instanceof Error ? error.message : 'The WebDAV collection is not usable', {})
-      }
       const binding = await this.secrets.readWebDav()
-      if (binding === undefined || typeof binding.baseUrl !== 'string') {
+      if (binding === undefined || typeof binding.baseUrl !== 'string' || binding.baseUrl.length === 0) {
         throw new RemoteError('DSHSYNC_WEBDAV_NOT_CONFIGURED', 'Save the WebDAV connection before provisioning a collection', {})
+      }
+      // The saved binding is the only source of the destination.
+      let saved
+      try {
+        saved = splitCollectionUrl(binding.baseUrl)
+      } catch (error) {
+        throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The saved WebDAV address is not usable', {})
+      }
+      // A requested collection is a consistency check only.
+      if (input.collection !== undefined && input.collection !== null && input.collection !== '') {
+        let requested
+        try {
+          requested = normalizeCollectionName(input.collection)
+        } catch (error) {
+          throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_COLLECTION', error instanceof Error ? error.message : 'The backup collection is not a single folder name', {})
+        }
+        if (requested !== saved.collection) {
+          throw new RemoteError('DSHSYNC_WEBDAV_COLLECTION_MISMATCH', 'The requested collection is not the saved connection target; save the connection first', {})
+        }
       }
       // The effective endpoint must be the approved one: plain HTTP needs a
       // device-local approval for this exact URL.
-      const policy = plainHttpPolicy(resolved.collectionUrl, this.settings.get().allowPlainHttpEndpoints)
+      const policy = plainHttpPolicy(saved.collectionUrl, this.settings.get().allowPlainHttpEndpoints)
       if (policy.code !== undefined) {
         throw new RemoteError(policy.code, policy.message ?? 'this plain-HTTP endpoint is not allowed', {})
       }
       let transport
       try {
         transport = this.vaultModule.module.createWebDavTransport({
-          baseUrl: resolved.parentUrl,
+          baseUrl: saved.parentUrl,
           username: binding.username,
           password: binding.password,
           allowInsecureHttp: policy.allowInsecureHttp === true,
@@ -1359,14 +1395,14 @@ export class DshSyncService extends ServiceBase {
       }
       let outcome
       try {
-        outcome = await provisionCollection({ transport, collectionPath: `/${resolved.collection}` })
+        outcome = await provisionCollection({ transport, collection: saved.collection })
       } catch (error) {
         throw new RemoteError(error?.code ?? 'DSHSYNC_WEBDAV_REQUEST_FAILED', error instanceof Error ? error.message : 'The WebDAV collection could not be provisioned', {})
       }
       return {
-        collection: resolved.collection,
-        collectionUrl: resolved.collectionUrl,
-        parentUrl: resolved.parentUrl,
+        collection: saved.collection,
+        collectionUrl: saved.collectionUrl,
+        parentUrl: saved.parentUrl,
         created: outcome.created === true,
         alreadyExisted: outcome.alreadyExisted === true,
       }

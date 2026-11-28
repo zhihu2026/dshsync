@@ -2,10 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { describesCollection, provisionCollection } from '../../src/plugin/webdav-provision.mjs'
 
-function recordingTransport(responses) {
+function recordingTransport(responses, { basePath = '/owned' } = {}) {
   const calls = []
   return {
     calls,
+    basePath,
     async mkcol(path) {
       calls.push({ method: 'MKCOL', path })
       const next = responses.shift()
@@ -23,18 +24,39 @@ function recordingTransport(responses) {
   }
 }
 
+const COLLECTION = 'dsh备份'
+const HREF = encodeURIComponent(COLLECTION)
 const COLLECTION_BODY = Buffer.from(
-  '<?xml version="1.0" encoding="utf-8"?>'
-  + '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/dsh/</D:href>'
-  + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>'
+  `<?xml version="1.0" encoding="utf-8"?>`
+  + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/${HREF}/</D:href>`
+  + `<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>`
   + '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
   'utf8',
 )
+// A plain file, in the typical Apache shape: an explicitly closed, empty
+// resourcetype with no DAV:collection child.
 const FILE_BODY = Buffer.from(
-  '<?xml version="1.0" encoding="utf-8"?>'
-  + '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/dsh</D:href>'
-  + '<D:propstat><D:prop><D:resourcetype/></D:prop>'
+  `<?xml version="1.0" encoding="utf-8"?>`
+  + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/${HREF}</D:href>`
+  + '<D:propstat><D:prop><D:resourcetype></D:resourcetype>'
+  + '<D:getcontentlength>12</D:getcontentlength></D:prop>'
   + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+  'utf8',
+)
+// A resource with a populated but childless resourcetype: still not a collection.
+const NOT_COLLECTION_BODY = Buffer.from(
+  `<?xml version="1.0" encoding="utf-8"?>`
+  + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/${HREF}</D:href>`
+  + '<D:propstat><D:prop><D:resourcetype><D:something/></D:resourcetype></D:prop>'
+  + '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>',
+  'utf8',
+)
+// A failed property status: not a usable collection proof.
+const FAILED_PROPSTAT_BODY = Buffer.from(
+  `<?xml version="1.0" encoding="utf-8"?>`
+  + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/${HREF}</D:href>`
+  + '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+  + '<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response></D:multistatus>',
   'utf8',
 )
 
@@ -43,7 +65,7 @@ test('provisioning creates the selected collection and verifies it', async () =>
     { status: 201, ok: true },
     { status: 207, ok: true, bytes: COLLECTION_BODY },
   ])
-  const result = await provisionCollection({ transport, collectionPath: '/dsh备份' })
+  const result = await provisionCollection({ transport, collection: 'dsh备份' })
   assert.deepEqual(result, { created: true, alreadyExisted: false, collection: true })
   assert.deepEqual(transport.calls, [
     { method: 'MKCOL', path: '/dsh备份' },
@@ -56,7 +78,7 @@ test('provisioning is idempotent for an existing collection', async () => {
     { status: 405, ok: false },
     { status: 207, ok: true, bytes: COLLECTION_BODY },
   ])
-  const result = await provisionCollection({ transport, collectionPath: '/dsh备份' })
+  const result = await provisionCollection({ transport, collection: 'dsh备份' })
   assert.deepEqual(result, { created: false, alreadyExisted: true, collection: true })
   assert.equal(transport.calls.length, 2, 'an existing collection is verified, not recreated')
 })
@@ -67,7 +89,7 @@ test('provisioning refuses an ordinary file at the collection path', async () =>
     { status: 207, ok: true, bytes: FILE_BODY },
   ])
   await assert.rejects(
-    () => provisionCollection({ transport, collectionPath: '/dsh备份' }),
+    () => provisionCollection({ transport, collection: 'dsh备份' }),
     (error) => error.code === 'DSHSYNC_WEBDAV_NOT_A_COLLECTION',
   )
   assert.deepEqual(transport.calls.map(call => call.method), ['MKCOL', 'PROPFIND'])
@@ -78,7 +100,7 @@ test('provisioning never touches the parent or a sibling', async () => {
     { status: 201, ok: true },
     { status: 207, ok: true, bytes: COLLECTION_BODY },
   ])
-  await provisionCollection({ transport, collectionPath: '/dsh备份' })
+  await provisionCollection({ transport, collection: 'dsh备份' })
   for (const call of transport.calls) {
     assert.equal(call.path, '/dsh备份', 'every request targets the selected collection')
     assert.notEqual(call.path, '/')
@@ -90,21 +112,21 @@ test('provisioning never touches the parent or a sibling', async () => {
 test('provisioning reports a refused or failed request without claiming success', async () => {
   const refused = recordingTransport([{ status: 403, ok: false }])
   await assert.rejects(
-    () => provisionCollection({ transport: refused, collectionPath: '/dsh备份' }),
+    () => provisionCollection({ transport: refused, collection: 'dsh备份' }),
     (error) => error.code === 'DSHSYNC_WEBDAV_REQUEST_FAILED' && error.status === 403,
   )
   const failed = recordingTransport([Object.assign(new Error('network down'), { code: 'NETWORK' })])
   await assert.rejects(
-    () => provisionCollection({ transport: failed, collectionPath: '/dsh备份' }),
+    () => provisionCollection({ transport: failed, collection: 'dsh备份' }),
     (error) => error.code === 'NETWORK',
   )
 })
 
-test('provisioning refuses a path that is not a single collection path', async () => {
+test('provisioning refuses a name that is not a single collection folder', async () => {
   const transport = recordingTransport([])
-  for (const bad of ['', 'dsh备份', '/a//b', '/a/../b']) {
+  for (const bad of ['', 'a/b', '/a', '..', 'x'.repeat(65)]) {
     await assert.rejects(
-      () => provisionCollection({ transport, collectionPath: bad }),
+      () => provisionCollection({ transport, collection: bad }),
       (error) => error.code === 'DSHSYNC_INVALID_COLLECTION',
       `rejects ${JSON.stringify(bad)}`,
     )
@@ -112,8 +134,10 @@ test('provisioning refuses a path that is not a single collection path', async (
   assert.equal(transport.calls.length, 0, 'an invalid path reaches no request')
 })
 
-test('a PROPFIND body without a collection resourcetype is not a collection', () => {
+test('a PROPFIND body without a DAV collection resourcetype is not a collection', () => {
   assert.equal(describesCollection(COLLECTION_BODY), true)
   assert.equal(describesCollection(FILE_BODY), false)
+  assert.equal(describesCollection(NOT_COLLECTION_BODY), false)
+  assert.equal(describesCollection(FAILED_PROPSTAT_BODY), false)
   assert.equal(describesCollection(Buffer.alloc(0)), false)
 })
