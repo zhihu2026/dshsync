@@ -4,6 +4,7 @@ import { join } from 'node:path'
 
 import { approveExternalHttp } from './external-dav.mjs'
 import { listZipEntries, unsealEnvelope } from './privacy.mjs'
+import { logicalPathname } from './external-paths.mjs'
 import { vaultPaths } from './vault-remote.mjs'
 
 /** The product's WebDAV base URL: always nested under the owned collection. */
@@ -17,8 +18,7 @@ export function productBaseUrl({ origin, namespace, folder = null }) {
 
 /** The path prefix the product publishes under for one base URL and vault. */
 export function publishedPrefix({ baseUrl, vaultId }) {
-  const prefix = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
-  return `${prefix}/dshsync/v1/${vaultId}`
+  return `${logicalPathname(baseUrl)}/dshsync/v1/${vaultId}`
 }
 
 /** The canonical approval key M7 computes for one plain-HTTP base URL. */
@@ -32,7 +32,7 @@ export function plainHttpEndpointFor(baseUrl) {
  * own bookkeeping, so first-publish evidence comes from the server bytes.
  */
 export async function readPublishedRevision({ request, baseUrl, vaultId }) {
-  const prefix = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
+  const prefix = logicalPathname(baseUrl)
   const paths = vaultPaths(vaultId, prefix)
   const head = await request({ method: 'GET', path: paths.head })
   if (head.status !== 200 || head.bytes === null) throw new Error('published head is not readable')
@@ -82,7 +82,7 @@ export const externalFirstPublishScenario = {
           throw new Error('a credential value is present in the published archive')
         }
       }
-      const childPath = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
+      const childPath = logicalPathname(baseUrl)
       const child = await session.request({ method: 'PROPFIND', path: childPath, headers: { depth: '0' } })
       if (child.status !== 207) throw new Error('the named child collection is not present after the first publish')
       const remoteBefore = session.remoteFingerprint(await session.remoteOf(vaultId))
@@ -233,8 +233,28 @@ export const externalRollbackMeasurementScenario = {
  * touches it: an absent collection answers 404 on a depth-0 PROPFIND.
  */
 export async function assertEmptyNamedChild({ request, baseUrl }) {
-  const path = decodeURI(new URL(baseUrl).pathname).replace(/\/+$/u, '')
+  const path = logicalPathname(baseUrl)
   const response = await request({ method: 'PROPFIND', path, headers: { depth: '0' } })
   if (response.status !== 404) throw new Error(`the named child collection already exists (PROPFIND ${String(response.status)})`)
   return { path, status: response.status }
+}
+
+/**
+ * Provision the named collection through the owner's explicit action: check
+ * that the child does not exist yet, save the effective child binding, invoke
+ * the owner provisioning once, then confirm the same child answers 207.
+ */
+export async function provisionNamedCollection({ request, owner, baseUrl, username, password, endpoint }) {
+  const path = logicalPathname(baseUrl)
+  const before = await request({ method: 'PROPFIND', path, headers: { depth: '0' } })
+  if (before.status === 207) return { status: 'exists', path }
+  if (before.status !== 404) throw new Error(`the named collection check returned ${String(before.status)}`)
+  await owner.saveConnection({ baseUrl, username, password })
+  const provisioned = await owner.provisionWebDavCollection({ baseUrl })
+  if (!['provisioned', 'exists'].includes(provisioned?.status)) {
+    throw new Error(`owner collection provisioning returned ${String(provisioned?.status)}`)
+  }
+  const after = await request({ method: 'PROPFIND', path, headers: { depth: '0' } })
+  if (after.status !== 207) throw new Error('the provisioned collection does not answer 207')
+  return { status: 'provisioned', path, endpoint }
 }

@@ -24,8 +24,8 @@ test('an unknown selected scenario is refused instead of silently skipped', () =
 
 test('the first publish proof must precede publication and version-skew cases', () => {
   assert.throws(() => assertExternalScenarioOrder(['F0', 'P3', 'F3']), /F3 must run before P3/)
-  assert.throws(() => assertExternalScenarioOrder(['F0', 'P7', 'F3']), /F3 must run before P7/)
-  assert.deepEqual(assertExternalScenarioOrder(['F0', 'F1', 'F3', 'P3', 'P7']), ['F0', 'F1', 'F3', 'P3', 'P7'])
+  assert.throws(() => assertExternalScenarioOrder(['F0', 'P7', 'F3']), /separate sessions/)
+  assert.deepEqual(assertExternalScenarioOrder(['F0', 'F1', 'F3', 'P3']), ['F0', 'F1', 'F3', 'P3'])
 })
 
 test('binding-changing cases run last and cannot share one run', () => {
@@ -48,4 +48,10 @@ test('the external run plan dispatches F3 and keeps the named folder under the o
   assert.equal(plan.baseUrl, 'http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef/dsh备份')
   assert.equal(plan.endpoint, 'http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef/dsh%E5%A4%87%E4%BB%BD')
   assert.equal(plan.folder, 'dsh备份')
+})
+
+test('F3 and the version-skew case must run in separate sessions', () => {
+  assert.throws(() => assertExternalScenarioOrder(['F0', 'F1', 'F3', 'P7']), /separate sessions/)
+  assert.throws(() => assertExternalScenarioOrder(['F0', 'P7', 'P3']), /P7 must run in its own session/)
+  assert.deepEqual(assertExternalScenarioOrder(['F0', 'F1', 'F3', 'P4']), ['F0', 'F1', 'F3', 'P4'])
 })

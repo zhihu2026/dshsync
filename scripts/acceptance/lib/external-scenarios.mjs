@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { approveExternalHttp } from './external-dav.mjs'
+import { logicalPath, logicalPathname } from './external-paths.mjs'
+import { plainHttpEndpointFor } from './external-publish.mjs'
 import { inspectSnapshotArchive, readRemoteSnapshot } from './vault-remote.mjs'
 
 export const externalRestoreScenario = {
@@ -47,9 +49,10 @@ export function externalPrivacyScenario(driver, { audit = auditPrivacyArchive } 
     ...driver,
     async run(session) {
       const parent = session.connection.baseUrl.replace(/\/+$/u, '')
-      const child = `${parent}/case-p21`
-      const parentPath = new URL(parent).pathname
-      const childPath = new URL(child).pathname
+      // The real driver derives its child binding by suffixing the base URL.
+      const child = `${parent}-p21`
+      const parentPath = logicalPathname(parent)
+      const childPath = logicalPathname(child)
       const wrapOwner = owner => new Proxy(owner, {
         get(target, prop, receiver) {
           if (prop === 'apply') return async input => {
@@ -64,24 +67,25 @@ export function externalPrivacyScenario(driver, { audit = auditPrivacyArchive } 
           if (prop !== 'saveConnection') return Reflect.get(target, prop, receiver)
           return async input => {
             if (input?.baseUrl !== child) throw new Error('privacy case requested an unexpected binding')
-            await approveExternalHttp([target], child)
+            await approveExternalHttp([target], plainHttpEndpointFor(child))
             return target.saveConnection(input)
           }
         },
       })
       const wrapped = Object.create(session)
       Object.defineProperties(wrapped, {
-        connection: { value: { ...session.connection, baseUrl: `${parent}/case` } },
+        connection: { value: { ...session.connection, baseUrl: parent } },
         rpcA: { value: wrapOwner(session.rpcA) },
         rpcB: { value: wrapOwner(session.rpcB) },
         request: { value: async input => {
-          if (input.method === 'MKCOL' && input.path === childPath) {
+          const path = logicalPath(input.path)
+          if (input.method === 'MKCOL' && path === childPath) {
             const result = await session.request(input)
             if (result.status !== 201) throw new Error('privacy child collection creation was not confirmed')
             return result
           }
-          if (typeof input.path !== 'string' || !input.path.startsWith(`${parentPath}/`)) throw new Error('privacy request is outside owned parent')
-          return session.request(input)
+          if (path !== childPath && !path.startsWith(`${parentPath}/`)) throw new Error('privacy request is outside owned parent')
+          return session.request({ ...input, path })
         } },
       })
       let result

@@ -505,3 +505,14 @@ planned for test cleanup.
   preparation proves on a disposable synthetic fixture that the exact replaced
   bytes reach quarantine and the replacement revision stays readable; the live
   repair case stays blocked until the exact contract and package exist.
+- External integration follow-up: logical (decoded) paths are used internally
+  and the scoped helper percent-encodes each segment on the wire, so the
+  named `dsh备份` child is never handed to the helper pre-encoded. F3 and the
+  version-skew case P7 must run in separate owned sessions (F3 needs a
+  same-version pair; P7 starts at skew), and combining them is refused at
+  preflight. A cross-run coverage aggregator (`lib/coverage.mjs`) counts only
+  live `pass` results from the same package SHA with verified installed
+  evidence; blocked, failed, not-run and foreign-package results never count.
+  Named provisioning prepares the M7 `provisionWebDavCollection` owner action
+  (404 check, save both bindings, provision once, confirm 207) and is only
+  invoked when the run explicitly asks for it.

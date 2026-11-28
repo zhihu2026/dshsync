@@ -9,7 +9,7 @@ import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
 import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
 import { externalPrivacyScenario, externalRestoreScenario, externalUnsupportedScenario } from './lib/external-scenarios.mjs'
-import { assertEmptyNamedChild, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor } from './lib/external-publish.mjs'
+import { assertEmptyNamedChild, plainHttpEndpointFor, productBaseUrl as productBaseUrlFor, provisionNamedCollection } from './lib/external-publish.mjs'
 import { externalRunPlan } from './lib/external-run.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
@@ -49,6 +49,7 @@ function parseArguments(argv) {
     else if (argument === '--keep') options.keep = true
     else if (argument === '--external-dav') options.externalDav = true
     else if (argument.startsWith('--external-folder=')) options.externalFolder = argument.slice('--external-folder='.length)
+    else if (argument === '--external-provision') options.externalProvision = true
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
     else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
@@ -594,6 +595,17 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
         report.notes.push(`named child checked empty before the product connected (${empty.path})`)
       }
       await approveExternalHttp([session.rpcA, session.rpcB], externalPlan.endpoint)
+      if (options.externalProvision === true && typeof session.rpcA.provisionWebDavCollection === 'function') {
+        const provisioned = await provisionNamedCollection({
+          request,
+          owner: session.rpcA,
+          baseUrl: productBaseUrl,
+          username: target.username,
+          password: target.password,
+          endpoint: externalPlan.endpoint,
+        })
+        report.notes.push(`named collection provisioned through the owner action (${String(provisioned.status)})`)
+      }
       recordScenario(report, { id: 'S2', title: 'External DAV test collection', status: 'pass', evidence: [{ source: 'observed', detail: 'Unique collection created and ownership marker independently verified' }] })
     }
     await session.rpcA.saveConnection(session.connection)

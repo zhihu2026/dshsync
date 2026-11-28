@@ -14,6 +14,21 @@ export const EXTERNAL_PUBLICATION_CASES = Object.freeze(['P3', 'P15', 'P20'])
 export const EXTERNAL_SKEW_CASE = 'P7'
 
 /**
+ * The version-skew case needs its own launch with a lower app, so it can never
+ * share a session with the same-version cases: F3 must observe a converged
+ * pair, and P7 must start at skew before its upgrade.
+ */
+export function assertSeparateSessions(requested) {
+  if (requested.includes('F3') && requested.includes(EXTERNAL_SKEW_CASE)) {
+    throw new Error('external F3 and P7 need separate sessions: F3 needs a same-version pair, P7 starts at skew')
+  }
+  if (requested.includes(EXTERNAL_SKEW_CASE) && requested.some(id => EXTERNAL_PUBLICATION_CASES.includes(id))) {
+    throw new Error('external P7 must run in its own session')
+  }
+  return requested
+}
+
+/**
  * Resolve the selected external scenarios to real drivers. Local cases keep
  * their own driver, external-only cases use the external driver, and cases
  * without an external adaptation report their own blocker.
@@ -36,6 +51,7 @@ export function resolveExternalScenarios(requested, baseScenarios) {
  */
 export function assertExternalScenarioOrder(requested) {
   const indexOf = id => requested.indexOf(id)
+  assertSeparateSessions(requested)
   if (requested.includes('F3')) {
     for (const id of [...EXTERNAL_PUBLICATION_CASES, EXTERNAL_SKEW_CASE]) {
       if (requested.includes(id) && indexOf('F3') > indexOf(id)) {

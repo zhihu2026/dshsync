@@ -4,6 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { externalRestoreScenario, externalPrivacyScenario } from '../../scripts/acceptance/lib/external-scenarios.mjs'
+import { encodedPathname } from '../../scripts/acceptance/lib/external-paths.mjs'
+
+const FOLDER = `dsh${String.fromCodePoint(0x5907, 0x4efd)}`
 
 test('restore requires real local effect and undo receipt and verifies remote remains unchanged', async () => {
   const root = mkdtempSync(join(tmpdir(), 'external-restore-'))
@@ -31,13 +34,14 @@ test('restore requires real local effect and undo receipt and verifies remote re
 
 test('privacy secondary binding is under owned parent and approved on each owner before save', async () => {
   const events = []
-  const baseUrl = 'http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef'
+  const baseUrl = `http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef/${FOLDER}`
   const owners = [0, 1].map(i => ({
     updateSettings: async patch => { events.push({ i, action: 'approve', patch }); return { settings: patch } },
     saveConnection: async binding => { events.push({ i, action: 'save', binding }) },
   }))
   const session = { connection: { baseUrl, username: 'fake', password: 'dummy' }, rpcA: owners[0], rpcB: owners[1], request: async input => { events.push({ action: 'request', ...input }); return { status: 201 } } }
   const driver = { id: 'P21', run: async wrapped => {
+    // The real driver derives its child by appending a suffix to the base URL.
     const child = `${wrapped.connection.baseUrl}-p21`
     await wrapped.request({ method: 'MKCOL', path: new URL(child).pathname })
     await wrapped.rpcA.saveConnection({ ...wrapped.connection, baseUrl: child })
@@ -46,11 +50,14 @@ test('privacy secondary binding is under owned parent and approved on each owner
   } }
   let checked
   await externalPrivacyScenario(driver, { audit: async input => { checked = input; return { entryCount: 2 } } }).run({ ...session, passphrase: 'sample-passphrase', deviceIdOf: async () => ({ vaultId: 'default' }) })
-  assert.equal(checked.basePrefix, new URL(`${baseUrl}/case-p21`).pathname)
+  assert.equal(encodedPathname(`http://placeholder${checked.basePrefix}`), encodedPathname(`${baseUrl}-p21`))
   assert.deepEqual(checked.markers, ['dummy', 'sample-passphrase'])
-  const child = `${baseUrl}/case-p21`
-  assert.equal(events[0].path, new URL(child).pathname)
-  assert.deepEqual(events.filter(e => e.action === 'approve').map(e => e.patch), [{ allowPlainHttpEndpoints: [child] }, { allowPlainHttpEndpoints: [child] }])
+  const child = `${baseUrl}-p21`
+  assert.equal(encodedPathname(`http://placeholder${events[0].path}`), encodedPathname(child))
+  assert.deepEqual(events.filter(e => e.action === 'approve').map(e => e.patch), [
+    { allowPlainHttpEndpoints: [`http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef/${encodeURIComponent(FOLDER)}-p21`] },
+    { allowPlainHttpEndpoints: [`http://192.168.1.22:8080/dshsync-acc-0123456789abcdef0123456789abcdef/${encodeURIComponent(FOLDER)}-p21`] },
+  ])
   assert.deepEqual(events.map(e => e.action), ['request', 'approve', 'save', 'approve', 'save'])
 })
 
