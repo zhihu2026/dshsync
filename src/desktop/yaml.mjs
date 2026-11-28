@@ -628,7 +628,9 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
   let working = text
   const added = []
   for (const key of keys) {
-    const matches = policy.entries.filter((entry) => entry.key === key)
+    // The offsets below are line positions in the CURRENT document; each key
+    // may rewrite the flow span, so re-parse before every key.
+    const matches = parseAllowBuildsPolicy(working).entries.filter((entry) => entry.key === key)
     const entry = matches[0]
     if (entry !== undefined) {
       if (entry.value === 'true') continue

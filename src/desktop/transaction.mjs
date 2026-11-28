@@ -389,9 +389,13 @@ function typedUndoProof(record, inventoryProof, phase = 'before') {
   })))
   // A transaction-created row must be wholly gone after the inverse: leaf
   // absence alone cannot distinguish a removed row from a still-reported row
-  // whose remaining config happens not to collide with the owned leaves.
-  proof.rowsAbsent = (record.effects.rows ?? []).filter((effect) => effect.created === true)
-    .map((effect) => ({ id: effect.rowId }))
+  // whose remaining config happens not to collide with the owned leaves. The
+  // absence expectation belongs to the undo target only; the compensation
+  // ('after') proof expects the created rows present.
+  proof.rowsAbsent = phase === 'after'
+    ? []
+    : (record.effects.rows ?? []).filter((effect) => effect.created === true)
+      .map((effect) => ({ id: effect.rowId }))
   if (Array.isArray(proof.rowsDisabled)) {
     const changed = new Set([
       ...(record.effects.enablement ?? []).map((effect) => effect.patchId),
@@ -1009,10 +1013,11 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
 /**
  * A recorded absence is satisfied while the transaction's own install residue
  * sits under the slot path at a version the planned after did not pin (frozen
- * relink drift); the inverse removes it. A slot the transaction itself
- * verified cannot be its own residue.
+ * relink drift); the inverse removes it. For a removal effect the residue must
+ * be exactly the recorded before version — the frozen relink restores that
+ * package — and anything else under the slot path is a newer occupant.
  */
-async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDir, fingerprintPackage }) {
+async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDir, fingerprintPackage, beforeExpected }) {
   const slotPath = join(profileDir, 'node_modules', slot)
   let manifest
   try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch { return true }
@@ -1020,6 +1025,11 @@ async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDi
   let fingerprint
   try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
   if (afterExpected !== undefined && fingerprint === afterExpected.fingerprint) return false
+  if (beforeExpected !== undefined) {
+    return manifest.version !== beforeExpected.version || (beforeExpected.fingerprint !== undefined && fingerprint !== beforeExpected.fingerprint)
+      ? false
+      : true
+  }
   return true
 }
 
@@ -1027,24 +1037,33 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
   const loadedOriginRequired = journal.mode === 'live' ? requireLoadedOrigin : false
   try {
     const packageInventory = await readInventory()
-    if (journal.direction !== 'undo') {
-      for (const effect of journal.effects.dependencies ?? []) {
-        const slot = effect.slot ?? effect.name
-        const afterExpected = effect.afterVersion === undefined ? undefined
-          : { version: effect.afterVersion, fingerprint: effect.afterFingerprint, source: effect.afterSource }
-        const beforeExpected = effect.beforeVersion === undefined ? undefined
-          : { version: effect.beforeVersion, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
-        const proof = { inventory: packageInventory, profileDir, fingerprintPackage }
+    for (const effect of journal.effects.dependencies ?? []) {
+      const slot = effect.slot ?? effect.name
+      const afterExpected = effect.afterVersion === undefined ? undefined
+        : { version: effect.afterVersion, fingerprint: effect.afterFingerprint, source: effect.afterSource }
+      const beforeExpected = effect.beforeVersion === undefined ? undefined
+        : { version: effect.beforeVersion, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
+      const proof = { inventory: packageInventory, profileDir, fingerprintPackage }
+      let matches
+      if (journal.direction === 'undo') {
+        // Compensation restores the committed after images: the slot must
+        // physically match them, or be physically absent when the undo
+        // removed it (clean install).
+        matches = await slotMatchesEffect(slot, afterExpected, proof)
+      } else {
         const afterOk = await slotMatchesEffect(slot, afterExpected, proof)
-        const beforeOk = journal.state === 'applying'
-          && await slotMatchesOwnResidue(slot, afterExpected ?? beforeExpected, { inventory: packageInventory, profileDir, fingerprintPackage })
+        const ownBoundary = journal.state === 'applying'
+          && effect.removalBoundary === true
+        const beforeOk = ownBoundary
+          && await slotMatchesOwnResidue(slot, afterExpected, { inventory: packageInventory, profileDir, fingerprintPackage, beforeExpected })
           || await slotMatchesEffect(slot, beforeExpected, proof)
-        if (!afterOk && !beforeOk) {
-          return {
-            ok: false, status: 'rollback-failed', code: 'package-third-state',
-            message: `slot ${slot} is a newer state; rollback refused before mutation`,
-            previousUsable: false,
-          }
+        matches = afterOk || beforeOk
+      }
+      if (!matches) {
+        return {
+          ok: false, status: 'rollback-failed', code: 'package-third-state',
+          message: `slot ${slot} is a newer state; rollback refused before mutation`,
+          previousUsable: false,
         }
       }
     }
@@ -1611,8 +1630,22 @@ export function createDesktopTransaction(options = {}) {
       // A frozen install alone may keep an already-linked same-version copy.
       // Remove the staged slots so pnpm relinks exactly the verified lockfile
       // entry; a failure still rolls back through the recorded inverse.
+      // Durable mutation boundary: the removals and the frozen relink below
+      // are the transaction's own work, so an interruption between them must
+      // not read the temporarily empty slots as third states.
+      for (const effect of journal.effects.dependencies ?? []) {
+        const planAction = [...plan.installPlans, ...plan.removePlans]
+          .find((candidate) => (candidate.slot ?? candidate.name) === (effect.slot ?? effect.name))
+        if (planAction !== undefined) effect.removalBoundary = true
+      }
+      await writeJournal(profileDir, { ...journal, state: 'applying' })
       for (const planAction of [...plan.installPlans, ...plan.removePlans]) {
         await rm(join(profileDir, 'node_modules', planAction.slot ?? planAction.name), { recursive: true, force: true })
+      }
+      journal.frozenInstallStarted = true
+      await writeJournal(profileDir, { ...journal, state: 'applying' })
+      if (testHooks.interruptDuring === 'frozen-install') {
+        return { ok: false, status: 'failed', code: 'interrupted', targetUntouched: false, transactionId, evidence }
       }
       const install = await runProfilePnpm({ runner, pnpmPath: release.pnpmPath, profileDir, frozen: true, timeoutMs })
       if (install.exitCode !== 0) {
@@ -1893,7 +1926,15 @@ export function createDesktopTransaction(options = {}) {
         if (entry === undefined) {
           if (change.patch === 'create') {
             journal.effects.deferredPlan = {
-              rows: plan.changes.map((entry) => ({ id: entry.id, name: entry.name, config: cloneJson(entry.config), disabled: entry.disabled, patch: entry.patch })),
+              rows: plan.changes.map((entry) => {
+                const liveEntry = host.configEditor.entries().find((candidate) => candidate.options?.id === entry.id)
+                return {
+                  id: entry.id, name: entry.name, config: cloneJson(entry.config), disabled: entry.disabled, patch: entry.patch,
+                  // Approved before-image persisted at deferral; replay must
+                  // recheck it instead of adopting newer local values.
+                  beforeConfig: cloneJson(liveEntry?.options?.config ?? {}),
+                }
+              }),
               unset: (request.rows.unset ?? []).map((entry) => ({ rowId: entry.rowId, field: entry.field })),
               enablement: plan.changes.filter((entry) => typeof entry.disabled === 'boolean').map((entry) => ({ id: entry.id, disabled: entry.disabled })),
               files: serializeFileEffects(plan.fileEffects.map((effect) => ({ ...effect,
@@ -2298,9 +2339,11 @@ export function createDesktopTransaction(options = {}) {
     if (typeof journal.bootId === 'string' && journal.bootId.length > 0 && observed.bootId === journal.bootId) {
       return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the running Host boot matches the transaction; restart the Host first', transaction: { state: journal.state } }
     }
-    const loadedBy = new Set((observed.inventory.plugins ?? [])
-      .filter((plugin) => plugin.loadedOriginVerified === true)
-      .map((plugin) => plugin.slot ?? plugin.name))
+    const loadedPlugins = (observed.inventory.plugins ?? []).filter((plugin) => plugin.loadedOriginVerified === true)
+    if (loadedPlugins.length === 0) {
+      return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the observation carries no loaded-origin evidence; a disk-only inventory cannot pass as a running Host', transaction: { state: journal.state } }
+    }
+    const loadedBy = new Set(loadedPlugins.map((plugin) => plugin.slot ?? plugin.name))
     for (const expected of journal.after?.inventory?.plugins ?? []) {
       if (expected.active !== true || expected.slot === undefined) continue
       if (!loadedBy.has(expected.slot)) {
@@ -2338,6 +2381,27 @@ export function createDesktopTransaction(options = {}) {
             ok: true, deferredPending: true, status: 'restart-pending', code: 'row-not-yet-addressable',
             message: `row ${change.id} is still not addressable after the Host restart`,
             transaction: { state: journal.state },
+          }
+        }
+        if (change.beforeConfig !== undefined && change.patch !== 'create') {
+          // The approved before-image from apply time must still hold: a newer
+          // local edit to an owned leaf is a resume conflict, not a baseline.
+          const beforeLeaves = leavesForChange(change.config, change.beforeConfig)
+          const currentConfig = cloneJson(entry.options?.config ?? {})
+          for (const leaf of beforeLeaves) {
+            const expectedBefore = leaf.before
+            let cursor = currentConfig
+            let present = true
+            for (const segment of leaf.segments) {
+              if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.hasOwn(cursor, segment)) { present = false; break }
+              cursor = cursor[segment]
+            }
+            const actual = present === expectedBefore.present
+              && (!expectedBefore.present || JSON.stringify(cursor) === JSON.stringify(expectedBefore.value))
+            if (!actual) {
+              await writeJournal(profileDir, { ...journal, state: journal.state })
+              return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'rows', rel: change.id, message: `row ${change.id} carries a newer local edit than the approved preview`, transaction: { state: journal.state } }
+            }
           }
         }
         const rowEffect = {
@@ -2506,11 +2570,16 @@ export function createDesktopTransaction(options = {}) {
       ? { ...journal, before: undoTarget.before, after: undoTarget.after, effects: { ...journal.effects } }
       : { ...journal, effects: { ...journal.effects } }
     const undoInventoryProof = cloneJson(record.before.inventory ?? journal.after.inventory)
+    // Packages the undo removed (clean installs) must be PROVEN absent, not
+    // merely unlisted: an inactive leftover occupant refuses the commit.
+    const removedSlots = (journal.effects?.dependencies ?? [])
+      .filter((effect) => effect.afterVersion !== undefined && effect.beforeVersion === undefined)
+      .map((effect) => effect.slot ?? effect.name)
     undoInventoryProof.plugins = (undoInventoryProof.plugins ?? []).filter((plugin) => {
-      // The undo removed clean-install slots; they must stay absent.
       const effect = (journal.effects?.dependencies ?? []).find((candidate) => (candidate.slot ?? candidate.name) === (plugin.slot ?? plugin.name))
       return effect === undefined || effect.beforeVersion !== undefined
     })
+    undoInventoryProof.pluginsAbsent = removedSlots.map((slot) => ({ slot, name: slot }))
     const undoProof = typedUndoProof(record, undoInventoryProof, 'before')
     const undoVerification = verifyInventoryProof(undoProof, inventory, { requireLoadedOrigin: requireLoadedOrigin })
     if (undoVerification.ok === false) {
@@ -2575,8 +2644,12 @@ export function createDesktopTransaction(options = {}) {
             if (target.deferredConflict === true) {
               return { ok: false, status: 'needs-attention', code: target.code, phase: target.phase, rel: target.rel, message: target.message, transaction: journalIdentity(fresh.journal) }
             }
-            if (target.complete !== true) {
-              return { ok: false, status: 'needs-attention', code: 'transaction-changed', message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved', transaction: journalIdentity(fresh.journal) }
+            if (target.complete !== true && fresh.journal.direction !== 'undo') {
+              return {
+                ok: false, status: 'needs-attention', code: 'transaction-changed',
+                message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved',
+                transaction: journalIdentity(fresh.journal),
+              }
             }
             const undoCommit = await commitVerifiedJournal(fresh.journal, target.targetInventory, validated.observed.inventory)
             if (undoCommit.ok === false) return undoCommit
@@ -2756,12 +2829,11 @@ export function createDesktopTransaction(options = {}) {
         await clearCommittedBackups(journal.id)
         return { ok: true, status: 'committed', verification: completeState.targetInventory }
       }
-      const undone = { ...journal, state: 'committed', committedAt: nowStamp(now), verification: completeState.targetInventory }
-      await writeRecord(profileDir, 'undo', undone)
-      await deleteJournal(profileDir)
-      await clearTransactionBackups(profileDir, journal.id)
-      await removeRecord(profileDir, 'committed')
-      return { ok: true, status: 'committed', verification: completeState.targetInventory }
+      // A pending undo must re-prove its target image (including clean-slot
+      // absence) before committing, exactly like the in-lock route.
+      const undoCommit = await commitVerifiedJournal(journal, completeState.targetInventory, inventory)
+      if (undoCommit.ok === false) return undoCommit
+      return undoCommit
     }
     if (journal.mode === 'offline' && host !== undefined) {
       return {
