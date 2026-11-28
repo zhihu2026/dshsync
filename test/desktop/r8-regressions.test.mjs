@@ -143,7 +143,7 @@ test('R8-8b a not-yet-addressable created row defers durably and completes after
   assert.equal(result.status, 'activation-deferred', JSON.stringify(result))
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
   assert.equal(journal.state, 'restart-pending')
-  assert.equal((journal.effects.deferredRows ?? []).length, 1)
+  assert.equal(journal.effects.deferredPlan?.rows?.length, 1)
   host.entries.push({ options: { id: 'new-row', name: 'dsh-new-bundle', config: { defaultKey: 'package-default' } }, entryId: 'entry:new-row', fiber: {} })
   host.bootId = 'boot-after-row'
   const recovered = await tx.recover({ bootId: 'boot-after-row' })

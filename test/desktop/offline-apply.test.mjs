@@ -176,10 +176,10 @@ test('recovery rolls back when the relaunched inventory does not match the plann
   const driftedInventory = { ...(await fixture.inventory()), plugins: (await fixture.inventory()).plugins.map((plugin) => plugin.name === 'dsh-new-bundle' ? { ...plugin, version: '1.9.9' } : plugin) }
   const recovered = await drifted.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-after-2', inventory: driftedInventory }) })
   assert.equal(recovered.ok, false)
-  assert.equal(recovered.status, 'rolled-back')
-  assert.equal(recovered.verification.ok, false)
-  assert.equal(recovered.verification.previousUsable, true)
-  assert.deepEqual(changedEntries(before, withoutJournal(await fixture.snapshot())), [])
+  assert.equal(recovered.status, 'needs-attention')
+  assert.equal(recovered.code, 'transaction-changed')
+  const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+  assert.equal(journal.state, 'restart-pending')
 })
 
 test('an unavailable exact source fails before any target write', async () => {

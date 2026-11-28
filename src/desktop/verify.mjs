@@ -152,9 +152,13 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     }
     if (expected.active === true && actual.active !== true) {
       mismatches.push({ code: 'not-active', slot: expected.slot, plugin: expected.name, expected: true, actual: actual.active ?? null })
+    } else if (expected.active === false && actual.active === true) {
+      mismatches.push({ code: 'unexpected-active', slot: expected.slot, plugin: expected.name, expected: false, actual: true })
     }
     if (expected.enabled === true && actual.enabled !== true) {
       mismatches.push({ code: 'not-enabled', slot: expected.slot, plugin: expected.name, expected: true, actual: actual.enabled ?? null })
+    } else if (expected.enabled === false && actual.enabled === true) {
+      mismatches.push({ code: 'unexpected-enabled', slot: expected.slot, plugin: expected.name, expected: false, actual: true })
     }
     if (options.requireLoadedOrigin === false) {
       // A disk-only transaction proves selected bytes and versions; it never
@@ -236,7 +240,13 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
   }
   for (const expected of proof.rowLeaves ?? []) {
     const actual = rowOf(inventory, expected.id)
-    if (actual === undefined || actual.config === undefined) {
+    if (actual === undefined) {
+      const expectedLeaf = expected.expected ?? { present: false }
+      if (!expectedLeaf.present) continue
+      mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id })
+      continue
+    }
+    if (actual.config === undefined) {
       mismatches.push({ code: 'config-unverifiable', scope: 'rows', rowId: expected.id })
       continue
     }

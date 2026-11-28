@@ -2,7 +2,7 @@
 // copy first; the live/offline profile is not touched until the staged tree
 // version, bundle declaration and full content fingerprint all verify.
 import { readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { applyBuildApprovals } from './yaml.mjs'
 import { verifyStagedPackage } from './provenance.mjs'
 import { optionalText, withStageDirectory } from './util.mjs'
@@ -41,6 +41,21 @@ function pendingBuildKeys(output) {
 
 export function installSpecs(installPlans) {
   return installPlans.map((plan) => plan.spec)
+}
+
+/**
+ * pnpm resolves `file:` tarballs relative to the staging directory. Rewrite
+ * relative archive references to absolute paths before the lockfile is moved
+ * to the target profile, whose depth differs.
+ */
+export function absolutizeStagedLockfile(text, baseDir) {
+  if (typeof text !== 'string' || typeof baseDir !== 'string') return text
+  return text.replace(/file:((?:\.\.?\/|\/)[^\s"',}]+)/g, (match, reference) => {
+    if (reference.startsWith('/')) return match
+    try {
+      return `file:${resolve(baseDir, decodeURIComponent(reference))}`
+    } catch { return match }
+  })
 }
 
 /**
@@ -115,7 +130,7 @@ export async function stageInstall({
       if (verified.ok === false) return verified
       evidence.push({ slot: plan.slot ?? plan.name, name: plan.name, version: verified.version, fingerprint: verified.fingerprint })
     }
-    const lockfileText = await readFile(join(stageDir, 'pnpm-lock.yaml'), 'utf8').catch(() => currentLockfile)
+    const lockfileText = absolutizeStagedLockfile(await readFile(join(stageDir, 'pnpm-lock.yaml'), 'utf8').catch(() => currentLockfile ?? ''), stageDir)
     return {
       ok: true, installPlans, evidence,
       approvals: requestedApprovals,

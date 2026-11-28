@@ -612,7 +612,7 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
       }).join('\n')
     } else {
       const lines = working.split('\n')
-      const header = lines.findIndex((line) => /^["']?allowBuilds["']?\s*:\s*$/.test(line))
+      const header = lines.findIndex((line) => /^["']?allowBuilds["']?\s*:\s*(?:#.*)?$/.test(line))
       if (header === -1) working = `${working.replace(/\n*$/, '')}\nallowBuilds:\n  ${yamlKey(key)}: true\n`
       else working = [...lines.slice(0, header + 1), `  ${yamlKey(key)}: true`, ...lines.slice(header + 1)].join('\n')
     }
@@ -627,7 +627,7 @@ export function removeBuildApprovals(text, keys) {
   let buildLine = -1
   let blockEnd = lines.length
   for (let index = 0; index < lines.length; index++) {
-    if (/^["']?allowBuilds["']?\s*:\s*$/.test(lines[index])) {
+    if (/^["']?allowBuilds["']?\s*:\s*(?:#.*)?$/.test(lines[index])) {
       buildLine = index
       for (let look = index + 1; look < lines.length; look++) {
         if (isSkippable(lines[look]) || /^\s*#/.test(lines[look])) continue
