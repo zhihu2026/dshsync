@@ -1502,9 +1502,9 @@ projections when the final pin lands.
 
 TDD: backup owner wiring tests were added with a fake M11 module for behavior
 RED→GREEN; client backup-page assertions cover option/version/import controls.
-The real M11 candidate `a2ab7d7` (product `de8f25a`) was exercised in a
-disposable isolated assembly (M7 `637df53`, M4 `33d717e`, M11 `src/backup`) with
-synthetic profile/home/agents/backup/export folders; no real DSH or WebDAV data.
+The final M11 pin `9ab60dc` (docs `f8331d8`) was exercised in a disposable
+isolated assembly (M7 `4d618e2`, M4 `33d717e`, M11 `src/backup`) with synthetic
+profile/home/agents/backup/export folders; no real DSH or WebDAV data.
 
 Implemented in M7:
 - Optional `loadBackupModule` (`src/backup/index.mjs`) plus one separate backup
@@ -1531,15 +1531,20 @@ Actual pin proof (synthetic, disposable):
 - Module available; folder configured (`directoryName:'backups'`, absolute path
   absent from DTO); settings `{enabled:true,frequency:'1h',retain:3}`;
   `backupNow` produced a durable version (`status:'ok'` in list), retention
-  `pruned:0/retained:1/failures:0/skipped:null`;
+  `pruned:0/retained:1/failures:0/skipped:null`; `verifyVersion` rechecked the
+  row as `ok` with size/dshVersion; a pre-existing lock directory made
+  `backupNow` fail `dshsync/BACKUP_BUSY` and the lock was left untouched;
   `exportVersion` wrote an 865-byte sealed file owner-side; import validation
   returned `source:'dsh-desktop', schema:'dshsync/snapshot@1', itemCount:3,
   fileCount:1, entriesCount:2`, no apply plan; a timer tick returned
   `ran:false,reason:'not-due'`. No passphrase or absolute backup path appeared in
   the proof output.
-- Package allowlist: disposable M7+M4+M11 `npm pack --ignore-scripts` produced
-  66 files, 186,006 bytes, SHA-256
-  `91cb81126dbb2d7d6244641619af7f4119f31332fca98e57a9545afd0dcb083c`,
+- The native version list exposes `verifyVersion` for `unclassified` rows and
+  only permits export for a verified `ok` row; lock files are never deleted or
+  auto-recovered by M7; import remains bounded preview with no apply path.
+- Package allowlist (final M11 pin `9ab60dc`): disposable M7+M4+M11
+  `npm pack --ignore-scripts` produced 66 files, 190,232 bytes, SHA-256
+  `23d9859646c91546a5f1307db38883bde22d379658b8809d308b5eca2534ddde`,
   including `package/src/backup/*`; no credentials/tests/archives.
-  M11 review-b still has lock/retention/export blockers, so this is provisional:
-  do not claim merged storage safety or production retention on this pin.
+  M11 remains a separate merged-dependency obligation; this is a provisional
+  integration against its final green candidate, not a final release claim.
