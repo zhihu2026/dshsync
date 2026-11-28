@@ -263,8 +263,10 @@ export async function createSyncCoordinator(input = {}) {
     if (change.kind === 'pending' || change.kind === 'unbound-pending') {
       throw new SyncError('connection-changed', '存在未绑定连接的未完成写操作；请先显式恢复或清除该状态。');
     }
-    if (change.kind === 'changed') resetForConnection(current, ports.connectionId);
-    else current.connectionId = ports.connectionId;
+    if (change.kind === 'changed') {
+      throw new SyncError('connection-changed', '同步连接已改变；请先执行 connect 完成显式重新绑定。');
+    }
+    current.connectionId = ports.connectionId;
     await stateStore.write(current);
     return current;
   }
@@ -563,20 +565,16 @@ export async function createSyncCoordinator(input = {}) {
     return stamp(result);
   }
 
-  async function preserveOnRefusal(work) {
-    const before = await currentState();
-    const result = await work();
-    const after = await currentState();
-    if (result && ['blocked', 'stale-preview', 'conflict'].includes(result.status)
-      && before.operation === null && after.operation === null
-      && before.connectionId !== after.connectionId) {
-      await stateStore.write(before);
-    }
-    return result;
-  }
-
   async function apply(options = {}) {
-    return preserveOnRefusal(() => getEngine().then((active) => active.apply(options)).then(stamp));
+    try {
+      return stamp(await getEngine().then((active) => active.apply(options)));
+    } catch (error) {
+      const mapped = describeError(error);
+      if (mapped.code === 'connection-changed') {
+        return stamp({ status: 'blocked', operation: 'apply', code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再应用。', connectionChanged: true });
+      }
+      throw error;
+    }
   }
 
   async function follow(options = {}) {
@@ -622,7 +620,15 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function syncNow(options = {}) {
-    return preserveOnRefusal(() => getEngine().then((active) => active.syncNow(options)).then(stamp));
+    try {
+      return stamp(await getEngine().then((active) => active.syncNow(options)));
+    } catch (error) {
+      const mapped = describeError(error);
+      if (mapped.code === 'connection-changed') {
+        return stamp({ status: 'blocked', operation: 'sync', code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再同步。', connectionChanged: true });
+      }
+      throw error;
+    }
   }
 
   async function recover() {

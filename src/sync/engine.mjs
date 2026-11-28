@@ -191,6 +191,13 @@ function replacementOf(plan, localActions) {
   return { localCount: keys.length, remoteCount, keys };
 }
 
+const FULL_CATEGORIES = Object.freeze(['instruction', 'plugin', 'skill']);
+function fullCategoryScope(categories) {
+  if (!Array.isArray(categories)) return false;
+  const wanted = [...categories].sort();
+  return wanted.length === FULL_CATEGORIES.length && wanted.every((category, index) => category === FULL_CATEGORIES[index]);
+}
+
 function choiceKeys(choices) {
   return new Set((choices ?? []).map((choice) => choice.key));
 }
@@ -1423,7 +1430,9 @@ export function createSyncEngine(ports = {}) {
           return { status: 'blocked', operation: 'apply', code: 'scoped-base-unsupported', message: '部分分类的执行会推进未采用范围的共同基线，已拒绝。', planRevision: planObject.revision };
         }
         if (planObject.status === 'noop') {
-          const headForBase = !scopedCategories && prepared.remote.head ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null } : null;
+          const headForBase = !scopedCategories && fullCategoryScope(planObject.categories) && prepared.remote.head
+            ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null }
+            : null;
           completeOperation(state, {
             kind: 'apply',
             consume: null,
@@ -1788,7 +1797,7 @@ export function createSyncEngine(ports = {}) {
       await writeState(state);
     }
 
-    const headForBase = remoteCommit?.head ?? context.remote.head ?? null;
+    const headForBase = fullCategoryScope(categories) ? (remoteCommit?.head ?? context.remote.head ?? null) : null;
     const headGeneration = remoteCommit?.head?.generation ?? headGenerationOf(context.remote.headRead);
     let localApplied = { status: 'applied' };
 
@@ -3299,12 +3308,20 @@ export function createSyncEngine(ports = {}) {
             if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
               return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
             }
-            if (typeof desktopStatus.transaction.direction === 'string' && desktopStatus.transaction.direction !== 'apply') {
+            const journal = desktopStatus.transaction;
+            if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string') {
+              return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '本机事务日志缺少可信身份，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
+            }
+            if (journal.direction !== 'apply') {
               return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务方向与待恢复操作不一致。', pending: sanitizePending(op) };
             }
-            const journalPlan = desktopStatus.transaction.planRevision;
-            if (typeof journalPlan === 'string' && typeof op.planRevision === 'string' && journalPlan !== op.planRevision) {
+            if (journal.planRevision !== op.planRevision) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志与待恢复操作的计划不一致。', pending: sanitizePending(op) };
+            }
+            for (const field of ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest']) {
+              if (typeof journal[field] === 'string' && typeof op[field] === 'string' && journal[field] !== op[field]) {
+                return { status: 'blocked', operation: 'recover', code: 'desktop-transaction-mismatch', message: '本机事务日志的证明与待恢复操作不一致。', pending: sanitizePending(op) };
+              }
             }
           }
         }
@@ -3433,7 +3450,7 @@ export function createSyncEngine(ports = {}) {
                 return { status: 'unknown', operation: 'recover', code: 'committed-snapshot-unreadable', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'committed-snapshot-unreadable', restartRequired: false } };
               }
             }
-            const headForBase = localOnlyRecovery ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+            const headForBase = localOnlyRecovery || !fullCategoryScope(op.categories) ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
             await completeOperation(state, op, headForBase);
             lastPreview = null;
             const result = {
@@ -3452,7 +3469,7 @@ export function createSyncEngine(ports = {}) {
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
             if ((op.localActions ?? []).length === 0) {
-              const headForBase = localOnlyRecovery ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+              const headForBase = localOnlyRecovery || !fullCategoryScope(op.categories) ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
               await completeOperation(state, op, headForBase);
               const result = {
                 status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
@@ -3510,7 +3527,7 @@ export function createSyncEngine(ports = {}) {
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
               remotePublished: !localOnlyRecovery,
-              headForBase: localOnlyRecovery ? null : {
+              headForBase: localOnlyRecovery || !fullCategoryScope(op.categories) ? null : {
                 revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
                 generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
               },

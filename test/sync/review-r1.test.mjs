@@ -237,6 +237,27 @@ test('a pull-only migration publishes the approved new source instead of recordi
   assert.notEqual(after.head.generation, remote.head.generation);
 });
 
+test('a pending M5 journal without trusted identity stays unverified and is not recovered', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision })).status, 'unknown');
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  let recovered = false;
+  const desktop = {
+    ...world.desktops[DEVICE_B],
+    async status() { return { transaction: { state: 'applying', direction: 'apply' } }; },
+    async recover() { recovered = true; return { status: 'rolled-back' }; },
+  };
+  const fresh = engineFor(world, DEVICE_B, { desktop, stateStore });
+  const result = await fresh.recover();
+  assert.deepEqual({ status: result.status, code: result.code ?? null, recovered, pending: Boolean((await stateStore.read()).operation) }, { status: 'unknown', code: 'desktop-transaction-unverified', recovered: false, pending: true });
+});
+
 test('a replayed pure pull records the verified remote revision as its base', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
@@ -272,6 +293,31 @@ test('a partial-category no-op does not advance the global common base', { skip:
   assert.equal(full.plan.items.find((entry) => entry.key.startsWith('file:instruction')).action, 'pull');
 });
 
+test('a persisted category subset applies normally without advancing the global base, and rejoin pulls the unselected change', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
+  const key = 'plugin-config:row-1#alpha#color';
+  const file = fileItem('instruction', 'agents-home', 'AGENTS.md', 'server instruction v2\n');
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  world.desktops[DEVICE_A].setItem(file.item, file.blob);
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  await world.engines[DEVICE_B].configure({ categories: ['plugin', 'skill'] });
+  const subset = await world.engines[DEVICE_B].preview({});
+  assert.equal(subset.status, 'ready', JSON.stringify(subset));
+  const applied = await world.engines[DEVICE_B].apply({ revision: subset.observation.planRevision });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, baseBefore);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'green');
+  await world.engines[DEVICE_B].configure({ categories: ['plugin', 'instruction', 'skill'] });
+  const rejoin = await world.engines[DEVICE_B].preview({});
+  assert.equal(rejoin.status, 'ready', JSON.stringify(rejoin));
+  const instruction = rejoin.plan.items.find((entry) => entry.key.startsWith('file:instruction'));
+  assert.equal(instruction.action, 'pull');
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: rejoin.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest, file.item.value.contentDigest);
+});
+
 test('a partial-category ready apply is refused instead of advancing the unselected base', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
@@ -304,7 +350,7 @@ test('a refused apply restores the connection record and local base after an unb
     ports: { state: stateStore },
   });
   const result = await coordinator.apply({ revision: 'sha256:unapproved' });
-  assert.equal(result.status, 'stale-preview');
+  assert.deepEqual({ status: result.status, code: result.code }, { status: 'blocked', code: 'connection-changed' });
   assert.equal(JSON.stringify(stateStore.snapshot()), before, 'a refused apply must retain the previous connection/base record');
 });
 

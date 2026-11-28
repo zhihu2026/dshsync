@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 100
-# pass 100
+# tests 102
+# pass 102
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -35,12 +35,12 @@ worktree 直接运行（当前 `src/snapshot` 尚未合入 main）：
 
 ```bash
 node --test test/sync/*.test.mjs
-# tests 74 total, pass 11, fail 0, skipped 63
+# tests 76 total, pass 11, fail 0, skipped 65
 # 跳过原因：requires M2 vault and M4 snapshot branches; run test/sync/harness.sh
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 100/100 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 102/102 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **100 tests / 100 pass / 0 fail / 0 skip**。
+- harness：M4 `901fd61`、M5 R5 `6a80e4c`、M10 `f727960` → **102 tests / 102 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -367,3 +367,10 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - P1.7：未绑定 WAL 拒绝 rebind；facade `apply`/`syncNow` 在连接 reset 后返回 blocked/stale/conflict 时恢复操作前 state（base/undo/ledger/connection），新增“refused apply 保留旧 state”测试。
 - P1.9：partial-category ready 且无 rejoin/release 时 `scoped-base-unsupported` 拒绝；no-op 不推进未选分类 base；first join 先于 rejoin。
 - 未完成：M5 journal id/digest 绑定等待 M5 owner 只读 contract；真实 M5 order toggle/Host apply、Apache、M7/M8 packaged F1/F2 未运行。
+
+
+## R8（category baseline / ownership transition / M5 journal binding）证据
+
+- 类别基线：持久化 subset（如关闭 instruction）在 subset 内正常 preview/apply，不因 partial 被 generic 拒绝；完成时不再推进全局 base（fullCategoryScope 才推进），因此后续重开分类会 pull 服务器未采用变更而不是误判本地编辑。新增 persisted-subset→rejoin 测试（P19/F2 形态）。ad-hoc 覆盖 categories 且无 rejoin/release 的 ready 仍 `scoped-base-unsupported`（safe override）。
+- 连接 ownership：mutating 调用遇到已绑定连接变化时不再 reset+restore，而是返回 `blocked/connection-changed` 并要求显式 `connect`；connect 只在成功验证/注册后持久化新连接，失败保留旧 state。未绑定 WAL 仍拒绝。旧的“refused apply 保留 state”测试改为断言零写入的 `connection-changed`。
+- M5 绑定：recovery 读取只读 `desktop.status()`；journal 缺 `id`/`planRevision` 时返回 `unknown/desktop-transaction-unverified` 且 pending 保留、`recover()` 不调用（新增测试）；direction/planRevision/可用 digest 不匹配返回 `desktop-transaction-mismatch`。M5 的 id/digest 字段仍等待 owner 契约。
