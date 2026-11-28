@@ -198,6 +198,34 @@ function fullCategoryScope(categories) {
   return wanted.length === FULL_CATEGORIES.length && wanted.every((category, index) => category === FULL_CATEGORIES[index]);
 }
 
+function adoptedCategories(state) {
+  const adopted = new Set();
+  const bases = state?.categoryBases && typeof state.categoryBases === 'object' ? state.categoryBases : null;
+  const legacy = typeof state?.baseRevisionId === 'string' && state.baseRevisionId.length > 0;
+  for (const category of FULL_CATEGORIES) {
+    if (bases && typeof bases[category] === 'string' && bases[category].length > 0) adopted.add(category);
+    else if (legacy) adopted.add(category);
+  }
+  return adopted;
+}
+
+function advanceBase(state, revision, categories) {
+  if (typeof revision !== 'string' || revision.length === 0) return;
+  if (fullCategoryScope(categories) || categories === null || categories === undefined) {
+    state.baseRevisionId = revision;
+    state.categoryBases = null;
+    if (fullCategoryScope(categories)) state.rejoinCategories = [];
+    return;
+  }
+  const bases = state.categoryBases && typeof state.categoryBases === 'object'
+    ? { ...state.categoryBases }
+    : { plugin: state.baseRevisionId ?? null, instruction: state.baseRevisionId ?? null, skill: state.baseRevisionId ?? null };
+  for (const category of categories) {
+    if (FULL_CATEGORIES.includes(category)) bases[category] = revision;
+  }
+  state.categoryBases = bases;
+}
+
 function choiceKeys(choices) {
   return new Set((choices ?? []).map((choice) => choice.key));
 }
@@ -494,12 +522,39 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function readBase(passphrase, state) {
-    if (!state.baseRevisionId) return { items: null, snapshot: null };
-    try {
-      const revision = await store.readRevision(state.baseRevisionId);
+    const scoped = state.categoryBases && typeof state.categoryBases === 'object';
+    if (!scoped && !state.baseRevisionId) return { items: null, snapshot: null };
+    const cache = new Map();
+    const load = async (revisionId) => {
+      if (cache.has(revisionId)) return cache.get(revisionId);
+      const revision = await store.readRevision(revisionId);
       const entries = await snapshots.unpack(revision.bytes, passphrase);
       const document = await documents.decode(entries);
-      return { items: document.items, snapshot: document.snapshot };
+      const value = { items: Array.isArray(document.items) ? document.items : [], snapshot: document.snapshot ?? null };
+      cache.set(revisionId, value);
+      return value;
+    };
+    try {
+      if (!scoped) {
+        const loaded = await load(state.baseRevisionId);
+        return { items: loaded.items, snapshot: loaded.snapshot };
+      }
+      const items = [];
+      const seen = new Set();
+      for (const category of FULL_CATEGORIES) {
+        const revisionId = state.categoryBases[category] ?? state.baseRevisionId ?? null;
+        if (!revisionId) continue;
+        const loaded = await load(revisionId);
+        for (const item of loaded.items) {
+          if (itemCategory(item) !== category || seen.has(item.key)) continue;
+          seen.add(item.key);
+          items.push(item);
+        }
+      }
+      items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+      const primary = state.baseRevisionId ?? FULL_CATEGORIES.map((category) => state.categoryBases[category]).find((value) => typeof value === 'string') ?? null;
+      const snapshot = primary ? (await load(primary)).snapshot : null;
+      return { items, snapshot };
     } catch (error) {
       if (error?.name === 'VaultError' && error.code === 'REVISION_NOT_FOUND') {
         throw new SyncError('base-revision-missing', '上次同步的服务器修订不存在，已暂停以避免误删。', {
@@ -871,7 +926,14 @@ export function createSyncEngine(ports = {}) {
     const state = input.state;
     const categories = input.categories;
     const overrides = input.overrides ?? [];
-    const rejoin = (state.rejoinCategories ?? []).filter((category) => !categories || categories.includes(category));
+    const firstJoin = input.base?.items === null || input.base?.items === undefined;
+    if (firstJoin) return buildPlanObject({ ...input, categories, overrides: [] });
+    const adopted = adoptedCategories(state);
+    const unadopted = (categories ?? FULL_CATEGORIES).filter((category) => !adopted.has(category));
+    const rejoin = [...new Set([
+      ...(state.rejoinCategories ?? []).filter((category) => !categories || categories.includes(category)),
+      ...unadopted,
+    ])];
     const localByKey = new Map(input.local.items.map((item) => [item.key, item]));
     const released = (state.fieldOverrides ?? [])
       .filter((entry) => entry.released === true)
@@ -889,8 +951,6 @@ export function createSyncEngine(ports = {}) {
       categories: normalCategories,
       overrides: [...overrides, ...released],
     });
-    const firstJoin = input.base?.items === null || input.base?.items === undefined;
-    if (firstJoin) return normal;
     if (rejoin.length === 0 && released.length === 0) return normal;
     const rejoinPlan = rejoin.length > 0
       ? buildPlanObject({
@@ -1443,16 +1503,9 @@ export function createSyncEngine(ports = {}) {
             observation: sanitizeObservation(saved),
           };
         }
-        const scopedCategories = JSON.stringify([...(planObject.categories ?? [])].sort())
-          !== JSON.stringify([...(settings.categories ?? [])].sort());
-        const scopedRejoin = (planObject.rejoinCategories ?? []).length > 0 || (planObject.releasedKeys ?? []).length > 0;
-        if (scopedCategories && !scopedRejoin && planObject.status === 'ready') {
-          return { status: 'blocked', operation: 'apply', code: 'scoped-base-unsupported', message: '部分分类的执行会推进未采用范围的共同基线，已拒绝。', planRevision: planObject.revision };
-        }
         if (planObject.status === 'noop') {
-          const headForBase = !scopedCategories && fullCategoryScope(planObject.categories) && prepared.remote.head
-            ? { revision: prepared.remote.head.revision, generation: prepared.remote.head.generation ?? null }
-            : null;
+          if (prepared.remote.head) advanceBase(state, prepared.remote.head.revision, planObject.categories ?? categories);
+          const headForBase = null;
           completeOperation(state, {
             kind: 'apply',
             consume: null,
@@ -1562,6 +1615,24 @@ export function createSyncEngine(ports = {}) {
       : null;
     const expectedAfterDigest = expectedLocalAfter(planObject, context.local);
     const expectedAfterSnapshotDigest = fullSnapshotAfter(planObject, context.local, context.remote.snapshot?.blobs ?? null);
+    const desktopRequest = {
+      planRevision: planObject.revision,
+      expectedLocalDigest: approvedTransactionDigest ?? approvedLocalDigest,
+      approvedSnapshotDigest,
+      approvedLocalDigest,
+      expectedAfterSnapshotDigest,
+      dshVersion: context.local.dshVersion,
+      actions: localActions.map(({ previousLocal, ...action }) => action),
+      affected: affectedSet(localActions, context.local),
+      retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
+      blobs: context.remote.snapshot?.blobs ?? null,
+    };
+    if (shouldPublish && localActions.length > 0 && typeof desktop.preflight === 'function') {
+      const preflight = await desktop.preflight(desktopRequest);
+      if (preflight.status !== 'ready') {
+        return { status: 'blocked', operation, code: preflight.code ?? 'desktop-preflight-failed', message: preflight.reason, effect: preflight.effect };
+      }
+    }
 
     let undo = null;
     if (planObject.status === 'ready' && localActions.length > 0) {
@@ -1817,7 +1888,7 @@ export function createSyncEngine(ports = {}) {
       await writeState(state);
     }
 
-    const headForBase = fullCategoryScope(categories) ? (remoteCommit?.head ?? context.remote.head ?? null) : null;
+    const headForBase = remoteCommit?.head ?? context.remote.head ?? null;
     const headGeneration = remoteCommit?.head?.generation ?? headGenerationOf(context.remote.headRead);
     let localApplied = { status: 'applied' };
 
@@ -1888,18 +1959,7 @@ export function createSyncEngine(ports = {}) {
       await writeState(state);
       let applied;
       try {
-        applied = await desktop.apply({
-          planRevision: planObject.revision,
-          expectedLocalDigest: approvedTransactionDigest ?? approvedLocalDigest,
-          approvedSnapshotDigest,
-          approvedLocalDigest,
-          expectedAfterSnapshotDigest,
-          dshVersion: context.local.dshVersion,
-          actions: localActions.map(({ previousLocal, ...action }) => action),
-          affected: affectedSet(localActions, context.local),
-          retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
-          blobs: context.remote.snapshot?.blobs ?? null,
-        });
+        applied = await desktop.apply(desktopRequest);
       } catch (error) {
         applied = { status: 'unknown', code: describeError(error).code };
       }
@@ -1955,7 +2015,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function completeOperation(state, op, headForBase) {
-    if (headForBase?.revision) state.baseRevisionId = headForBase.revision;
+    if (headForBase?.revision) advanceBase(state, headForBase.revision, op.categories);
     if (op.consume === 'undo') state.undo = null;
     else if (op.consume === 'restoreUndo') state.restoreUndo = null;
     else if (op.consume === 'restore') state.restoreUndo = op.restoreRecord ?? state.restoreUndo;
@@ -2282,7 +2342,11 @@ export function createSyncEngine(ports = {}) {
         const desktopBlocked = await desktopEffectGuard();
         if (desktopBlocked) return { ...desktopBlocked, operation: 'follow' };
         if (planObject.status === 'noop') {
-          if (prepared.remote.head) state.baseRevisionId = prepared.remote.head.revision;
+          if (prepared.remote.head) advanceBase(state, prepared.remote.head.revision, planObject.categories ?? categories);
+          const released = new Set(planObject.releasedKeys ?? []);
+          if (released.size > 0) state.fieldOverrides = (state.fieldOverrides ?? []).filter((entry) => !released.has(entry.key));
+          const doneRejoin = new Set(planObject.rejoinCategories ?? []);
+          state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !doneRejoin.has(category));
           const result = {
             status: 'noop',
             operation: 'follow',
@@ -2322,6 +2386,10 @@ export function createSyncEngine(ports = {}) {
           context: before,
           saved: null,
           passphrase: before.passphrase,
+          mode: 'follow-server',
+          categories,
+          authority: 'server',
+          choices: [],
         });
       } catch (error) {
         return fault('follow', error);
@@ -2501,6 +2569,7 @@ export function createSyncEngine(ports = {}) {
             expectedLocalDigest: beforeDigest,
             approvedSnapshotDigest,
             approvedLocalDigest: approvedSemanticDigest,
+            expectedAfterSnapshotDigest,
             dshVersion: local.dshVersion,
             actions: undoResult.actions,
             affected: affectedSet(undoResult.actions, local),
@@ -2532,6 +2601,7 @@ export function createSyncEngine(ports = {}) {
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
           operation.transaction = transactionFromResult(applied);
           operation.reason = applied.status;
+          await captureDesktopTransactionId(operation, operation.planRevision);
           state.operation = operation;
           state.localTransaction = operation.transaction;
           await writeState(state);
@@ -2610,7 +2680,7 @@ export function createSyncEngine(ports = {}) {
           return { status: 'blocked', operation: 'restore', code: 'unsupported-effect', message: '从服务器恢复包含无法表达的行/顺序删除，已拒绝。', effect: unsupportedRestore };
         }
         if (planObject.status === 'noop') {
-          if (prepared.remote.head) state.baseRevisionId = prepared.remote.head.revision;
+          if (prepared.remote.head) advanceBase(state, prepared.remote.head.revision, planObject.categories ?? categories);
           lastPreview = null;
           await writeState(state);
           return { status: 'noop', operation: 'restore', planRevision: planObject.revision, changed: { local: 0, remote: 0 } };
@@ -2697,6 +2767,7 @@ export function createSyncEngine(ports = {}) {
             expectedLocalDigest: restoreLocalDigest,
             approvedSnapshotDigest,
             approvedLocalDigest: approvedSemanticDigest,
+            expectedAfterSnapshotDigest,
             dshVersion: recheck.local.dshVersion,
             actions: localActions.map(({ previousLocal, ...action }) => action),
             affected: affectedSet(localActions, recheck.local),
@@ -2718,7 +2789,7 @@ export function createSyncEngine(ports = {}) {
             return { status: 'unknown', operation: 'restore', code: 'restore-outcome-unknown', message: '恢复结果与预期不一致，请重新核对。', transaction: operation.transaction, replacement, pending: sanitizePending(operation) };
           }
           state.restoreUndo = restoreRecord;
-          if (recheck.remote.head) state.baseRevisionId = recheck.remote.head.revision;
+          if (recheck.remote.head) advanceBase(state, recheck.remote.head.revision, categories);
           lastPreview = null;
           state.operation = null;
           state.pending = null;
@@ -2740,6 +2811,7 @@ export function createSyncEngine(ports = {}) {
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
           operation.transaction = transactionFromResult(applied);
           operation.reason = applied.status;
+          await captureDesktopTransactionId(operation, operation.planRevision);
           state.operation = operation;
           state.localTransaction = operation.transaction;
           await writeState(state);
@@ -2853,7 +2925,7 @@ export function createSyncEngine(ports = {}) {
         let applied;
         try {
           applied = await desktop.apply({
-            planRevision: entry.planRevision, expectedLocalDigest: beforeDigest, approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest,
+            planRevision: entry.planRevision, expectedLocalDigest: beforeDigest, approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, expectedAfterSnapshotDigest,
             dshVersion: local.dshVersion, actions: undoResult.actions, affected: affectedSet(undoResult.actions, local), retain: [], blobs: blobMapFromRecord(entry),
           });
         } catch (error) {
@@ -3200,6 +3272,24 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
+  async function settleNeverApplied(state, op) {
+    if (typeof op.approvedSnapshotDigest !== 'string') return null;
+    let localNow;
+    try { localNow = await captureLocal(); } catch { localNow = null; }
+    if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
+    if (typeof desktop.status === 'function') {
+      let status;
+      try { status = await desktop.status(); } catch { status = null; }
+      const journal = status?.transaction;
+      if (journal && typeof journal.id === 'string' && journal.id === op.desktopTransactionId) return null;
+    }
+    state.operation = null;
+    state.pending = null;
+    lastPreview = null;
+    await writeState(state);
+    return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', message: '服务器指针已被其他设备改变，本机未应用；已清除待恢复记录，请重新预览。', reconciled: 'superseded' };
+  }
+
   async function settleDeferredReceipt(state, op, desktopStatus) {
     const last = desktopStatus?.lastCommitted;
     const receipt = last?.receipt;
@@ -3226,9 +3316,7 @@ export function createSyncEngine(ports = {}) {
         if (controlDigest === receipt.rawAfterDigest
           && local.dshVersion === op.localDshVersion
           && fullSnapshotDigest(local) === op.expectedAfterSnapshotDigest) {
-          const headForBase = fullCategoryScope(op.categories)
-            ? { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null }
-            : null;
+          const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null };
           await completeOperation(state, op, headForBase);
           lastPreview = null;
           const result = { status: 'applied', operation: 'recover', code: 'desktop-receipt-verified', recovered: true };
@@ -3350,14 +3438,8 @@ export function createSyncEngine(ports = {}) {
               return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
             }
             if (!targetAttempt) {
-              let localNow;
-              try { localNow = await captureLocal(); } catch { localNow = null; }
-              if (localNow && fullSnapshotDigest(localNow) === op.approvedSnapshotDigest) {
-                state.operation = null;
-                lastPreview = null;
-                await writeState(state);
-                return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', message: '服务器指针已被其他设备改变，本机未应用；已清除待恢复记录，请重新预览。', reconciled: 'superseded' };
-              }
+              const settled = await settleNeverApplied(state, op);
+              if (settled) return settled;
             }
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }
@@ -3434,9 +3516,13 @@ export function createSyncEngine(ports = {}) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
             }
             const journal = desktopStatus.transaction;
-            const deferredAfter = journal.direction === 'apply' && journal.mode === 'live'
-              && journal.state === 'restart-pending' && journal.reason === 'row-not-yet-addressable'
+            const quiescentLocal = options.rollbackAfterQuit === true
+              && ['restore', 'undo', 'restoreUndo'].includes(op.kind)
+              && journal.state === 'restart-pending'
               && journal.rawAfterDigest === null && op.desktopRawAfterDigest === null;
+            const deferredAfter = quiescentLocal || (journal.direction === 'apply' && journal.mode === 'live'
+              && journal.state === 'restart-pending' && journal.reason === 'row-not-yet-addressable'
+              && journal.rawAfterDigest === null && op.desktopRawAfterDigest === null);
             const envelopeMatches = journal.envelopeDigest === op.desktopEnvelopeDigest
               || (journal.identityVersion === 1 && (op.desktopIdentityVersion === 0 || op.desktopIdentityVersion === undefined)
                 && typeof journal.envelopeDigest === 'string'
@@ -3609,6 +3695,17 @@ export function createSyncEngine(ports = {}) {
         }
 
         if (op.kind === 'repairRemote' && op.phase === 'remote-committed') {
+          const repairedRevision = op.committed?.revision ?? op.target?.revisionId ?? null;
+          if (repairedRevision) {
+            try {
+              const revision = await store.readRevision(repairedRevision);
+              const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+              const document = await documents.decode(entries);
+              if (!Array.isArray(document.items)) throw new SyncError('snapshot-invalid', '修复后的快照不可用。');
+            } catch {
+              return { status: 'unknown', operation: 'recover', code: 'repair-target-unverified', message: '修复后的服务器修订无法验证，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'repair-target-unverified', restartRequired: false } };
+            }
+          }
           const headForBase = { revision: op.committed?.revision ?? null, generation: op.committed?.generation ?? null };
           await completeOperation(state, op, headForBase);
           lastPreview = null;

@@ -425,3 +425,17 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - 打包 Desktop 的真实重启和 Host 观察尚未验证。M7/M8 的最终验收另行进行。
 
 - 包顺序契约：实际 M4 捕获与投影经 M6 端口把非末位受管槽位替换交给真实 M5 时，请求带完整有效 bundle 序列与 `managedSlots`，M5 不以 `bundle-order-unrecoverable` 拒绝；该请求在第二个 fixture 上由真实 M5 再次执行，受管槽位成员保持不变。精确数组顺序的保留由 M5 自身的 `R6-7b` 用例覆盖。
+
+## R12（reviewer-g 七项 P1）修复证据
+
+pin：M4 `33d717e`、M5 与已合并 M12 `9b9af955`（M12 评审 tip `084c5f6`）、M10 `f727960`。隔离 harness 121 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 89 项通过、0 项失败、0 项跳过。RED 依据为 reviewer-g 第一轮评审中独立复现的 12 项断言。
+
+- P1.1 共同基线：状态新增 `categoryBases`。`advanceBase` 在全量范围写 `baseRevisionId` 并清空分类基线，在子集范围只更新已处理分类的 revision，未处理分类保留旧 revision；apply、followOnce、restore 与各 no-op 分支共用同一完成器。新增测试：全量 follow 拉取后基线等于服务器 head；子集 follow 不把未拉取的分类记成共同历史，之后全量预览对该分类仍为 pull。
+- P1.2 首次加入：首次加入按实际启用范围构建计划，未采纳的分类并入 rejoin，按服务器权威合并；子集首次采用后自动 tick 不再要求再次确认。
+- P1.3 恢复：undo、restore、restoreUndo 的 `desktop.apply` 补充 `expectedAfterSnapshotDigest`；restart-pending 分支在写状态前捕获 M5 日志身份；恢复允许「本机快照未变化且双方 after 摘要均为 null」的静止回滚。新增真实 M4→M6→M5 场景：显式 restore 产生真实 restart-pending 日志，`recover({rollbackAfterQuit:true})` 返回 `desktop-rolled-back`，待处理操作清空，文件回到原内容。
+- P1.4 先发布后拒绝：Desktop 端口新增只读 `preflight`，复用真实 M4 投影判断本机效果是否可表达；引擎在既含本机动作又需发布远端时先执行预检，被拒即 blocked，远端 head 不变。端口级与引擎级各有一条测试。
+- P1.5 已发布但本机未生效：本机快照摘要等于已批准快照、且没有同 ID 的 Desktop 待处理日志时，按 `stale-preview/remote-superseded` 结束操作并清空待处理记录，后续同步不再被阻断。
+- P1.6 修复目标可读性：修复落地后需读取、解密并解码候选修订；读取失败返回 `unknown/repair-target-unverified` 并保留待处理操作与日志。
+- P1.7 旧未绑定连接：绑定前先用旧记录的共同基线验证口令；口令错误返回 `passphrase` 且不写 `connectionId`，状态字节保持不变。`connection-changed` 与 `passphrase` 由统一的写入口守卫返回，覆盖 apply、syncNow、followOnce、resumeFollow、automaticTick、undo、restore、restoreUndo、repairRemote、recover 和 follow。
+- P2：`state.mjs` 按阶段校验 `prepared` 的证明字段，并校验 `remote-committed` 的 committed 观察（含修复分支）；`src/sync/README.md` 按实际行为更新效果 scope、依赖状态与未完成项。
+- 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，该项属可选优化，未在本轮处理。

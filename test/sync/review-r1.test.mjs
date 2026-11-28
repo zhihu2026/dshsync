@@ -465,7 +465,7 @@ test('a persisted category subset applies normally without advancing the global 
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key.startsWith('file:instruction')).value.contentDigest, file.item.value.contentDigest);
 });
 
-test('a partial-category ready apply is refused instead of advancing the unselected base', { skip: SKIP }, async (t) => {
+test('a partial-category apply records only the processed category as common history', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
   const baseBefore = (await world.stateOf(DEVICE_B)).baseRevisionId;
@@ -474,8 +474,131 @@ test('a partial-category ready apply is refused instead of advancing the unselec
   const partial = await world.engines[DEVICE_B].preview({ categories: ['plugin'] });
   assert.equal(partial.status, 'ready', JSON.stringify(partial));
   const applied = await world.engines[DEVICE_B].apply({ revision: partial.observation.planRevision });
-  assert.deepEqual({ status: applied.status, code: applied.code }, { status: 'blocked', code: 'scoped-base-unsupported' });
-  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, baseBefore);
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
+  const state = await world.stateOf(DEVICE_B);
+  assert.equal(state.categoryBases.plugin, (await world.stores[DEVICE_A].readHead()).head.revision);
+  assert.equal(state.categoryBases.instruction, baseBefore);
+  assert.equal(state.baseRevisionId, baseBefore, 'a scoped apply keeps the last full common base');
+});
+
+test('a full follow pull advances the common base to the applied server revision', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const head = (await world.stores[DEVICE_A].readHead()).head.revision;
+  const followed = await world.engines[DEVICE_B].followOnce();
+  assert.equal(followed.status, 'applied', JSON.stringify(followed));
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
+  assert.equal((await world.stateOf(DEVICE_B)).baseRevisionId, head);
+});
+
+test('a scoped follow does not record an unpulled category as common history', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const file = fileItem('instruction', 'agents-home', 'AGENTS.md', 'server instruction\n');
+  world.desktops[DEVICE_A].setItem(file.item, file.blob);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const scoped = await world.engines[DEVICE_B].followOnce({ categories: ['plugin'] });
+  assert.ok(['applied', 'noop'].includes(scoped.status), JSON.stringify(scoped));
+  const state = await world.stateOf(DEVICE_B);
+  const head = (await world.stores[DEVICE_A].readHead()).head.revision;
+  assert.notEqual(state.categoryBases.instruction, head, 'an unpulled category must not adopt the newer server revision');
+  assert.equal(state.categoryBases.plugin, head);
+  const full = await world.engines[DEVICE_B].preview({});
+  const instruction = full.plan.items.find((entry) => entry.key.startsWith('file:instruction'));
+  assert.equal(instruction?.action, 'pull', JSON.stringify(full.plan.summary));
+});
+
+test('a mixed plan with an unsupported row reorder is refused before publishing', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  const remote = fileItem('instruction', 'agents-home', 'AGENTS.md', 'remote instruction\n');
+  world.desktops[DEVICE_A].setItem(remote.item, remote.blob);
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  world.desktops[DEVICE_B].setItem(orderItem('order:rows', ['row-1', 'row-2']));
+  world.desktops[DEVICE_B].preflight = async () => ({ status: 'rejected', code: 'unsupported-effect' });
+  const headBefore = (await world.stores[DEVICE_A].readHead()).head.revision;
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.code, 'unsupported-effect', JSON.stringify(applied));
+  assert.equal((await world.stores[DEVICE_A].readHead()).head.revision, headBefore, 'a refused local effect must not publish');
+});
+
+test('a superseded operation that never applied locally settles instead of blocking', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision })).status, 'unknown');
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'amber'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const recovered = await engineFor(world, DEVICE_B, { stateStore }).recover();
+  assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'remote-superseded');
+  assert.equal((await stateStore.read()).operation, null);
+  const next = await world.engines[DEVICE_B].preview({});
+  assert.notEqual(next.code, 'operation-pending');
+});
+
+test('a first join that re-enabled a category seeds instead of refusing a scoped base', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  await world.engines[DEVICE_A].configure({ categories: ['plugin', 'skill'] });
+  await world.engines[DEVICE_A].configure({ categories: ['plugin', 'instruction', 'skill'] });
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'blue'));
+  const preview = await world.engines[DEVICE_A].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const seeded = await world.engines[DEVICE_A].apply({ revision: preview.observation.planRevision, seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  assert.ok((await world.stores[DEVICE_A].readHead()).head);
+});
+
+test('a subset first adoption does not demand first-join confirmation again on the next tick', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'blue'));
+  assert.equal((await world.engines[DEVICE_A].syncNow({ seed: true })).status, 'applied');
+  await world.engines[DEVICE_B].configure({ categories: ['plugin'] });
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const adopted = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(adopted.status, 'applied', JSON.stringify(adopted));
+  const tick = await world.engines[DEVICE_B].automaticTick();
+  assert.notEqual(tick.code, 'confirmation-required', JSON.stringify(tick));
+});
+
+test('a refused connection keeps a legacy unbound record byte-identical', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const initial = createInitialState({ deviceId: DEVICE_B });
+  initial.vaultId = world.vaultId;
+  initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  initial.baseRevisionId = (await world.stores[DEVICE_B].readHead()).head.revision;
+  initial.connectionId = null;
+  const stateStore = createMemoryStateStore(initial);
+  const before = JSON.stringify(stateStore.snapshot());
+  const coordinator = await createSyncCoordinator({
+    profileDir: '/tmp/profile', stateDir: '/tmp/state',
+    desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
+    secrets: { passphrase: async () => 'incorrect passphrase', webdav: async () => ({ baseUrl: world.server.url, vaultId: world.vaultId }) },
+    ports: { state: stateStore },
+  });
+  const preview = await coordinator.preview({});
+  assert.equal(preview.code, 'passphrase', JSON.stringify(preview));
+  assert.equal(JSON.stringify(stateStore.snapshot()), before);
+  const synced = await coordinator.syncNow({});
+  assert.equal(synced.code, 'passphrase', JSON.stringify(synced));
+  assert.equal(JSON.stringify(stateStore.snapshot()), before);
 });
 
 test('a refused apply restores the connection record and local base after an unbound rebind', { skip: SKIP }, async (t) => {
@@ -870,6 +993,10 @@ test('repair binds the running version and reconciles a landed repair once', { s
     confirmationTag: base.remote.invalid.confirmationTag,
   });
   assert.equal(unknown.status, 'unknown', JSON.stringify(unknown));
+  const unreadable = engineFor(world, DEVICE_A, { store: { ...world.stores[DEVICE_A], async readRevision() { throw new Error('revision unavailable'); } }, stateStore: world.states[DEVICE_A] });
+  const unverified = await unreadable.recover();
+  assert.equal(unverified.code, 'repair-target-unverified', JSON.stringify(unverified));
+  assert.ok((await world.states[DEVICE_A].read()).operation);
   const recovered = await engine.recover();
   assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
   const head = await world.stores[DEVICE_A].readHead();

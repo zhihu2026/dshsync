@@ -176,7 +176,7 @@ export function buildDesktopPort(options = {}) {
     return Buffer.from(bytes);
   }
 
-  async function apply(request = {}) {
+  async function prepareRequest(request = {}) {
     const current = await captureLocal();
     if (typeof request.approvedSnapshotDigest === 'string'
       && snapshotDigest(current.items, current.blobs, current.coverage) !== request.approvedSnapshotDigest) {
@@ -416,23 +416,32 @@ export function buildDesktopPort(options = {}) {
       affected: request.affected ?? [],
       target: effectiveTarget,
     };
-    const result = await transaction.apply(m5Request);
-    return {
-      ...result,
-      requestSummary: {
-        writes: writes.length,
-        deletes: deletedFiles.length,
-        blobs: blobs instanceof Map ? blobs.size : 0,
-        roots: effectiveTarget?.roots && typeof effectiveTarget.roots === 'object' ? Object.keys(effectiveTarget.roots).sort() : [],
-        changedLocalItems: changedFiles.size,
-        expectedFileActions: expectedFileActions.length,
-      },
-    };
+    return { status: 'ready', m5Request, requestSummary: {
+      writes: writes.length,
+      deletes: deletedFiles.length,
+      blobs: blobs instanceof Map ? blobs.size : 0,
+      roots: effectiveTarget?.roots && typeof effectiveTarget.roots === 'object' ? Object.keys(effectiveTarget.roots).sort() : [],
+      changedLocalItems: changedFiles.size,
+      expectedFileActions: expectedFileActions.length,
+    } };
+  }
+
+  async function preflight(request = {}) {
+    const prepared = await prepareRequest(request);
+    return prepared.status === 'ready' ? { status: 'ready' } : prepared;
+  }
+
+  async function apply(request = {}) {
+    const prepared = await prepareRequest(request);
+    if (prepared.status !== 'ready') return prepared;
+    const result = await transaction.apply(prepared.m5Request);
+    return { ...result, requestSummary: prepared.requestSummary };
   }
 
   return {
     capture: captureLocal,
     readBlob,
+    preflight,
     apply,
     ...(typeof transaction.localDigest === 'function' ? { localDigest: () => transaction.localDigest() } : {}),
     ...(typeof transaction.status === 'function' ? { status: () => transaction.status() } : {}),

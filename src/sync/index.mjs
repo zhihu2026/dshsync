@@ -256,6 +256,24 @@ export async function createSyncCoordinator(input = {}) {
     current.operation = null;
   }
 
+  async function verifyBoundPassphrase(current, ports) {
+    if (typeof current.baseRevisionId !== 'string' || current.baseRevisionId.length === 0) return;
+    if (typeof ports.store?.readRevision !== 'function' || typeof ports.snapshots?.unpack !== 'function') return;
+    const passphrase = await ports.passphraseProvider();
+    if (typeof passphrase !== 'string' || passphrase.length === 0) {
+      throw new SyncError('passphrase', '口令缺失。');
+    }
+    try {
+      const revision = await ports.store.readRevision(current.baseRevisionId);
+      await ports.snapshots.unpack(revision.bytes, passphrase);
+    } catch (error) {
+      const code = error?.code;
+      if (code === 'AUTH_FAILED' || code === 'BAD_PASSPHRASE') {
+        throw new SyncError('passphrase', '口令不正确，无法读取上次同步快照；本机未做任何修改。', { source: code });
+      }
+    }
+  }
+
   /** Mutating calls bind first: refused while a write is pending, reset when idle. */
   async function bindConnection(current, ports) {
     const change = connectionChange(current, ports);
@@ -266,6 +284,7 @@ export async function createSyncCoordinator(input = {}) {
     if (change.kind === 'changed') {
       throw new SyncError('connection-changed', '同步连接已改变；请先执行 connect 完成显式重新绑定。');
     }
+    if (change.kind === 'unbound') await verifyBoundPassphrase(current, ports);
     current.connectionId = ports.connectionId;
     await stateStore.write(current);
     return current;
@@ -565,54 +584,63 @@ export async function createSyncCoordinator(input = {}) {
     return stamp(result);
   }
 
-  async function apply(options = {}) {
+  async function guardMutation(operation, work) {
     try {
-      return stamp(await getEngine().then((active) => active.apply(options)));
+      return await work();
     } catch (error) {
       const mapped = describeError(error);
       if (mapped.code === 'connection-changed') {
-        return stamp({ status: 'blocked', operation: 'apply', code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再应用。', connectionChanged: true });
+        return stamp({ status: 'blocked', operation, code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再继续。', connectionChanged: true });
+      }
+      if (mapped.code === 'passphrase') {
+        return stamp({ status: 'blocked', operation, code: 'passphrase', message: mapped.message });
       }
       throw error;
     }
   }
 
+  async function apply(options = {}) {
+    return guardMutation('apply', () => getEngine().then((active) => active.apply(options)).then(stamp));
+  }
+
   async function follow(options = {}) {
-    const active = await getEngine();
-    const result = await active.follow(options);
-    const patch = {};
-    if (options.enabled !== undefined) patch.follow = Boolean(options.enabled);
-    if (options.intervalMinutes !== undefined) patch.intervalMinutes = options.intervalMinutes;
-    if (Object.keys(patch).length > 0) await updateSettingsMirror(patch);
-    return stamp(result);
+    return guardMutation('follow', async () => {
+      const active = await getEngine();
+      const result = await active.follow(options);
+      const patch = {};
+      if (options.enabled !== undefined) patch.follow = Boolean(options.enabled);
+      if (options.intervalMinutes !== undefined) patch.intervalMinutes = options.intervalMinutes;
+      if (Object.keys(patch).length > 0) await updateSettingsMirror(patch);
+      return stamp(result);
+    });
   }
 
   async function followOnce(options = {}) {
-    return getEngine().then((active) => active.followOnce(options)).then(stamp);
+    return guardMutation('followOnce', () => getEngine().then((active) => active.followOnce(options)).then(stamp));
   }
 
   async function resumeFollow(options = {}) {
-    return getEngine().then((active) => active.resumeFollow(options)).then(stamp);
+    return guardMutation('resumeFollow', () => getEngine().then((active) => active.resumeFollow(options)).then(stamp));
   }
 
   async function automaticTick(options = {}) {
-    return getEngine().then((active) => active.automaticTick(options)).then(stamp);
+    return guardMutation('auto', () => getEngine().then((active) => active.automaticTick(options)).then(stamp));
   }
 
   async function undo(options = {}) {
-    return getEngine().then((active) => active.undo(options)).then(stamp);
+    return guardMutation('undo', () => getEngine().then((active) => active.undo(options)).then(stamp));
   }
 
   async function restore(options = {}) {
-    return getEngine().then((active) => active.restore(options)).then(stamp);
+    return guardMutation('restore', () => getEngine().then((active) => active.restore(options)).then(stamp));
   }
 
   async function restoreUndo(options = {}) {
-    return getEngine().then((active) => active.restoreUndo(options)).then(stamp);
+    return guardMutation('restoreUndo', () => getEngine().then((active) => active.restoreUndo(options)).then(stamp));
   }
 
   async function repairRemote(options = {}) {
-    return getEngine().then((active) => active.repairRemote(options)).then(stamp);
+    return guardMutation('repairRemote', () => getEngine().then((active) => active.repairRemote(options)).then(stamp));
   }
 
   async function devices() {
@@ -620,19 +648,11 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function syncNow(options = {}) {
-    try {
-      return stamp(await getEngine().then((active) => active.syncNow(options)));
-    } catch (error) {
-      const mapped = describeError(error);
-      if (mapped.code === 'connection-changed') {
-        return stamp({ status: 'blocked', operation: 'sync', code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再同步。', connectionChanged: true });
-      }
-      throw error;
-    }
+    return guardMutation('sync', () => getEngine().then((active) => active.syncNow(options)).then(stamp));
   }
 
   async function recover(options = {}) {
-    return getEngine().then((active) => active.recover(options)).then(stamp);
+    return guardMutation('recover', () => getEngine().then((active) => active.recover(options)).then(stamp));
   }
 
   async function clearLastResult() {

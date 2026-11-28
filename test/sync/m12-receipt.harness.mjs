@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createTransaction, digestFile, installAction, makeFixture, makeLiveHost, requestWith } from '../desktop/helpers.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
 import { captureSnapshot, itemFingerprint } from '../../src/snapshot/index.mjs';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
 import { createMemoryStateStore } from '../../src/sync/state.mjs';
-import { settingItem } from './helpers/items.mjs';
+import { fileItem, settingItem } from './helpers/items.mjs';
 import { setupWorld, DEVICE_A as A, DEVICE_B as B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from './helpers/world.mjs';
 
 test('M6 consumes a genuine M5 deferred receipt after a lost response without replay', async (t) => {
@@ -243,4 +243,44 @@ test('M4 projection and M6 port preserve managed order for a real M5 non-last pa
   assert.ok(replay.ok === true || replay.status === 'activation-deferred', JSON.stringify(replay));
   const replayOrder = JSON.parse(await replayFixture.file('package.json')).dsh.profile.bundles;
   assert.deepEqual(replayOrder.filter((entry) => [name, 'dsh-other-bundle'].includes(entry)).sort(), ['dsh-old-bundle', 'dsh-other-bundle']);
+});
+
+test('restore with a real M5 pending transaction can roll back after quit', async (t) => {
+  const name = '@deepseek-ai/dsh-skill-filesystem';
+  const version = '0.2.2-rc.5';
+  const fixture = await makeFixture({ packages: { [name]: { name, version, bundle: true } } });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const file = join(fixture.agentsHome, 'AGENTS.md');
+  await writeFile(file, 'before restore\n');
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const host = makeLiveHost(fixture);
+  const capture = async () => {
+    const inventory = await host.inventory();
+    return captureSnapshot({ profileDir: fixture.profileDir, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], dshVersion: version, inventory: { ...inventory, plugins: [], rows: [], bundleOrder: [], rowOrder: [] }, pluginConfigs: [] });
+  };
+  const target = async () => ({ roots, installed: (await host.inventory()).plugins, rows: [], localMappings: [], bundleOrder: [] });
+  const tx = await createTransaction(fixture);
+  const m4 = await import('../../src/snapshot/index.mjs');
+  const port = buildDesktopPort({ profileDir: fixture.profileDir, dshVersion: version, captureSnapshot: capture, projectSnapshot: m4.projectSnapshot, transaction: tx, target });
+  const w = await setupWorld(t, { desktopB: port });
+  const local = await port.capture();
+  const value = { name, slot: name, version, source: { kind: 'registry', name, version }, contentFingerprint: await fixture.packageFingerprint(name, version) };
+  const plugin = { key: `plugin:${name}`, kind: 'plugin', category: 'plugin', value, fingerprint: itemFingerprint('plugin', value) };
+  const remoteFile = fileItem('instruction', 'agents-home', 'AGENTS.md', 'server content\n');
+  const blobs = new Map(local.blobs);
+  blobs.set(remoteFile.item.value.contentDigest, remoteFile.blob);
+  await w.publishDirect({ items: [...local.items.filter((item) => item.key !== remoteFile.item.key), plugin, remoteFile.item], blobs });
+  const preview = await w.engines[B].preview();
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const result = await w.engines[B].restore({ expectedHeadGeneration: preview.observation.headGeneration, confirmationTag: preview.observation.confirmationTag });
+  assert.equal(result.status, 'pending', JSON.stringify(result));
+  const op = (await w.states[B].read()).operation;
+  const journal = (await tx.status()).transaction;
+  assert.equal(journal.state, 'restart-pending');
+  assert.equal(op.desktopTransactionId, journal.id);
+  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: version, passphraseProvider: async () => w.passphrase, now: w.clock });
+  const recovered = await fresh.recover({ rollbackAfterQuit: true });
+  assert.equal(recovered.code, 'desktop-rolled-back', JSON.stringify(recovered));
+  assert.equal((await w.states[B].read()).operation, null);
+  assert.equal(await readFile(file, 'utf8'), 'before restore\n');
 });

@@ -29,6 +29,7 @@ export function createInitialState({ deviceId = null } = {}) {
     pairedDeviceIds: [],
     settings: { ...DEFAULT_SETTINGS, categories: [...DEFAULT_SETTINGS.categories] },
     baseRevisionId: null,
+    categoryBases: null,
     lastPreview: null,
     pending: null,
     operation: null,
@@ -68,6 +69,16 @@ export function normalizeState(value) {
     if (operation.localActions !== undefined && !Array.isArray(operation.localActions)) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation localActions is corrupted');
     }
+    if (operation.phase === 'prepared' && (typeof operation.approvedSnapshotDigest !== 'string'
+      || typeof operation.approvedLocalDigest !== 'string'
+      || typeof operation.expectedAfterSnapshotDigest !== 'string'
+      || !Array.isArray(operation.localActions)
+      || !operation.remoteBefore || typeof operation.remoteBefore !== 'object' || Array.isArray(operation.remoteBefore)
+      || (operation.target !== null && operation.target !== undefined
+        && (typeof operation.target !== 'object' || Array.isArray(operation.target)
+          || typeof operation.target.revisionId !== 'string' || operation.target.revisionId.length === 0)))) {
+      throw new StateError('OPERATION_WAL_INVALID', 'prepared operation lacks required proofs');
+    }
     if (operation.phase === 'local-pending' || operation.phase === 'local-unknown') {
       if (typeof operation.approvedSnapshotDigest !== 'string'
         || typeof operation.expectedAfterSnapshotDigest !== 'string'
@@ -84,8 +95,9 @@ export function normalizeState(value) {
       && (!operation.remoteBefore || typeof operation.remoteBefore !== 'object' || Array.isArray(operation.remoteBefore))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its observed head');
     }
-    if (operation.phase === 'remote-committed' && operation.kind !== 'repairRemote'
+    if (operation.phase === 'remote-committed'
       && (!operation.committed || typeof operation.committed.revision !== 'string'
+        || operation.committed.revision !== operation.target.revisionId
         || (operation.committed.generation !== null && operation.committed.generation !== undefined
           && typeof operation.committed.generation !== 'string'))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable committed operation lacks its observer');

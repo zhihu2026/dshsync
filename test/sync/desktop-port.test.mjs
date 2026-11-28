@@ -95,7 +95,10 @@ test('a pure enabled-row reorder is refused before M5', async () => {
   const item = structuredClone(current.items.find((entry) => entry.key === 'order:rows'));
   item.value = ['row-1', 'row-2'];
   item.fingerprint = 'sha256:rows';
-  const out = await port.apply({ actions: [{ key: 'order:rows', kind: 'order', action: 'restore', item }] });
+  const request = { actions: [{ key: 'order:rows', kind: 'order', action: 'restore', item }] };
+  const preflight = await port.preflight(request);
+  assert.deepEqual({ status: preflight.status, code: preflight.code, reason: preflight.effect?.reason }, { status: 'rejected', code: 'unsupported-effect', reason: 'row-order-unsupported' });
+  const out = await port.apply(request);
   assert.deepEqual({ status: out.status, code: out.code, reason: out.effect?.reason }, { status: 'rejected', code: 'unsupported-effect', reason: 'row-order-unsupported' });
 });
 

@@ -191,7 +191,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 
 - **统一字节证明**：engine 与 adapter 都用 code-unit item 顺序；canonical proof 只覆盖最终 items 及其可达、已验证 digest/mode 的 blob + `approvedSourceRoots` 覆盖；真实 M4 mixed-case capture→M6→M5 通过。
 - **M4 顺序投影**：只消费 `orders.*.present/managedSlots/managedIds/effective`；未请求的 rows 维度不传给 M5；protected target facts（installed slot/canonical、protectedRowIds/protectedPackages/bundleOrder/rowOrder）传入。
-- **效果 scope**：可表达的效果（文件 write/delete、rows.unset、package remove、managed order）在 remote publish 前按真实 M5 preflight/request 形状验证；无法表达的远端 row/order 删除在 preview/所有执行器统一 `unsupported-effect`；local-only row deletion 走本地效果。
+- **效果 scope**：文件 write/delete、rows.unset、package remove 和 managed order 通过 Desktop 投影转换为 M5 请求。混合计划发布远端前会执行只读投影预检，拒绝无法表达的本地效果；纯行顺序重排以 `unsupported-effect` 拒绝。
 - **WAL/recovery**：repair 在 `prepareHeadRepair` 前持久化 original/candidate bytes/generation/digest；recovery 比较运行中 DSH 版本、全部认证 peer、committed/observed head generation/revision/token/raw digest；pull-only 失败不会被后续新 head replay；undo/restoreUndo 仅需 local proof 时可离线完成。
 - **no-op**：所有 no-op（首次采用、established、分类重开）走同一 apply reducer；确认先于 base 变更；automatic noop 只采用已验证预览的 generation，head 变化即 stale。
 - **completion delta**：operation 记录本次实际完成 rejoin/release；completion 与 recovery 共用 reducer，保留其他义务；恢复同时更新 field ledger；显式 restore 忽略 override 采用服务器值。
@@ -234,6 +234,6 @@ worktree 内若缺 `src/vault` / `src/snapshot`，集成测试会以明确原因
 ## 尚未完成 / 需上游落地
 
 - 真实 Desktop 挂载：M6 已提供 `createDesktopPort`/`buildDesktopPort` glue；仍需要 M7 从真实 ctx 取得 M5 `hostAdapter` 与 M4 模块并注入。未注入时同步操作返回 `blocked` `desktop-unavailable`，不把未接入路径标记为已实现。
-- M5 的 `localDigest` 若由事务暴露，协调层用它作为 `expectedLocalDigest`；否则回退 M3 scoped digest。真实 M5 若要求其自身 profile 摘要，需要事务导出 `localDigest()`（已向 M5/tower 提出）。
-- M2/M4 分支尚未合入 main；本分支基于已合入的 M3 + 工作树中的 `src/sync`。
-- 真实 M4 分类/顺序键最终形态（`order:bundles` / `order:rows`）会由 M4 适配器映射；协调层按“每键独立 kind/category”处理，不推断顺序。
+- M5 事务暴露 `localDigest()` 时，协调层用它作为 `expectedLocalDigest`；否则回退到 M3 scoped digest。
+- 隔离测试使用固定的 M4、M5 和 M10 修订，具体版本见 `test/sync/harness.sh`。
+- M4 分类和顺序键由适配器映射；协调层按每个键的 kind 和 category 处理。
