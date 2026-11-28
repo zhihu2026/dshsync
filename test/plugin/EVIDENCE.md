@@ -1542,9 +1542,11 @@ Actual pin proof (synthetic, disposable):
 - The native version list exposes `verifyVersion` for `unclassified` rows and
   only permits export for a verified `ok` row; lock files are never deleted or
   auto-recovered by M7; import remains bounded preview with no apply path.
-- Package allowlist (final M11 pin `9ab60dc`): disposable M7+M4+M11
-  `npm pack --ignore-scripts` produced 66 files, 190,232 bytes, SHA-256
-  `23d9859646c91546a5f1307db38883bde22d379658b8809d308b5eca2534ddde`,
-  including `package/src/backup/*`; no credentials/tests/archives.
+- Package allowlist (final M11 pin `9ab60dc`, M7 `6c97ba3`): disposable
+  M7+M4+M11 `npm pack --ignore-scripts` produced 66 files, 190,403 bytes,
+  SHA-256 `cc5a9f77dd1e4a353e4da6a5a1cb07a680faad328793677e6579cbe01a0dd9f7`,
+  including `package/src/backup/*`; no credentials/tests/archives. M7-only pack:
+  20 files, 61,107 bytes, SHA-256
+  `12c386898330d4cb3f051e6ce8e42de6f41642d97dc3cb8f55fe3964a78dd6ef`.
   M11 remains a separate merged-dependency obligation; this is a provisional
   integration against its final green candidate, not a final release claim.
