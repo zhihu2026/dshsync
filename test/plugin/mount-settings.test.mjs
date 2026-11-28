@@ -113,3 +113,75 @@ test('a successful partial Follow patch never counts as full reconciliation', as
   assert.deepEqual(calls.at(-2), ['updateSettings', { mode: 'bidirectional', follow: true, intervalMinutes: 15, categories: ['plugin', 'instruction'] }])
   assert.deepEqual(calls.at(-1), ['automaticTick', {}])
 })
+
+test('an explicit owner preview defers the first unconditional mirror instead of invalidating it', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  await settings.update({ mode: 'bidirectional', autoIntervalMinutes: 15, follow: true, categories: { plugins: true, instructions: false, skills: true } })
+  const calls = []
+  const coordinator = {
+    async preview(input) { calls.push(['preview', input]); return { plan: { status: 'ready', revision: 'rev-owner', mode: input.mode, items: [], conflicts: [], summary: { total: 0 }, digests: { base: null, local: 'l', remote: 'r' } } } },
+    async apply(input) { calls.push(['apply', input]); return { status: 'noop', transaction: null } },
+    async updateSettings(patch) { calls.push(['updateSettings', patch]); return patch },
+    async automaticTick() { calls.push(['automaticTick', {}]); return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
+  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets: createSecretStore({ credentials: createMemoryCredentials() }), desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator },
+  })
+  await service.preview({ silent: false })
+  const skipped = await service.pollScheduled()
+  assert.equal(skipped.code, 'foreground-preview-pending')
+  assert.equal(calls.some(([method]) => method === 'updateSettings' || method === 'automaticTick'), false, 'the timer does not reconfigure or tick while an explicit preview is actionable')
+  await service.apply({ revision: 'rev-owner', choices: [], seed: false })
+  await service.pollScheduled()
+  assert.deepEqual(calls.at(-2), ['updateSettings', { mode: 'bidirectional', follow: true, intervalMinutes: 15, categories: ['plugin', 'skill'] }])
+  assert.deepEqual(calls.at(-1), ['automaticTick', {}])
+})
+
+test('a successful full settings RPC signs the mirror so the next tick does not repeat it', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  const calls = []
+  const coordinator = {
+    async updateSettings(patch) { calls.push(['updateSettings', patch]); return patch },
+    async follow(input) { calls.push(['follow', input]); return input },
+    async automaticTick() { calls.push(['automaticTick', {}]); return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
+  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets: createSecretStore({ credentials: createMemoryCredentials() }), desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator },
+  })
+  await service.updateSettings({ mode: 'bidirectional' })
+  calls.length = 0
+  await service.pollScheduled()
+  assert.equal(calls.filter(([method]) => method === 'updateSettings').length, 0, 'the full RPC already mirrored the settings')
+  assert.deepEqual(calls.at(-1), ['automaticTick', {}])
+})
+
+test('a silent preview invalidated by a first full mirror refuses Apply with a clear reconnect error', async () => {
+  const dir = await tempDir()
+  const settings = createLocalSettings({ file: join(dir, 'settings.json') })
+  await settings.load()
+  await settings.update({ mode: 'bidirectional', autoIntervalMinutes: 15, follow: true, categories: { plugins: true, instructions: false, skills: true } })
+  const coordinator = {
+    async preview(input) { return { plan: { status: 'ready', revision: 'rev-silent', mode: input.mode, items: [], conflicts: [], summary: { total: 0 }, digests: { base: null, local: 'l', remote: 'r' } } } },
+    async updateSettings(patch) { return patch },
+    async automaticTick() { return { status: 'noop' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [] } },
+  }
+  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets: createSecretStore({ credentials: createMemoryCredentials() }), desktop: createDesktopFacts(),
+    coordinator: { available: true, reason: null, coordinator },
+  })
+  await service.preview({ silent: true })
+  await service.pollScheduled()
+  await assert.rejects(
+    () => service.apply({ revision: 'rev-silent', choices: [], seed: false }),
+    (error) => error.code === 'DSHSYNC_RECONNECT_REQUIRED',
+  )
+})

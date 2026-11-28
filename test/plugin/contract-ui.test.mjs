@@ -93,8 +93,20 @@ function makeCoordinator() {
     async status() { state.calls.push(['status']); return state.status },
     async preview(input) { state.calls.push(['preview', input]); return state.preview },
     async apply(input) { state.calls.push(['apply', input]); return state.apply },
-    async restore(input) { state.calls.push(['restore', input]); return state.restore },
-    async restoreUndo(input) { state.calls.push(['restoreUndo', input]); return state.restoreUndo },
+    async restore(input) {
+      state.calls.push(['restore', input])
+      const result = state.restore
+      if (result.status === 'restored') {
+        state.status = { ...state.status, restoreAvailable: true, restoreRevision: result.restoreRevision ?? result.undoRevision }
+      }
+      return result
+    },
+    async restoreUndo(input) {
+      state.calls.push(['restoreUndo', input])
+      const result = state.restoreUndo
+      if (result.status === 'undone') state.status = { ...state.status, restoreAvailable: false, restoreRevision: null }
+      return result
+    },
     async undo(input) { state.calls.push(['undo', input]); return { status: 'undone' } },
     async recover() { state.calls.push(['recover']); return state.recover },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
@@ -212,7 +224,7 @@ test('an owner recovery is explicit, refreshes receipts, and stays available onl
 
   coordinator.recover = async () => {
     coordinator.state.calls.push(['recover'])
-    coordinator.state.status = coordinatorStatus({ transaction: { state: 'confirmed', reason: null, restartRequired: false }, undoRevision: 'undo-recovered', restoreAvailable: true, restoreRevision: 'restore-after-recover' })
+    coordinator.state.status = coordinatorStatus({ transaction: { state: 'confirmed', reason: null, restartRequired: false }, undoAvailable: true, undoRevision: 'undo-recovered', restoreAvailable: true, restoreRevision: 'restore-after-recover' })
     return coordinator.state.recover
   }
   await controller.recover()

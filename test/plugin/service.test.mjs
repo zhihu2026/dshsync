@@ -442,11 +442,11 @@ test('recover forwards only trusted runningHost for restart-pending and never a 
   })
   const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
     settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator },
-    runningHost: async () => ({ bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } }),
+    runningHost: async () => ({ pid: process.pid, bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } }),
   })
   await service.recover()
   assert.equal(recoverInputs.length, 1)
-  assert.deepEqual(recoverInputs[0], { runningHost: { bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } } })
+  assert.deepEqual(recoverInputs[0], { runningHost: { pid: process.pid, bootId: 'boot-test', inventory: { dshVersion: '0.2.2-rc.5', entries: [] } } })
   assert.equal(Object.hasOwn(recoverInputs[0], 'expectedTransaction'), false, 'no raw journal identity crosses from the owner')
 
   const plainCalls = []
@@ -460,4 +460,48 @@ test('recover forwards only trusted runningHost for restart-pending and never a 
   })
   await plain.recover()
   assert.deepEqual(plainCalls, [undefined], 'non-restart recovery omits runningHost and calls recover() without input')
+})
+
+test('an authoritative cleared receipt removes the stale ordinary cache; degraded omission keeps it', async () => {
+  const coordinator = createFakeCoordinator({
+    async status() {
+      return { transaction: { state: 'confirmed', reason: null, restartRequired: false }, devices: [], undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null }
+    },
+  })
+  const { service, settings } = await harness(coordinator)
+  await settings.setUndoRevision('undo-old')
+  const status = await service.status()
+  assert.equal(status.undoRevision, null, 'the active binding cleared the receipt')
+  assert.equal(settings.get().undoRevision, null)
+
+  const degraded = createFakeCoordinator({
+    async status() { return { transaction: { state: 'confirmed' }, devices: [], code: 'connection-changed' } },
+  })
+  const { service: second, settings: secondSettings } = await harness(degraded)
+  await secondSettings.setUndoRevision('undo-cached')
+  const omitted = await second.status()
+  assert.equal(omitted.undoRevision, 'undo-cached', 'a degraded status without availability fields does not clear the cache')
+})
+
+test('a vault rebind clears cached ordinary and restore receipts and the preview epoch', async () => {
+  const coordinator = createFakeCoordinator({
+    async apply(input) {
+      this.calls.push(['apply', input])
+      return { status: 'applied', transaction: null, undoRevision: 'undo-before-rebind', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
+    },
+    async connect(input) {
+      this.calls.push(['connect', input])
+      return { vaultId: 'vault-2', deviceId: 'device-A', paired: true, devices: [] }
+    },
+  })
+  const { service, settings } = await harness(coordinator)
+  await settings.update({ mode: 'bidirectional' })
+  await service.apply({ revision: 'rev-1', choices: [], seed: false })
+  await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-before-rebind' })
+  assert.equal(settings.get().undoRevision, 'undo-before-rebind')
+  await service.connect({})
+  assert.equal(settings.get().undoRevision, null, 'a rebind drops the ordinary receipt cache')
+  assert.equal(settings.get().lastRestore, null, 'a rebind drops the restore receipt cache')
+  const status = await service.status()
+  assert.equal(status.undoAvailable, false)
 })

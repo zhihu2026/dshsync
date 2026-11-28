@@ -150,6 +150,21 @@ export class DshSyncService extends ServiceBase {
     this.reconciled = null
   }
 
+  /** A changed vault/connection binding invalidates previews and cached receipts. */
+  async invalidateBindingState() {
+    this.stateEpoch += 1
+    this.settingsEpoch += 1
+    this.lastPreview = null
+    this.lastPreviewSilent = null
+    this.reconciled = null
+    try {
+      await this.settings.clearUndoRevision()
+      await this.settings.clearLastRestore()
+    } catch {
+      // Cache clearing is advisory; authoritative status reconciles again.
+    }
+  }
+
   /** Signature of everything M6 must mirror before an automatic effect. */
   reconcileSignature() {
     return JSON.stringify({ settings: coordinatorSettingsOf(this.settings.get()), binding: this.settingsEpoch })
@@ -251,10 +266,35 @@ export class DshSyncService extends ServiceBase {
   async status() {
     this.owner()
     return await this.run('status', async () => {
-      const settings = this.settings.get()
+      let settings = this.settings.get()
       const decision = mountDecision({ profileName: this.desktop?.profile, platform: this.desktop?.platform })
       const secrets = await this.secrets.describe()
       const sync = await this.syncStatus()
+      if (isPlainObject(sync) && Object.hasOwn(sync, 'undoAvailable')) {
+        try {
+          if (sync.undoAvailable === false) {
+            if (settings.undoRevision !== null) await this.settings.clearUndoRevision()
+          } else if (typeof sync.undoRevision === 'string' && sync.undoRevision.length > 0 && sync.undoRevision !== settings.undoRevision) {
+            await this.settings.setUndoRevision(sync.undoRevision)
+          }
+          settings = this.settings.get()
+        } catch {
+          // Status stays readable; cache reconciliation is advisory.
+        }
+      }
+      if (isPlainObject(sync) && Object.hasOwn(sync, 'restoreAvailable')) {
+        try {
+          if (sync.restoreAvailable === false) {
+            if (settings.lastRestore !== null) await this.settings.clearLastRestore()
+          } else if (typeof sync.restoreRevision === 'string' && sync.restoreRevision.length > 0
+            && sync.restoreRevision !== settings.lastRestore?.restoreRevision) {
+            await this.settings.recordLastRestore({ status: settings.lastRestore?.status ?? 'restored', restoreRevision: sync.restoreRevision })
+          }
+          settings = this.settings.get()
+        } catch {
+          // Status stays readable; cache reconciliation is advisory.
+        }
+      }
       return {
         desktop: {
           profile: this.desktop?.profile ?? null,
@@ -300,7 +340,7 @@ export class DshSyncService extends ServiceBase {
         payload.pairWith = request.pairWith.map(id => id.trim())
       }
       const result = await coordinator.connect(payload)
-      this.settingsEpoch += 1
+      await this.invalidateBindingState()
       return result
     })
   }
@@ -332,6 +372,7 @@ export class DshSyncService extends ServiceBase {
         : result
       this.lastPreview = withFirstSeed
       this.lastPreviewEpoch = this.stateEpoch
+      this.lastPreviewSilent = request.silent === true
       return withFirstSeed
     })
   }
@@ -359,6 +400,10 @@ export class DshSyncService extends ServiceBase {
         confirmFirstPull: input.confirmFirstPull === true,
       })
       await this.recordOutcome(result, { revision })
+      if (isPlainObject(result) && (result.status === 'applied' || result.status === 'noop')) {
+        this.lastPreview = null
+        this.lastPreviewSilent = null
+      }
       return result
     })
   }
@@ -435,6 +480,8 @@ export class DshSyncService extends ServiceBase {
       const binding = this.confirmation(input === undefined ? {} : input, 'restore')
       const result = await coordinator.restore(binding)
       if (isPlainObject(result) && result.status === 'restored') {
+        this.lastPreview = null
+        this.lastPreviewSilent = null
         try {
           const receipt = typeof result.restoreRevision === 'string' && result.restoreRevision.length > 0
             ? result.restoreRevision
@@ -517,6 +564,7 @@ export class DshSyncService extends ServiceBase {
         try {
           const runningHost = await this.runningHost()
           if (isPlainObject(runningHost)
+            && Number.isSafeInteger(runningHost.pid) && runningHost.pid > 0
             && typeof runningHost.bootId === 'string' && runningHost.bootId.length > 0
             && isPlainObject(runningHost.inventory)) {
             recoverOptions = { runningHost }
@@ -602,6 +650,7 @@ export class DshSyncService extends ServiceBase {
       if (this.coordinator?.available === true && this.coordinator?.coordinator != null && typeof this.coordinator.coordinator.updateSettings === 'function') {
         try {
           await this.coordinator.coordinator.updateSettings(coordinatorSettingsOf(settings))
+          this.reconciled = this.reconcileSignature()
         } catch (error) {
           followError = typeof error?.code === 'string' ? error.code : 'settings-not-configured'
         }
@@ -662,6 +711,9 @@ export class DshSyncService extends ServiceBase {
   }
 
   async pollOnce() {
+    if (this.lastPreview !== null && this.lastPreviewEpoch === this.stateEpoch && this.lastPreviewSilent === false) {
+      return { status: 'noop', code: 'foreground-preview-pending', skipped: true }
+    }
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) {
       const result = { status: 'blocked', code: 'coordinator-unavailable', message: 'The sync coordinator is unavailable' }
       await this.recordOutcome(result)
@@ -678,6 +730,11 @@ export class DshSyncService extends ServiceBase {
       try {
         await coordinator.updateSettings(coordinatorSettingsOf(this.settings.get()))
         this.reconciled = signature
+        if (this.lastPreview !== null) {
+          this.lastPreview = null
+          this.lastPreviewSilent = null
+          this.lastPreviewEpoch = this.stateEpoch + 1
+        }
       } catch (error) {
         const message = await this.redact(error)
         const code = typeof error?.code === 'string' ? error.code : 'settings-reconcile-failed'
@@ -729,8 +786,14 @@ export class DshSyncService extends ServiceBase {
   async saveWebDav(input) {
     this.owner()
     return await this.run('saveWebDav', async () => {
+      let before = null
+      try { before = await this.secrets.describe() } catch { before = null }
       const connection = await this.secrets.saveWebDav(input)
-      this.settingsEpoch += 1
+      const old = before?.webdav
+      const changed = old?.configured === true
+        && (old.baseUrl !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
+      if (changed) await this.invalidateBindingState()
+      else this.settingsEpoch += 1
       this.stateEpoch += 1
       this.lastPreview = null
       return { baseUrl: connection.baseUrl, username: connection.username, vaultId: connection.vaultId, namespace: connection.namespace }
@@ -741,9 +804,7 @@ export class DshSyncService extends ServiceBase {
     this.owner()
     return await this.run('forgetWebDav', async () => {
       await this.secrets.forgetWebDav()
-      this.settingsEpoch += 1
-      this.stateEpoch += 1
-      this.lastPreview = null
+      await this.invalidateBindingState()
       return await this.secrets.describe()
     })
   }
