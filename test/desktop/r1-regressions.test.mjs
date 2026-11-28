@@ -114,7 +114,7 @@ test('R1-3 a pending journal blocks a second apply until recovery', async () => 
   const second = await tx.apply(requestWith({ packages: [await installNew(fixture)] }))
   assert.equal(second.ok, false)
   assert.equal(second.code, 'transaction-pending')
-  assert.equal(await tx.recover({ runningHost: { bootId: 'boot-after-r1', inventory: await fixture.inventory() } }).then((result) => result.status), 'committed')
+  assert.equal(await tx.recover({ runningHost: { pid: process.pid,  bootId: 'boot-after-r1', inventory: await fixture.inventory() } }).then((result) => result.status), 'committed')
 })
 
 async function installNew(fixture) {

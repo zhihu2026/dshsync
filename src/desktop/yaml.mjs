@@ -524,7 +524,7 @@ export function parseAllowBuildsPolicy(text) {
   const lines = text.split('\n')
   const entries = []
   for (let index = 0; index < lines.length; index++) {
-    if (!/^allowBuilds:\s*(.*)$/.test(lines[index])) continue
+    if (!/^["']?allowBuilds["']?\s*:\s*(.*)$/.test(lines[index])) continue
     const rest = lines[index].slice(lines[index].indexOf(':') + 1).trim()
     if (rest.startsWith('{')) {
       let body = rest.slice(1, rest.endsWith('}') ? -1 : undefined)
@@ -589,7 +589,7 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
             const match = /^\s*(.+?)\s*:\s*.*$/.exec(item)
             return match !== null && yamlPolicyKey(match[1]) === key ? ` ${match[1]}: true` : item
           })
-          return `allowBuilds: {${replaced.join(',')}}`
+          return `allowBuilds: {${replaced.join(', ')}}`
         })
       } else {
         working = working.split('\n').map((line, index) => index === entry.index
@@ -602,9 +602,13 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
     if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
     const flowLine = working.split('\n').findIndex((line) => /^allowBuilds:\s*\{/.test(line))
     if (flowLine !== -1) {
-      working = working.split('\n').map((line, index) => index === flowLine
-        ? line.replace(/\}\s*$/, `${line.replace(/^.*\{/, '').trim().length === 0 ? '' : ', '}${yamlKey(key)}: true}`)
-        : line).join('\n')
+      working = working.split('\n').map((line, index) => {
+        if (index !== flowLine) return line
+        return line.replace(/allowBuilds:\s*\{([^}]*)\}/, (_match, body) => {
+          const existing = body.trim()
+          return `allowBuilds: {${existing.length === 0 ? ' ' : `${existing}, `}${yamlKey(key)}: true}`
+        })
+      }).join('\n')
     } else {
       const lines = working.split('\n')
       const header = lines.findIndex((line) => /^allowBuilds:\s*$/.test(line))

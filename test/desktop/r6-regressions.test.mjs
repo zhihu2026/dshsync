@@ -190,9 +190,9 @@ test('R6-9 restart-pending needs a running compatible Host, not an arbitrary lab
   const labelled = await tx.recover({ bootId: 'arbitrary-label' })
   assert.equal(labelled.ok, false, JSON.stringify(labelled))
   assert.equal(labelled.code, 'restart-not-observed')
-  const wrongVersion = await tx.recover({ runningHost: { bootId: 'boot-later', inventory: { dshVersion: '0.2.1' } } })
+  const wrongVersion = await tx.recover({ runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: { dshVersion: '0.2.1' } } })
   assert.equal(wrongVersion.code, 'version-mismatch')
-  const committed = await tx.recover({ runningHost: { bootId: 'boot-later', inventory: await fixture.inventory() } })
+  const committed = await tx.recover({ runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: await fixture.inventory() } })
   assert.equal(committed.ok, true, JSON.stringify(committed))
 })
 
@@ -253,7 +253,219 @@ test('R6-11 status exposes journal identity and recover rechecks it inside the w
 
   const committed = await tx.recover({
     expectedTransaction: { id: status.transaction.id, direction: 'apply', planRevision: 'plan-r1', envelopeDigest: status.transaction.envelopeDigest },
-    runningHost: { bootId: 'boot-later', inventory: await fixture.inventory() },
+    runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: await fixture.inventory() },
   })
   assert.equal(committed.ok, true, JSON.stringify(committed))
+})
+
+test('R7-3 offline undo refuses a newer same-version package before mutation', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  const applied = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(applied.ok, true, JSON.stringify(applied))
+  await writeFile(join(fixture.profileDir, 'node_modules', 'dsh-new-bundle', 'later.txt'), 'later\n')
+  const before = withoutJournal(await fixture.snapshot())
+  const undo = await tx.undo()
+  assert.equal(undo.ok, false, JSON.stringify(undo))
+  assert.equal(undo.code, 'package-third-state')
+  assert.deepEqual(withoutJournal(await fixture.snapshot()), before)
+})
+
+test('R7-3b recovered deferred reinstall keeps its byte backup for undo', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const note = join(fixture.profileDir, 'node_modules', 'dsh-new-bundle', 'local-note.txt')
+  await writeFile(note, 'prior local\n')
+  const tx = await createTransaction(fixture)
+  const applied = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(applied.status, 'restart-pending')
+  const recovered = await tx.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() } })
+  assert.equal(recovered.ok, true, JSON.stringify(recovered))
+  const undo = await tx.undo()
+  assert.equal(undo.ok, true, JSON.stringify(undo))
+  assert.equal(await readFile(note, 'utf8'), 'prior local\n')
+})
+
+test('R7-6 offline recovery preserves a newer mode and refuses to commit old bytes', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture, { testHooks: { interruptAfter: 'install' } })
+  const result = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(result.code, 'interrupted')
+  const packagePath = join(fixture.profileDir, 'package.json')
+  await (await import('node:fs/promises')).chmod(packagePath, 0o640)
+  const recovered = await tx.recover()
+  assert.equal(recovered.ok, false, JSON.stringify(recovered))
+  assert.equal(recovered.code, 'control-file-third-state')
+  assert.equal(((await (await import('node:fs/promises')).stat(packagePath)).mode & 0o777), 0o640)
+})
+
+test('R7-7 config-only restart-pending needs an alive running Host; live journals refuse offline recovery', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture)
+  const applied = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: 'x\n', contentDigest: digestFile('x\n'), mode: 0o644 }] },
+  }))
+  assert.equal(applied.status, 'restart-pending')
+  const diskOnly = await tx.recover({ runningHost: { bootId: 'boot-later', inventory: await fixture.inventory() } })
+  assert.equal(diskOnly.code, 'restart-not-observed')
+  const committed = await tx.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() } })
+  assert.equal(committed.ok, true, JSON.stringify(committed))
+
+  const liveFixture = await makeFixture()
+  const liveHost = makeLiveHost(liveFixture, { restartRequired: true })
+  const live = await createTransaction(liveFixture, { host: liveHost })
+  const pending = await live.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await liveFixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }))
+  assert.equal(pending.status, 'restart-pending')
+  const offline = await createTransaction(liveFixture)
+  const refused = await offline.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await liveFixture.inventory() } })
+  assert.equal(refused.ok, false, JSON.stringify(refused))
+  assert.equal(refused.code, 'host-mode-mismatch')
+})
+
+test('R7-8 semantic identity fields are persisted separately and rechecked in-lock', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture)
+  const semanticIdentity = {
+    approvedSnapshotDigest: 'sha256:' + 'a'.repeat(64),
+    approvedLocalDigest: 'sha256:' + 'b'.repeat(64),
+    expectedAfterSnapshotDigest: 'sha256:' + 'c'.repeat(64),
+  }
+  await tx.apply({ ...requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+  }), semanticIdentity })
+  const status = await tx.status()
+  assert.equal(status.transaction.approvedSnapshotDigest, semanticIdentity.approvedSnapshotDigest)
+  assert.equal(status.transaction.approvedLocalDigest, semanticIdentity.approvedLocalDigest)
+  assert.equal(status.transaction.expectedAfterSnapshotDigest, semanticIdentity.expectedAfterSnapshotDigest)
+  assert.notEqual(status.transaction.approvedSnapshotDigest, status.transaction.rawBeforeDigest)
+  for (const wrong of [
+    { approvedLocalDigest: 'sha256:' + 'd'.repeat(64) },
+    { state: 'applying' },
+    { startedAt: '2020-01-01T00:00:00.000Z' },
+  ]) {
+    const result = await tx.recover({
+      expectedTransaction: {
+        id: status.transaction.id, direction: 'apply', planRevision: 'plan-r1',
+        approvedSnapshotDigest: semanticIdentity.approvedSnapshotDigest,
+        approvedLocalDigest: semanticIdentity.approvedLocalDigest,
+        expectedAfterSnapshotDigest: semanticIdentity.expectedAfterSnapshotDigest,
+        state: status.transaction.state, startedAt: status.transaction.startedAt, ...wrong,
+      },
+    })
+    assert.equal(result.code, 'desktop-transaction-mismatch', JSON.stringify(result))
+  }
+  const committed = await tx.recover({
+    expectedTransaction: {
+      id: status.transaction.id, direction: 'apply', planRevision: 'plan-r1',
+      approvedSnapshotDigest: semanticIdentity.approvedSnapshotDigest,
+      approvedLocalDigest: semanticIdentity.approvedLocalDigest,
+      expectedAfterSnapshotDigest: semanticIdentity.expectedAfterSnapshotDigest,
+      state: status.transaction.state, startedAt: status.transaction.startedAt,
+    },
+    runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() },
+  })
+  assert.equal(committed.ok, true, JSON.stringify(committed))
+})
+
+test('R7-2b a ConfigEditor refusal before its callback rolls back the untouched row and clears the journal', async () => {
+  const fixture = await makeFixture()
+  const host = makeLiveHost(fixture)
+  const edit = host.configEditor.edit
+  let refused = false
+  host.configEditor.edit = async (entry, change) => {
+    if (!refused) { refused = true; throw new Error('refused before callback') }
+    return await edit(entry, change)
+  }
+  const tx = await createTransaction(fixture, { host })
+  const before = host.entries[0].options.config.enabled
+  const result = await tx.apply(requestWith({
+    rows: [rowChange('old-plugin', 'dsh-old-bundle', { enabled: false })],
+  }))
+  assert.equal(result.ok, false, JSON.stringify(result))
+  assert.equal(result.rollback.previousUsable, true, JSON.stringify(result.rollback))
+  assert.equal(host.entries[0].options.config.enabled, before)
+  await assert.rejects(readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
+})
+
+test('R7-3c offline undo restores the exact prior pending approval line', async () => {
+  const fixture = await makeFixture()
+  const workspacePath = join(fixture.profileDir, 'pnpm-workspace.yaml')
+  await writeFile(workspacePath, (await readFile(workspacePath, 'utf8')).replace('allowBuilds:\n', 'allowBuilds:\n  dsh-build-bundle: set this to true or false\n'))
+  const tx = await createTransaction(fixture, { verifyNow: async () => fixture.inventory() })
+  const applied = await tx.apply(requestWith({
+    packages: [installAction('dsh-build-bundle', '1.0.0', { kind: 'registry', name: 'dsh-build-bundle', version: '1.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-build-bundle', '1.0.0'),
+    })],
+    approvals: ['dsh-build-bundle'],
+  }))
+  assert.equal(applied.ok, true, JSON.stringify(applied))
+  const undo = await tx.undo()
+  assert.equal(undo.ok, true, JSON.stringify(undo))
+  assert.match(await readFile(workspacePath, 'utf8'), /dsh-build-bundle: set this to true or false/)
+  assert.doesNotMatch(await readFile(workspacePath, 'utf8'), /dsh-build-bundle: true/)
+})
+
+test('R7-4 quoted top-level allowBuilds and empty flow are parsed and written correctly', async () => {
+  const fixture = await makeFixture()
+  const workspacePath = join(fixture.profileDir, 'pnpm-workspace.yaml')
+  await writeFile(workspacePath, (await readFile(workspacePath, 'utf8')).replace('allowBuilds:\n', "'allowBuilds':\n  'dsh-build-bundle': 'set this to true or false' # note\n"))
+  const host = makeLiveHost(fixture)
+  const tx = await createTransaction(fixture, { host })
+  const preflight = await tx.preflight(requestWith({
+    packages: [installAction('dsh-build-bundle', '1.0.0', { kind: 'registry', name: 'dsh-build-bundle', version: '1.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-build-bundle', '1.0.0'),
+    })],
+    approvals: ['dsh-build-bundle'],
+  }))
+  assert.equal(preflight.ok, true, JSON.stringify(preflight.refusals))
+  const flow = applyBuildApprovals('allowBuilds: {}\n', ['fixture'], { allowAdd: true })
+  assert.equal(flow.ok, true)
+  assert.equal(applyBuildApprovals(flow.text, ['fixture']).ok, true)
+  const quotedPending = applyBuildApprovals("allowBuilds:\n  'k': 'set this to true or false' # note\n", ['k'], { allowAdd: false })
+  assert.equal(quotedPending.ok, true)
+  assert.match(quotedPending.text, /k: true # note/)
+})
+
+test('R7-5 a protected layer after the touched package is refused before mutation', async () => {
+  const fixture = await makeFixture({
+    initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-other-bundle': '1.0.0', 'dsh-build-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' },
+  })
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dsh.profile.bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-other-bundle', 'dsh-old-bundle', 'dsh-build-bundle', 'dsh-new-bundle']
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const host = makeLiveHost(fixture, { bundleReorder: true })
+  const tx = await createTransaction(fixture, { host })
+  const before = withoutJournal(await fixture.snapshot())
+  const result = await tx.preflight(requestWith({
+    packages: [installAction('dsh-old-bundle', '1.0.0', { kind: 'registry', name: 'dsh-old-bundle', version: '1.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-old-bundle', '1.0.0'),
+    })],
+    target: { installed: [], localMappings: [], protectedPackages: ['dsh-build-bundle'] },
+  }))
+  assert.equal(result.ok, false, JSON.stringify(result.refusals))
+  assert.equal(result.code, 'bundle-order-unrecoverable')
+  assert.deepEqual(withoutJournal(await fixture.snapshot()), before)
 })

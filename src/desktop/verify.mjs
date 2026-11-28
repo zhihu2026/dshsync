@@ -55,7 +55,7 @@ function rowOf(inventory, id) {
   return (inventory?.rows ?? []).find((row) => row.id === id)
 }
 
-export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder, inventory }) {
+export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder, inventory, activationMode = 'advance' }) {
   const plugins = actionPlans
     .filter((plan) => plan.action === 'install' || plan.action === 'keep' || plan.action === 'keep-local')
     .filter((plan) => plan.family !== 'built-in')
@@ -66,7 +66,8 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets =
         family: plan.family, fingerprint: plan.fingerprint,
         source: plan.source, enabled: true, active: true,
         ...(baseline?.activationRows === undefined ? {} : { activationBaseline: baseline.activationRows }),
-        ...(plan.action === 'install' && plan.replacesVersion !== undefined && plan.replacesVersion === plan.version
+        ...(activationMode === 'advance' && plan.action === 'install'
+          && plan.replacesVersion !== undefined && plan.replacesVersion === plan.version
           ? { generationRequired: true } : {}),
       }
     })
@@ -165,7 +166,7 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     } else if (expected.version !== undefined && actual.loadedVersion !== undefined && actual.loadedVersion !== expected.version) {
       mismatches.push({ code: 'loaded-version-mismatch', slot: expected.slot, plugin: expected.name, expected: expected.version, actual: actual.loadedVersion })
     }
-    if (expected.generationRequired === true) {
+    if (expected.generationRequired === true && options.requireLoadedOrigin !== false && options.activationMode !== 'loaded') {
       const baseline = expected.activationBaseline ?? []
       const current = actual.activationRows ?? []
       const complete = baseline.length > 0
