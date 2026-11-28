@@ -625,7 +625,7 @@ RED 记录：同一套顺序 fixture 写成 `test/sync/m21-ancestry-and-activati
 
 修复：
 
-- **针对性祖先搜索** `committedAncestorOf`：以目标为参数，从本次读到的当前指针出发，只走中间已提交头的历史记录；某个中间头的 `parent` 命中目标即成功。目标自身的历史记录与更旧祖先不再需要，因此「目标历史缺失」与「旧基线历史缺失」都能结案。中间记录缺失、歧义、成环或越界 → inconclusive → 保留 pending。孤��修订体与链外记录不参与。
+- **针对性祖先搜索** `committedAncestorOf`：以目标为参数，从本次读到的当前指针出发，只走中间已提交头的历史记录；某个中间头的 `parent` 命中目标即成功。目标自身的历史记录与更旧祖先不再需要，因此「目标历史缺失」与「旧基线历史缺失」都能结案。中间记录缺失、歧义、成环或越界 → inconclusive → 保留 pending。孤立修订体与链外记录不参与。
 - **兼容观察同路**：只带修订 ID 的兼容记录不再提前退出，走同一条祖先证据路径；它与指针证据冲突时保持 pending，不清操作。
 - **区分 offline 激活与 live deferred**：`isDeferredOperation` 收窄为 live deferred（`row-not-yet-addressable` 或 live 模式的 `restart-pending`）。普通 offline packaged 激活用该次提交身份、raw after-image 与预批准摘要正向证明，不要求这条路径本就不产生的回执；live deferred 的回执与 raw mismatch 门禁未动。
 - **无身份 WAL 的补绑定**：`journalMatchesOperation` 要求日志带当次 plan revision、方向 `apply`、本机 DSH 版本与三项预批准语义摘要，且身份字段完整；`bindJournalIdentity` 在只读校验后**持久化绑定**，再交给 M5 的 guarded recover。
