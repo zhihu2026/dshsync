@@ -69,13 +69,16 @@ test('a plain preview omits the optional head precondition; a supplied generatio
   assert.equal(plain.status, 'ready')
   assert.equal(plain.confirmation.kind, 'first-join-server-authority')
 
-  const legacy = await service.preview({ silent: true, expectedHeadGeneration: null })
-  assert.equal(Object.hasOwn(seen[1], 'expectedHeadGeneration'), false, 'legacy null is treated as a plain preview')
-  assert.equal(legacy.status, 'ready')
+  await assert.rejects(
+    () => service.preview({ silent: true, expectedHeadGeneration: null }),
+    (error) => error.code === 'DSHSYNC_INVALID_INPUT',
+    'an explicitly supplied null is rejected before any preview effect',
+  )
+  assert.equal(seen.length, 1, 'the rejected null never reached the coordinator')
 
   const asserted = await service.preview({ silent: true, expectedHeadGeneration: 'hg-existing', planRevision: 'rev-1' })
-  assert.equal(seen[2].expectedHeadGeneration, 'hg-existing', 'an intentional supplied generation is preserved')
-  assert.equal(seen[2].planRevision, 'rev-1')
+  assert.equal(seen[1].expectedHeadGeneration, 'hg-existing', 'an intentional supplied generation is preserved')
+  assert.equal(seen[1].planRevision, 'rev-1')
   assert.equal(asserted.status, 'ready')
 
   const stale = await service.preview({ expectedHeadGeneration: 'hg-wrong' })

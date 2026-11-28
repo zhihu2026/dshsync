@@ -304,8 +304,8 @@ export class DshSyncService extends ServiceBase {
         categories,
       }
       for (const field of ['planRevision', 'expectedHeadGeneration']) {
+        if (!Object.hasOwn(request, field) || request[field] === undefined) continue
         const supplied = request[field]
-        if (supplied === undefined || supplied === null) continue
         if (typeof supplied !== 'string' || supplied.trim().length === 0) {
           throw new RemoteError('DSHSYNC_INVALID_INPUT', `${field} must be a non-empty string when supplied; omit it for a plain preview`, { field })
         }
