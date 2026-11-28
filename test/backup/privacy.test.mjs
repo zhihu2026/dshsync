@@ -240,6 +240,17 @@ test('wrong passphrase, DSH mismatch and malformed archives never yield an apply
   assert.equal(extraEntry.code, 'MALFORMED_ARCHIVE');
   assert.equal(extraEntry.applyPlan, null);
 
+  const foreignSource = makeSnapshot({ agentsText: '# Foreign source\n' });
+  foreignSource.source = { ...foreignSource.source, kind: 'magpie' };
+  const foreignSourceResult = await validateBackupImport(
+    packSnapshot(snapshotEntries(foreignSource), PASSPHRASE),
+    { passphrase: PASSPHRASE, dshVersion: DSH_VERSION },
+  );
+  assert.equal(foreignSourceResult.ok, false);
+  assert.equal(foreignSourceResult.code, 'MALFORMED_ARCHIVE');
+  assert.equal(foreignSourceResult.preview, null);
+  assert.equal(foreignSourceResult.applyPlan, null);
+
   assert.equal(service.applyImport, undefined);
   assert.deepEqual(await readTarget(target.profileDir, target.files), before);
 });

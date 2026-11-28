@@ -134,7 +134,8 @@ node --test 'test/*/*.test.mjs'        # 551 tests, 548 pass, 3 pre-existing ski
    (latin1 scan); export magic `DSHSEAL1`, relative entry paths, revalidation by
    `validateBackupImport`; wrong passphrase → `WRONG_PASSPHRASE`, DSH mismatch →
    `DSH_VERSION_MISMATCH`, truncated/raw-ZIP/extra-entry/no-ZIP → 
-   `MALFORMED_ARCHIVE`/`NOT_ENCRYPTED`, each with `preview:null` and
+   `MALFORMED_ARCHIVE`/`NOT_ENCRYPTED`, and a non-`dsh-desktop` archive source
+   → `MALFORMED_ARCHIVE`, each with `preview:null` and
    `applyPlan:null`; target `package.json`/`cordis.patch.yml` byte-identical
    before/after; `service.applyImport` is undefined. Separation: static scan of
    `src/backup/*.mjs` for WebDAV/vault-store usage plus settings-file key scan.

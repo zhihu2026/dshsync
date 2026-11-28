@@ -85,6 +85,13 @@ export async function validateBackupImport(bytes, options = {}) {
     throw error;
   }
 
+  if (snapshot.source?.kind !== 'dsh-desktop') {
+    return failure('MALFORMED_ARCHIVE', [{
+      code: 'INVALID_SOURCE',
+      message: 'archive source is not a DSH Desktop snapshot',
+    }]);
+  }
+
   const actual = snapshot.source?.dshVersion;
   if (actual !== expected) {
     return failure('DSH_VERSION_MISMATCH', [{
