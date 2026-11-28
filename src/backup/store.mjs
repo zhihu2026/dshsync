@@ -147,9 +147,10 @@ export function createBackupArchiveStore({
     try {
       bytes = await readFile(candidate.path);
     } catch {
-      const value = { status: 'corrupt', reason: 'unreadable' };
-      if (cache) rememberClassification(candidate, value);
-      return { value, fresh: false };
+      // A transient read failure (permissions, I/O) is not evidence that the
+      // archive is bad: never cache it, and let cadence count the row as
+      // still unresolved so a recovered file is retried later.
+      return { value: { status: 'unclassified', reason: 'temporarily-unreadable' }, fresh: false };
     }
     const classification = await classify({ bytes, name: candidate.id });
     const value = {
@@ -545,6 +546,10 @@ export function createBackupArchiveStore({
           unresolved += 1;
           continue;
         }
+      }
+      if (classification.status === 'unclassified') {
+        unresolved += 1;
+        continue;
       }
       if (classification.status === 'ok') {
         if (unresolved > 0) continue;

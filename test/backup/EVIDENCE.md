@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 6)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 7)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -164,6 +164,29 @@ not ok 3 - automatic cadence progresses within budget without prior Verify
   second tick still reported unresolved 250 instead of advancing to 50
 ```
 
+### review-f RED on exact parent 3e7e69a
+
+`review-f.test.mjs` was authored first and run against
+`3e7e69abebf0ed036cc9cb29c8a8a23a2e128231`:
+
+```sh
+node --test 'test/backup/review-f.test.mjs'
+```
+
+`/tmp/m11-reviewf-red.log`: **0 pass / 2 fail**.
+
+```
+not ok 1 - a recovered read failure is retried and cadence stays not-due
+  list showed 'corrupt' (parent cached the read failure) and cadence 'empty'
+not ok 2 - unreadable rows consume no authentication budget during recovery
+  cadence returned 'empty' with unresolved 0 instead of inconclusive/1
+```
+
+Replaying the reviewer's exact scenario on the parent: a 20-second-old durable
+backup, `listVersions()` while the archive is mode 000, restore to 0600 — the
+parent then listed `corrupt`, cadence returned `empty`, and the hourly tick
+published a second archive (the pre-fix behaviour this round removes).
+
 ## GREEN
 
 Final scoped run:
@@ -173,16 +196,16 @@ node --test 'test/backup/*.test.mjs'
 ```
 
 ```
-1..59
-# tests 59
-# pass 59
+1..61
+# tests 61
+# pass 61
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
 ```
 
-(`/tmp/m11-scoped-reviewe3.log`.)
+(`/tmp/m11-scoped-reviewf2.log`.)
 
 Full available suite:
 
@@ -191,29 +214,20 @@ node --test 'test/*/*.test.mjs'
 ```
 
 ```
-1..588
-# tests 588
-# pass 585
+1..590
+# tests 590
+# pass 587
 # fail 0
 # cancelled 0
 # skipped 3
 # todo 0
 ```
 
-(`/tmp/m11-full-reviewe.log`.) The 3 skips are the pre-existing stock Apache
+(`/tmp/m11-full-reviewf.log`.) The 3 skips are the pre-existing stock Apache
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification (`git archive` of **8e89957** extracted to
-`/tmp/m11-tip7`, no `.git`, no build outputs):
-
-```sh
-cd /tmp/m11-tip7
-node --test 'test/backup/*.test.mjs'   # 59 pass, 0 fail, 0 skipped
-node --test 'test/*/*.test.mjs'        # 588 tests, 585 pass, 3 pre-existing skips, 0 fail
-```
-
-(`/tmp/m11-tip7-scoped.log`, `/tmp/m11-tip7-full.log`.)
+Committed-tip verification is recorded after the final review-f commit below.
 
 ## review-b fixes and their regressions
 
@@ -381,6 +395,28 @@ node --test 'test/*/*.test.mjs'        # 588 tests, 585 pass, 3 pre-existing ski
    authentication bound `classificationLimit`; README documents the behaviour
    at these limits. Destructive retention remains fresh/identity-checked.
 4. M7 was notified of the public Verify-oversize and cadence-progress contract.
+
+## review-f fixes and their regressions
+
+1. **Transient read failures are retryable, never definitive corruption.**
+   `classifyCandidateWithSource` no longer caches `readFile` failures as
+   `corrupt/unreadable`. It returns a non-cached
+   `{status:'unclassified', reason:'temporarily-unreadable'}` observation, and
+   `latestValidVersion` counts such rows as unresolved, so cadence cannot decide
+   `empty`/`ok` past a temporarily unreadable newest version. A recovered file is
+   re-read on the next list/cadence probe and reported with its real status; DTO
+   identity fields (name, createdAt, size) stay coherent. Oversized rows remain
+   deterministically corrupt, the per-probe authentication budget and the 4096
+   observation capacity are unchanged, and destructive retention still
+   re-authenticates fresh content.
+   Regressions: "a recovered read failure is retried and cadence stays not-due"
+   (mode 000 during list → `unclassified/temporarily-unreadable`, cadence
+   inconclusive/1; restore 0600 → list `ok` with unchanged identity, cadence
+   `ok` at the original timestamp, tick `not-due`, only the original archive
+   remaining and reopenable) and "unreadable rows consume no authentication
+   budget during recovery" (inconclusive with `scanned:0, unresolved:1` under
+   cap 1; disabled tick publishes nothing; after recovery cadence `ok` and tick
+   `not-due`).
 
 ## Changed behavior covered by ordinary tests
 
