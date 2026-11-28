@@ -554,9 +554,12 @@ GREEN：`test/sync/reviewer-l-ordinary.mjs` 21/21。
 
 评审指出原任务一指定的错口令行为缺少独立 RED（只有回溯弱化基线）。新增 `test/sync/m18-passphrase-bytes.harness.mjs`：错口令时预览与应用都必须返回 `passphrase`，本机字节与服务器文件集合逐字节不变，并在同一环境下确认正确口令仍能预览（证明拒绝来自口令而非坏环境）。
 
-RED：在精确父提交 `8cfde64` 的临时副本 `/tmp/m6-pass-red2` 里只弱化口令门禁（`readRemote` 把解密失败当作空的可用快照、peer 的 `invalid-mac`/`rejected` 门禁关闭），该用例失败：期望 `passphrase`，实际得到 `unexpected`。GREEN 在未弱化的代码上通过。
+关于 RED，需要如实区分两件事：
 
-结果：隔离 harness 151 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+- 原始实现期间不存在可运行的协调层，因此「协调层拒绝错口令」这一行为的 contemporaneous RED 无法重建；早期记录里的 5 处弱化只覆盖其他行为。
+- 能做的是**灵敏度探针**，不是原实现 RED：在精确父提交 `8cfde64` 的临时副本 `/tmp/m6-pass-red2` 里只关闭口令门禁（`readRemote` 把解密失败当作空的可用快照、peer 的 `invalid-mac`/`rejected` 门禁关闭），该用例失败：期望 `passphrase`，实际得到 `unexpected`，说明断言确实依赖该门禁；未弱化的代码上通过。此探针仅作灵敏度证据，不计入 R16–R19 的原实现 RED。
+
+结果：隔离 harness 178 项通过、0 项失败、0 项跳过（含 R19 后新增的 6 条）；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
 
 ## R19（tower 精确提交复核）修复证据
 
