@@ -1762,3 +1762,46 @@ package** rather than only against the source tree.
 
 Finality is still pending M6 review; no live DAV, no real credentials or
 profile, no DSH launch, quit or profile swap was performed.
+
+## 36. One destination derivation: approval, saved binding and refresh
+
+At code tip `4550b73` on main `9b9af955`.
+
+**Two blockers for the user's exact flow** (`http://192.168.1.200:8080/` plus
+the default `dsh备份`) were found and fixed:
+
+- **The approval used the wrong URL.** The visible approval and the approve
+  action computed the plain-HTTP key from the **raw draft address**, while the
+  owner checks it against the **effective child URL**. The page therefore
+  offered to approve a URL the owner would never accept, and the user's flow
+  could not complete.
+- **The path split kept the leading empty segment.** `path.split('/')` on
+  `/dsh%E5%A4%87%E4%BB%BD` yields `["", "dsh备份"]`, so every endpoint except the
+  server root looked unsafe and no approval could be produced at all. The path
+  is now split **after** the leading slash, matching the owner's own
+  `canonicalPath`.
+
+**One derivation.** `effectiveDestination` is the single source for the
+displayed destination, the plain-HTTP approval, the saved binding and the
+asserted `expectedUrl`, so those four can no longer disagree. The owner side
+gained the matching rule in `resolveCollection`: an address that already names
+the collection is used as it is, so it is never given a second child.
+
+**Refresh, existing and named bindings.** A refresh hydrates the stored
+effective base URL *and* the collection named by its last segment, so
+re-saving an already-saved binding appends nothing. A pre-existing custom URL
+keeps its own folder name and is not silently given the default one. Explicit
+edits remain possible: an owner who types a different address keeps the
+collection draft they chose.
+
+**Combined Connect.** A Connect that changes the binding now clears the cached
+receipts and the preview consent, exactly as the standalone save does.
+
+**Test pins.** `test/plugin` 225, `test/vault` 299 (3 pre-existing
+stock-Apache skips), `test/backup` 72. RED→GREEN verified by reverting the
+fixes: without them 4 client tests fail, including the user's approve → save
+→ provision flow, and the combined-Connect receipt test fails when the
+clearing is removed.
+
+No live service, no real credentials or profile, no Desktop launch, quit,
+relaunch or mutation.
