@@ -296,3 +296,87 @@ test('real M4 → M6 → M5 pending-journal binding or verified rollback after a
   await w.states[B].write(beforeState);
 });
 
+
+test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal with exact identity and rollback', { skip: SKIP_REAL }, async (t) => {
+  const fixture = await makeFixture({ patch: [
+    '- id: fs-check',
+    `  name: "${plugin}"`,
+    '  config:',
+    '    watch: true',
+    '',
+  ].join('\n') });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const tx = await createTransaction(fixture);
+  const liveTarget = async () => {
+    const full = await fixture.inventory();
+    return { roots, installed: full.plugins, localMappings: [], rows: full.rows, bundleOrder: full.bundleOrder };
+  };
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: async () => {
+      const full = await fixture.inventory();
+      const rows = full.rows.filter((entry) => entry.id === row.id);
+      const inventory = { ...full, plugins: [], bundleOrder: [], rowOrder: [row.id], rows };
+      return snapshot.captureSnapshot({ profileDir: fixture.profileDir, dshVersion: version, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], inventory, pluginConfigs: rows });
+    },
+    projectSnapshot: snapshot.projectSnapshot,
+    target: liveTarget,
+    transaction: tx,
+  });
+  const w = await setupWorld(t, { desktopB: port });
+  const current = await port.capture();
+  const body = Buffer.from('server agents\n');
+  const digest = snapshot.sha256Digest(body);
+  const fileValue = { root: 'agents-home', path: 'AGENTS.md', contentDigest: digest, mode: 0o644 };
+  const file = { key: 'file:instruction/agents-home/AGENTS.md', kind: 'file', category: 'instruction', value: fileValue, fingerprint: snapshot.itemFingerprint('file', fileValue), ref: `blob:${digest}` };
+  const blobs = new Map(current.blobs); blobs.set(digest, body);
+  await w.publishDirect({ items: [...current.items, file], blobs });
+  const preview = await w.engines[B].preview();
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const applied = await w.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'pending', JSON.stringify(applied));
+  const journalStatus = await tx.status();
+  const journal = journalStatus.transaction;
+  assert.ok(journal, JSON.stringify(journalStatus));
+  const state = await w.states[B].read();
+  assert.equal(journal.id, state.operation.desktopTransactionId);
+  assert.equal(journal.direction, 'apply');
+  assert.equal(journal.planRevision, state.operation.planRevision);
+  assert.equal(journal.dshVersion, state.operation.localDshVersion);
+  assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
+  assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
+  assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
+  const journalBefore = JSON.stringify(journalStatus.transaction);
+  const inLockMismatch = await tx.recover({ expectedTransaction: { id: 'wrong-in-lock-id' } });
+  assert.equal(inLockMismatch.status, 'rejected', JSON.stringify(inLockMismatch));
+  assert.equal(inLockMismatch.code, 'desktop-transaction-mismatch');
+  assert.equal(inLockMismatch.targetUntouched, true);
+  assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
+  const targetPath = join(roots['agents-home'], 'AGENTS.md');
+  const targetBefore = await readFile(targetPath, 'utf8');
+  const mismatched = await w.states[B].read();
+  mismatched.operation.desktopTransactionId = 'wrong-transaction-id';
+  await w.states[B].write(mismatched);
+  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
+  const blocked = await fresh.recover();
+  assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+  assert.equal(blocked.code, 'desktop-transaction-mismatch');
+  assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
+  assert.equal(await readFile(targetPath, 'utf8'), targetBefore);
+  const restored = await w.states[B].read();
+  restored.operation.desktopTransactionId = journal.id;
+  await w.states[B].write(restored);
+  const rolled = await fresh.recover({ rollbackAfterQuit: true });
+  if (rolled.status === 'blocked' && rolled.code === 'desktop-rolled-back') {
+    assert.equal((await w.states[B].read()).operation, null);
+    assert.equal((await tx.status()).transaction, null);
+  } else {
+    assert.equal(rolled.status, 'unknown', JSON.stringify(rolled));
+    assert.equal(rolled.code, 'desktop-needs-attention');
+    assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
+    assert.equal((await w.states[B].read()).operation.desktopTransactionId, journal.id);
+    assert.equal(await readFile(targetPath, 'utf8'), targetBefore);
+  }
+});

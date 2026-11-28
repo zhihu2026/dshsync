@@ -1889,6 +1889,7 @@ export function createSyncEngine(ports = {}) {
           expectedLocalDigest: approvedTransactionDigest ?? approvedLocalDigest,
           approvedSnapshotDigest,
           approvedLocalDigest,
+          expectedAfterSnapshotDigest,
           dshVersion: context.local.dshVersion,
           actions: localActions.map(({ previousLocal, ...action }) => action),
           affected: affectedSet(localActions, context.local),
@@ -3402,6 +3403,7 @@ export function createSyncEngine(ports = {}) {
             const recoverInput = {
               ...(recoveryExpectedTransaction === null ? {} : { expectedTransaction: recoveryExpectedTransaction }),
               ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }),
+              ...(options.rollbackAfterQuit === true ? { rollbackAfterQuit: true } : {}),
             };
             recovered = await desktop.recover(Object.keys(recoverInput).length === 0 ? undefined : recoverInput);
           } catch (error) {

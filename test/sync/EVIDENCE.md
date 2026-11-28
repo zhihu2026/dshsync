@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 108
-# pass 108
+# tests 109
+# pass 109
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -40,7 +40,7 @@ node --test test/sync/*.test.mjs
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 108/108 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 109/109 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `33d717e`、M5 R7 `2284bfc`、M10 `f727960` → **108 tests / 108 pass / 0 fail / 0 skip**。
+- harness：M4 `33d717e`、M5 R7 `2284bfc`、M10 `f727960` → **109 tests / 109 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -395,10 +395,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - M5 reviewer-h：restart-pending evidence 仍 provisional，M6 只透传 trusted Host 证据并 fail closed；真实 M4→M6→M5 expected-journal recovery 与 M7/M8 packaged F1/F2 尚未运行。
 
 
-## R11（实际 M4→M6→M5 交易尝试）证据
+## R11（实际 M4→M6→M5 pending journal）证据
 
-- pin：M4 merged `33d717e`、M5 R7 `2284bfc`、M10 `f727960`。harness 108/108；直接 81/12/69。
-- 新 harness 测试使用真实 M4 capture/projection + 真实 M5 transaction（离线 fixture），不是 spy：远端加入一个合规 registry 包，B 首次采用先生效；本机实际执行到 M5 的安装/校验路径。
-- 当前结果：M5 返回 `staged-content-mismatch`（其 staging 指纹与 fixture 生成的包树不匹配），随后普通验证失败回滚；M6 得到 `unknown/local-apply-unknown`，真实 M5 `transaction.status()` 无 pending journal，patch 字节未变化。该分支作为“普通安装失败后的 verified rollback、零本机改动”证据保留。
-- 未达成：正向 pending live journal 未出现，因此无法从真实 M5 journal 观察 `semanticIdentity` 持久化、exact `expectedTransaction`、mismatch no-op 和 replay；测试已保留 pending 分支（若真实 M5 产出 journal，则读实际 status、semanticIdentity、错误 id mismatch 不 mutate、恢复前 journal/patch 不变）。
-- 依赖：M5 的 restore/restart 或 staging 指纹契约需给出可验证的普通 pending 交易（非暂停/worker），或由 M5 提供正确的 fixture 包树指纹；当前 restart 证明也 provisional（reviewer-h）。
+- pin：M4 merged `33d717e`、M5 R7 `2284bfc`、M10 `f727960`；harness 109/109，direct 81/12/69。
+- 真实 M4 capture/projection → M6 actual port → M5 actual offline writer（无 verifyNow）文件-only apply：M5 返回 `restart-pending` 并留下 `.dshsync/transaction.json`；M6 apply 为 `pending`，目标文件按 M5 写入。
+- 实际 `transaction.status()` 返回 journal `id/direction/planRevision/dshVersion/state/startedAt/envelopeDigest` 与 `approvedSnapshotDigest/approvedLocalDigest/expectedAfterSnapshotDigest`；全部等于 M6 durable operation 的 `desktopTransactionId/localDshVersion` 与 semantic digests。`desktop-port` 已在 apply 中发送 `semanticIdentity`。
+- 真实 M5 在锁内以错误 `expectedTransaction.id` 调用 `recover` → `rejected/desktop-transaction-mismatch`、`targetUntouched:true`，journal 字节不变、目标文件不变。M6 recovery 用错误持久化 id → `blocked/desktop-transaction-mismatch`，journal/patch 不变。
+- `recover({rollbackAfterQuit:true})` 在当前 R7 `2284bfc` 仍返回 `unknown/desktop-needs-attention`（R8 的 rollback-after-quit 尚未发布），M6 pending/journal 与目标文件均未改变；该分支保留为 negative。完成后 coordinator operation 仍是原 pending，未误清。
+- 另一真实 package install fixture 到达 M5 后因 staging 指纹不匹配触发普通 verify 失败回滚，`status().transaction` null、patch 未变；作为真实 rollback 证据。
+- 未完成：R8 rollbackAfterQuit、trusted Host/restart 激活（reviewer-h provisional）；M7/M8 packaged F1/F2 未运行。
