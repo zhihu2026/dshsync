@@ -449,3 +449,19 @@ The N0 hold then verified B materialized `agents/AGENTS.md`,
 marker and mode `0644`, and the remote fingerprint stayed
 `ec09da17…48c4` (zero follower publication). N0 PASS, 11/11; the test
 instances exited normally (0 test processes remained, user PID 14056 alive).
+
+## Fourteenth checkpoint: P20 provenance on M5 R8 and native welcome wording
+
+- P20 on package `42908a4b…` (M7 `3bfdbb5`, M4 `33d717e`, M5 `bcac71b`,
+  M6 `069775a` branch diagnostic) still stops at the publisher preview with
+  `{status:"blocked", code:"unexpected", message:"同步操作失败。"}` and
+  `lastResult=null`. Owner `pluginInventory/list` returns 207 `entries`; the
+  managed row is `include:agent-instructions` /
+  `@deepseek-ai/dsh-agent-instructions`, `enabled:false`, meta keys only
+  `title/description`, no `source`/`contentFingerprint`. The owner DTO is a
+  different view from M5's adapter inventory, so it cannot by itself prove the
+  R8 provenance fields; the masked `unexpected` remains the exact blocker.
+- Native welcome on rc.5 rendered `添加 API Key` then `稍后配置` (not
+  `稍后再试`); no exit confirmation was present for the disposable instance,
+  so the user-supplied “退出 first” step had nothing to accept. Actual steps
+  are recorded in the thirteenth checkpoint; no ordinary app was touched.
