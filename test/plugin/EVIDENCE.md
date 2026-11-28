@@ -675,16 +675,18 @@ blocked pending the M6 fix; real capture fixture follows after unblock.
 
 ## 19. First-join mode contract, plain-preview precondition, and real M4 helper proof
 
-Pins for the disposable proof: M7 `5206605`, M4
-`fd049defff52b0ebcfb9c0eaf81435fd386ce177`, M5 `c377b5f`, M6 `ca1c596`,
-M10 `f727960`, plan `ff10882`. Unmerged source is referenced diagnostically;
+Pins for the disposable proof: M7 `db0ce91`, M4
+`67dd9524c53565cfc29fe0f0e3d1092d96bfa22b`, M5 `c377b5f`, M6 `cfd7a88`,
+M10 `f727960`, plan `ff10882`. M5's later R5 `6a80e4c` changes no service
+shape M7 consumes; M7 still passes the real loader/pluginPackages/bootId and
+does not build bundle order itself. Unmerged source is referenced diagnostically;
 only M7 files are in this branch.
 
 ### 19.1 Follow waits, Two-way seeds (M6 ca1c596)
 
 Tower selected the product behavior: an empty server in follow mode waits and
 never seeds; the first upload requires the owner to switch Mode to Two-way and
-preview again. M6 `ca1c596` supplies
+preview again. M6 `ca1c596` (unchanged at `cfd7a88`) supplies
 `confirmation.kind:'waiting-for-initial-snapshot'`,
 `waitingForInitialSnapshot:true`, `seedRequired:false`, and top-level
 `guidance.code:'waiting-for-initial-snapshot'`; bidirectional remains
@@ -748,12 +750,12 @@ no service signature changed. The mount regression now asserts the real
 non-empty, trimmed `bootId`; absent services are not fabricated. M7 surfaces no
 new DTO for loaded evidence.
 
-### 19.4 Real M4 `fd049de` helper: pack, install, execute, owner capture
+### 19.4 Real M4 `67dd952` helper: pack, install, execute, owner capture
 
 Assembly built from git objects (M8 assembler, read-only), then a normal
 `npm pack --ignore-scripts` (no build step):
-77 files, 263,954 bytes, SHA-256
-`1feb3ae04fa4ac5929ac5e2b9318093e8c772729faf4269cf62260a9bf69d47d`.
+77 files, 267,037 bytes, SHA-256
+`f9384672ad4ea92108992463c0dd5ceb8b5e44046fb771bfc2232210bdb85697`.
 
 Tarball and binary:
 - `package/src/snapshot/native/anchor-read` is `-rwxr-xr-x`, 68,648 bytes;
@@ -764,9 +766,9 @@ Tarball and binary:
 - `codesign -dv`: ad-hoc/linker-signed, `Signature=adhoc`; `xattr` shows only
   `com.apple.provenance`, no `com.apple.quarantine`.
 - `verify-native.sh`: executable, both slices present, `BUILD.sha256` matches
-  `anchor_read.c` (`ba42d510…22`) and `anchor-read` (`3e981e68…df`), matching
-  M4's reported hashes. Rebuild reproducibility is M4's claim; M7 verified the
-  committed artifact and record, not a rebuild.
+  `anchor_read.c` (`d1963256…8f`) and `anchor-read` (`017b8b56…ad`), matching
+  M4's reported `67dd952` hashes. Rebuild reproducibility is M4's claim; M7
+  verified the committed artifact and record, not a rebuild.
 
 Disposable isolated rc.5 proof (two fresh instances, own homes/agents/user-data,
 loopback WsgiDAV, no user profile/credential/workspace):
