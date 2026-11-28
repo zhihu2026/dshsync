@@ -374,14 +374,22 @@ plan `ff10882`; native helper `6d67bc32…`, 0755). Run roots are canonical
   (automatic ticks correctly conflicted), and a 2×interval window was too
   short because the peer revision only lands on a device's next tick; the run
   now waits three intervals.
-- P22 added (open owner preview): manual conflict preview on the follower,
-  enable real 3-minute follow, verify one tick does not publish or change local
-  bytes, then apply the original preview revision with explicit local choices.
-  This is owner-RPC semantics, not a native page pass.
+- P18 PASS (`-mVF4Rc`): two real automatic ticks left the same-item conflict
+  paused; remote fingerprint unchanged and local conflict bytes intact.
+- P22 owner semantics: enabling Follow is itself a settings change, so it must
+  happen before the manual preview. With that order, P22 FAILS on M7
+  `ebe1ab8` (`DSHSYNC_RECONNECT_REQUIRED`, run `-iHy3ut`/`-WqDbXx` predecessor)
+  but PASSES on M7 `af6eda7`/`ce62fb47…` (`-WqDbXx`): one real blocked tick
+  keeps the preview/choices/consent, and the original revision then applies
+  with explicit local choices. This is owner-RPC semantics, not a native page
+  pass.
 - Managed provenance: `readOwnerInventory` (real owner
   `pluginInventory/list`) is now exposed to P20 and its failure message prints
-  a bounded audit of the managed row (`id/name/version/enabled/sourceKind/
-  fingerprint`). M5 R8 `bcac71b` says installed dependencies outside bundle
+  a bounded audit of the managed row. At old M5 `2284bfc` the owner DTO has
+  207 `entries`; `include:agent-instructions` / `@deepseek-ai/dsh-agent-instructions`
+  is `enabled:false` and its meta exposes only `title/description`, no
+  `source`/`contentFingerprint`. Publisher preview fails with the masked
+  envelope `{status:"blocked", code:"unexpected"}` and `lastResult=null`. M5 R8 `bcac71b` says installed dependencies outside bundle
   selection now carry computed `source` and `contentFingerprint`; a candidate
   package `42908a4b…` (M7 `3bfdbb5`, M5 `bcac71b`, M6 `069775a`) is assembled
   for that retest. Note M6 `069775a` is a branch diagnostic, not merged; final
@@ -397,3 +405,19 @@ plan `ff10882`; native helper `6d67bc32…`, 0755). Run roots are canonical
 
 Still pending: P17/P18 final scheduler runs, P22, P20 on old/new provenance pins,
 P8/P12/P13/P15, and the final P1–P21 matrix on a final merged package.
+
+
+## Twelfth checkpoint: native renderer, quit-modal triage, exact process ownership
+
+- The user-visible quit/welcome window belonged to disposable orphaned test
+  app `dqBLHg` (parent 1, no `report.json`, test-only user-data), plus a second
+  orphan from completed run `FSfkz4`. The ordinary user app PID 14056 was only
+  identified, never signalled. No UI quit/close action was sent; after recording
+  ownership, only those two orphaned test engines were terminated. No live run
+  was interrupted and no data outside `/private/tmp/dshsync-acc-*` was removed.
+- Native renderer on a disposable instance: normally served UI → sidebar
+  “插件” → “已安装插件” → “查看 dshsync” renders the real dshsync
+  v0.1.0-rc.1 plugin page (version, sync documentation, installed row). The page
+  detail view did not render the connect/preview/apply controls, so this is
+  renderer reachability, not a native sync-page pass. No token or cookie was
+  recorded; no user profile was used.

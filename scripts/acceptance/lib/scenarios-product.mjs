@@ -1336,20 +1336,26 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         if (typeof session.readOwnerInventory !== 'function') return { skipped: 'no-inventory-reader' }
         try {
           const inventory = await session.readOwnerInventory(instance)
-          const rows = Array.isArray(inventory?.rows) ? inventory.rows : []
-          const plugins = Array.isArray(inventory?.plugins) ? inventory.plugins : []
-          const managed = [...rows, ...plugins]
-            .filter(entry => String(entry?.id ?? entry?.name ?? '').includes('acceptance-managed-agent-instructions'))
+          const entries = Array.isArray(inventory?.entries) ? inventory.entries : []
+          const summarize = entry => ({
+            entryId: entry.entryId ?? null,
+            moduleName: entry.moduleName ?? null,
+            enabled: entry.enabled ?? null,
+            fiberPhase: entry.fiberPhase ?? null,
+            metaKeys: Object.keys(entry.meta ?? {}).slice(0, 14),
+            sourceKind: entry.meta?.source?.kind ?? entry.source?.kind ?? null,
+            hasFingerprint: typeof entry.meta?.source?.contentFingerprint === 'string'
+              || typeof entry.meta?.contentFingerprint === 'string'
+              || typeof entry.source?.contentFingerprint === 'string',
+            keys: Object.keys(entry ?? {}).slice(0, 14),
+          })
+          const related = entries
+            .filter(entry => /agent-instructions|acceptance|managed|dsh-agent/i.test(
+              `${String(entry?.entryId ?? '')} ${String(entry?.moduleName ?? '')} ${String(entry?.meta?.name ?? '')}`))
             .slice(0, 4)
-            .map(entry => ({
-              id: entry.id ?? null,
-              name: entry.name ?? null,
-              version: entry.version ?? null,
-              enabled: entry.enabled ?? null,
-              sourceKind: entry.source?.kind ?? null,
-              fingerprint: typeof entry.source?.contentFingerprint === 'string' || typeof entry.contentFingerprint === 'string',
-            }))
-          return { rows: rows.length, plugins: plugins.length, managed, keys: Object.keys(inventory ?? {}).slice(0, 10) }
+            .map(summarize)
+          const sample = entries.slice(0, 3).map(summarize)
+          return { entries: entries.length, related, sample, keys: Object.keys(inventory ?? {}).slice(0, 10) }
         } catch (error) {
           return { error: typeof error?.code === 'string' ? error.code : String(error?.message ?? '').slice(0, 100) }
         }
@@ -1359,7 +1365,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       await session.rpcA.updateSettings({ categories: { plugins: true } })
       const plan = await session.rpcA.preview({})
       assert(plan?.plan?.revision !== undefined,
-        `no plan to publish the portable field preview=${JSON.stringify(plan ?? null).slice(0, 900)} inventoryA=${JSON.stringify(auditA)} inventoryB=${JSON.stringify(auditB)}`)
+        `no plan to publish the portable field preview=${JSON.stringify(plan ?? null).slice(0, 900)} inventoryA=${JSON.stringify(auditA)} inventoryB=${JSON.stringify(auditB)} lastA=${JSON.stringify((await session.rpcA.status().catch(() => null))?.lastResult ?? null).slice(0, 300)}`)
       await session.rpcA.apply({ revision: plan.plan.revision })
       const pulled = await session.rpcB.preview({})
       const statusB = await session.rpcB.status().catch(() => null)
@@ -1559,15 +1565,22 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(previewB?.plan?.status === 'conflict', `open-preview follower ${String(previewB?.plan?.status)}`)
         const conflicted = previewB.plan.conflicts ?? []
         assert(conflicted.length > 0, 'open conflict preview has no conflict entries')
-        const beforeBytes = readFileSync(fileB, 'utf8')
+        // Follow is a settings change; enable it first, then open the manual
+        // preview that must survive the subsequent scheduled blocked tick.
         await session.rpcB.follow({ enabled: true, intervalMinutes: 3 })
+        const previewOpen = await session.rpcB.preview({})
+        assert(previewOpen?.plan?.status === 'conflict',
+          `preview after enabling follow ${String(previewOpen?.plan?.status)}`)
+        const openConflicts = previewOpen.plan.conflicts ?? []
+        assert(openConflicts.length > 0, 'open preview after follow has no conflict entries')
+        const beforeBytes = readFileSync(fileB, 'utf8')
         await new Promise(resolve => setTimeout(resolve, session.followWaitMs))
         assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteBefore,
           'a blocked scheduled tick published to the remote')
         assert(readFileSync(fileB, 'utf8') === beforeBytes, 'a blocked scheduled tick changed local bytes')
         const applied = await session.rpcB.apply({
-          revision: previewB.plan.revision,
-          choices: conflicted.map(conflict => ({ key: conflict.key, choice: 'local' })),
+          revision: previewOpen.plan.revision,
+          choices: openConflicts.map(conflict => ({ key: conflict.key, choice: 'local' })),
         })
         assert(['applied', 'pending'].includes(applied?.status),
           `original preview after a tick ${String(applied?.status)} code=${String(applied?.code)}`)
