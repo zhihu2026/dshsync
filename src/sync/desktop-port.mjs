@@ -265,15 +265,37 @@ export function buildDesktopPort(options = {}) {
         action: 'delete',
       }));
     const projectedOmissions = files.omissions ?? [];
+    const SAFE_ROOT_NAME = new Set(['dsh-home', 'agents-home']);
+    const safeNameOf = (entry) => (SAFE_ROOT_NAME.has(entry.scope) ? entry.scope : null);
     const unsafeOmission = projectedOmissions.some((entry) => {
-      if (deletedFiles.some((file) => file.path === entry.path || file.root === entry.scope)) return true;
-      return [...changedFiles].some((key) => key.includes(entry.path ?? '') || (entry.scope && key.includes(entry.scope)));
+      if (entry.category === 'global') return true;
+      if (entry.category !== undefined && entry.category !== 'instruction' && entry.category !== 'skill') return false;
+      const overlaps = (file) => {
+        if (entry.category !== undefined && file.category !== entry.category) return false;
+        if (entry.scope !== undefined && entry.scope !== file.root) return false;
+        if (!entry.path) return true;
+        return file.path === entry.path || file.path.startsWith(`${entry.path}/`);
+      };
+      if (deletedFiles.some(overlaps)) return true;
+      return [...changedFiles].some((key) => {
+        const item = resultByKey.get(key) ?? currentByKey.get(key);
+        return item?.kind === 'file' && overlaps(item.value);
+      });
     });
     if (unsafeOmission) {
       return {
         status: 'rejected',
         code: 'projection-incomplete',
-        refusals: projectedOmissions.map((entry) => ({ area: 'file', reason: entry.reason, path: entry.path ?? null })),
+        refusals: projectedOmissions
+          .filter((entry) => entry.category === 'global'
+            || (entry.category === undefined || entry.category === 'instruction' || entry.category === 'skill'))
+          .slice(0, 20)
+          .map((entry) => ({
+            area: 'file',
+            reason: entry.reason,
+            ...(entry.category === undefined ? {} : { category: entry.category }),
+            ...(safeNameOf(entry) === null ? {} : { name: safeNameOf(entry) }),
+          })),
       };
     }
     const writes = (files.writes ?? [])

@@ -412,3 +412,35 @@ test('M4 protected target rows are refused by the bridge before M5', { skip: sna
   assert.equal(result.code, 'projection-blocked');
   assert.equal(m5Called, false);
 });
+
+test('plugin provenance omissions do not block file effects; global omissions do with safe refusals', async () => {
+  const make = (omissions) => {
+    let committed = false;
+    const port = buildDesktopPort({
+      profileDir: '/tmp/profile',
+      dshVersion: '0.2.2-rc.5',
+      captureSnapshot: async () => fakeSnapshot(),
+      projectSnapshot: ({ snapshot }) => ({
+        files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: Buffer.from('v2\n'), mode: 0o644 }], omissions },
+        plugins: { actions: [], blocked: false },
+        configs: { rows: [], changes: [], applied: [], blocked: false },
+        blocked: false,
+        snapshot,
+      }),
+      transaction: { async apply() { committed = true; return { status: 'committed' }; } },
+    });
+    return { port, committed: () => committed };
+  };
+  const plugin = make([{ category: 'plugin', scope: 'dshsync-acceptance', reason: 'provenance-unverified' }]);
+  const current = await plugin.port.capture();
+  const item = structuredClone(current.items.find((entry) => entry.key.startsWith('file:instruction')));
+  item.value.contentDigest = 'sha256:v2';
+  const ok = await plugin.port.apply({ actions: [{ key: item.key, kind: 'file', action: 'restore', item }], blobs: new Map([['sha256:v2', Buffer.from('v2\n')]]) });
+  assert.deepEqual({ status: ok.status, committed: plugin.committed() }, { status: 'committed', committed: true });
+
+  const global = make([{ category: 'global', scope: '$', reason: 'private-boundary-unavailable' }]);
+  const blocked = await global.port.apply({ actions: [], blobs: new Map() });
+  assert.equal(blocked.status, 'rejected');
+  assert.equal(blocked.code, 'projection-incomplete');
+  assert.deepEqual(blocked.refusals, [{ area: 'file', reason: 'private-boundary-unavailable', category: 'global' }]);
+});

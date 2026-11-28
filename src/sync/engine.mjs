@@ -251,6 +251,20 @@ export function createSyncEngine(ports = {}) {
     return passphrase;
   }
 
+  function sanitizeRefusals(refusals) {
+    if (!Array.isArray(refusals)) return undefined;
+    const allowed = new Set(['area', 'reason', 'key', 'name', 'category']);
+    return refusals.slice(0, 20).map((entry) => {
+      const out = {};
+      for (const [key, value] of Object.entries(entry ?? {})) {
+        if (!allowed.has(key)) continue;
+        if (typeof value === 'string' && value.length > 0 && value.length <= 200) out[key] = value;
+        else if (value === null) out[key] = null;
+      }
+      return out;
+    }).filter((entry) => typeof entry.reason === 'string');
+  }
+
   function fault(operation, error, extra = {}) {
     const mapped = describeError(error);
     const devices = Array.isArray(mapped.details?.devices)
@@ -1968,11 +1982,11 @@ export function createSyncEngine(ports = {}) {
         op.reason = result.code ?? 'rejected';
         op.transaction = null;
         state.operation = op;
-        return { status: 'pending', code: result.code ?? 'local-apply-rejected', message: '服务器已提交新快照，但本机应用被拒绝；本机未修改，请恢复后重新预览。', pending: sanitizePending(op), transaction: null };
+        return { status: 'pending', code: result.code ?? 'local-apply-rejected', message: '服务器已提交新快照，但本机应用被拒绝；本机未修改，请恢复后重新预览。', pending: sanitizePending(op), transaction: null, refusals: sanitizeRefusals(result.refusals) };
       }
       state.operation = null;
       state.localTransaction = null;
-      return { status: 'blocked', code: result.code ?? 'local-apply-rejected', message: '本机应用被拒绝，本机未修改。', pending: null, transaction: null };
+      return { status: 'blocked', code: result.code ?? 'local-apply-rejected', message: '本机应用被拒绝，本机未修改。', pending: null, transaction: null, refusals: sanitizeRefusals(result.refusals) };
     }
 
     if (status === 'rolled-back') {
