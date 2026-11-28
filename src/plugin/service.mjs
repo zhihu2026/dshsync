@@ -8,7 +8,8 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
-import { readFile, writeFile, stat } from 'node:fs/promises'
+import { open, readFile, writeFile, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { firstSeedOf } from './first-seed.mjs'
 import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
@@ -739,15 +740,23 @@ export class DshSyncService extends ServiceBase {
     this.backupServiceKey = ''
   }
 
-  projectVersions(versions) {
+  projectVersions(versions, offset = 0, limit = 50) {
     if (!Array.isArray(versions)) return []
-    return versions.slice(0, 200).filter(entry => entry !== null && typeof entry === 'object').map(entry => ({
+    const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
+    const size = Number.isSafeInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
+    return versions.slice(start, start + size).filter(entry => entry !== null && typeof entry === 'object').map(entry => ({
       id: typeof entry.id === 'string' ? entry.id : null,
       createdAtIso: typeof entry.createdAtIso === 'string' ? entry.createdAtIso : null,
       sizeBytes: Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes >= 0 ? entry.sizeBytes : 0,
       status: ['ok', 'locked', 'foreign', 'corrupt', 'unclassified'].includes(entry.status) ? entry.status : 'unclassified',
       ...(typeof entry.dshVersion === 'string' && entry.dshVersion.length <= 32 ? { dshVersion: entry.dshVersion } : {}),
     }))
+  }
+
+  deadlineIso(value) {
+    if (typeof value === 'string') return value
+    if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString()
+    return null
   }
 
   async backupStatusValue() {
@@ -778,20 +787,23 @@ export class DshSyncService extends ServiceBase {
     try {
       const service = await this.backupServiceOrThrow()
       const versions = await service.listVersions()
-      const safeVersions = this.projectVersions(versions)
-      const lastOk = safeVersions.find(entry => entry.status === 'ok')
+      const safeVersions = this.projectVersions(versions, 0, 50)
+      const lastOk = this.projectVersions(versions, 0, 200).find(entry => entry.status === 'ok')
       const schedule = typeof service.planSchedule === 'function'
         ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ? new Date(lastOk.createdAtIso) : null })
         : null
       return {
         ...base,
         versions: safeVersions,
+        versionsTotal: Array.isArray(versions) ? versions.length : 0,
+        versionsOffset: 0,
+        versionsLimit: 50,
         schedule: schedule === null ? null : {
           enabled: schedule.enabled === true,
           frequency: typeof schedule.frequency === 'string' ? schedule.frequency : null,
           intervalMs: Number.isSafeInteger(schedule.intervalMs) ? schedule.intervalMs : null,
           due: schedule.due === true,
-          nextDueAt: typeof schedule.nextDueAt === 'string' ? schedule.nextDueAt : null,
+          nextDueAt: this.deadlineIso(schedule.nextDueAt),
         },
       }
     } catch (error) {
@@ -802,11 +814,14 @@ export class DshSyncService extends ServiceBase {
   async armBackupTimer() {
     if (this.backupScheduler === null || typeof this.backupScheduler.configure !== 'function') return
     try {
-      const status = await this.backupStatusValue()
-      this.backupScheduler.configure({
-        enabled: status.available === true && status.directoryConfigured === true
-          && status.passphraseConfigured === true && status.settings?.enabled === true,
-      })
+      if (this.backupModule?.available !== true) return this.backupScheduler.configure({ enabled: false })
+      const directory = this.settings.get().backupDirectory
+      if (typeof directory !== 'string' || directory.length === 0) return this.backupScheduler.configure({ enabled: false })
+      const persisted = await this.backupModule.module.readBackupSettings(directory)
+      if (persisted?.enabled !== true) return this.backupScheduler.configure({ enabled: false })
+      const passphrase = await this.secrets.readBackupPassphrase()
+      if (typeof passphrase !== 'string' || passphrase.length === 0) return this.backupScheduler.configure({ enabled: false })
+      this.backupScheduler.configure({ enabled: true })
     } catch {
       this.backupScheduler.configure({ enabled: false })
     }
@@ -893,11 +908,20 @@ export class DshSyncService extends ServiceBase {
     })
   }
 
-  async backupList() {
+  async backupList(input) {
     this.owner()
     return await this.run('backupList', async () => {
-      const status = await this.backupStatusValue()
-      return { versions: status.versions ?? [], error: status.error ?? null }
+      const request = isPlainObject(input) ? input : {}
+      const offset = Number.isSafeInteger(request.offset) && request.offset >= 0 ? request.offset : 0
+      const limit = Number.isSafeInteger(request.limit) && request.limit >= 1 && request.limit <= 200 ? request.limit : 50
+      const service = await this.backupServiceOrThrow()
+      const versions = await service.listVersions()
+      return {
+        versions: this.projectVersions(versions, offset, limit),
+        total: Array.isArray(versions) ? versions.length : 0,
+        offset,
+        limit,
+      }
     })
   }
 
@@ -909,18 +933,15 @@ export class DshSyncService extends ServiceBase {
         throw new RemoteError('DSHSYNC_BACKUP_VERSION_INVALID', 'A backup version id is required', {})
       }
       const result = await service.verifyVersion(input.id)
-      const status = await this.backupStatusValue()
-      return {
-        verified: {
-          id: typeof result?.id === 'string' ? result.id : input.id,
-          status: typeof result?.status === 'string' ? result.status : 'unclassified',
-          ...(typeof result?.reason === 'string' ? { reason: result.reason } : {}),
-          sizeBytes: Number.isSafeInteger(result?.sizeBytes) ? result.sizeBytes : 0,
-          ...(typeof result?.dshVersion === 'string' ? { dshVersion: result.dshVersion } : {}),
-        },
-        versions: status.versions ?? [],
-        error: status.error ?? null,
+      const verified = {
+        id: typeof result?.id === 'string' ? result.id : input.id,
+        createdAtIso: typeof result?.createdAtIso === 'string' ? result.createdAtIso : null,
+        status: typeof result?.status === 'string' ? result.status : 'unclassified',
+        ...(typeof result?.reason === 'string' ? { reason: result.reason } : {}),
+        sizeBytes: Number.isSafeInteger(result?.sizeBytes) ? result.sizeBytes : 0,
+        ...(typeof result?.dshVersion === 'string' ? { dshVersion: result.dshVersion } : {}),
       }
+      return { verified, version: verified }
     })
   }
 
@@ -954,11 +975,24 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
         throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'Enter the absolute path of an encrypted .dshbackup file', {})
       }
-      let info
-      try { info = await stat(input.path) } catch { throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file is unavailable', {}) }
-      if (!info.isFile()) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup path is not a file', {})
-      if (info.size > 536_870_981) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_TOO_LARGE', 'The backup file exceeds the sealed envelope bound', {})
-      const bytes = await readFile(input.path)
+      if (!/\.dshbackup$/iu.test(input.path)) {
+        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The import file must use the .dshbackup sealed extension', {})
+      }
+      let handle
+      let bytes
+      try {
+        handle = await open(input.path, constants.O_RDONLY | constants.O_NOFOLLOW)
+        const info = await handle.stat()
+        if (!info.isFile()) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup path is not a regular file', {})
+        if (info.size > 536_870_981) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_TOO_LARGE', 'The backup file exceeds the sealed envelope bound', {})
+        bytes = await handle.readFile()
+        if (bytes.length !== info.size) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file changed while being read', {})
+      } catch (error) {
+        if (error?.isDSHRemoteError === true) throw error
+        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file cannot be opened as a regular no-follow file', {})
+      } finally {
+        await handle?.close?.().catch(() => {})
+      }
       const result = await service.validateImport(bytes)
       const source = result?.preview?.source
       const preview = isPlainObject(result?.preview)
@@ -984,17 +1018,15 @@ export class DshSyncService extends ServiceBase {
     if (this.backupModule?.available !== true) return { ran: false, reason: 'backup-unavailable' }
     try {
       const service = await this.backupServiceOrThrow()
-      const settings = await this.backupStatusValue()
-      if (settings.settings?.enabled !== true) return { ran: false, reason: 'disabled' }
+      const settings = isPlainObject(service.settings) ? service.settings : null
+      if (settings?.enabled !== true) return { ran: false, reason: 'disabled' }
       if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
       const captureOptions = await this.backupCaptureOptions()
       const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
-      if (result?.ran !== true) return { ran: false, reason: typeof result?.reason === 'string' ? result.reason : 'not-due' }
-      return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: typeof result.nextDueAt === 'string' ? result.nextDueAt : null }
+      if (result?.ran !== true) return { ran: false, reason: typeof result?.reason === 'string' ? result.reason : 'not-due', cadence: result?.cadence ?? null }
+      return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: this.deadlineIso(result.nextDueAt) }
     } catch {
       return { ran: false, reason: 'backup-failed' }
-    } finally {
-      await this.armBackupTimer()
     }
   }
 

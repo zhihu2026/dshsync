@@ -96,6 +96,7 @@ window.__ModuleLoader__.load({
       backupExport: '导出',
       backupExportChoose: '选择导出文件夹',
       backupVerify: '验证版本',
+      backupOlder: '加载更早版本',
       backupImportPath: '导入文件（绝对路径）',
       backupPreview: '校验导入',
       backupPreviewHint: '只读取并校验文件，不写入；应用导入仍需后续明确确认的 Desktop 事务。',
@@ -255,6 +256,7 @@ window.__ModuleLoader__.load({
       backupExport: 'Export',
       backupExportChoose: 'Choose export folder',
       backupVerify: 'Verify version',
+      backupOlder: 'Load older versions',
       backupImportPath: 'Import file (absolute path)',
       backupPreview: 'Validate import',
       backupPreviewHint: 'Read-only validation; applying an import still needs a later explicit Desktop transaction.',
@@ -390,7 +392,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupList', 'backupForgetPassphrase'])
+    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
 
     function rpcCall(ctx, method, args) {
       const payload = NO_INPUT.has(method) ? { args: {} } : { args: { input: args ?? {} } }
@@ -1195,11 +1197,26 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async loadOlderBackupVersions() {
+          await controller.run('loadOlderBackupVersions', async () => {
+            const current = state.backup ?? {}
+            const existing = Array.isArray(current.versions) ? current.versions : []
+            const result = await call('backupList', { offset: existing.length, limit: 50 })
+            const seen = new Set(existing.map(entry => entry.id))
+            const appended = [...existing, ...(result.versions ?? []).filter(entry => !seen.has(entry.id))]
+            publish({ backup: { ...current, versions: appended, versionsTotal: result.total ?? current.versionsTotal ?? appended.length, versionsOffset: 0, versionsLimit: result.limit ?? 50 } })
+          })
+        },
+
         async verifyBackupVersion(id) {
           await controller.run('verifyBackupVersion', async () => {
             const result = await call('backupVerifyVersion', { id })
             const current = state.backup ?? {}
-            publish({ backup: { ...current, versions: result.versions ?? current.versions ?? [] }, notice: result.verified?.status === 'ok'
+            const existing = Array.isArray(current.versions) ? current.versions : []
+            const nextRows = existing.some(entry => entry.id === result.verified?.id)
+              ? existing.map(entry => entry.id === result.verified?.id ? { ...entry, ...result.verified } : entry)
+              : [result.verified, ...existing]
+            publish({ backup: { ...current, versions: nextRows }, notice: result.verified?.status === 'ok'
               ? { kind: 'ok', message: 'Backup version verified' }
               : { kind: 'error', message: result.verified?.reason ?? result.verified?.status ?? 'Backup version is not usable' } })
           })
@@ -1668,6 +1685,10 @@ window.__ModuleLoader__.load({
                     ? h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.verifyBackupVersion(entry.id) } }, t('backupVerify'))
                     : null,
                   h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport'))))))),
+          (backup.versionsTotal ?? versions.length) > versions.length
+            ? h('div', { className: 'dshsync-row' },
+              h(Button, { variant: 'outline', onClick: () => { void controller.loadOlderBackupVersions() } }, t('backupOlder')))
+            : null,
           h('h4', null, t('backupImportPath')),
           h('div', { className: 'dshsync-row' },
             h(Field, { label: t('backupImportPath') }, h(Input, {

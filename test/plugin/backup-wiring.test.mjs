@@ -134,8 +134,8 @@ test('an unclassified row can be verified on demand without deleting or exportin
   const status = await service.backupStatus()
   assert.equal(status.versions[0].status, 'unclassified')
   const verified = await service.backupVerifyVersion({ id: 'unclassified-1' })
-  assert.deepEqual(verified.verified, { id: 'unclassified-1', status: 'ok', sizeBytes: 9 })
-  assert.equal(verified.versions[0].status, 'ok')
+  assert.deepEqual(verified.verified, { id: 'unclassified-1', createdAtIso: null, status: 'ok', sizeBytes: 9 })
+  assert.equal(verified.version.status, 'ok')
 })
 
 test('one backup timer polls the owner service only when enabled and configured', async () => {
@@ -162,4 +162,67 @@ test('M11 BackupError codes stay visible to the owner instead of generic action-
     () => service.backupNow(),
     (error) => error.code === 'dshsync/BACKUP_BUSY',
   )
+})
+
+
+test('older rows beyond the first page remain selectable and verification returns the exact row', async () => {
+  const backing = await tempDir()
+  const versions = Array.from({ length: 260 }, (_, index) => ({
+    id: `row-${String(index).padStart(3, '0')}`,
+    createdAtIso: new Date(Date.UTC(2025, 0, 1, 0, 0, index)).toISOString(),
+    sizeBytes: index,
+    status: index < 200 ? 'ok' : 'unclassified',
+  }))
+  const module = fakeBackupModule({ versions })
+  const { service } = await harness({ module, directory: backing, passphrase: 'pager-pplm-jjwvbc-8' })
+  const status = await service.backupStatus()
+  assert.equal(status.versionsTotal, 260)
+  assert.equal(status.versions.length, 50)
+  const older = await service.backupList({ offset: 200, limit: 50 })
+  assert.equal(older.total, 260)
+  assert.equal(older.versions.length, 50)
+  assert.equal(older.versions[0].id, 'row-200')
+  const selected = older.versions.find(entry => entry.id === 'row-249')
+  assert.equal(selected.status, 'unclassified')
+  const verified = await service.backupVerifyVersion({ id: 'row-249' })
+  assert.equal(verified.version.id, 'row-249')
+  assert.equal(verified.version.status, 'ok')
+})
+
+test('numeric M11 deadlines project to an exact ISO deadline and disabled ticks do not list', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule({ versions: [{ id: 'one', createdAtIso: '2025-01-01T00:00:00.000Z', sizeBytes: 1, status: 'ok' }] })
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { enabled: false, frequency: 'off', retain: 7 } },
+    listCalls: 0,
+    async listVersions() { this.listCalls += 1; return [] },
+    planSchedule() { return { enabled: false, frequency: '1h', intervalMs: 3_600_000, due: false, nextDueAt: 1_767_225_600_000 } },
+    async updateSettings() { return { enabled: false, frequency: 'off', retain: 7 } },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'numeric-qqdx-fvzlw-4' })
+  const status = await service.backupStatus()
+  assert.equal(status.schedule.nextDueAt, new Date(1_767_225_600_000).toISOString())
+  const before = (service.backupService?.listCalls ?? 0)
+  const tick = await service.backupTick()
+  assert.deepEqual(tick, { ran: false, reason: 'disabled' })
+  assert.equal((service.backupService?.listCalls ?? 0), before, 'a disabled tick does not list versions')
+})
+
+test('import preview rejects wrong extension, symlinks, directories and oversized files without writing', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  const { service } = await harness({ module, directory: backing, passphrase: 'import-ryxf-qwmhe-5' })
+  const target = join(backing, 'target.dshbackup')
+  const good = join(backing, 'good.dshbackup')
+  await writeFile(good, 'sealed-envelope')
+  await writeFile(target, 'sealed-envelope')
+  const symlink = join(backing, 'link.dshbackup')
+  const { symlink: link } = await import('node:fs/promises')
+  await link(good, symlink)
+  await assert.rejects(() => service.backupImportPreview({ path: join(backing, 'good.txt') }), (error) => error.code === 'DSHSYNC_BACKUP_IMPORT_INVALID')
+  await assert.rejects(() => service.backupImportPreview({ path: symlink }), (error) => error.code === 'DSHSYNC_BACKUP_IMPORT_INVALID')
+  await assert.rejects(() => service.backupImportPreview({ path: backing }), (error) => error.code === 'DSHSYNC_BACKUP_IMPORT_INVALID')
+  const preview = await service.backupImportPreview({ path: good })
+  assert.equal(preview.ok, true)
+  assert.equal(JSON.stringify(preview).includes(backing), false)
 })

@@ -270,7 +270,7 @@ export function projectPreview(preview, secrets = []) {
 /** Safe backup owner projection: versions/settings/retention/import summary only. */
 export function projectBackupPayload(value, secrets = []) {
   if (!isPlainObject(value)) return null
-  const out = pickKeys(value, ['available', 'reason', 'directoryConfigured', 'directoryName', 'passphraseConfigured', 'filename', 'sizeBytes', 'envelopeSha256', 'ok', 'code'], secrets, 1)
+  const out = pickKeys(value, ['available', 'reason', 'directoryConfigured', 'directoryName', 'passphraseConfigured', 'filename', 'sizeBytes', 'envelopeSha256', 'ok', 'code', 'versionsTotal', 'versionsOffset', 'versionsLimit', 'total', 'offset', 'limit'], secrets, 1)
   if (isPlainObject(value.settings)) out.settings = pickKeys(value.settings, ['enabled', 'frequency', 'retain'], secrets, 2)
   if (Array.isArray(value.versions)) {
     out.versions = value.versions.slice(0, 200).filter(isPlainObject).map(entry => pickKeys(entry, ['id', 'createdAtIso', 'sizeBytes', 'status', 'dshVersion'], secrets, 2))
@@ -282,7 +282,8 @@ export function projectBackupPayload(value, secrets = []) {
   }
   if (isPlainObject(value.error)) out.error = pickKeys(value.error, ['code', 'message'], secrets, 2)
   if (Array.isArray(value.issues)) out.issues = value.issues.slice(0, 20).filter(issue => typeof issue === 'string').map(issue => redactText(issue, secrets))
-  if (isPlainObject(value.verified)) out.verified = pickKeys(value.verified, ['id', 'status', 'reason', 'sizeBytes', 'dshVersion'], secrets, 2)
+  if (isPlainObject(value.verified)) out.verified = pickKeys(value.verified, ['id', 'createdAtIso', 'status', 'reason', 'sizeBytes', 'dshVersion'], secrets, 2)
+  if (isPlainObject(value.version)) out.version = pickKeys(value.version, ['id', 'createdAtIso', 'status', 'reason', 'sizeBytes', 'dshVersion'], secrets, 2)
   if (isPlainObject(value.preview)) out.preview = pickKeys(value.preview, ['source', 'schema', 'itemCount', 'fileCount', 'entriesCount'], secrets, 2)
   return out
 }
