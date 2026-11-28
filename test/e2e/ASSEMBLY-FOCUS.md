@@ -278,3 +278,73 @@ Earlier same-pin non-canonical attempts and their exact DTOs stay recorded
 above in this section; they are environment/observation failures, not product
 passes, and were not retro-credited.
 
+
+
+## Tenth provisional coverage (newer pins, broad scenarios)
+
+These are provisional diagnostics, not final merged-package acceptance. Each
+package is immutable and its results stay separate.
+
+Packages:
+- `46f6051839…`: M7 `68c8f8e`, M4 `6f64752`, M5 `880f589`, M6 `c0af466`.
+- `cd5f6672…`: M7 `3611b45`, M4 `a8d8aa1`, M5 `880f589`, M6 `7672aa1`
+  (helper `6d67bc32…`, 0755).
+- `2d8e1e33d2…`: M7 `ebe1ab8`, M4 `33d717e`, M5 `2284bfc`, M6 `2ef768a`.
+- `a3a9923a21…`: M7 `ebe1ab8`, M4 `33d717e`, M5 `2284bfc`, M6 `83341ab`;
+  identical bytes to M7's reported merged-pin tarball.
+
+Harness fixes required to make these runs meaningful (all test-only):
+- `F0` disables automatic follow after pairing. The default three-minute tick
+  raced F1's file writes and produced `operation:auto,
+  code:local-capture-incomplete` on both devices.
+- `F1` keeps seeded test files in the disposable run root; its old cleanup
+  made the devices diverge from their published base and produced false
+  conflicts in later drivers.
+- `P4` edited the same logical instruction on both devices; it now uses
+  `agents-home` vs `dsh-home` instruction items and verifies both survive.
+- `P5` never wrote the follower file; it now edits A and B instructions
+  separately, and only compares target bytes (settings bookkeeping may move).
+- `P9` expected an undo receipt for a remote-only push. M6 records ordinary
+  undo for local applies; the test now publishes on A, adopts locally on B,
+  then undoes on B with the remote fingerprint unchanged.
+- `P6` seeds only after A is explicitly bidirectional and treats the product's
+  `{status:"blocked", code:"passphrase"}` preview as the expected refusal.
+- `P7` refreshes owner RPC clients after the rc.4→rc.5 relaunch and reconnects
+  the upgraded device so its new version is registered in the peer record.
+- `createProductSession` now exposes `managedLeaf`, `managedSource`,
+  `installManaged`, `snapshotModule`, `transactionDriver`,
+  `hostRollbackAction`, `readEffectiveLeaf`, `writeRowOverride`; without them
+  P20 (and P8/P15 fixtures) were blocked before any product call.
+
+Observed passes on these packages:
+- F0/F1/F2/P2/P21 on `46f6051839…` (S11 needs
+  `DSH_SYNC_ACCEPTANCE_NATIVE_SHA256=6d67bc32…`).
+- F0/F1 and P3/P4/P10 on `cd5f6672…` (managed fixture and scheduled follow
+  excluded from the focused run).
+- P5/P9/P6 on `2d8e1e33d2…`: same-item preview conflict with byte-identical
+  unresolved apply and explicit local resolution; follower pull then ordinary
+  undo restoring local bytes with unchanged remote fingerprint; wrong
+  passphrase `blocked/passphrase`, local and remote byte-unchanged, still
+  unchanged after restart.
+- P7 on `2d8e1e33d2…`: rc.4 follower preview `blocked/peer-version-mismatch`;
+  upgrade to rc.5 plus reconnect makes the follower preview converge without
+  changing profile dependency versions or order.
+
+First blockers found:
+- Managed tarball provenance: with the P20 HTTPS wrapper installed, the
+  follower capture emits `plugin/acceptance-managed-agent-instructions
+  provenance-unverified` (the M4 fallback literal is only reachable when
+  capture inventory is absent). With M6 `7672aa1`'s corrected omission
+  selector the follower preview is refused with `local-capture-incomplete`;
+  M4 merged `33d717e` still emits the same literal on the fallback path. P20
+  itself on `a3a9923a21…` stops earlier at the publisher preview with
+  "no plan to publish the portable field" (no plan revision), so the
+  publisher-side capture also lacks a trusted portable item for the managed
+  row. This needs M5/M7 host-inventory verification; it is not a pass and no
+  policy was weakened.
+- International/native page flows remain unautomated: no native page driver
+  exists, so RPC results never stand in for the real UI path.
+
+Not run in this round: P11/P17/P18/P19 (scheduled follow, category rejoin,
+follow preservation), P12/P13/P15/P8, and the final P1–P21 matrix on a final
+package. Keep prior `/tmp` environment failures separate from these results.

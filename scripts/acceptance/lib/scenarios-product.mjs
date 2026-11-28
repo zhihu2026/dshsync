@@ -186,6 +186,8 @@ export function createProductSession({
   instances, rpcs, rpcFactory, dav, passphrase, wrongPassphrase, passphraseMarker, connection,
   lowerApp, restartInstance, upgradeInstance, request, preinitVault = false, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
   readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
+  transactionDriver, managedLeaf, managedSource, installManaged, snapshotModule, hostRollbackAction,
+  readEffectiveLeaf, writeRowOverride,
 }) {
   const [a, b] = instances
   let current = [...rpcs]
@@ -220,6 +222,8 @@ export function createProductSession({
     dav, basePath, passphrase, wrongPassphrase, passphraseMarker, connection,
     lowerApp, restartInstance, upgradeInstance, request, preinitVault, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
     readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName, followWaitMs,
+    transactionDriver, managedLeaf, managedSource, installManaged, snapshotModule, hostRollbackAction,
+    readEffectiveLeaf, writeRowOverride,
     stateOf,
     remoteOf,
     remoteFingerprint,
@@ -281,6 +285,12 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const pairingB = await session.rpcB.connect({ pairWith: [deviceA, deviceB] })
       assert(pairing?.paired === true, `publisher pairing not confirmed (${JSON.stringify(pairing)})`)
       assert(pairingB?.paired === true, `follower pairing not confirmed (${JSON.stringify(pairingB)})`)
+      // Focused scenarios write and repair files synchronously; a default
+      // three-minute automatic tick would race a mid-write capture and turn a
+      // deterministic check into local-capture-incomplete. Keep scheduled
+      // following off unless a driver enables it explicitly.
+      await session.rpcA.updateSettings({ follow: false, autoIntervalMinutes: 0 })
+      await session.rpcB.updateSettings({ follow: false, autoIntervalMinutes: 0 })
       const trusted = (pairing?.devices ?? []).filter(device => device.trusted === true && device.current !== true)
       assert(trusted.length >= 1, `publisher does not list the peer as a trusted record (${JSON.stringify(pairing?.devices ?? [])})`)
       assert(deviceA !== deviceB, 'devices share one device ID')
@@ -363,7 +373,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(plaintext.includes(marker), 'sealed archive does not contain the first-seed instruction marker')
         const remoteBeforeB = session.remoteFingerprint(await session.remoteOf(vault))
         const stale = await session.rpcB.preview({ expectedHeadGeneration: 'wrong-generation' })
-        assert.equal(stale?.status, 'stale-preview', `wrong expected generation preview ${String(stale?.status)}`)
+        assert.equal(stale?.status, 'stale-preview',
+          `wrong expected generation preview ${String(stale?.status)} code=${String(stale?.code)} refusals=${JSON.stringify(stale?.refusals ?? null)} message=${String(stale?.message ?? '').slice(0, 180)}`)
         assert.equal(stale?.code, 'head-generation-mismatch')
         assert.equal(session.remoteFingerprint(await session.remoteOf(vault)), remoteBeforeB,
           'stale-preview check changed the remote head')
@@ -623,7 +634,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       await session.rpcA.updateSettings({ mode: 'bidirectional' })
       await session.rpcB.updateSettings({ mode: 'bidirectional' })
       const instruction = join(session.a.agents, 'AGENTS.md')
-      const other = join(session.b.agents, 'AGENTS.md')
+      const other = join(session.b.home, 'AGENTS.md')
+      const bAgents = join(session.b.agents, 'AGENTS.md')
       const baseA = existsSync(instruction) ? readFileSync(instruction, 'utf8') : ''
       const baseB = existsSync(other) ? readFileSync(other, 'utf8') : ''
       const markerA = `A-disjoint ${String(Date.now())}`
@@ -638,7 +650,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(previewB?.plan?.status === 'ready', `disjoint follower preview status ${String(previewB?.plan?.status)}`)
         const appliedB = await session.rpcB.apply({ revision: previewB.plan.revision })
         assert(['applied', 'pending'].includes(appliedB?.status), `follower apply ${String(appliedB?.status)}`)
-        assert(readFileSync(instruction, 'utf8').includes(markerB) || readFileSync(other, 'utf8').includes(markerB), 'follower lost its own disjoint edit')
+        assert(readFileSync(bAgents, 'utf8').includes(markerA), 'follower did not receive the disjoint publisher edit')
+        assert(readFileSync(other, 'utf8').includes(markerB), 'follower lost its own disjoint edit')
         // Mixed publish+pull: a local edit after preview must invalidate the plan, never be overwritten.
         const previewAgain = await session.rpcB.preview({})
         const lateMarker = `B-late ${String(Date.now())}`
@@ -648,7 +661,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(readFileSync(other, 'utf8').includes(lateMarker), 'a mixed publish/pull overwrote the late local edit')
         const settle = await session.rpcB.preview({})
         await session.rpcB.apply({ revision: settle.plan.revision })
-        assert(readFileSync(other, 'utf8').includes(lateMarker) && readFileSync(other, 'utf8').includes(markerA), 'converged state lost a change')
+        assert(readFileSync(other, 'utf8').includes(lateMarker), 'converged state lost the late local edit')
+        assert(readFileSync(bAgents, 'utf8').includes(markerA), 'converged state lost the publisher edit')
         return {
           evidence: [
             { source: 'observed', detail: 'two disjoint instruction edits both survived the publisher/follower applies' },
@@ -666,20 +680,26 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     title: 'Same-item conflict pauses the whole plan and resolves by explicit choice',
     requires: ['status', 'preview', 'apply', 'updateSettings'],
     async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      await session.rpcB.updateSettings({ mode: 'bidirectional' })
       const instruction = join(session.a.agents, 'AGENTS.md')
+      const other = join(session.b.agents, 'AGENTS.md')
       const base = existsSync(instruction) ? readFileSync(instruction, 'utf8') : ''
+      const baseB = existsSync(other) ? readFileSync(other, 'utf8') : ''
       process.getBuiltinModule('node:fs').writeFileSync(instruction, `${base}\nA-conflict\n`)
       try {
         const previewA = await session.rpcA.preview({})
         if (previewA?.plan?.status !== 'ready') return { status: 'blocked', reason: `publisher preview ${String(previewA?.plan?.status)}` }
         await session.rpcA.apply({ revision: previewA.plan.revision })
-        process.getBuiltinModule('node:fs').writeFileSync(instruction, `${base}\nB-conflict\n`)
+        process.getBuiltinModule('node:fs').writeFileSync(other, `${baseB}\nB-conflict\n`)
         const previewB = await session.rpcB.preview({})
         assert(previewB?.plan?.status === 'conflict', `same-item preview status ${String(previewB?.plan?.status)}`)
         const before = session.stateOf(session.b)
         const refused = await session.rpcB.apply({ revision: previewB.plan.revision })
         assert(['conflict', 'blocked'].includes(refused?.status), `conflicted apply returned ${String(refused?.status)}`)
-        assert(compareScopes(before.scopes, session.stateOf(session.b).scopes).equal, 'conflicted apply partially changed the target')
+        // A refusal may update its own settings bookkeeping; the target bytes must not move.
+        const targetBytes = state => JSON.stringify({ profile: state.scopes.profile, agents: state.scopes.agents })
+        assert(targetBytes(before) === targetBytes(session.stateOf(session.b)), 'conflicted apply partially changed the target')
         const conflicted = previewB.plan.conflicts ?? []
         if (conflicted.length === 0) return { status: 'blocked', reason: 'product reported conflict without conflict entries' }
         const resolved = await session.rpcB.apply({
@@ -687,7 +707,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           choices: conflicted.map(conflict => ({ key: conflict.key, choice: 'local' })),
         })
         assert(['applied', 'pending'].includes(resolved?.status), `resolved apply ${String(resolved?.status)}`)
-        assert(readFileSync(instruction, 'utf8').includes('B-conflict'), 'resolved local choice did not win')
+        assert(readFileSync(other, 'utf8').includes('B-conflict'), 'resolved local choice did not win')
         return {
           evidence: [
             { source: 'observed', detail: `same-item preview conflict ${String(previewB.plan.conflicts.length)}; unresolved apply ${String(refused.status)} with byte-identical target` },
@@ -696,6 +716,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         }
       } finally {
         process.getBuiltinModule('node:fs').writeFileSync(instruction, base)
+        process.getBuiltinModule('node:fs').writeFileSync(other, baseB)
       }
     },
   },
@@ -705,6 +726,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     requires: ['status', 'preview', 'apply'],
     async run(session) {
       await session.configure(session.rpcA)
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
       const first = await session.rpcA.preview({})
       if (first?.confirmation?.seedRequired !== true) return { status: 'blocked', reason: 'remote already holds a snapshot; wrong-passphrase leg needs a fresh namespace' }
       await session.rpcA.apply({ revision: first.plan.revision, seed: true })
@@ -712,15 +734,26 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const remoteBefore = await session.remoteOf(vault)
       // Second device: correct connection, wrong sealing passphrase.
       await session.rpcB.saveConnection(session.connection)
-      await session.rpcB.savePassphrase(session.wrongPassphrase)
+      const savedWrong = await session.rpcB.savePassphrase(session.wrongPassphrase)
       const before = session.stateOf(session.b)
       let refusal = null
+      let wrongPreview = null
       try {
-        await session.rpcB.preview({})
+        wrongPreview = await session.rpcB.preview({})
       } catch (error) {
         refusal = error
       }
-      if (refusal === null) throw new Error('a wrong passphrase produced a successful preview')
+      const blockedRefusal = refusal === null && wrongPreview?.status === 'blocked' && wrongPreview?.code === 'passphrase'
+      if (refusal === null && !blockedRefusal) {
+        const statusB = await session.rpcB.status().catch(() => null)
+        throw new Error(`a wrong passphrase produced a successful preview preview=${JSON.stringify({
+          status: wrongPreview?.status ?? null,
+          code: wrongPreview?.code ?? null,
+          plan: wrongPreview?.plan?.status ?? null,
+          changed: wrongPreview?.changed ?? null,
+        })} saved=${JSON.stringify({ status: savedWrong?.status ?? null, code: savedWrong?.code ?? null })} secrets=${JSON.stringify(statusB?.secrets ?? statusB?.sync?.secrets ?? null)}`)
+      }
+      if (refusal === null && blockedRefusal) refusal = { code: 'blocked/passphrase' }
       const after = session.stateOf(session.b)
       assert(compareScopes(before.scopes, after.scopes).equal, 'wrong passphrase changed the target')
       const remoteAfter = await session.remoteOf(vault)
@@ -747,34 +780,47 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     async run(session) {
       const vault = (await session.deviceIdOf(session.rpcA)).vaultId
       if (vault === null) return { status: 'blocked', reason: 'no vault: connect first' }
-      const instruction = join(session.a.agents, 'AGENTS.md')
-      const originalInstruction = existsSync(instruction) ? readFileSync(instruction, 'utf8') : ''
-      process.getBuiltinModule('node:fs').writeFileSync(instruction, originalInstruction + `\nacceptance undo marker ${String(Date.now())}\n`)
-      const beforeApply = session.stateOf(session.a)
-      const preview = await session.rpcA.preview({})
-      if (preview?.plan?.status !== 'ready') {
-        process.getBuiltinModule('node:fs').writeFileSync(instruction, originalInstruction)
-        return { status: 'blocked', reason: `no ready plan (${String(preview?.plan?.status)})` }
-      }
-      const applied = await session.rpcA.apply({
-        revision: preview.plan.revision,
-        choices: (preview.plan.conflicts ?? []).map(conflict => ({ key: conflict.key, choice: 'local' })),
-        seed: preview?.confirmation?.seedRequired === true,
-      })
-      if (!['applied', 'noop'].includes(applied.status)) return { status: 'blocked', reason: `apply returned ${String(applied.status)}` }
-      const remoteBeforeUndo = session.remoteFingerprint(await session.remoteOf(vault))
-      const undone = await session.rpcA.undo({ revision: applied.undoRevision })
-      assert(undone?.status === 'undone', `undo returned ${String(undone?.status)}`)
-      assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteBeforeUndo, 'undo wrote to the remote')
-      assert(readFileSync(instruction, 'utf8') === originalInstruction, 'undo did not restore the edited instruction file')
-      const afterUndo = session.stateOf(session.a)
-      assert(sameRuntime(beforeApply.runtime, afterUndo.runtime).equal, 'undo did not restore the affected local state')
-      return {
-        evidence: [
-          { source: 'observed', detail: `apply ${String(applied.status)} then undo ${String(undone.status)}` },
-          { source: 'observed', detail: `remote head fingerprint unchanged through undo` },
-          { source: 'observed', detail: 'profile runtime state byte-equal to the pre-apply capture' },
-        ],
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\nacceptance undo marker ${String(Date.now())}\n`)
+      try {
+        const previewA = await session.rpcA.preview({})
+        assert(previewA?.plan?.status === 'ready', `publisher undo preview ${String(previewA?.plan?.status)}`)
+        const pushed = await session.rpcA.apply({ revision: previewA.plan.revision })
+        assert(['applied', 'pending'].includes(pushed?.status), `publisher undo apply ${String(pushed?.status)}`)
+        const remoteBeforeUndo = session.remoteFingerprint(await session.remoteOf(vault))
+        // The follower receives a local change; only that local apply has an
+        // ordinary undo receipt (a remote-only push has nothing local to undo).
+        const previewB = await session.rpcB.preview({})
+        assert(previewB?.plan?.status === 'ready', `follower undo preview ${String(previewB?.plan?.status)}`)
+        const applied = await session.rpcB.apply({ revision: previewB.plan.revision, confirmFirstPull: true })
+        assert(['applied', 'pending'].includes(applied?.status), `follower undo apply ${String(applied?.status)}`)
+        assert(typeof applied.undoRevision === 'string', `follower apply has no undo receipt (changed=${JSON.stringify(applied?.changed ?? null)})`)
+        assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteBeforeUndo, 'follower apply wrote to the remote')
+        const statusAfterApply = await session.rpcB.status()
+        let undone = null
+        let undoError = null
+        try {
+          undone = await session.rpcB.undo({ revision: applied.undoRevision })
+        } catch (error) {
+          undoError = error
+        }
+        assert(undone?.status === 'undone',
+          `undo returned ${String(undone?.status ?? 'threw')} error=${String(undoError?.code ?? undoError?.message)} receipt=${String(statusAfterApply?.undoRevision ?? statusAfterApply?.sync?.undoRevision)}`)
+        assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteBeforeUndo, 'undo wrote to the remote')
+        assert(readFileSync(fileB, 'utf8') === baseB, 'undo did not restore the follower instruction file')
+        return {
+          evidence: [
+            { source: 'observed', detail: `follower apply ${String(applied.status)} changed.local=${String(applied?.changed?.local)} remote=${String(applied?.changed?.remote)}, then undo ${String(undone.status)}` },
+            { source: 'observed', detail: 'remote head fingerprint unchanged through the follower apply and undo' },
+            { source: 'observed', detail: 'follower instruction bytes restored to the pre-apply capture' },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB)
       }
     },
   },
@@ -989,12 +1035,20 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const runtimeBefore = readRuntimeState({ profileDir: session.b.profilePath })
       const scopesBefore = captureScopes({ instance: session.b })
       await session.upgradeInstance(session.b)
+      // A relaunch may bind a new owner port; refresh the RPC clients before reuse.
+      if (typeof session.refreshRpcs === 'function') session.refreshRpcs()
       assert.equal(session.b.appVersion, '0.2.2-rc.5', 'lower app was not replaced by rc.5')
+      // The upgraded device must register its new version before peers agree;
+      // this is the real "reconnect after upgrade" step.
+      const upgradedA = (await session.deviceIdOf(session.rpcA)).deviceId
+      const upgradedB = (await session.deviceIdOf(session.rpcB)).deviceId
+      await session.rpcB.connect({ pairWith: [upgradedA, upgradedB] })
       const runtimeAfter = readRuntimeState({ profileDir: session.b.profilePath })
       assert(compareRuntimeState(runtimeBefore, runtimeAfter).equal, 'relaunch on the same roots changed profile versions or row order')
       assert(compareScopes(scopesBefore, captureScopes({ instance: session.b })).equal, 'relaunch on the same roots changed local scope bytes')
       const afterPreview = await session.rpcB.preview({})
-      assert(['ready', 'noop'].includes(afterPreview?.plan?.status), `post-upgrade preview ${String(afterPreview?.plan?.status)}`)
+      assert(['ready', 'noop'].includes(afterPreview?.plan?.status),
+        `post-upgrade preview plan=${String(afterPreview?.plan?.status)} status=${String(afterPreview?.status)} code=${String(afterPreview?.code)} dto=${JSON.stringify(afterPreview ?? null).slice(0, 900)}`)
       if (afterPreview.plan?.status === 'ready') {
         const applied = await session.rpcB.apply({ revision: afterPreview.plan.revision, confirmFirstPull: true })
         assert(['applied', 'pending', 'noop'].includes(applied?.status), `post-upgrade apply ${String(applied?.status)}`)
@@ -1277,7 +1331,9 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       assert(plan?.plan?.revision !== undefined, 'no plan to publish the portable field')
       await session.rpcA.apply({ revision: plan.plan.revision })
       const pulled = await session.rpcB.preview({})
-      assert(pulled?.plan?.status === 'ready', `follow-up pull preview ${String(pulled?.plan?.status)}`)
+      const statusB = await session.rpcB.status().catch(() => null)
+      assert(pulled?.plan?.status === 'ready',
+        `follow-up pull preview plan=${String(pulled?.plan?.status)} status=${String(pulled?.status)} code=${String(pulled?.code)} dto=${JSON.stringify(pulled ?? null).slice(0, 900)} desktop=${JSON.stringify(statusB?.desktop ?? null).slice(0, 300)} coordinator=${JSON.stringify(statusB?.coordinator ?? statusB?.sync?.connected ?? null).slice(0, 200)}`)
       await session.rpcB.apply({ revision: pulled.plan.revision, confirmFirstPull: true })
       assert.equal(session.readEffectiveLeaf(session.b, leaf), serverValue, 'the approved field was not pulled')
       // Revert to the pre-overwrite local value while the server field is unchanged.
