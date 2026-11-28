@@ -15,6 +15,8 @@ test('rollback preflights residual content before restoring a materialized skill
   await writeFile(join(source, 'SKILL.md'), 'source\n')
   await symlink(source, linked)
   const tx = await createTransaction(fixture)
+  const priorManifest = await readFile(join(fixture.profileDir, 'package.json'), 'utf8')
+  const priorLock = await readFile(join(fixture.profileDir, 'pnpm-lock.yaml'), 'utf8')
   const data = 'approved\n'
   const applied = await tx.apply(requestWith({ packages: [await action(fixture)], files: { writes: [
     { root: 'agents-home', path: 'skills/skill/SKILL.md', data, contentDigest: digestFile(data), mode: 0o644 },
@@ -25,12 +27,19 @@ test('rollback preflights residual content before restoring a materialized skill
   const beforeJournal = await readFile(journalPath, 'utf8')
   const manifestPath = join(fixture.profileDir, 'package.json')
   const beforeManifest = await readFile(manifestPath, 'utf8')
+  const lockPath = join(fixture.profileDir, 'pnpm-lock.yaml')
+  const beforeLock = await readFile(lockPath, 'utf8')
+  const slotPath = join(fixture.profileDir, 'node_modules', 'dsh-new-bundle', 'package.json')
+  const beforeSlot = await readFile(slotPath, 'utf8')
   await writeFile(join(linked, 'local-notes.md'), 'local\n')
   const status = await tx.status()
   const result = await tx.recover({ rollbackAfterQuit: true, expectedTransaction: status.transaction })
   assert.equal(result.ok, false, JSON.stringify(result))
   assert.equal(await readFile(manifestPath, 'utf8'), beforeManifest)
+  assert.equal(await readFile(lockPath, 'utf8'), beforeLock)
+  assert.equal(await readFile(slotPath, 'utf8'), beforeSlot)
   assert.equal(await readFile(journalPath, 'utf8'), beforeJournal)
+  assert.equal(await readFile(join(linked, 'local-notes.md'), 'utf8'), 'local\n')
   assert.equal(await readFile(join(linked, 'SKILL.md'), 'utf8'), data)
   assert.equal(await readFile(join(linked, 'docs', 'reference.md'), 'utf8'), data)
   assert.equal(await readFile(join(source, 'SKILL.md'), 'utf8'), 'source\n')
@@ -38,6 +47,10 @@ test('rollback preflights residual content before restoring a materialized skill
   const retry = await tx.recover({ rollbackAfterQuit: true, expectedTransaction: status.transaction })
   assert.equal(retry.status, 'rolled-back', JSON.stringify(retry))
   assert.equal(await readlink(linked), source)
+  assert.equal(await readFile(manifestPath, 'utf8'), priorManifest)
+  assert.equal(await readFile(lockPath, 'utf8'), priorLock)
+  await assert.rejects(readFile(slotPath, 'utf8'))
+  assert.equal(await readFile(join(fixture.root, 'saved-notes.md'), 'utf8'), 'local\n')
 })
 
 test('deferred set reports scalar ancestor conflict before journaling an in-flight row', async () => {
