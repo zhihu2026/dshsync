@@ -107,6 +107,75 @@ test('a remote-only publish completes the recovery from the authenticated revisi
   assert.equal((await world.states[B].read()).operation, null);
 });
 
+test('an ordinary commit with a correlated proof completes the recovery', async (t) => {
+  const world = await setupWorld(t);
+  const portableValue = { name: portable, slot: portable, version, source: { kind: 'registry', name: portable, version }, contentFingerprint: 'sha256:portable' };
+  world.desktops[B].setItem({ key: `plugin:${portable}`, kind: 'plugin', category: 'plugin', value: portableValue, fingerprint: itemFingerprint('plugin', portableValue) });
+  await world.engines[B].configure({ mode: 'bidirectional' });
+  const remoteBody = Buffer.from('server agents\n');
+  const remoteDigest = createHash('sha256').update(remoteBody).digest('hex');
+  const remoteValue = { root: 'agents-home', path: 'AGENTS.md', contentDigest: `sha256:${remoteDigest}`, mode: 0o644 };
+  const remoteFile = { key: 'file:instruction/agents-home/AGENTS.md', kind: 'file', category: 'instruction', value: remoteValue, fingerprint: itemFingerprint('file', remoteValue), ref: `blob:sha256:${remoteDigest}` };
+  await world.publishDirect({ items: [remoteFile], blobs: new Map([[`sha256:${remoteDigest}`, remoteBody]]) });
+
+  // The Desktop reports the lost commit with M13's correlated ordinary proof:
+  // the wire plan revision, the approved digests and the raw images.
+  let committed = null;
+  const desktop = {
+    ...world.desktops[B],
+    async apply(request) {
+      const result = await world.desktops[B].apply(request);
+      committed = { ...result, request };
+      return result;
+    },
+    async localDigest() { return world.desktops[B].stateDigest(); },
+    async status() {
+      if (committed === null) return { transaction: null, invalidJournal: false, lastCommitted: null };
+      const identity = committed.request ?? {};
+      return {
+        transaction: null,
+        invalidJournal: false,
+        lastCommitted: {
+          state: 'committed',
+          transactionId: committed.transactionId,
+          committedAt: '2026-01-01T00:00:00.000Z',
+          proof: {
+            identityVersion: 1,
+            id: committed.transactionId,
+            direction: 'apply',
+            planRevision: identity.planRevision ?? null,
+            dshVersion: identity.dshVersion ?? null,
+            approvedSnapshotDigest: identity.approvedSnapshotDigest ?? null,
+            approvedLocalDigest: identity.approvedLocalDigest ?? null,
+            expectedAfterSnapshotDigest: identity.expectedAfterSnapshotDigest ?? null,
+            rawBeforeDigest: identity.expectedLocalDigest ?? null,
+            rawAfterDigest: world.desktops[B].stateDigest(),
+            verificationState: 'verified',
+          },
+        },
+      };
+    },
+  };
+  const lossy = {
+    ...desktop,
+    async apply(request) {
+      const result = await desktop.apply(request);
+      return { status: 'unknown', code: 'write-outcome-unknown' };
+    },
+  };
+  const lossyEngine = engineFor(world, lossy);
+  const lossyPreview = await lossyEngine.preview({});
+  assert.ok(['ready', 'noop'].includes(lossyPreview.status), JSON.stringify(lossyPreview));
+  // The reply is lost, but the correlated proof lets the coordinator verify
+  // the write instead of assuming it was lost.
+  const applied = await lossyEngine.apply({ revision: lossyPreview.observation.planRevision, seed: true, confirmFirstPull: true });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal((await world.states[B].read()).operation, null, 'a verified write settles the operation');
+  assert.equal((await world.states[B].read()).baseRevisionId !== null, true, 'a verified write advances the base');
+  const recovered = await engineFor(world, desktop).recover();
+  assert.equal(recovered.code, 'nothing-to-recover', JSON.stringify(recovered));
+});
+
 test('a normal desktop commit completes the recovery from the committed identity', async (t) => {
   const world = await setupWorld(t);
   const portableValue = { name: portable, slot: portable, version, source: { kind: 'registry', name: portable, version }, contentFingerprint: 'sha256:portable' };
@@ -163,10 +232,14 @@ test('a normal desktop commit completes the recovery from the committed identity
   assert.equal(applied.status, 'unknown', JSON.stringify(applied));
   const operation = (await world.states[B].read()).operation;
   assert.ok(operation !== null, 'a failed capture must keep the operation');
-  assert.equal(operation.desktopTransactionId, 'tx-normal-commit', 'the committed identity must be bound');
+  // The committed record carries no wire identity in the current Desktop
+  // contract, so it cannot be attributed to this call: a changed transaction
+  // id only says that some transaction appeared.
+  assert.equal(operation.desktopTransactionId, undefined, 'an uncorrelated commit must not be bound');
 
   const recovered = await engine.recover();
-  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
-  assert.equal(recovered.code, 'desktop-commit-verified');
-  assert.equal((await world.states[B].read()).operation, null);
+  assert.equal(recovered.status, 'unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-commit-unproven');
+  assert.ok((await world.states[B].read()).operation, 'the operation stays pending until the commit can be correlated');
+  assert.equal((await world.states[B].read()).baseRevisionId, null, 'an unproven commit must not advance the base');
 });

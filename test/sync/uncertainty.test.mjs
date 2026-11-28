@@ -143,7 +143,11 @@ test('uncertain publish that did not land stays pending, does not retry blindly,
 });
 
 test('local apply unknown with a real side effect is verified, not assumed lost', { skip: SKIP }, async (t) => {
-  const world = await setupWorld(t);
+  // The Desktop reports the lost write with a correlated ordinary proof, so
+  // the coordinator can verify it instead of assuming it was lost.
+  const world = await setupWorld(t, {
+    desktopB: createFakeDesktop({ dshVersion: '0.2.2-rc.5', profile: 'beta', status: true, committedProof: true }),
+  });
   await bootstrap(world);
   world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
   const pushed = await world.engines[DEVICE_A].syncNow({});
@@ -155,6 +159,28 @@ test('local apply unknown with a real side effect is verified, not assumed lost'
   assert.equal(applied.status, 'applied', JSON.stringify(applied));
   assert.equal(applied.changed.local, 1);
   assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === 'plugin-config:row-1#alpha#color').value, 'green');
+});
+
+test('a lost write without a correlated proof stays pending instead of completing', { skip: SKIP }, async (t) => {
+  // The current Desktop contract reports no wire identity for an ordinary
+  // commit, so the coordinator cannot verify the lost write and keeps it
+  // pending instead of recording an unproven effect.
+  const world = await setupWorld(t, {
+    desktopB: createFakeDesktop({ dshVersion: '0.2.2-rc.5', profile: 'beta', status: true }),
+  });
+  await bootstrap(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow({})).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready');
+  const before = await world.stateOf(DEVICE_B);
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', code: 'apply-outcome-unknown', mutate: true });
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision });
+  assert.ok(['pending', 'unknown'].includes(applied.status), JSON.stringify(applied));
+  const state = await world.stateOf(DEVICE_B);
+  assert.ok(state.operation, JSON.stringify(state.operation?.phase));
+  assert.equal(state.baseRevisionId, before.baseRevisionId, 'an unproven write must not advance the base');
+  assert.deepEqual(state.undo, before.undo, 'an unproven write must not expose a new undo');
 });
 
 test('known local rollback is explicit and leaves the profile usable', { skip: SKIP }, async (t) => {

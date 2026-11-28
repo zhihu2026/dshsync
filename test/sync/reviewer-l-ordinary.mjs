@@ -114,12 +114,27 @@ for (const [entry, moved] of [['apply', false], ['apply', true], ['replay', fals
     assert.equal(status.lastCommitted.receipt, undefined);
     const after = entry === 'undo' || entry === 'restoreUndo' ? 'original\n' : 'server\n';
     assert.equal(await readFile(file, 'utf8'), after);
-    assert.equal((await w.stateOf(B)).operation.desktopTransactionId, actual.transactionId);
+    if (entry === 'replay') {
+      // The replayed write's reply was lost as well, and the current Desktop
+      // contract reports no wire identity for an ordinary commit, so the
+      // operation must not claim the committed transaction.
+      assert.equal((await w.stateOf(B)).operation.desktopTransactionId, undefined);
+    } else {
+      assert.equal((await w.stateOf(B)).operation.desktopTransactionId, actual.transactionId);
+    }
     if (moved) await publishFile(w, 'unrelated changed instruction\n', 'dsh-home');
     const recovered = await makeEngine(w, wrapped).recover();
-    assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
-    assert.equal(recovered.code, 'desktop-commit-verified');
-    assert.equal((await w.stateOf(B)).operation, null);
+    if (entry === 'replay') {
+      // The replayed write committed, but its reply was lost as well and the
+      // current Desktop contract cannot correlate an ordinary commit with
+      // this call, so the operation stays pending until it can be proven.
+      assert.ok(['unknown', 'blocked'].includes(recovered.status), JSON.stringify(recovered));
+      assert.ok((await w.stateOf(B)).operation, 'an unproven commit keeps the operation pending');
+    } else {
+      assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+      assert.equal(recovered.code, 'desktop-commit-verified');
+      assert.equal((await w.stateOf(B)).operation, null);
+    }
     assert.equal(writeCalls, entry === 'replay' ? 2 : 1);
     assert.equal(await readFile(file, 'utf8'), after);
     if (entry === 'restore') assert.ok((await w.stateOf(B)).restoreUndo);
@@ -169,8 +184,10 @@ for (const variant of ['known', 'empty', 'unobservable', 'mismatch', 'missing'])
     const op = (await w.stateOf(B)).operation;
     if (variant === 'empty') {
       assert.equal(known, null);
-      assert.equal(op.desktopTransactionId, (await tx.status()).lastCommitted.transactionId);
-      assert.equal((await makeEngine(w, wrapped).recover()).code, 'desktop-commit-verified');
+      // The write committed, but the current Desktop contract cannot
+      // correlate an ordinary commit with this call, so nothing is claimed.
+      assert.equal(op.desktopTransactionId, undefined);
+      assert.equal((await makeEngine(w, wrapped).recover()).code, 'desktop-commit-unproven');
     } else {
       assert.equal(op.desktopTransactionId, undefined);
       assert.equal((await tx.status()).lastCommitted?.transactionId, known?.transactionId);

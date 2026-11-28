@@ -659,3 +659,29 @@ RED 记录：同一套场景写成 `test/sync/m22-attempt-identity.harness.mjs`�
 P2 回归补齐：`m22` 增加「同计划同 raw 的独立调用」对照、恢复后的撤销与下一次实际同步断言，以及 DAV 修改请求计数与本机后续字节不变的断言。
 
 结果：隔离 harness 203 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R23（reviewer-p 四条 P1）修复证据
+
+精确父提交 `5cdf51b0c0e7e652436a58305c979fe665bfb60d`。先用 reviewer-p 的独立 ordinary fixture 复现：其 `independent-p.mjs` 在该父提交上 **4/9**，四条失败与报告逐条一致（`/tmp/m6-r23/tip`，engine 校验和 `bcaccae…` 与父提交一致；`parent/` 为该评审所用的 pre-R22 引擎对照）。
+
+RED 记录：同一套场景写成 `test/sync/m23-ownership-states.harness.mjs`，在精确父提交上 **4 条失败 / 6 条通过**，四条失败与报告一一对应：
+
+- 「未知回执不认领另一笔真实 M5 写入：挂起」→ 父提交仅凭语义 after-image 返回 `applied`，推进基线、生成撤销并清 WAL。
+- 「未知回执不认领另一笔真实 M5 写入：已提交」→ 同上。
+- 「未知回执不认领另一笔真实 M5 写入：已提交后恢复」→ 同上。
+- 「读到无活动日志后恢复不以无身份调用 M5」→ 父提交不带 `expectedTransaction` 调用 `desktop.recover`，另一笔事务被实际提交。
+
+通过的 6 条（既有正路径未被破坏）：真实日志在两种状态失败后恢复、撤销并继续同步；未改动的 before-image 重放复用同一 wire 修订且只写一次；普通重放返回事务 ID 后结案；M13 可关联证明的普通提交结案；旧版未绑定记录不认领同裸 plan 的独立日志。
+
+修复：
+
+- **共享归属状态** `desktopOwnership(op)`：`matched-journal` / `unmatched-journal` / `absent` / `unobservable`。所有恢复入口统一使用；不匹配的活动日志与不可观测状态都不产生完成、基线推进或撤销。
+- **未知完成需要归属证据**：普通提交的裸 `lastCommitted` 事务 ID 不再被认领。可接受的是本次 writer 直接返回的 ID（`desktopIdentitySource = 'writer'`），或 M13 的 `status().lastCommitted.proof`：`{identityVersion:1,id,direction:'apply',planRevision,dshVersion,approvedSnapshotDigest,approvedLocalDigest,expectedAfterSnapshotDigest,rawBeforeDigest,rawAfterDigest,verificationState:'verified'}`，消费者核对 `lastCommitted.transactionId`、durable wire identity、已批准语义、raw before（须等于 WAL 的 `approvedTransactionDigest`）、`localDigest()` 到 raw after；已有 bound ID 时必须等于它。无 proof 或 `unverified` 保持兼容/未知。真实 deferred 仍只走 `lastCommitted.receipt`。
+- **旧版未绑定记录**：`journalBelongsToOperation` 在没有 attempt 标识时不再按裸 plan 修订回退绑定，只接受该操作已持有的同一事务 ID；已绑定的旧记录仍按原路径结案。
+- **带 WAL 的恢复只做有身份的 M5 恢复**：`desktop.recover` 只在存在经精确校验的日志（`recoveryExpectedTransaction`）时调用，且必带 `expectedTransaction`。
+
+连带影响（如实记录）：普通提交丢失回执在**当前 M5 合同**下无法关联，因此保持待核对；相关既有断言改为新语义并注明 M13 依赖，另新增 M13 证明形状的正例（调用内即可验证完成）与「普通重放返回事务 ID 后结案」的正例。`m16` 中「普通提交按已提交身份完成恢复」一分为二：无关联证明时保持待核对，有 M13 证明时结案。
+
+M13 依赖：M13（Desktop 侧 ordinary committed proof）实现已绿（focused 7/7、既有 receipt 196/196、Desktop 全套 426/426），但尚未合并；真实端口的集成用例需在 M13 精确提交合并后收齐。
+
+结果：隔离 harness 215 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 103 项通过、0 项失败、0 项跳过。

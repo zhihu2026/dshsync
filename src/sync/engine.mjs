@@ -499,18 +499,16 @@ export function createSyncEngine(ports = {}) {
       if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
       if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
       if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
+      // A journal that names this call's wire identity is this call's
+      // transaction.
+      op.desktopIdentitySource = 'journal';
       return;
     }
-    // No journal: a committed record can only be this call's commit when the
-    // pre-call status was observed and shows a different transaction. A
-    // pre-call read that failed proves nothing, so it stays unbound.
-    if (!committed || typeof committed.transactionId !== 'string') return;
-    if (options.priorCommittedId === undefined) return;
-    if (committed.transactionId === options.priorCommittedId) return;
-    op.desktopTransactionId = committed.transactionId;
-    if (typeof status.lastCommitted?.receipt?.rawAfterDigest === 'string') {
-      op.desktopRawAfterDigest = status.lastCommitted.receipt.rawAfterDigest;
-    }
+    // No journal. An ordinary committed record carries no wire identity in the
+    // current Desktop contract, so a changed transaction id proves only that
+    // some transaction appeared — never that it was this call. It is left
+    // unbound here; M13's `lastCommitted.proof` supplies the correlation the
+    // consumer needs.
   }
 
   /**
@@ -520,18 +518,6 @@ export function createSyncEngine(ports = {}) {
    * the transaction id the writer returned, or — when the reply was lost —
    * the read-only evidence that proves the commit belongs to this call.
    */
-  async function readPriorCommittedId() {
-    if (typeof desktop.status !== 'function') return undefined;
-    try {
-      const status = await desktop.status();
-      if (!status || typeof status !== 'object') return undefined;
-      if (status.invalidJournal === true) return undefined;
-      return typeof status.lastCommitted?.transactionId === 'string' ? status.lastCommitted.transactionId : null;
-    } catch {
-      return undefined;
-    }
-  }
-
   /**
    * The identity of one writer call.
    *
@@ -554,7 +540,6 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function writeThroughDesktop(op, request, planRevision) {
-    const priorCommittedId = await readPriorCommittedId();
     // The writer receives this call's identity, not just the approved plan.
     const wirePlanRevision = attemptPlanRevision(op) ?? planRevision;
     let result;
@@ -566,8 +551,12 @@ export function createSyncEngine(ports = {}) {
     const returnedId = typeof result?.transactionId === 'string' ? result.transactionId : null;
     // The journal identity also carries the deferred proof fields, so it is
     // captured first; the writer's own id wins when it names one.
-    await captureDesktopTransactionId(op, wirePlanRevision, { priorCommittedId });
-    if (returnedId !== null) op.desktopTransactionId = returnedId;
+    await captureDesktopTransactionId(op, wirePlanRevision);
+    if (returnedId !== null) {
+      op.desktopTransactionId = returnedId;
+      // The writer itself named the transaction: that is this call's identity.
+      op.desktopIdentitySource = 'writer';
+    }
     return result;
   }
 
@@ -2195,23 +2184,125 @@ export function createSyncEngine(ports = {}) {
    * - `{ state: 'unobservable' }` — the status could not be read, so a parked
    *   transaction can neither be confirmed nor excluded.
    */
-  async function matchedPendingJournal(op) {
-    if (typeof desktop.status !== 'function') return { state: 'none' };
-    let status;
-    try { status = await desktop.status(); } catch { return { state: 'unobservable' }; }
-    if (!status || typeof status !== 'object') return { state: 'unobservable' };
-    if (status.invalidJournal === true) return { state: 'unobservable' };
-    const journal = status.transaction ?? null;
-    if (!journal || typeof journal !== 'object') return { state: 'none' };
-    const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
-    if (bound) {
-      if (journal.id !== op.desktopTransactionId) return { state: 'none' };
-    } else {
-      const wirePlanRevision = attemptPlanRevision(op);
-      if (typeof wirePlanRevision !== 'string' || journal.planRevision !== wirePlanRevision) return { state: 'none' };
+  /**
+   * Whether a Desktop journal belongs to this operation.
+   *
+   * A journal is matched when it carries this call's durable wire identity.
+   * A legacy durable record has no attempt identity, so its bare plan
+   * revision is ambiguous: such a journal is only matched when the operation
+   * already carries that very transaction id.
+   */
+  function journalBelongsToOperation(op, journal) {
+    if (!journal || typeof journal !== 'object' || typeof journal.id !== 'string' || journal.id.length === 0) return false;
+    const wirePlanRevision = attemptPlanRevision(op);
+    if (typeof wirePlanRevision !== 'string' || journal.planRevision !== wirePlanRevision) return false;
+    const attempt = typeof op.desktopAttemptId === 'string' && op.desktopAttemptId.length > 0 ? op.desktopAttemptId : null;
+    if (attempt === null) {
+      // A legacy record: the plan revision alone cannot identify the call.
+      const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
+      return bound && op.desktopTransactionId === journal.id;
     }
-    if (journal.state === 'committed') return { state: 'none' };
-    return { state: 'journal', journal };
+    return true;
+  }
+
+  /**
+   * The Desktop ownership state for one operation, classified once.
+   *
+   * - 'matched-journal': the Desktop holds this call's pending journal;
+   * - 'unmatched-journal': the Desktop holds a pending journal that is not
+   *   this call's, so local bytes cannot be attributed to this call;
+   * - 'absent': the Desktop holds no pending journal;
+   * - 'unobservable': the Desktop state could not be read.
+   *
+   * Every recovery entry point uses this classification, so an unmatched or
+   * unreadable Desktop state can never produce a completion, a base advance
+   * or an undo.
+   */
+  async function desktopOwnership(op) {
+    if (typeof desktop.status !== 'function') return { state: 'absent', status: null, journal: null };
+    let status;
+    try { status = await desktop.status(); } catch { return { state: 'unobservable', status: null, journal: null }; }
+    if (!status || typeof status !== 'object') return { state: 'unobservable', status: null, journal: null };
+    if (status.invalidJournal === true) return { state: 'unobservable', status: null, journal: null };
+    const journal = status.transaction ?? null;
+    if (!journal || typeof journal !== 'object') return { state: 'absent', status, journal: null };
+    if (journal.state === 'committed') return { state: 'absent', status, journal: null };
+    if (journalBelongsToOperation(op, journal)) return { state: 'matched-journal', status, journal };
+    return { state: 'unmatched-journal', status, journal };
+  }
+
+  /**
+   * A proof that an ordinary commit belongs to this call.
+   *
+   * Two shapes are accepted:
+   *
+   * - the writer's own transaction id, which this call received directly;
+   * - M13's `status().lastCommitted.proof`, which carries the wire plan
+   *   revision, the approved semantic digests and the raw after-image of an
+   *   ordinary committed apply. The proof must name this call's durable wire
+   *   identity and its after-image must match the live control image.
+   *
+   * A bare committed transaction id is not a proof: it only says that some
+   * transaction appeared.
+   */
+  async function correlatedCommitProof(op, desktopStatus = null) {
+    let status = desktopStatus;
+    if (status === null) {
+      if (typeof desktop.status !== 'function') return { ok: false, code: 'desktop-commit-unproven' };
+      try { status = await desktop.status(); } catch { return { ok: false, code: 'desktop-status-unreadable' }; }
+      if (!status || typeof status !== 'object') return { ok: false, code: 'desktop-status-unreadable' };
+    }
+    const committed = status.lastCommitted ?? null;
+    if (!committed || typeof committed.transactionId !== 'string') return { ok: false, code: 'desktop-commit-unproven' };
+    const proof = committed.proof ?? null;
+    if (proof && typeof proof === 'object') {
+      const semantic = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
+      const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
+        ? op.desktopTransactionId
+        : null;
+      const matches = proof.verificationState === 'verified'
+        && proof.identityVersion === 1
+        && proof.direction === 'apply'
+        && proof.planRevision === attemptPlanRevision(op)
+        && proof.dshVersion === op.localDshVersion
+        && proof.id === committed.transactionId
+        && (bound === null || bound === proof.id)
+        && semantic.every((field) => typeof proof[field] === 'string' && proof[field] === op[field])
+        && typeof proof.rawAfterDigest === 'string';
+      if (!matches) return { ok: false, code: 'desktop-commit-unproven' };
+      // The proof's raw before-image comes from the verified persistent image
+      // of this transaction; it must be the one this operation approved.
+      if (typeof proof.rawBeforeDigest === 'string' && typeof op.approvedTransactionDigest === 'string'
+        && proof.rawBeforeDigest !== op.approvedTransactionDigest) {
+        return { ok: false, code: 'desktop-before-image-unverified' };
+      }
+      if (typeof desktop.localDigest === 'function') {
+        let controlDigest = null;
+        try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
+        if (controlDigest !== null && controlDigest !== proof.rawAfterDigest) {
+          return { ok: false, code: 'desktop-after-image-unverified' };
+        }
+      }
+      return { ok: true, code: 'desktop-commit-proof-verified', transactionId: committed.transactionId };
+    }
+    // No correlated proof: only the writer's own id for this call can stand in.
+    if (!hasTrustedIdentity(op)) return { ok: false, code: 'desktop-commit-unproven' };
+    if (op.desktopIdentitySource === 'writer' && committed.transactionId === op.desktopTransactionId) {
+      return { ok: true, code: 'desktop-commit-verified', transactionId: committed.transactionId };
+    }
+    return { ok: false, code: 'desktop-commit-unproven' };
+  }
+
+  /**
+   * Whether the operation holds an identity that was observed for this call:
+   * the writer's own transaction id, or a verified journal.
+   */
+  function hasTrustedIdentity(op) {
+    if (typeof op.desktopTransactionId !== 'string' || op.desktopTransactionId.length === 0) return false;
+    if (op.desktopIdentitySource === 'writer' || op.desktopIdentitySource === 'journal') return true;
+    // A legacy durable record has no source field; it only ever carried an
+    // identity that its own call observed.
+    return typeof op.desktopAttemptId !== 'string' || op.desktopAttemptId.length === 0;
   }
 
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
@@ -2321,31 +2412,50 @@ export function createSyncEngine(ports = {}) {
     if (post) {
       const afterSnapshotDigest = fullSnapshotDigest(post);
       if (afterSnapshotDigest === op.expectedAfterSnapshotDigest) {
-        // A parked Desktop transaction is not completion: the local bytes may
-        // already match while M5 still has to activate the write. Keep the
-        // durable identity and make no undo or base claim. When the status
-        // cannot be read, a parked transaction can neither be confirmed nor
-        // excluded, so the operation also stays pending.
-        const pending = await matchedPendingJournal(op);
-        if (pending.state === 'journal' || pending.state === 'unobservable') {
-          const journal = pending.state === 'journal' ? pending.journal : null;
+        // The local bytes matching is not proof on its own: another Desktop
+        // transaction may have written the same content. Completion needs an
+        // identity that belongs to this call.
+        const ownership = await desktopOwnership(op);
+        if (ownership.state === 'matched-journal' || ownership.state === 'unobservable'
+          || ownership.state === 'unmatched-journal') {
+          const journal = ownership.journal;
+          const reason = ownership.state === 'matched-journal' ? 'desktop-transaction-pending'
+            : (ownership.state === 'unobservable' ? 'desktop-status-unreadable' : 'desktop-transaction-unmatched');
           op.phase = 'local-pending';
-          op.reason = pending.state === 'journal' ? 'desktop-transaction-pending' : 'desktop-status-unreadable';
+          op.reason = reason;
           op.transaction = {
             state: 'pending',
-            reason: pending.state === 'journal'
+            reason: ownership.state === 'matched-journal'
               ? (typeof journal.state === 'string' ? journal.state : 'pending')
-              : 'status-unreadable',
-            restartRequired: pending.state === 'journal' && journal.state === 'restart-pending',
+              : (ownership.state === 'unobservable' ? 'status-unreadable' : 'unmatched-transaction'),
+            restartRequired: ownership.state === 'matched-journal' && journal.state === 'restart-pending',
           };
           state.operation = op;
           state.localTransaction = op.transaction;
           return {
             status: 'pending',
-            code: pending.state === 'journal' ? 'desktop-transaction-pending' : 'desktop-status-unreadable',
-            message: pending.state === 'journal'
+            code: reason,
+            message: ownership.state === 'matched-journal'
               ? '本机写入已排队，尚需 Desktop 完成激活，尚未视为完成。'
-              : '无法读取本机事务状态，无法确认写入是否已排队，保持待核对。',
+              : (ownership.state === 'unobservable'
+                ? '无法读取本机事务状态，无法确认写入是否已排队，保持待核对。'
+                : '本机存在另一笔未完成的事务，无法把本机效果记作本次写入，保持待核对。'),
+            pending: sanitizePending(op),
+            transaction: op.transaction,
+          };
+        }
+        // No pending journal: the write may have committed, but only a
+        // correlated proof can say so.
+        const proof = await correlatedCommitProof(op);
+        if (!proof.ok) {
+          op.phase = 'local-unknown';
+          op.reason = proof.code;
+          op.transaction = { state: 'unknown', reason: proof.code, restartRequired: false };
+          state.operation = op;
+          return {
+            status: 'unknown',
+            code: proof.code,
+            message: '无法确认本次写入已提交，保持待核对。',
             pending: sanitizePending(op),
             transaction: op.transaction,
           };
@@ -3792,10 +3902,11 @@ export function createSyncEngine(ports = {}) {
     }
     const committed = desktopStatus.lastCommitted ?? null;
     if (committed && bound && committed.transactionId === op.desktopTransactionId && committed.state === 'committed') {
-      // A normal Desktop commit: the committed transaction identity matches
-      // this operation, and the local after-image matches the approved
-      // semantic digest. The raw after-image the commit produced is recorded
-      // in the durable operation, so it can be compared as well.
+      // A normal Desktop commit whose transaction identity this operation
+      // already holds. The identity must have been observed for this call —
+      // the writer's own id, or a verified journal — and the raw after-image
+      // the commit produced is compared with the live control image.
+      if (!hasTrustedIdentity(op)) return { ok: false, code: 'desktop-commit-unproven', landed: true };
       const recorded = typeof op.desktopRawAfterDigest === 'string' ? op.desktopRawAfterDigest : null;
       if (recorded !== null && typeof desktop.localDigest === 'function') {
         let controlDigest;
@@ -3803,6 +3914,13 @@ export function createSyncEngine(ports = {}) {
         if (controlDigest !== recorded) return { ok: false, code: 'desktop-after-image-unverified', landed: true };
       }
       return { ok: true, code: 'desktop-commit-verified', landed: true };
+    }
+    // An ordinary commit that this operation never observed is only proven by
+    // M13's correlated proof.
+    if (committed && committed.state === 'committed') {
+      const proof = await correlatedCommitProof(op, desktopStatus);
+      if (proof.ok) return { ok: true, code: proof.code, landed: true };
+      return { ok: false, code: proof.code, landed: true };
     }
     const journal = desktopStatus.transaction ?? null;
     if (journal) {
@@ -3843,8 +3961,7 @@ export function createSyncEngine(ports = {}) {
     if (!journal || typeof journal !== 'object') return false;
     if (typeof journal.id !== 'string' || journal.id.length === 0) return false;
     if (journal.direction !== 'apply') return false;
-    const wirePlanRevision = attemptPlanRevision(op);
-    if (typeof wirePlanRevision !== 'string' || journal.planRevision !== wirePlanRevision) return false;
+    if (!journalBelongsToOperation(op, journal)) return false;
     if (typeof journal.dshVersion !== 'string' || typeof op.localDshVersion !== 'string') return false;
     if (journal.dshVersion !== op.localDshVersion) return false;
     const semantic = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
@@ -3879,6 +3996,9 @@ export function createSyncEngine(ports = {}) {
     if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
     if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
     if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
+    // The journal was verified against this call's identity, so it is now a
+    // trusted identity for the operation.
+    op.desktopIdentitySource = 'journal';
     return true;
   }
 
@@ -4285,16 +4405,22 @@ export function createSyncEngine(ports = {}) {
             };
           }
         }
-        if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote' && mayHaveDesktopEffect) {
+        // A coordinator that holds a durable operation only asks the Desktop to
+        // recover a transaction it has exactly verified: the recovery is
+        // identity-constrained. Without a verified journal there is nothing to
+        // ask for, and an unconstrained call could commit a transaction that
+        // belongs to somebody else.
+        if (typeof desktop.recover === 'function' && op.kind !== 'repairRemote' && mayHaveDesktopEffect
+          && recoveryExpectedTransaction !== null) {
           let recovered;
           try {
             const recoverInput = {
-              ...(recoveryExpectedTransaction === null ? {} : { expectedTransaction: recoveryExpectedTransaction }),
+              expectedTransaction: recoveryExpectedTransaction,
               ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }),
               ...(options.rollbackAfterQuit === true ? { rollbackAfterQuit: true } : {}),
               ...(typeof options.runningHostProvider === 'function' ? { runningHostProvider: options.runningHostProvider } : {}),
             };
-            recovered = await desktop.recover(Object.keys(recoverInput).length === 0 ? undefined : recoverInput);
+            recovered = await desktop.recover(recoverInput);
           } catch (error) {
             return { status: 'unknown', operation: 'recover', code: 'desktop-recovery-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-recovery-failed', restartRequired: false } };
           }

@@ -103,7 +103,33 @@ export function createFakeDesktop(options = {}) {
     if (failNext) {
       const failure = failNext;
       failNext = null;
-      if (failure.mutate) applyActions(request.actions.map((action) => ({ ...action, blobs: request.blobs })));
+      if (failure.mutate) {
+        applyActions(request.actions.map((action) => ({ ...action, blobs: request.blobs })));
+        if (options.committedProof === true) {
+          // A mutating write whose reply was lost still committed: the Desktop
+          // reports it with M13's correlated ordinary proof.
+          transactionSeq += 1;
+          const transactionId = `tx-fake-${transactionSeq}`;
+          const identity = request.semanticIdentity ?? request;
+          lastCommitted = {
+            state: 'committed',
+            transactionId,
+            committedAt: new Date().toISOString(),
+            proof: {
+              identityVersion: 1,
+              id: transactionId,
+              direction: 'apply',
+              planRevision: request.planRevision ?? null,
+              dshVersion: request.dshVersion ?? null,
+              approvedSnapshotDigest: identity.approvedSnapshotDigest ?? null,
+              approvedLocalDigest: identity.approvedLocalDigest ?? null,
+              expectedAfterSnapshotDigest: identity.expectedAfterSnapshotDigest ?? null,
+              rawAfterDigest: stateDigest(),
+              verificationState: 'verified',
+            },
+          };
+        }
+      }
       return Promise.resolve(failure.status === undefined
         ? { status: 'rejected', code: failure.code ?? 'injected' }
         : { status: failure.status, code: failure.code });
@@ -135,6 +161,7 @@ export function createFakeDesktop(options = {}) {
           invalidJournal: false,
           lastCommitted: clone(lastCommitted),
         }),
+        ...(options.committedProof === true ? { localDigest: () => stateDigest() } : {}),
       }
       : {}),
     readBlob(ref) {
