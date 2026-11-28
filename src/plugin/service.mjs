@@ -150,12 +150,22 @@ export class DshSyncService extends ServiceBase {
     this.reconciled = null
   }
 
+  /** Mark a cached owner preview non-actionable without changing settings. */
+  invalidatePreview() {
+    if (this.lastPreview === null) return
+    this.lastPreview = null
+    this.lastPreviewSilent = null
+    this.lastPreviewSignature = null
+    this.lastPreviewEpoch = this.stateEpoch + 1
+  }
+
   /** A changed vault/connection binding invalidates previews and cached receipts. */
   async invalidateBindingState() {
     this.stateEpoch += 1
     this.settingsEpoch += 1
     this.lastPreview = null
     this.lastPreviewSilent = null
+    this.lastPreviewSignature = null
     this.reconciled = null
     try {
       await this.settings.clearUndoRevision()
@@ -373,6 +383,7 @@ export class DshSyncService extends ServiceBase {
       this.lastPreview = withFirstSeed
       this.lastPreviewEpoch = this.stateEpoch
       this.lastPreviewSilent = request.silent === true
+      this.lastPreviewSignature = this.reconcileSignature()
       return withFirstSeed
     })
   }
@@ -403,6 +414,7 @@ export class DshSyncService extends ServiceBase {
       if (isPlainObject(result) && (result.status === 'applied' || result.status === 'noop')) {
         this.lastPreview = null
         this.lastPreviewSilent = null
+        this.lastPreviewSignature = null
       }
       return result
     })
@@ -711,9 +723,6 @@ export class DshSyncService extends ServiceBase {
   }
 
   async pollOnce() {
-    if (this.lastPreview !== null && this.lastPreviewEpoch === this.stateEpoch && this.lastPreviewSilent === false) {
-      return { status: 'noop', code: 'foreground-preview-pending', skipped: true }
-    }
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) {
       const result = { status: 'blocked', code: 'coordinator-unavailable', message: 'The sync coordinator is unavailable' }
       await this.recordOutcome(result)
@@ -730,11 +739,7 @@ export class DshSyncService extends ServiceBase {
       try {
         await coordinator.updateSettings(coordinatorSettingsOf(this.settings.get()))
         this.reconciled = signature
-        if (this.lastPreview !== null) {
-          this.lastPreview = null
-          this.lastPreviewSilent = null
-          this.lastPreviewEpoch = this.stateEpoch + 1
-        }
+        if (this.lastPreview !== null && signature !== this.lastPreviewSignature) this.invalidatePreview()
       } catch (error) {
         const message = await this.redact(error)
         const code = typeof error?.code === 'string' ? error.code : 'settings-reconcile-failed'
@@ -747,6 +752,13 @@ export class DshSyncService extends ServiceBase {
       const tick = typeof coordinator.automaticTick === 'function' ? coordinator.automaticTick : coordinator.autoSyncTick
       const result = await tick.call(coordinator, {})
       await this.recordOutcome(result)
+      if (this.lastPreview !== null) {
+        const status = typeof result?.status === 'string' ? result.status : null
+        const previewHead = this.lastPreview.observation?.headGeneration
+        const resultHead = result?.headGeneration
+        const headChanged = typeof previewHead === 'string' && typeof resultHead === 'string' && previewHead !== resultHead
+        if (status === 'applied' || status === 'pending' || status === 'unknown' || headChanged) this.invalidatePreview()
+      }
       return result
     } catch (error) {
       const message = await this.redact(error)
