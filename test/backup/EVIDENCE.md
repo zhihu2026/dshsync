@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 10)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 11)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -386,13 +386,25 @@ node --test 'test/*/*.test.mjs'        # 595 tests, 592 pass, 3 pre-existing ski
 
 `review-i.test.mjs` was authored first and run against
 `9e3dbe46b683f4bafc1f75350770ae9f4e2e2c76` (working tree stashed to the parent
-content for the run):
+content for the run). Provenance note, stated honestly: the original RED log
+`/tmp/m11-reviewi-red.log` recorded **0 pass / 3 fail**, but its third case used
+an earlier assertion (`cadence.scanned === 1` after an intervening
+`listVersions()`) that could not distinguish parent from fix; the reviewer
+overlaid the committed file on the exact parent and observed **1 pass / 2 fail**.
+The committed third case has been corrected (below) and re-verified:
 
 ```sh
 node --test 'test/backup/review-i.test.mjs'
 ```
 
-`/tmp/m11-reviewi-red.log`: **0 pass / 3 fail**.
+Committed corrected test on exact parent 9e3dbe4
+(`/tmp/m11-reviewi-parent-corrected.log`): **0 pass / 3 fail** — all three now
+fail for the intended reasons, the third with the distinguishing
+`cadence.scanned` assertion (`0 !== 1`):
+the parent still reused the warm `ok` after `verifyVersion` `UNKNOWN_VERSION`,
+after `listVersions() === []`, and cadence consumed a stale cached fact.
+Committed corrected test on the fix tip (`/tmp/m11-reviewi-corrected.log`):
+**3 pass / 0 fail**.
 
 ```
 not ok 1 - direct lookup of an absent archive invalidates its cached observation
@@ -401,7 +413,8 @@ not ok 1 - direct lookup of an absent archive invalidates its cached observation
 not ok 2 - a complete empty listing invalidates observations and pauses a due tick
   after listVersions() === [] the parent still listed the returned archive 'ok'
 not ok 3 - a readable return is re-read fresh even though it was observed before
-  parent cadence consumed a stale cached fact (scanned 0) instead of re-reading
+  first cadence probe must authenticate fresh (scanned 1) and the second must
+  reuse the completed observation (scanned 0)
 ```
 
 ## GREEN
@@ -454,6 +467,64 @@ node --test 'test/*/*.test.mjs'        # 598 tests, 595 pass, 3 pre-existing ski
 ```
 
 (`/tmp/m11-tip11-scoped.log`, `/tmp/m11-tip11-full.log`.)
+
+### review-j RED on exact current parent ff23d2c
+
+`review-j.test.mjs` was authored first and run against
+`ff23d2c9827ff8971b674245dac3fd4c8f1dae72` via a `git archive` checkout with the
+current helper overlay:
+
+```sh
+node --test 'test/backup/review-j.test.mjs'
+```
+
+Before the compatibility fix, the legacy zero-placeholder cases failed on the
+parent with the reviewer's observed behaviour
+(`MALFORMED_ARCHIVE/INVALID_METADATA (stats-mismatch)` on import, list `corrupt`,
+open/export `CORRUPT_ARCHIVE`); the strict-control case passed both before and
+after by design. On the fix tip all three pass (see GREEN below).
+
+## GREEN
+
+Final scoped run:
+
+```sh
+node --test 'test/backup/*.test.mjs'
+```
+
+```
+1..72
+# tests 72
+# pass 72
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+```
+
+(`/tmp/m11-scoped-reviewj.log`.)
+
+Full available suite:
+
+```sh
+node --test 'test/*/*.test.mjs'
+```
+
+```
+1..601
+# tests 601
+# pass 598
+# fail 0
+# cancelled 0
+# skipped 3
+# todo 0
+```
+
+(`/tmp/m11-full-reviewj.log`.) The 3 skips are the pre-existing stock Apache
+mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
+`test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
+
+Committed-tip verification is recorded after the final review-j commit below.
 
 ## review-b fixes and their regressions
 
@@ -729,6 +800,36 @@ node --test 'test/*/*.test.mjs'        # 598 tests, 595 pass, 3 pre-existing ski
    Verify; the follow-up probe consumes the completed observation).
    The earlier EVIDENCE claim that a re-appearing file "is re-read fresh" is now
    actually true and covered by these regressions.
+
+## review-j fixes and their regressions
+
+1. **Genuine M4 legacy zero-placeholder archives are accepted again.**
+   `inspectSnapshotMetadata` now treats `stats.totalFileBytes === 0` with
+   validated file entries present as the M4 encoder's omitted-stats legacy
+   placeholder (`src/snapshot/archive.mjs` unchanged): other counters must still
+   match the validated contents, wrong types, mismatched counts and non-placeholder
+   byte mismatches stay malformed. Present-day capture remains strict via
+   `assertCapturedSnapshotShape`/`inspectSnapshotMetadata` in the producer path,
+   which is separate from archive reading. Preview byte totals are always derived
+   from validated entries.
+   Regressions with an unchanged-M2/M4-produced synthetic legacy archive
+   (M4 capture with stats stripped → `snapshotEntries` → `packSnapshot`):
+   "a genuine M4 legacy zero-placeholder archive lists, opens, exports and
+   imports" (list `ok`, open, sealed export, preview-only import with derived
+   bytes > 0, and a later durable commit unaffected), "legacy zero-placeholder
+   import derives preview bytes from validated entries", and strict controls
+   ("true-stat archives and malformed stats are still classified strictly" —
+   accurate stats pass; `totalFileBytes:12345` and `itemCount:99` stay corrupt).
+2. **Committed review-i third regression corrected.** The committed test now
+   makes cadence the first probe after the return (parent `scanned:0` vs fix
+   `scanned:1`) and asserts the second probe reuses the completed observation
+   (`scanned:0` both ways). Re-run results are recorded above: exact parent
+   9e3dbe4 **0 pass / 3 fail** with the distinguishing third assertion, fix tip
+   **3 pass / 0 fail**. Historical provenance is stated honestly: the original
+   RED log reached only three module-import failures with zero behavioural
+   assertions; the first recorded behavioural RED for this file was the
+   earlier-assertion run (1 pass / 2 fail per the reviewer's independent
+   overlay), and the corrected committed test now fails 3/3 on the parent.
 
 ## Changed behavior covered by ordinary tests
 
