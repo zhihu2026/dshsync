@@ -2,7 +2,7 @@
 // copy first; the live/offline profile is not touched until the staged tree
 // version, bundle declaration and full content fingerprint all verify.
 import { readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { applyBuildApprovals } from './yaml.mjs'
 import { verifyStagedPackage } from './provenance.mjs'
 import { optionalText, withStageDirectory } from './util.mjs'
@@ -41,6 +41,15 @@ function pendingBuildKeys(output) {
 
 export function installSpecs(installPlans) {
   return installPlans.map((plan) => plan.spec)
+}
+
+function lockScalarValue(raw) {
+  const value = raw.trim()
+  if (value.startsWith('"')) {
+    try { return JSON.parse(value) } catch { return undefined }
+  }
+  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'")
+  return value
 }
 
 /**
@@ -135,7 +144,7 @@ export async function stageInstall({
     const stagedManifest = JSON.parse(manifestText)
     const relativeSpecs = new Map()
     for (const [name, spec] of Object.entries(stagedManifest.dependencies ?? {})) {
-      if (typeof spec === 'string' && /^file:\.{1,2}\//.test(spec)) {
+      if (typeof spec === 'string' && spec.startsWith('file:') && spec.length > 5 && !isAbsolute(spec.slice(5))) {
         relativeSpecs.set(name, spec)
         stagedManifest.dependencies[name] = `file:${resolve(profileDir, spec.slice(5))}`
       }
@@ -201,8 +210,8 @@ export async function stageInstall({
       if (dependency !== null) importerDependency = dependency[2]
       const match = /^( {8}specifier:\s*)(.*)$/.exec(line)
       if (match === null || !relativeSpecs.has(importerDependency)) return line
-      const value = match[2].replace(/^['"]|['"]$/g, '')
-      return value === stagedManifest.dependencies[importerDependency] ? `${match[1]}${relativeSpecs.get(importerDependency)}` : line
+      const value = lockScalarValue(match[2])
+      return value === stagedManifest.dependencies[importerDependency] ? `${match[1]}${JSON.stringify(relativeSpecs.get(importerDependency))}` : line
     }).join('\n')
     return {
       ok: true, installPlans, evidence,

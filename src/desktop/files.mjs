@@ -2,7 +2,7 @@
 // component may be a symlink except the final file, whose link is backed up
 // inside the controlled root before a regular file replaces it.
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, open, readFile, readlink, rename, rm, rmdir } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, readlink, rename, rm, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { CREDENTIAL_PATH_NAMES } from './constants.mjs'
 import { optionalLstat, sha256, within, writeFileAtomic, writeFileAtomicBytes } from './util.mjs'
@@ -408,10 +408,39 @@ export async function precheckPortableRestoration(effects) {
     await assertRestorable(effect)
     await assertCurrentState(effect, ['after', 'before'])
   }
+  const ancestors = new Map()
+  for (const effect of effects) {
+    for (const ancestor of effect.materialized ?? []) ancestors.set(ancestor.abs, ancestor)
+  }
+  const removableFiles = new Set(effects.filter((effect) => effect.prior.kind === 'absent').map((effect) => effect.abs))
+  const removableDirs = new Set(effects.flatMap((effect) => effect.createdParents ?? []))
+  async function checkResidual(directory) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name)
+      if (entry.isDirectory() && removableDirs.has(path)) await checkResidual(path)
+      else if (!removableFiles.has(path)) throw new Error(`the linked ancestor still holds files and cannot be restored: ${path}`)
+    }
+  }
+  for (const ancestor of ancestors.values()) {
+    const backup = await optionalLstat(ancestor.prior.backupPath)
+    if (backup === undefined) {
+      const current = await optionalLstat(ancestor.abs)
+      if (current?.isSymbolicLink() && await readlink(ancestor.abs) === ancestor.prior.target) continue
+      throw new Error(`the linked ancestor ${ancestor.rel} has no link backup`)
+    }
+    if (!backup.isSymbolicLink() || await readlink(ancestor.prior.backupPath) !== ancestor.prior.target) {
+      throw new Error(`the linked ancestor ${ancestor.rel} has no matching link backup`)
+    }
+    const info = await optionalLstat(ancestor.abs)
+    if (info === undefined) continue
+    if (!info.isDirectory()) throw new Error(`the linked ancestor ${ancestor.rel} is not a directory`)
+    await checkResidual(ancestor.abs)
+  }
 }
 
 /** Undo/rollback restore; removes only files/directories this transaction created. */
 export async function restorePortableWrites(effects, { allowInflightBefore = true } = {}) {
+  await precheckPortableRestoration(effects)
   for (const effect of [...effects].reverse()) {
     await assertRestorable(effect)
     await assertCurrentState(effect, ['after', 'before'])

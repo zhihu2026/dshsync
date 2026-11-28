@@ -466,6 +466,11 @@ function leavesForUnset(segments, beforeConfig) {
   return [{ segments, before: presenceAt(beforeConfig, segments), after: { present: false } }]
 }
 
+function rowLeavesMatchBefore(current, leaves) {
+  return leaves.every((leaf) => !leafShapeCollision(current, leaf.segments)
+    && sameLeaf(leaf.before, getAtPath(current, leaf.segments)))
+}
+
 function transformRowLeaves(current, leaves, { from, to, allowOpposite = false } = {}) {
   const opposite = from === 'after' ? 'before' : 'after'
   let next
@@ -1005,13 +1010,7 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
   return identityMatches(actual, expected)
 }
 
-/**
- * A recorded absence is satisfied while the transaction's own install residue
- * sits under the slot path at a version the planned after did not pin (frozen
- * relink drift); the inverse removes it. For a removal effect the residue must
- * be exactly the recorded before version — the frozen relink restores that
- * package — and anything else under the slot path is a newer occupant.
- */
+/** Match physical absence or the fingerprinted before image at an interrupted removal boundary. */
 async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDir, fingerprintPackage, beforeExpected }) {
   const slotPath = join(profileDir, 'node_modules', slot)
   let manifest
@@ -2413,20 +2412,8 @@ export function createDesktopTransaction(options = {}) {
           // local edit to an owned leaf is a resume conflict, not a baseline.
           const beforeLeaves = leavesForChange(change.config, change.beforeConfig)
           const currentConfig = cloneJson(entry.options?.config ?? {})
-          for (const leaf of beforeLeaves) {
-            const expectedBefore = leaf.before
-            let cursor = currentConfig
-            let present = true
-            for (const segment of leaf.segments) {
-              if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.hasOwn(cursor, segment)) { present = false; break }
-              cursor = cursor[segment]
-            }
-            const actual = present === expectedBefore.present
-              && (!expectedBefore.present || JSON.stringify(cursor) === JSON.stringify(expectedBefore.value))
-            if (!actual) {
-              await writeJournal(profileDir, { ...journal, state: journal.state })
-              return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'rows', rel: change.id, message: `row ${change.id} carries a newer local edit than the approved preview`, transaction: { state: journal.state } }
-            }
+          if (!rowLeavesMatchBefore(currentConfig, beforeLeaves)) {
+            return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'rows', rel: change.id, message: `row ${change.id} carries a newer local edit than the approved preview`, transaction: { state: journal.state } }
           }
         }
         const rowEffect = {
@@ -2463,16 +2450,7 @@ export function createDesktopTransaction(options = {}) {
           return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'unset', rel: unset.rowId, message: `row ${unset.rowId} has no persisted approved unset before-image`, transaction: { state: journal.state } }
         }
         const currentConfig = cloneJson(entry.options?.config ?? {})
-        const matches = unset.beforeLeaves.every((leaf) => {
-          if (leafShapeCollision(currentConfig, leaf.segments)) return false
-          let cursor = currentConfig
-          let present = true
-          for (const segment of leaf.segments) {
-            if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.hasOwn(cursor, segment)) { present = false; break }
-            cursor = cursor[segment]
-          }
-          return present === leaf.before.present && (!present || JSON.stringify(cursor) === JSON.stringify(leaf.before.value))
-        })
+        const matches = rowLeavesMatchBefore(currentConfig, unset.beforeLeaves)
         if (!matches) {
           return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'unset', rel: unset.rowId, message: `row ${unset.rowId} carries a newer local unset leaf than the approved preview`, transaction: { state: journal.state } }
         }
