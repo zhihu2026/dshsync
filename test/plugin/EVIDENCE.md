@@ -1188,10 +1188,17 @@ data):
 Deliverables at `c2ff3b2`:
 - Dependency-free M7 pack: **16 files, 47,113 bytes**, SHA-256
   `f9be8ad2ff8c55ae32db593436490faeec685435814ced45f544715a363bc380`.
-- Full diagnostic assembly (M7 `c2ff3b2`, M4 merged `33d717e`, M5 `2284bfc`,
-  M6 `83341ab`, M10 `f727960`, plan `ff10882`): **77 files, 289,843 bytes**,
-  SHA-256 `194e58b1d1dfe6b75422e1594a9ee7f2af318d89f097506ff7e9ac3323c23c5e`; helper
-  unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0, arm64
+- Full diagnostic assembly at the proof pin (M7 `c2ff3b2`, M4 merged `33d717e`,
+  M5 `2284bfc`, M6 `83341ab`, M10 `f727960`, plan `ff10882`): **77 files,
+  289,843 bytes**, SHA-256
+  `194e58b1d1dfe6b75422e1594a9ee7f2af318d89f097506ff7e9ac3323c23c5e`.
+- Latest merged M6 pin `069775a` changes recovery/pending-journal semantics only;
+  M6 confirms preview/configure/ticks/facade recover behavior is unchanged from
+  `83341ab`, so the facade proof stands and no M7 rerun is needed. The refreshed
+  diagnostic at M7 `c2ff3b2`, M4 `33d717e`, M5 `2284bfc`, M6 `069775a` is
+  **77 files, 289,866 bytes**, SHA-256
+  `bd2561e0cf6e172e26f8661a06ac4e808840a09a234fb349370aa1f6ed99f6bb`.
+  Helper unchanged 0755/69,448/sha `6d67bc32…a5`, both slices minos 12.0, arm64
   signed/x86_64 unsigned. Exact suite **145/145**.
 - M5 restart journal proof, final M8 merged package and Intel runtime remain
   open.
