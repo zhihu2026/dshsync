@@ -1359,3 +1359,59 @@ Deliverables at `d781ed5`:
   arm64 signed/x86_64 unsigned. Exact suite **156/156**.
 - M5 R9 trusted provider/restart activation, final M8 merged package and Intel
   runtime remain open.
+
+## 29. Magpie parameters: private-LAN HTTP and connection UI
+
+Motivation: user supplied Magpie settings screenshots (`http://192.168.x.x:8080/`,
+saved password/passphrase, categories, intervals, backup options). No screenshot
+server or credential was contacted; all fixtures are synthetic.
+
+RED: `test/plugin/http-lan.test.mjs` failed before the new module/settings path
+existed (missing `insecure-http.mjs`, no settings key, service accepted/stored
+the HTTP endpoint). GREEN: 6/6 HTTP tests plus the client page assertions; full
+suite **163/163**.
+
+Implemented:
+- `src/plugin/insecure-http.mjs`: canonical private-LAN IPv4 endpoint policy.
+  Accepts only `http://` private IPv4 (10/8, 172.16/12, 192.168/16) with a valid
+  port and safe subfolder; refuses public IPv4, hostnames, credentials/query/
+  fragment, encoded path characters, HTTPS for approval, loopback (transport
+  already allows it without approval), and more than 8 endpoints.
+- Device-local `allowPlainHttpEndpoints` (default `[]`, legacy records off).
+  Exact endpoint keys; approvals never cover another address/port/subfolder.
+- `saveWebDav` classifies the endpoint before storing: unapproved private HTTP
+  fails `DSHSYNC_INSECURE_HTTP_NOT_ALLOWED`, public HTTP fails
+  `DSHSYNC_PUBLIC_HTTP_FORBIDDEN`, HTTPS/loopback unchanged. The secret record
+  carries `allowInsecureHttp:true` only for the exact approved endpoint; legacy
+  absent = false; `readWebDav` exposes the boolean and never logs values.
+  Changing base URL/user still requires a new password (`CONNECTION_REENTRY`).
+- Index mount passes a recomputed `allowInsecureHttp` to M6 from the current
+  settings approval list; M6 already forwards it to M2
+  (`allowInsecureHttp` transport option), so **no M6/M2 code change is required**
+  for initial permission. Caveat for later integration: M6's engine signature
+  does not include this boolean, so revoking permission on a live engine may
+  need a re-connect/engine rebuild; M7 therefore refuses to revoke the endpoint
+  currently in use until the connection is removed. Suggest M6 include it in
+  its engine signature if in-place revocation must be live.
+- Native connection UI shows explicit “Allow this LAN plain-HTTP endpoint”
+  per endpoint, an allowed-endpoints list with removal (disabled for the in-use
+  endpoint), dedicated DSHSYNC directory help (`<base>/dshsync/v1/<id>/`, not
+  Magpie's `magpie` folder), and saved password/passphrase state with masked
+  placeholders and no values.
+- UI/secret projections only include booleans/metadata; `status` and
+  `describe` never carry password/passphrase values or raw Host facts.
+
+Supported vs not implemented (relative to the screenshots):
+- Supported now: WebDAV address/username/password/passphrase, explicit private
+  LAN HTTP approval, dedicated DSHSYNC namespace, mode, auto-sync
+  Off/3/15/30/60 min, categories plugin/instruction/skill, preview/apply,
+  undo/restore/repair/recovery.
+- Not supported by the current snapshot schema/privacy: syncing provider API
+  keys/login, model selections, MCP/Hooks/subagents/Claude-plugin trees, Magpie
+  memories; those are excluded by the user-global privacy boundary and would
+  need an explicit schema mission, not guessed raw profile/category syncing.
+- Backup controls from image 1 are planned only, pending M11 rework: auto
+  Off/1h/6h/1d/1w, retention 3/7/14/30, chosen local folder, version list,
+  backup now, encrypted export/import with validation-preview + explicit
+  confirmation and existing Desktop transaction; bounded renderer summary only,
+  no raw snapshot, no apply path in M11.
