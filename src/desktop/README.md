@@ -41,6 +41,59 @@ Methods:
   (`desktop-transaction-mismatch` / `desktop-transaction-unverified`,
   `targetUntouched:true`).
 
+For a verified deferred live apply, internal `status().lastCommitted` retains
+`state`, `transactionId` and `committedAt` and adds:
+
+```js
+receipt: {
+  identityVersion: 1,
+  id, direction: 'apply', planRevision, dshVersion,
+  approvedSnapshotDigest, approvedLocalDigest, expectedAfterSnapshotDigest,
+  rawAfterDigest, verificationState: 'verified',
+}
+```
+
+The receipt is available only after a `row-not-yet-addressable` replay commits
+with no remaining deferred plan, successful inventory verification and a
+persisted control-file after-image matching its recorded SHA-256 digest. The
+after-image must include exactly one integer permission mode (0 through
+`0o777`) for each present profile control file, with no modes for absent or
+unknown files; an empty file remains present. The stored target proof must
+contain both bundle-order fields as `null` or arrays of strings and retain its
+required package, row and order structures.
+`status()` rechecks the stored inventory projection against that target using
+loaded-Host verification. Each installed package must retain the exact source
+normalized from its recorded request, matching the recorded dependency effect,
+version and fingerprint. Keep and keep-local target proofs may omit their
+source. The projection retains the source kind but not the full source
+descriptor, so the original successful verification remains the proof that the
+full descriptor matched. At the initial deferral, a versioned, unkeyed local
+consistency digest binds the stable transaction identity, request summary,
+complete target proof and immutable deferred replay plan. The plan covers row
+changes, unsets, enablement, order and normalized portable file expectations,
+including destinations, operations, content digests and modes. Replay must
+retain the same plan on each attempt, and the completed file effects and applied
+row and unset identities must match the approved expectations. Progress,
+backup bookkeeping and the completed control-file after-image may change
+without changing the approval. A second consistency digest in the verified
+committed record binds that approval, the committed identity, target proof,
+verification, after digest and modes, request summary and effects. `status()`
+checks both bindings before issuing a receipt. Recovery can still commit when
+continuity evidence is missing or differs, but the receipt is withheld. Older
+pending or committed records without the current evidence retain their existing
+commit summary and undo behavior but omit `receipt`. A coordinator must keep
+such a recovery unverified and pending. The transaction ID, plan revision and
+DSH version must be non-empty strings, and all four receipt digests must be
+`sha256:` followed by 64 lowercase hexadecimal digits.
+Incomplete, unverified or malformed records omit `receipt`. The semantic
+digests are the caller's persisted identity, not a semantic snapshot verified
+by M5. The raw digest describes the verified committed image and is not updated
+when local controls subsequently change. A caller confirming a lost recovery
+response must bind every identity field to its operation, compare a fresh
+`localDigest()` with `rawAfterDigest`, and separately compare a fresh semantic
+snapshot with `expectedAfterSnapshotDigest`. No control contents or renderer
+fields are included in this receipt.
+
 `request` (M6 builds it from M4 projections):
 
 ```
