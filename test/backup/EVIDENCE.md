@@ -160,7 +160,16 @@ node --test 'test/*/*.test.mjs'
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification is recorded after the final review-c commit below.
+Committed-tip verification (`git archive` of **217e245** extracted to
+`/tmp/m11-tip5`, no `.git`, no build outputs):
+
+```sh
+cd /tmp/m11-tip5
+node --test 'test/backup/*.test.mjs'   # 51 pass, 0 fail, 0 skipped
+node --test 'test/*/*.test.mjs'        # 580 tests, 577 pass, 3 pre-existing skips, 0 fail
+```
+
+(`/tmp/m11-tip5-scoped.log`, `/tmp/m11-tip5-full.log`.)
 
 ## review-b fixes and their regressions
 
