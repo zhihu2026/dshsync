@@ -43,6 +43,13 @@ export function installSpecs(installPlans) {
   return installPlans.map((plan) => plan.spec)
 }
 
+function yamlFlowScalar(value) {
+  // A flow scalar containing a flow indicator or space must be quoted, or the
+  // frozen install reads a truncated path.
+  if (/^[A-Za-z0-9_@/.-]+$/.test(value)) return value
+  return JSON.stringify(value)
+}
+
 /**
  * pnpm resolves `file:` tarballs relative to the staging directory. Rewrite
  * relative archive references to absolute paths before the lockfile is moved
@@ -53,7 +60,7 @@ export function absolutizeStagedLockfile(text, baseDir) {
   return text.replace(/file:((?:\.\.?\/|\/)[^\s"',}]+)/g, (match, reference) => {
     if (reference.startsWith('/')) return match
     try {
-      return `file:${resolve(baseDir, decodeURIComponent(reference))}`
+      return `file:${yamlFlowScalar(resolve(baseDir, decodeURIComponent(reference)))}`
     } catch { return match }
   })
 }

@@ -526,7 +526,25 @@ export function parseAllowBuildsPolicy(text) {
   for (let index = 0; index < lines.length; index++) {
     if (!/^["']?allowBuilds["']?\s*:\s*(.*)$/.test(lines[index])) continue
     const rest = lines[index].slice(lines[index].indexOf(':') + 1).trim()
-    if (rest.startsWith('{')) {
+    if (rest.startsWith('{') && !rest.includes('}')) {
+      // A flow map may be wrapped over several lines; the pinned pnpm accepts
+      // it, so the parser must too. Join lines until the closing brace.
+      let joined = rest
+      let look = index
+      while (!joined.includes('}') && look + 1 < lines.length) {
+        look += 1
+        joined += ` ${lines[look].trim()}`
+      }
+      const close = joined.indexOf('}', 1)
+      const body = joined.slice(1, close === -1 ? undefined : close)
+      const items = body.split(',')
+      for (const item of items) {
+        const match = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']*)'|[^:]+?)\s*:\s*(.*?)\s*$/.exec(item)
+        if (match === null) continue
+        const parsed = yamlScalarValue(match[2])
+        entries.push({ key: yamlPolicyKey(match[1]), keyToken: match[1].trim(), value: parsed?.value, valueRaw: parsed?.raw, style: 'flow', index, rawItem: item.trim(), wrappedEnd: look })
+      }
+    } else if (rest.startsWith('{')) {
       const close = rest.indexOf('}', 1)
       const body = rest.slice(1, close === -1 ? undefined : close)
       const items = body.split(',')
@@ -583,15 +601,42 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
         return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
       }
       if (entry.style === 'flow') {
-        working = working.replace(/(["']?allowBuilds["']?\s*:)\s*\{([^}]*)\}/, (flow, prefix, bodyRaw) => {
-          const body = flow.slice(flow.indexOf('{') + 1, flow.lastIndexOf('}')).trim()
-          const items = body.length === 0 ? [] : body.split(',')
+        if (entry.wrappedEnd !== undefined) {
+          const lines = working.split('\n')
+          const span = lines.slice(entry.index, entry.wrappedEnd + 1)
+          const body = span.join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
+          const inner = body.slice(1, body.lastIndexOf('}'))
+          const items = []
+          let current = ''
+          let inSingle = false
+          let inDouble = false
+          for (const character of inner) {
+            if (character === "'" && !inDouble) inSingle = !inSingle
+            else if (character === '"' && !inSingle) inDouble = !inDouble
+            else if (character === ',' && !inSingle && !inDouble) { items.push(current.trim()); current = ''; continue }
+            current += character
+          }
+          if (current.trim().length > 0) items.push(current.trim())
           const replaced = items.map((item) => {
-            const match = /^\s*(.+?)\s*:\s*.*$/.exec(item)
-            return match !== null && yamlPolicyKey(match[1]) === key ? ` ${match[1]}: true` : item
+            const match = /^\s*(.+?)\s*:\s*([\s\S]*)$/.exec(item)
+            return match !== null && yamlPolicyKey(match[1]) === key ? `${match[1]}: true` : item
           })
-          return `${prefix} {${replaced.join(', ')}}`
-        })
+          working = [
+            ...lines.slice(0, entry.index),
+            `allowBuilds: {${replaced.join(', ')}}`,
+            ...lines.slice(entry.wrappedEnd + 1),
+          ].join('\n')
+        } else {
+          working = working.replace(/(["']?allowBuilds["']?\s*:)\s*\{([^}]*)\}/, (flow, prefix, bodyRaw) => {
+            const body = flow.slice(flow.indexOf('{') + 1, flow.lastIndexOf('}')).trim()
+            const items = body.length === 0 ? [] : body.split(',')
+            const replaced = items.map((item) => {
+              const match = /^\s*(.+?)\s*:\s*.*$/.exec(item)
+              return match !== null && yamlPolicyKey(match[1]) === key ? ` ${match[1]}: true` : item
+            })
+            return `${prefix} {${replaced.join(', ')}}`
+          })
+        }
       } else {
         working = working.split('\n').map((line, index) => index === entry.index
           ? `${entry.indent}${yamlKey(key)}: true${entry.comment === undefined || entry.comment === '' ? '' : ` ${entry.comment}`}`
@@ -602,7 +647,42 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
     }
     if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
     const flowLine = working.split('\n').findIndex((line) => /^["']?allowBuilds["']?\s*:\s*\{/.test(line))
-    if (flowLine !== -1) {
+    const parsedNow = parseAllowBuildsPolicy(working)
+    const wrappedFlow = parsedNow.entries.find((entry) => entry.style === 'flow' && entry.wrappedEnd !== undefined)
+    if (wrappedFlow !== undefined) {
+      // A wrapped flow map cannot be edited by line regex: rewrite the whole
+      // span, preserving each entry's own formatting.
+      const lines = working.split('\n')
+      const span = lines.slice(wrappedFlow.index, wrappedFlow.wrappedEnd + 1)
+      const body = span.join(' ').replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
+      const inner = body.startsWith('{') ? body.slice(1, body.lastIndexOf('}')) : body
+      // Split on commas that sit outside quotes; entries may span lines and
+      // quoted values may themselves contain commas.
+      const items = []
+      let current = ''
+      let inSingle = false
+      let inDouble = false
+      for (const character of inner) {
+        if (character === "'" && !inDouble) inSingle = !inSingle
+        else if (character === '"' && !inSingle) inDouble = !inDouble
+        else if (character === ',' && !inSingle && !inDouble) {
+          items.push(current.trim())
+          current = ''
+          continue
+        }
+        current += character
+      }
+      if (current.trim().length > 0) items.push(current.trim())
+      const next = items.filter((item) => item.length > 0).map((item) => {
+        const match = /^\s*(.+?)\s*:\s*([\s\S]*)$/.exec(item)
+        return match !== null && yamlPolicyKey(match[1]) === key ? `${match[1]}: true` : item
+      })
+      working = [
+        ...lines.slice(0, wrappedFlow.index),
+        `allowBuilds: {${next.join(', ')}}`,
+        ...lines.slice(wrappedFlow.wrappedEnd + 1),
+      ].join('\n')
+    } else if (flowLine !== -1) {
       working = working.split('\n').map((line, index) => {
         if (index !== flowLine) return line
         return line.replace(/(["']?allowBuilds["']?\s*:)\s*\{([^}]*)\}/, (_match, prefix, body) => {
@@ -612,9 +692,42 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
       }).join('\n')
     } else {
       const lines = working.split('\n')
-      const header = lines.findIndex((line) => /^["']?allowBuilds["']?\s*:\s*(?:#.*)?$/.test(line))
+      const header = lines.findIndex((line) => /^["']?allowBuilds["']?\s*:\s*(?:#.*)?$/.test(line)
+        || /^["']?allowBuilds["']?\s*:\s*(null|~)\s*(?:#.*)?$/.test(line))
       if (header === -1) working = `${working.replace(/\n*$/, '')}\nallowBuilds:\n  ${yamlKey(key)}: true\n`
-      else working = [...lines.slice(0, header + 1), `  ${yamlKey(key)}: true`, ...lines.slice(header + 1)].join('\n')
+      else {
+        // A scalar header (`allowBuilds: null`, an empty value or a quoted
+        // header with a comment) cannot take block children in place: pnpm
+        // rejects the duplicated root key. The header line is rewritten into
+        // a block map that keeps any prior scalar as its first child. A block
+        // header takes the new approval at the existing children's depth so
+        // deeper maps stay valid.
+        const withoutComment = lines[header].replace(/#.*$/, '')
+        const scalar = withoutComment.replace(/^["']?allowBuilds["']?\s*:\s*/, '').trim()
+        const empty = scalar.length === 0 || scalar === 'null' || scalar === '~'
+        const parsed = parseAllowBuildsPolicy(working)
+        const blockEntries = parsed.entries.filter((entry) => entry.style === 'block')
+        if (scalar.length > 0 && parsed.entries.length === 0) {
+          // Scalar header (`allowBuilds: null` and friends): the header itself
+          // becomes the block map; any prior scalar is kept as its first child
+          // so pnpm never sees a duplicated root key.
+          const scalarComment = /#.*$/.exec(lines[header])?.[0] ?? ''
+          working = [
+            ...lines.slice(0, header),
+            `allowBuilds:${scalarComment.length > 0 ? ` ${scalarComment}` : ''}`,
+            `  ${yamlKey(key)}: true`,
+            ...lines.slice(header + 1),
+          ].join('\n')
+        } else {
+          const depth = blockEntries.length > 0 ? Math.min(...blockEntries.map((entry) => entry.indent?.length ?? 2)) : 2
+          const childIndent = ' '.repeat(depth)
+          const insertAt = lines.findIndex((line, position) => position > header
+            && !/^\s*#/.test(line) && line.trim().length > 0)
+          working = insertAt === -1
+            ? [...lines.slice(0, header + 1), `${childIndent}${yamlKey(key)}: true`, ...lines.slice(header + 1)].join('\n')
+            : [...lines.slice(0, insertAt), `${childIndent}${yamlKey(key)}: true`, ...lines.slice(insertAt)].join('\n')
+        }
+      }
     }
     added.push(key)
   }

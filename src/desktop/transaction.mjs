@@ -1,7 +1,7 @@
 // Desktop profile transactions: preflight, exact staged install, anchored
 // writes, load verification, rollback, durable recovery and local undo.
 import { createHash } from 'node:crypto'
-import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
+import { cp, mkdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
@@ -387,6 +387,11 @@ function typedUndoProof(record, inventoryProof, phase = 'before') {
     segments: leaf.segments,
     expected: phase === 'after' ? leaf.after : leaf.before,
   })))
+  // A transaction-created row must be wholly gone after the inverse: leaf
+  // absence alone cannot distinguish a removed row from a still-reported row
+  // whose remaining config happens not to collide with the owned leaves.
+  proof.rowsAbsent = (record.effects.rows ?? []).filter((effect) => effect.created === true)
+    .map((effect) => ({ id: effect.rowId }))
   if (Array.isArray(proof.rowsDisabled)) {
     const changed = new Set([
       ...(record.effects.enablement ?? []).map((effect) => effect.patchId),
@@ -892,13 +897,14 @@ function journalIdentity(journal) {
     planRevision: journal.planRevision ?? null,
     dshVersion: journal.dshVersion ?? null,
     mode: journal.mode ?? null,
+    reason: journal.reason ?? null,
     approvedSnapshotDigest: journal.requestSummary?.semanticIdentity?.approvedSnapshotDigest ?? null,
     approvedLocalDigest: journal.requestSummary?.semanticIdentity?.approvedLocalDigest ?? null,
     expectedAfterSnapshotDigest: journal.requestSummary?.semanticIdentity?.expectedAfterSnapshotDigest ?? null,
     rawBeforeDigest: journal.before?.digest ?? null,
     rawAfterDigest: journal.after?.digest ?? null,
     startedAt: journal.createdAt ?? null,
-    envelopeDigest: `sha256:${sha256(JSON.stringify(envelope))}`,
+    envelopeDigest: sha256(JSON.stringify(envelope)),
   }
 }
 
@@ -957,27 +963,77 @@ async function writeProfileFiles(profileDir, files, modes = {}) {
   }
 }
 
-async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, readInventory, reason, requireLoadedOrigin = true, guardPackageState = false }) {
+/**
+ * Proves the actual on-disk slot before any inverse mutation. `expected`
+ * describes the physical identity recorded for one side of the effect; an
+ * expected absence must also be physically absent, not merely missing from the
+ * inventory, so an untracked occupant under the slot path refuses the inverse.
+ */
+async function slotMatchesEffect(slot, expected, { inventory, profileDir, fingerprintPackage, effectHasByteBackup = false }) {
+  const slotPath = join(profileDir, 'node_modules', slot)
+  let manifest
+  try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch {
+    // Physically absent only when the whole slot path is gone; a manifest-less
+    // directory is an occupant the inventory may not report. A recorded
+    // presence with a byte backup is a mid-repair state the inverse can
+    // rebuild, not a third state.
+    try {
+      await stat(slotPath)
+      return effectHasByteBackup && expected !== undefined
+    } catch {
+      return expected === undefined || (effectHasByteBackup && expected.version !== undefined)
+    }
+  }
+  if (expected === undefined) return false
+  let fingerprint
+  try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
+  const plugin = (inventory?.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
+  const actual = {
+    version: manifest.version,
+    fingerprint,
+    ...(plugin?.version === manifest.version && plugin?.source !== undefined ? { source: plugin.source } : {}),
+  }
+  if (identityMatches(actual, expected)) return true
+  // The bytes moved but the slot is still present: keep the recorded byte
+  // backup as the last trusted proof of the prior state.
+  return expected.fingerprint !== undefined && effectHasByteBackup
+}
+
+/**
+ * A recorded absence is satisfied while the transaction's own install residue
+ * sits under the slot path at a version the planned after did not pin (frozen
+ * relink drift); the inverse removes it. A slot the transaction itself
+ * verified cannot be its own residue.
+ */
+async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDir, fingerprintPackage }) {
+  const slotPath = join(profileDir, 'node_modules', slot)
+  let manifest
+  try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch { return true }
+  if (afterExpected !== undefined && manifest.version === afterExpected.version) return false
+  let fingerprint
+  try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
+  if (afterExpected !== undefined && fingerprint === afterExpected.fingerprint) return false
+  return true
+}
+
+async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, readInventory, reason, requireLoadedOrigin = true, guardPackageState = false, fingerprintPackage = undefined }) {
   const loadedOriginRequired = journal.mode === 'live' ? requireLoadedOrigin : false
-  await writeJournal(profileDir, { ...journal, state: 'rolling-back', rollbackReason: reason })
   try {
     const packageInventory = await readInventory()
-    if (guardPackageState && journal.direction !== 'undo') {
+    if (journal.direction !== 'undo') {
       for (const effect of journal.effects.dependencies ?? []) {
         const slot = effect.slot ?? effect.name
-        const plugin = (packageInventory.plugins ?? []).find((candidate) => (candidate.slot ?? candidate.name) === slot)
-        const actual = pluginIdentity(plugin)
         const afterExpected = effect.afterVersion === undefined ? undefined
           : { version: effect.afterVersion, fingerprint: effect.afterFingerprint, source: effect.afterSource }
         const beforeExpected = effect.beforeVersion === undefined ? undefined
           : { version: effect.beforeVersion, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
-        const matchesAfter = afterExpected === undefined
-          ? actual === undefined
-          : actual !== undefined && identityMatches(actual, afterExpected)
-        const matchesBefore = beforeExpected === undefined
-          ? actual === undefined
-          : actual !== undefined && identityMatches(actual, beforeExpected)
-        if (!matchesAfter && !matchesBefore) {
+        const proof = { inventory: packageInventory, profileDir, fingerprintPackage, effectHasByteBackup: effect.byteBackup !== undefined }
+        const afterOk = await slotMatchesEffect(slot, afterExpected, proof)
+        const beforeOk = afterExpected !== undefined && effect.byteBackup !== undefined
+          || journal.state === 'applying' && effect.beforeAbsent === true
+            && await slotMatchesOwnResidue(slot, afterExpected, { inventory: packageInventory, profileDir, fingerprintPackage })
+          || await slotMatchesEffect(slot, beforeExpected, proof)
+        if (!afterOk && !beforeOk) {
           return {
             ok: false, status: 'rollback-failed', code: 'package-third-state',
             message: `slot ${slot} is a newer state; rollback refused before mutation`,
@@ -986,6 +1042,15 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
         }
       }
     }
+  } catch (error) {
+    return {
+      ok: false, status: 'rollback-failed', code: 'rollback-failed',
+      message: `the rollback could not prove the actual package state: ${String(error.message ?? error)}`,
+      previousUsable: false,
+    }
+  }
+  await writeJournal(profileDir, { ...journal, state: 'rolling-back', rollbackReason: reason })
+  try {
     const currentControl = await readStateFiles(profileDir)
     let controlConflict = false
     for (const name of PROFILE_FILES) {
@@ -1139,7 +1204,10 @@ export function createDesktopTransaction(options = {}) {
 
 
   const requireLoadedOrigin = options.runtimeProof !== 'disk'
-  const verifyProof = (proof, inventory, activationMode = 'advance') => verifyInventoryProof(proof, inventory, { requireLoadedOrigin, activationMode })
+  let observedLoadedActivation = false
+  const verifyProof = (proof, inventory, activationMode = 'advance') => verifyInventoryProof(proof, inventory, {
+    requireLoadedOrigin: requireLoadedOrigin || observedLoadedActivation, activationMode,
+  })
 
   async function preflight(input) {
     const normalized = normalizeRequest(input)
@@ -1499,7 +1567,7 @@ export function createDesktopTransaction(options = {}) {
           await writeJournal(profileDir, { ...journal, state: 'applying' })
         }
       } catch (error) {
-        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'write-failed' })
+        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'write-failed' })
         return { ok: false, status: 'failed', code: 'write-failed', message: String(error.message ?? error), rollback: rolled, evidence }
       }
       if (testHooks.interruptAfter === 'files') {
@@ -1542,7 +1610,7 @@ export function createDesktopTransaction(options = {}) {
       }
       const install = await runProfilePnpm({ runner, pnpmPath: release.pnpmPath, profileDir, frozen: true, timeoutMs })
       if (install.exitCode !== 0) {
-        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'install-failed' })
+        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'install-failed' })
         return {
           ok: false, status: 'failed', code: 'install-failed',
           message: `the exact install failed: ${(install.stderr ?? install.stdout ?? '').trim().split('\n').slice(-3).join(' | ')}`,
@@ -1560,7 +1628,7 @@ export function createDesktopTransaction(options = {}) {
         verification.filesOk = filesOk
         if (!filesOk) { verification.ok = false; verification.mismatches.push({ code: 'control-files-mismatch' }) }
         if (verification.ok === false) {
-          const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'verify-failed' })
+          const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'verify-failed' })
           return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true && rolled.previousUsable === true, evidence }
         }
         const committed = { ...journal, state: 'committed', committedAt: nowStamp(now), verification }
@@ -2224,47 +2292,16 @@ export function createDesktopTransaction(options = {}) {
     if (typeof journal.bootId === 'string' && journal.bootId.length > 0 && observed.bootId === journal.bootId) {
       return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the running Host boot matches the transaction; restart the Host first', transaction: { state: journal.state } }
     }
+    const loadedBy = new Set((observed.inventory.plugins ?? [])
+      .filter((plugin) => plugin.loadedOriginVerified === true)
+      .map((plugin) => plugin.slot ?? plugin.name))
+    for (const expected of journal.after?.inventory?.plugins ?? []) {
+      if (expected.active !== true || expected.slot === undefined) continue
+      if (!loadedBy.has(expected.slot)) {
+        return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: `the observed Host has not loaded the activated slot ${expected.slot}; a disk-only inventory cannot pass as a running Host`, transaction: { state: journal.state } }
+      }
+    }
     return { ok: true, observed }
-  }
-
-  async function offlineRestartGate(journal, input) {
-    if (journal.state !== 'restart-pending') return undefined
-    if (input.rollbackAfterQuit === true) return undefined
-    const provider = runningHostProvider ?? input.runningHostProvider
-    const observed = typeof provider === 'function' ? await provider().catch(() => undefined) : undefined
-    if (observed === null || typeof observed !== 'object'
-      || typeof observed.bootId !== 'string' || observed.bootId.length === 0
-      || !Number.isSafeInteger(observed.pid) || observed.pid <= 0
-      || !(observed.pid === process.pid || await isProcessAlive(observed.pid))
-      || observed.inventory === null || typeof observed.inventory !== 'object'
-      || typeof observed.profileDir !== 'string') {
-      return {
-        ok: false, status: 'needs-attention', code: 'restart-not-observed',
-        message: 'restart-pending offline activation needs a trusted observation from the running Host for this profile',
-        transaction: { state: journal.state },
-      }
-    }
-    try {
-      if (await realpath(observed.profileDir) !== await realpath(profileDir)) {
-        return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the observed Host belongs to another profile', transaction: { state: journal.state } }
-      }
-    } catch { return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the observed Host profile cannot be resolved', transaction: { state: journal.state } } }
-    if (observed.inventory.dshVersion !== journal.release.version) {
-      return {
-        ok: false, status: 'needs-attention', code: 'version-mismatch',
-        message: `restart-pending activation requires the pinned running Host ${journal.release.version}; it reports ${String(observed.inventory.dshVersion)}`,
-        verification: { ok: false, mismatches: [{ code: 'version-mismatch', expected: journal.release.version, actual: observed.inventory.dshVersion ?? null }] },
-        transaction: { state: journal.state },
-      }
-    }
-    if (typeof journal.bootId === 'string' && journal.bootId.length > 0 && observed.bootId === journal.bootId) {
-      return {
-        ok: false, status: 'needs-attention', code: 'restart-not-observed',
-        message: 'the running Host boot matches the transaction; restart the Host first',
-        transaction: { state: journal.state },
-      }
-    }
-    return undefined
   }
 
   async function journalTargetState(journal, providedInventory) {
@@ -2304,27 +2341,35 @@ export function createDesktopTransaction(options = {}) {
           inflight: true, applied: false,
         }
         appliedJournal.effects.rows.push(rowEffect)
-        await writeJournal(profileDir, { ...appliedJournal, state: 'applying' })
+        await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
         await host.configEditor.edit(entry, (current) => transformRowLeaves(current, rowEffect.leaves, { from: 'before', to: 'after' }))
         rowEffect.inflight = false
         rowEffect.applied = true
         deferred.progress.rowIndex = index + 1
-        await writeJournal(profileDir, appliedJournal)
+        await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
       }
       for (let index = deferred.progress.unsetIndex; index < deferred.unset.length; index++) {
         const unset = deferred.unset[index]
+        // The current inventory decides policy again: a row that became
+        // protected/device-local since apply must not be unset by recovery.
+        const blocked = unsetPolicyRefusal(unset, journal.requestSummary ?? {}, inventory)
+        if (blocked !== undefined) {
+          // The journal stays restart-pending: a policy refusal is not a
+          // rollback, and the persisted progress remains resumable/inspectable.
+          return { deferredRefused: true, ok: false, status: 'needs-attention', code: 'row-policy-changed', refusals: [blocked], transaction: { state: journal.state } }
+        }
         const entry = host.configEditor.entries().find((candidate) => candidate.options?.id === unset.rowId)
         if (entry === undefined) return { ok: true, deferredPending: true, status: 'restart-pending', code: 'row-not-yet-addressable', message: `row ${unset.rowId} is still not addressable`, transaction: { state: journal.state } }
         const segments = decodeConfigFieldPath(unset.field)
         if (segments === undefined) throw new Error(`invalid deferred unset ${unset.field}`)
         const rowEffect = { rowId: unset.rowId, name: unset.rowId, created: false, leaves: leavesForUnset(segments, entry.options?.config ?? {}), liveBeforeConfig: cloneJson(entry.options?.config ?? {}), unset: [unset.field], inflight: true, applied: false }
         appliedJournal.effects.rows.push(rowEffect)
-        await writeJournal(profileDir, appliedJournal)
+        await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
         await host.configEditor.edit(entry, (current) => transformRowLeaves(current, rowEffect.leaves, { from: 'before', to: 'after' }))
         rowEffect.inflight = false
         rowEffect.applied = true
         deferred.progress.unsetIndex = index + 1
-        await writeJournal(profileDir, appliedJournal)
+        await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
       }
       if (!deferred.progress.enablementDone) {
         for (const change of deferred.enablement) {
@@ -2455,11 +2500,21 @@ export function createDesktopTransaction(options = {}) {
             if (expectedMismatch !== undefined) {
               return { ok: false, status: 'rejected', code: expectedMismatch.code, refusals: [expectedMismatch], targetUntouched: true, transaction: journalIdentity(fresh.journal) }
             }
-            const provider = runningHostProvider ?? input.runningHostProvider
-            const observed = typeof provider === 'function' ? await provider().catch(() => undefined) : undefined
+            const observationSource = typeof input.runningHostProvider === 'function' ? input.runningHostProvider
+              : isPlainObject(input.runningHost) ? input.runningHost
+              : runningHostProvider
+            const observed = typeof observationSource === 'function'
+              ? await observationSource().catch(() => undefined) : observationSource
             const validated = await validateRunningHostObservation(fresh.journal, observed)
             if (validated.ok !== true) return validated
+            // A live observation is activation evidence: verify with loaded
+            // proof even when the transaction was written under disk-only
+            // runtime proof.
+            observedLoadedActivation = true
             const target = await journalTargetState(fresh.journal, validated.observed.inventory)
+            if (target.deferredRefused === true) {
+              return { ok: false, status: 'needs-attention', code: target.code, refusals: target.refusals, transaction: journalIdentity(fresh.journal) }
+            }
             if (target.complete !== true) {
               return { ok: false, status: 'needs-attention', code: 'transaction-changed', message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved', transaction: journalIdentity(fresh.journal) }
             }
@@ -2612,6 +2667,12 @@ export function createDesktopTransaction(options = {}) {
       ? allFilesApplied && await portableWritesApplied(hydrateFileEffects(journal.effects.files ?? []))
       : await portableWritesRestored(hydrateFileEffects(journal.effects.files ?? []))
     const completeState = await journalTargetState(journal, inventory)
+    if (completeState.deferredRefused === true) {
+      return {
+        ok: false, status: 'needs-attention', code: completeState.code,
+        refusals: completeState.refusals, transaction: completeState.transaction,
+      }
+    }
     if (completeState.deferredPending === true) {
       return {
         ok: true, status: 'restart-pending', code: completeState.code,
@@ -2656,6 +2717,7 @@ export function createDesktopTransaction(options = {}) {
     const rolled = await rollbackTo({
       journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin,
       guardPackageState: journal.direction === 'apply' && journal.state === 'restart-pending',
+      fingerprintPackage,
       reason: 'recovery-mismatch',
     })
     const incompleteTransaction = journal.state === 'applying'
@@ -2786,14 +2848,14 @@ export function createDesktopTransaction(options = {}) {
           throw new Error('portable files did not verify as restored')
         }
       } catch (error) {
-        await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'undo-write-failed' })
+        await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'undo-write-failed' })
         return { ok: false, status: 'blocked', code: 'undo-write-failed', message: String(error.message ?? error) }
       }
       const install = await runProfilePnpm({
         runner, pnpmPath: release.pnpmPath, profileDir, frozen: manifestWasUnchanged, timeoutMs,
       })
       if (install.exitCode !== 0) {
-        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'undo-install-failed' })
+        const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'undo-install-failed' })
         return { ok: false, status: 'blocked', code: 'undo-install-failed', rollback: rolled }
       }
       let undoInventory = await inventoryNow()
@@ -2808,7 +2870,7 @@ export function createDesktopTransaction(options = {}) {
         const inventoryNowValue = await options.verifyNow()
         const verification = verifyProof(typedUndoProof(record, record.before.inventory, 'before'), inventoryNowValue)
         if (verification.ok === false) {
-          const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, reason: 'undo-verify-failed' })
+          const rolled = await rollbackTo({ journal, profileDir, runner, pnpmPath: release.pnpmPath, timeoutMs, readInventory: inventoryNow, requireLoadedOrigin, fingerprintPackage, reason: 'undo-verify-failed' })
           return { ok: false, status: 'blocked', code: 'undo-verify-failed', verification, rollback: rolled }
         }
         await writeRecord(profileDir, 'undo', { ...journal, state: 'committed', committedAt: nowStamp(now), verification })

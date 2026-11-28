@@ -26,7 +26,7 @@ test('R9-1 rollbackAfterQuit refuses newer bytes from a clean first install', as
   assert.equal(recovered.code, 'package-third-state')
   assert.deepEqual(withoutJournal(await fixture.snapshot()), before)
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
-  assert.equal(journal.state, 'rolling-back')
+  assert.equal(journal.state, 'restart-pending')
 })
 
 test('R9-2 offline undo accepts an untouched npm alias manifest spec', async () => {
@@ -253,7 +253,7 @@ test('R9-1b rollbackAfterQuit refuses a different installed version from a clean
   assert.equal(recovered.ok, false, JSON.stringify(recovered))
   assert.equal(recovered.code, 'package-third-state')
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
-  assert.equal(journal.state, 'rolling-back')
+  assert.equal(journal.state, 'restart-pending')
 })
 
 test('R9-5b deferred recovery restores the complete managed bundle order', async () => {

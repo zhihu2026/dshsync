@@ -238,6 +238,11 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
       mismatches.push({ code: 'row-enablement-mismatch', scope: 'rows', rowId: row.id, expected: row.disabled, actual: actual.disabled })
     }
   }
+  for (const expected of proof.rowsAbsent ?? []) {
+    if (rowOf(inventory, expected.id) !== undefined) {
+      mismatches.push({ code: 'row-still-present', scope: 'rows', rowId: expected.id })
+    }
+  }
   for (const expected of proof.rowLeaves ?? []) {
     const actual = rowOf(inventory, expected.id)
     if (actual === undefined) {
