@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 5)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 6)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -144,6 +144,26 @@ not ok 5 - capped list projects verified cache without extra fresh authenticatio
   capped row stayed 'unclassified' after Verify returned 'ok'
 ```
 
+### review-e RED on exact parent 88b2d10
+
+`review-e.test.mjs` was authored first and run against
+`88b2d1020d7ce9f0f236c50b65bca6b793b11849`:
+
+```sh
+node --test 'test/backup/review-e.test.mjs'
+```
+
+`/tmp/m11-reviewe-red.log`: **0 pass / 3 fail**.
+
+```
+not ok 1 - an oversized archive verifies corrupt and does not block cadence
+  Verify threw CORRUPT_ARCHIVE before caching; cadence stayed blocked
+not ok 2 - 513 verified invalid rows conclude empty and allow automatic backup
+  cache clear-all lost progress; list/cadence still unclassified/inconclusive
+not ok 3 - automatic cadence progresses within budget without prior Verify
+  second tick still reported unresolved 250 instead of advancing to 50
+```
+
 ## GREEN
 
 Final scoped run:
@@ -153,16 +173,16 @@ node --test 'test/backup/*.test.mjs'
 ```
 
 ```
-1..56
-# tests 56
-# pass 56
+1..59
+# tests 59
+# pass 59
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
 ```
 
-(`/tmp/m11-scoped-reviewd1.log`.)
+(`/tmp/m11-scoped-reviewe3.log`.)
 
 Full available suite:
 
@@ -171,29 +191,20 @@ node --test 'test/*/*.test.mjs'
 ```
 
 ```
-1..585
-# tests 585
-# pass 582
+1..588
+# tests 588
+# pass 585
 # fail 0
 # cancelled 0
 # skipped 3
 # todo 0
 ```
 
-(`/tmp/m11-full-reviewd.log`.) The 3 skips are the pre-existing stock Apache
+(`/tmp/m11-full-reviewe.log`.) The 3 skips are the pre-existing stock Apache
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification (`git archive` of **6a5f05c** extracted to
-`/tmp/m11-tip6`, no `.git`, no build outputs):
-
-```sh
-cd /tmp/m11-tip6
-node --test 'test/backup/*.test.mjs'   # 56 pass, 0 fail, 0 skipped
-node --test 'test/*/*.test.mjs'        # 585 tests, 582 pass, 3 pre-existing skips, 0 fail
-```
-
-(`/tmp/m11-tip6-scoped.log`, `/tmp/m11-tip6-full.log`.)
+Committed-tip verification is recorded after the final review-e commit below.
 
 ## review-b fixes and their regressions
 
@@ -331,6 +342,36 @@ node --test 'test/*/*.test.mjs'        # 585 tests, 582 pass, 3 pre-existing ski
    instead of `unclassified`; cadence adds `unresolved` and can resolve `empty`.
    The `classification-inconclusive` reason/`nextDueAt:null` behavior is
    unchanged. M7 was notified.
+
+## review-e fixes and their regressions
+
+1. **Oversized rows reach a known corrupt state on demand.**
+   `inspectVersion` now exposes an `allowOversize` path; `verifyVersion` records
+   and returns `corrupt/archive-too-large` without reading or authenticating the
+   oversized file, while `openVersion`/`exportVersion` still reject
+   `CORRUPT_ARCHIVE`. Cadence treats oversized rows as deterministically known
+   non-`ok` without spending authentication budget, so an older verified backup
+   can be found and automatic backup can proceed. Retention keeps the file.
+   Regression: "an oversized archive verifies corrupt and does not block
+   cadence" (cap 1; locked newest + oversized middle + valid older).
+2. **Bounded continuation preserves verification progress.**
+   The observation cache is no longer cleared wholesale at 512; it holds up to
+   4096 identity-keyed observations, evicting the oldest at that bound. Routine
+   list/cadence scans write/read the same observations without discarding prior
+   Verify results. Each cadence probe authenticates at most
+   `classificationLimit` previously unobserved candidates; cached and
+   deterministic (oversized) rows cost no budget, so repeated ticks advance
+   newest-first until `empty`/`ok`.
+   Regressions: "513 verified invalid rows conclude empty and allow automatic
+   backup" (all verified, all list rows corrupt, cadence empty, tick publishes),
+   and "automatic cadence progresses within budget without prior Verify"
+   (450 rows: unresolved 250 → 50 after a list call → empty/publish on the third
+   tick).
+3. **Capacity contract reconciled:** observations up to 4096 (oldest evicted),
+   list/retention scan bound 200 (retention skipped above it), per-call fresh
+   authentication bound `classificationLimit`; README documents the behaviour
+   at these limits. Destructive retention remains fresh/identity-checked.
+4. M7 was notified of the public Verify-oversize and cadence-progress contract.
 
 ## Changed behavior covered by ordinary tests
 

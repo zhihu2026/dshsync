@@ -23,12 +23,20 @@ cadence and retention: envelope size/magic, seal authentication, M2 ZIP limits,
 full snapshot layout/fingerprints, bounded source/omission/stat metadata and the
 filename sha256 prefix. Authentication uses Node `pbkdf2` asynchronously with
 M2's exported header/parameters, so routine list/cadence scans do not occupy the
-Desktop event loop; M2 itself is unchanged. Routine list results are a
-presentation cache keyed by id/mtime/size/inode/device; `verifyVersion` rewrites
-that entry with the freshly observed status. Destructive retention never consumes
-this cache: it re-reads and re-authenticates every candidate fresh, reuses only
-the just-published replacement when its identity still matches, and checks
-inode/device/size/mtime again immediately before any unlink.
+Desktop event loop; M2 itself is unchanged. Routine list results are a bounded
+observation cache (up to 4096 entries) keyed by id/mtime/size/inode/device;
+`verifyVersion` rewrites that entry with the freshly observed status, and routine
+list/cadence scans never clear the whole cache. Observations whose identity
+changed are discarded on lookup. At the 4096 cap the oldest observation is
+evicted; cadence then reports remaining unknown rows and can re-authenticate them
+within its per-call budget, while retention is unaffected and always re-reads
+fresh bytes. Destructive retention never consumes this cache: it re-reads and
+re-authenticates every candidate fresh, reuses only the just-published
+replacement when its identity still matches, and checks
+inode/device/size/mtime again immediately before any unlink. An oversized file
+(over `SEAL_LIMITS.maxEnvelopeBytes`) is deterministically `corrupt` without
+authentication; `verifyVersion` returns that status, while `openVersion`/
+`exportVersion` still refuse it.
 
 `listVersions` statuses:
 
@@ -39,15 +47,15 @@ inode/device/size/mtime again immediately before any unlink.
 - `corrupt` — bad name/digest, authentication/format/snapshot/metadata failure or
   oversize; preserved and never exported/opened.
 - `unclassified` — beyond the bounded classification scan (200 own-named files by
-  default) and not yet individually verified; preserved. `verifyVersion(id)`
-  performs one on-demand authenticated verification and reconciles the
-  presentation status; once verified, a capped row is projected with its current
-  cached status (`ok`/`locked`/`foreign`/`corrupt`) instead of `unclassified`,
-  without extra fresh authentication. `openVersion`/`exportVersion` perform their
-  own single verification. The UI should show never-verified capped rows with a
-  Verify action. If a capped scan cannot decide cadence, the run is deferred as
-  `classification-inconclusive` rather than treated as empty; retention is
-  skipped when the candidate set exceeds the bound and still authenticates fresh
+  default) and not yet individually observed; preserved. `verifyVersion(id)`
+  performs one on-demand classification and reconciles the status; oversized rows
+  are deterministically corrupt without authentication. Once observed, a capped
+  row is projected with its current cached status (`ok`/`locked`/`foreign`/
+  `corrupt`) instead of `unclassified`, without extra fresh authentication.
+  `openVersion`/`exportVersion` perform their own single verification. The UI
+  should show never-observed capped rows with a Verify action. Cadence continues
+  across probes within its per-call authentication budget; retention is skipped
+  when the candidate set exceeds the scan bound and still authenticates fresh
   content when it runs.
 
 ## Service
@@ -87,7 +95,7 @@ snapshot layout/fingerprints are revalidated before sealing.
 | `service.captureAndBackup(captureOptions)` | Version object (below). |
 | `service.runScheduledBackup({ captureOptions, now, lastBackupAt })` | `{ran:false,reason,nextDueAt,plan}` or `{ran:true,version,nextDueAt,plan}`; captures internally. |
 | `service.listVersions()` | Newest first, bounded projection: `{id, createdAt, createdAtIso, sequence, sizeBytes, status, reason?, dshVersion?}`. No paths/private data. |
-| `service.verifyVersion(id)` | Single authenticated classification that also reconciles the presentation status: `{id,status,reason,sizeBytes,dshVersion?}`. |
+| `service.verifyVersion(id)` | Single classification that also reconciles the presentation status: `{id,status,reason,sizeBytes,dshVersion?}`. Oversized files return `corrupt/archive-too-large` without authentication; open/export still refuse them. |
 | `service.cadenceStatus()` | `{status:'ok'\|'empty'\|'inconclusive', createdAt?, scanned, total, limit}` bounded cadence probe. |
 | `service.openVersion(id)` | `{snapshot, metadata}` after one authenticated classification; `ok` only. |
 | `service.exportVersion(id)` | `{filename, bytes, createdAtIso, envelopeSha256, sizeBytes}`; sealed envelope, `ok` only. |
@@ -159,11 +167,22 @@ returns `ok`, `empty` or `inconclusive`:
 
 The tick returns `ran:false, reason:'classification-inconclusive', nextDueAt:null,
 cadence:{status,scanned,total,limit,unresolved}` and publishes nothing while
-inconclusive. `service.cadenceStatus()` exposes the same probe. `verifyVersion(id)`
-on a capped row records its verified status; a subsequent probe can use that
-verified-cache continuation without raising the fresh-authentication cap.
-Caller-supplied `lastBackupAt` remains an explicit trusted cadence input and
-bypasses the probe.
+inconclusive. Each probe authenticates at most `classificationLimit` previously
+unobserved candidates; cached observations and deterministically oversized files
+cost no authentication budget. A deferred tick therefore makes bounded progress:
+repeated ticks/list/Verify observations carry forward (identity-checked) until a
+decision is reached, including concluding `empty` for a fully determined
+non-matching set. `service.cadenceStatus()` exposes the same probe.
+`verifyVersion(id)` on a capped row records its status; a subsequent probe can use
+that continuation without raising the fresh-authentication cap.
+
+Capacity behaviour: list/retention scans are bounded by `classificationLimit`
+(default 200); retention is skipped when more candidates exist. The observation
+cache holds up to 4096 rows and evicts the oldest at that point; with more than
+4096 own versions, cadence can remain `inconclusive` with an `unresolved` count
+and re-authenticate evicted rows within its budget, while per-row `verifyVersion`
+remains available. Caller-supplied `lastBackupAt` remains an explicit trusted
+cadence input and bypasses the probe.
 
 ## Publication, durability and coordination
 

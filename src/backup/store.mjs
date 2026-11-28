@@ -8,7 +8,7 @@ import { digestPrefix, formatVersionTimestamp, parseVersionId, sha256Hex, versio
 
 const LOCK_NAME = '.dshsync-backup.lock';
 const DEFAULT_CLASSIFICATION_LIMIT = 200;
-const MAX_CLASSIFICATION_CACHE = 512;
+const MAX_OBSERVATIONS = 4096;
 const DEFAULT_LOCK_WAIT_MS = 1000;
 const LOCK_POLL_MS = 25;
 const MAX_SEQUENCE_ATTEMPTS = 256;
@@ -121,21 +121,35 @@ export function createBackupArchiveStore({
   }
 
   function rememberClassification(candidate, value) {
-    if (classificationCache.size >= MAX_CLASSIFICATION_CACHE) classificationCache.clear();
+    if (classificationCache.has(candidate.id)) classificationCache.delete(candidate.id);
+    if (classificationCache.size >= MAX_OBSERVATIONS) {
+      const oldest = classificationCache.keys().next().value;
+      classificationCache.delete(oldest);
+    }
     classificationCache.set(candidate.id, { key: cacheKey(candidate), value });
   }
 
-  async function classifyCandidate(candidate, { cache = false } = {}) {
+  function deterministicCorrupt(candidate) {
+    return candidate.sizeBytes > MAX_BACKUP_ARCHIVE_BYTES
+      ? { status: 'corrupt', reason: 'archive-too-large' }
+      : null;
+  }
+
+  async function classifyCandidateWithSource(candidate, { cache = false } = {}) {
     const cached = cache ? cachedClassification(candidate) : null;
-    if (cached !== null) return cached;
-    if (candidate.sizeBytes > MAX_BACKUP_ARCHIVE_BYTES) {
-      return { status: 'corrupt', reason: 'archive-too-large' };
+    if (cached !== null) return { value: cached, fresh: false };
+    const deterministic = deterministicCorrupt(candidate);
+    if (deterministic !== null) {
+      if (cache) rememberClassification(candidate, deterministic);
+      return { value: deterministic, fresh: false };
     }
     let bytes;
     try {
       bytes = await readFile(candidate.path);
     } catch {
-      return { status: 'corrupt', reason: 'unreadable' };
+      const value = { status: 'corrupt', reason: 'unreadable' };
+      if (cache) rememberClassification(candidate, value);
+      return { value, fresh: false };
     }
     const classification = await classify({ bytes, name: candidate.id });
     const value = {
@@ -144,7 +158,11 @@ export function createBackupArchiveStore({
       ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
     };
     if (cache) rememberClassification(candidate, value);
-    return value;
+    return { value, fresh: true };
+  }
+
+  async function classifyCandidate(candidate, options = {}) {
+    return (await classifyCandidateWithSource(candidate, options)).value;
   }
 
   async function collectCandidates() {
@@ -183,6 +201,12 @@ export function createBackupArchiveStore({
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index];
       if (index >= classificationLimit) {
+        const deterministic = deterministicCorrupt(candidate);
+        if (deterministic !== null) {
+          rememberClassification(candidate, deterministic);
+          entries.push({ ...candidate, ...deterministic });
+          continue;
+        }
         const cached = cachedClassification(candidate);
         if (cached !== null) {
           entries.push({ ...candidate, ...cached, fromVerifiedCache: true });
@@ -197,7 +221,7 @@ export function createBackupArchiveStore({
     return entries;
   }
 
-  async function inspectVersion(id) {
+  async function inspectVersion(id, { allowOversize = false } = {}) {
     const parsed = parseVersionId(id);
     if (parsed === null) {
       throw new BackupError('INVALID_VERSION_ID', 'backup version id is not recognized', { id });
@@ -207,22 +231,35 @@ export function createBackupArchiveStore({
     if (info === null || !info.isFile() || info.isSymbolicLink()) {
       throw new BackupError('UNKNOWN_VERSION', 'backup version does not exist', { id });
     }
-    if (info.size > MAX_BACKUP_ARCHIVE_BYTES) {
-      throw new BackupError('CORRUPT_ARCHIVE', 'backup version exceeds the sealed envelope bound', {
-        id,
-        reason: 'archive-too-large',
-      });
-    }
-    const bytes = await readFile(path);
-    const classification = await classify({ bytes, name: id });
     const identity = {
       id,
       path,
-      sizeBytes: bytes.length,
+      sizeBytes: info.size,
       mtimeMs: info.mtimeMs,
       ino: info.ino,
       dev: info.dev,
     };
+    if (info.size > MAX_BACKUP_ARCHIVE_BYTES) {
+      const classification = { status: 'corrupt', reason: 'archive-too-large' };
+      rememberClassification(identity, classification);
+      if (!allowOversize) {
+        throw new BackupError('CORRUPT_ARCHIVE', 'backup version exceeds the sealed envelope bound', {
+          id,
+          reason: 'archive-too-large',
+        });
+      }
+      return {
+        ...parsed,
+        path,
+        bytes: null,
+        sizeBytes: info.size,
+        identity,
+        classification,
+      };
+    }
+    const bytes = await readFile(path);
+    const classification = await classify({ bytes, name: id });
+    identity.sizeBytes = bytes.length;
     rememberClassification(identity, {
       status: classification.status,
       reason: classification.reason,
@@ -239,7 +276,7 @@ export function createBackupArchiveStore({
   }
 
   async function classifyVersion(id) {
-    const inspected = await inspectVersion(id);
+    const inspected = await inspectVersion(id, { allowOversize: true });
     return {
       id: inspected.id,
       status: inspected.classification.status,
@@ -493,32 +530,24 @@ export function createBackupArchiveStore({
     const candidates = await collectCandidates();
     let freshScans = 0;
     let unresolved = 0;
-    for (let index = 0; index < candidates.length; index += 1) {
-      const candidate = candidates[index];
-      let classification;
-      let fromVerifiedCache = false;
-      if (freshScans < classificationLimit) {
-        classification = await classifyCandidate(candidate, { cache: true });
-        freshScans += 1;
-      } else {
-        classification = cachedClassification(candidate);
-        fromVerifiedCache = classification !== null;
-      }
+    for (const candidate of candidates) {
+      let classification = cachedClassification(candidate);
       if (classification === null) {
-        unresolved += 1;
-        continue;
+        const deterministic = deterministicCorrupt(candidate);
+        if (deterministic !== null) {
+          classification = deterministic;
+          rememberClassification(candidate, classification);
+        } else if (freshScans < classificationLimit) {
+          const result = await classifyCandidateWithSource(candidate, { cache: true });
+          classification = result.value;
+          if (result.fresh) freshScans += 1;
+        } else {
+          unresolved += 1;
+          continue;
+        }
       }
       if (classification.status === 'ok') {
-        if (unresolved > 0) {
-          return {
-            status: 'inconclusive',
-            createdAt: null,
-            scanned: freshScans,
-            total: candidates.length,
-            limit: classificationLimit,
-            unresolved,
-          };
-        }
+        if (unresolved > 0) continue;
         return {
           status: 'ok',
           createdAt: candidate.createdAt,
@@ -526,7 +555,7 @@ export function createBackupArchiveStore({
           scanned: freshScans,
           total: candidates.length,
           limit: classificationLimit,
-          ...fromVerifiedCache ? { fromVerifiedCache: true } : {},
+          unresolved: 0,
         };
       }
     }

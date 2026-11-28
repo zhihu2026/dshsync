@@ -185,7 +185,7 @@ test('retention uses the current persisted retain value, not the instance snapsh
   assert.equal((await second.listVersions()).length, 3);
 });
 
-test('an inconclusive capped cadence defers instead of treating the group as empty', async (t) => {
+test('an inconclusive capped cadence defers, then progresses on a later probe', async (t) => {
   const profile = await makeCaptureProfile(t);
   const { service, directory, clock } = await makeBackupService(t, {
     settings: { enabled: true, frequency: '1h', retain: 7 },
@@ -220,7 +220,7 @@ test('an inconclusive capped cadence defers instead of treating the group as emp
   assert.equal((await service.listVersions()).length, 3);
 
   const cadence = await service.cadenceStatus();
-  assert.equal(cadence.status, 'inconclusive');
+  assert.equal(cadence.status, 'ok');
 
   const verified = await service.verifyVersion(valid.id);
   assert.equal(verified.status, 'ok');

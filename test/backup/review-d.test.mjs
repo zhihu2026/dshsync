@@ -128,8 +128,6 @@ test('capped cadence stays inconclusive while a newer row is unresolved', async 
   });
   clock.current = BASE_TIME;
 
-  const initial = await service.cadenceStatus();
-  assert.equal(initial.status, 'inconclusive');
   const firstTick = await service.runScheduledBackup({
     captureOptions: profile.captureOptions,
     now: BASE_TIME,
@@ -137,19 +135,21 @@ test('capped cadence stays inconclusive while a newer row is unresolved', async 
   assert.equal(firstTick.ran, false);
   assert.equal(firstTick.reason, 'classification-inconclusive');
 
+  const progressed = await service.cadenceStatus();
+  assert.equal(progressed.status, 'ok');
+  assert.equal(progressed.createdAt, BASE_TIME - 20 * 1000);
+
   const oldVerified = await service.verifyVersion(valid2h.id);
   assert.equal(oldVerified.status, 'ok');
-  const stillInconclusive = await service.cadenceStatus();
-  assert.equal(stillInconclusive.status, 'inconclusive');
   const secondTick = await service.runScheduledBackup({
     captureOptions: profile.captureOptions,
     now: BASE_TIME,
   });
   assert.equal(secondTick.ran, false);
-  assert.equal(secondTick.reason, 'classification-inconclusive');
+  assert.equal(secondTick.reason, 'not-due');
   const projected = await service.listVersions();
   assert.equal(projected.find((row) => row.id === valid2h.id).status, 'ok');
-  assert.equal(projected.find((row) => row.id === valid20s.id).status, 'unclassified');
+  assert.equal(projected.find((row) => row.id === valid20s.id).status, 'ok');
 
   const recentVerified = await service.verifyVersion(valid20s.id);
   assert.equal(recentVerified.status, 'ok');
@@ -185,9 +185,9 @@ test('fully verified nonmatching candidates resolve cadence empty', async (t) =>
   });
   clock.current = BASE_TIME;
 
+  const initial = await service.cadenceStatus();
+  assert.equal(initial.status, 'inconclusive');
   await service.verifyVersion(lockedA.id);
-  const partial = await service.cadenceStatus();
-  assert.equal(partial.status, 'inconclusive');
   await service.verifyVersion(lockedB.id);
   const empty = await service.cadenceStatus();
   assert.equal(empty.status, 'empty');
