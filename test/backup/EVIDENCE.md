@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 4)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 5)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -120,6 +120,30 @@ not ok 7 - explicit null omissions is malformed while omitted omissions stays co
   parent accepted omissions:null as ok with zero omissions
 ```
 
+### review-d RED on exact parent abb1f8e
+
+`review-d.test.mjs` was authored first and run against
+`abb1f8ea91e7334f45236072ec5ff8a39f0487f4`:
+
+```sh
+node --test 'test/backup/review-d.test.mjs'
+```
+
+`/tmp/m11-reviewd-red.log`: **0 pass / 5 fail**.
+
+```
+not ok 1 - malformed manifest roots are one typed import outcome for every root shape
+  TypeError: Cannot convert undefined or null to object (hasOwnProperty on null root)
+not ok 2 - a malformed root is a typed corrupt row and never fails a durable commit
+  TypeError from list/classification instead of a typed corrupt row
+not ok 3 - capped cadence stays inconclusive while a newer row is unresolved
+  cadence returned 'ok' after verifying only an older row
+not ok 4 - fully verified nonmatching candidates resolve cadence empty
+  cadence stayed 'inconclusive' after every candidate was verified locked
+not ok 5 - capped list projects verified cache without extra fresh authentication
+  capped row stayed 'unclassified' after Verify returned 'ok'
+```
+
 ## GREEN
 
 Final scoped run:
@@ -129,16 +153,16 @@ node --test 'test/backup/*.test.mjs'
 ```
 
 ```
-1..51
-# tests 51
-# pass 51
+1..56
+# tests 56
+# pass 56
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
 ```
 
-(`/tmp/m11-scoped-reviewc2.log`.)
+(`/tmp/m11-scoped-reviewd1.log`.)
 
 Full available suite:
 
@@ -147,29 +171,20 @@ node --test 'test/*/*.test.mjs'
 ```
 
 ```
-1..580
-# tests 580
-# pass 577
+1..585
+# tests 585
+# pass 582
 # fail 0
 # cancelled 0
 # skipped 3
 # todo 0
 ```
 
-(`/tmp/m11-full-reviewc.log`.) The 3 skips are the pre-existing stock Apache
+(`/tmp/m11-full-reviewd.log`.) The 3 skips are the pre-existing stock Apache
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification (`git archive` of **217e245** extracted to
-`/tmp/m11-tip5`, no `.git`, no build outputs):
-
-```sh
-cd /tmp/m11-tip5
-node --test 'test/backup/*.test.mjs'   # 51 pass, 0 fail, 0 skipped
-node --test 'test/*/*.test.mjs'        # 580 tests, 577 pass, 3 pre-existing skips, 0 fail
-```
-
-(`/tmp/m11-tip5-scoped.log`, `/tmp/m11-tip5-full.log`.)
+Committed-tip verification is recorded after the final review-d commit below.
 
 ## review-b fixes and their regressions
 
@@ -273,6 +288,40 @@ node --test 'test/*/*.test.mjs'        # 580 tests, 577 pass, 3 pre-existing ski
    malformed while omitted omissions stays compatible".
 5. **Documentation/API nit.** async crypto is documented as Node `pbkdf2`
    (no stale API name); the low-level settings writer is no longer exported.
+
+## review-d fixes and their regressions
+
+1. **Typed wrong-root manifests across the shared classifier.**
+   `inspectBackupEnvelope` now rejects a parsed `snapshot.json` that is `null`, a
+   scalar or an array before the omissions check (and M4 handles object roots with
+   an unsupported shape). The result is one typed malformed outcome in every
+   consumer: import `MALFORMED_ARCHIVE` with null preview/plan, list/Verify
+   `corrupt`, export `CORRUPT_ARCHIVE`, cadence ignores it, retention preserves
+   it. A manual commit beside it publishes durably and keeps both files.
+   Regressions: "malformed manifest roots are one typed import outcome for every
+   root shape" (null/string/number/boolean/array/object), "a malformed root is a
+   typed corrupt row and never fails a durable commit".
+2. **Verified capped-row projection.**
+   `list()` now projects a capped row's current verified cache status
+   (`ok`/`locked`/`foreign`/`corrupt`) instead of always `unclassified`; only
+   never-verified rows remain `unclassified`. This uses no extra fresh
+   authentication, while retention still re-authenticates fresh content.
+   Regression: "capped list projects verified cache without extra fresh
+   authentication" (classifier call count stays at two after re-list).
+3. **Cadence newest-first uncertainty and empty resolution.**
+   `latestValidVersion` scans newest-first, fresh up to the cap and then from
+   verified cache. It returns `ok` only if every newer row is resolved, stays
+   `inconclusive` while any newer unresolved row could change the result, and
+   returns `empty` only when every candidate is determined non-matching. The
+   cadence object carries `unresolved`. Regressions: "capped cadence stays
+   inconclusive while a newer row is unresolved" (no premature tick, resolves
+   after verifying both rows, then correctly not-due), and "fully verified
+   nonmatching candidates resolve cadence empty" (two verified locked rows →
+   empty; list projects locked; the first tick is legitimately due).
+4. **Presentation/reason contract:** capped rows may now show verified statuses
+   instead of `unclassified`; cadence adds `unresolved` and can resolve `empty`.
+   The `classification-inconclusive` reason/`nextDueAt:null` behavior is
+   unchanged. M7 was notified.
 
 ## Changed behavior covered by ordinary tests
 

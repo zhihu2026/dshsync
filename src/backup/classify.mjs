@@ -114,6 +114,9 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
     } catch {
       return malformed('INVALID_MANIFEST', 'snapshot.json is not valid JSON');
     }
+    if (rawManifest === null || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+      return malformed('INVALID_MANIFEST', 'snapshot.json root must be an object');
+    }
     if (Object.prototype.hasOwnProperty.call(rawManifest, 'omissions')
       && !Array.isArray(rawManifest.omissions)) {
       return malformed('INVALID_METADATA', 'explicit snapshot omissions must be an array');

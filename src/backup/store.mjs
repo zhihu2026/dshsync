@@ -183,7 +183,12 @@ export function createBackupArchiveStore({
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index];
       if (index >= classificationLimit) {
-        entries.push({ ...candidate, status: 'unclassified', reason: 'classification-limit' });
+        const cached = cachedClassification(candidate);
+        if (cached !== null) {
+          entries.push({ ...candidate, ...cached, fromVerifiedCache: true });
+        } else {
+          entries.push({ ...candidate, status: 'unclassified', reason: 'classification-limit' });
+        }
         continue;
       }
       const classification = await classifyCandidate(candidate, { cache: true });
@@ -486,49 +491,62 @@ export function createBackupArchiveStore({
 
   async function latestValidVersion() {
     const candidates = await collectCandidates();
-    const bound = Math.min(candidates.length, classificationLimit);
-    for (let index = 0; index < bound; index += 1) {
-      const classification = await classifyCandidate(candidates[index], { cache: true });
+    let freshScans = 0;
+    let unresolved = 0;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      let classification;
+      let fromVerifiedCache = false;
+      if (freshScans < classificationLimit) {
+        classification = await classifyCandidate(candidate, { cache: true });
+        freshScans += 1;
+      } else {
+        classification = cachedClassification(candidate);
+        fromVerifiedCache = classification !== null;
+      }
+      if (classification === null) {
+        unresolved += 1;
+        continue;
+      }
       if (classification.status === 'ok') {
+        if (unresolved > 0) {
+          return {
+            status: 'inconclusive',
+            createdAt: null,
+            scanned: freshScans,
+            total: candidates.length,
+            limit: classificationLimit,
+            unresolved,
+          };
+        }
         return {
           status: 'ok',
-          createdAt: candidates[index].createdAt,
-          id: candidates[index].id,
-          scanned: index + 1,
+          createdAt: candidate.createdAt,
+          id: candidate.id,
+          scanned: freshScans,
           total: candidates.length,
           limit: classificationLimit,
+          ...fromVerifiedCache ? { fromVerifiedCache: true } : {},
         };
       }
     }
-    for (let index = bound; index < candidates.length; index += 1) {
-      const cached = cachedClassification(candidates[index]);
-      if (cached !== null && cached.status === 'ok') {
-        return {
-          status: 'ok',
-          createdAt: candidates[index].createdAt,
-          id: candidates[index].id,
-          scanned: bound,
-          total: candidates.length,
-          limit: classificationLimit,
-          fromVerifiedCache: true,
-        };
-      }
-    }
-    if (candidates.length <= classificationLimit) {
+    if (unresolved > 0) {
       return {
-        status: 'empty',
+        status: 'inconclusive',
         createdAt: null,
-        scanned: candidates.length,
+        scanned: freshScans,
         total: candidates.length,
         limit: classificationLimit,
+        unresolved,
       };
     }
     return {
-      status: 'inconclusive',
+      status: 'empty',
       createdAt: null,
-      scanned: bound,
+      scanned: freshScans,
       total: candidates.length,
       limit: classificationLimit,
+      unresolved: 0,
     };
   }
 

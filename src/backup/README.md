@@ -39,14 +39,16 @@ inode/device/size/mtime again immediately before any unlink.
 - `corrupt` — bad name/digest, authentication/format/snapshot/metadata failure or
   oversize; preserved and never exported/opened.
 - `unclassified` — beyond the bounded classification scan (200 own-named files by
-  default); preserved. `verifyVersion(id)` performs one on-demand authenticated
-  verification and reconciles the presentation status, and
-  `openVersion`/`exportVersion` perform their own single verification, so a
-  capped row can become usable when requested. The UI should show
-  `unclassified` with a Verify action rather than offering open/export
-  unconditionally. If a capped scan cannot decide cadence, the run is deferred as
+  default) and not yet individually verified; preserved. `verifyVersion(id)`
+  performs one on-demand authenticated verification and reconciles the
+  presentation status; once verified, a capped row is projected with its current
+  cached status (`ok`/`locked`/`foreign`/`corrupt`) instead of `unclassified`,
+  without extra fresh authentication. `openVersion`/`exportVersion` perform their
+  own single verification. The UI should show never-verified capped rows with a
+  Verify action. If a capped scan cannot decide cadence, the run is deferred as
   `classification-inconclusive` rather than treated as empty; retention is
-  skipped when the candidate set exceeds the bound.
+  skipped when the candidate set exceeds the bound and still authenticates fresh
+  content when it runs.
 
 ## Service
 
@@ -144,14 +146,24 @@ first automatic run. It returns a post-commit deadline
 (`committed createdAt + interval`).
 
 When no explicit `lastBackupAt` is supplied, the bounded cadence probe
-(`latestValidVersion`, limit `classificationLimit`) returns `ok`, `empty` or
-`inconclusive`. `inconclusive` means the cap prevented a decision; the tick then
-returns `ran:false, reason:'classification-inconclusive', nextDueAt:null,
-cadence:{status,scanned,total,limit}` and publishes nothing. `service.cadenceStatus()`
-exposes the same probe. `verifyVersion(id)` on a capped row records its verified
-status; a subsequent tick can use that verified-cache continuation and decide
-normally. Caller-supplied `lastBackupAt` remains an explicit trusted cadence
-input and bypasses the probe.
+(`latestValidVersion`, limit `classificationLimit`) scans newest-first and
+returns `ok`, `empty` or `inconclusive`:
+
+- `ok` only when a valid `ok` version is found and every newer candidate has been
+  determined (fresh within the cap, or previously verified in the cache);
+- `inconclusive` whenever any newer, still-unresolved candidate could change the
+  result — including when a newer row is unresolved and an older verified `ok`
+  row exists;
+- `empty` only when every candidate has been determined non-matching (fresh or
+  previously verified `locked`/`foreign`/`corrupt` rows).
+
+The tick returns `ran:false, reason:'classification-inconclusive', nextDueAt:null,
+cadence:{status,scanned,total,limit,unresolved}` and publishes nothing while
+inconclusive. `service.cadenceStatus()` exposes the same probe. `verifyVersion(id)`
+on a capped row records its verified status; a subsequent probe can use that
+verified-cache continuation without raising the fresh-authentication cap.
+Caller-supplied `lastBackupAt` remains an explicit trusted cadence input and
+bypasses the probe.
 
 ## Publication, durability and coordination
 
@@ -197,7 +209,10 @@ derived from the verified archive entries, never copied from untrusted manifest
 stats; omission/stat metadata must pass the same bounded consistency check.
 An explicitly present `omissions` value must be an array at the raw manifest
 level (M4's null normalization is not allowed to hide a malformed value); an
-omitted `omissions` field remains accepted for compatibility.
+omitted `omissions` field remains accepted for compatibility. The `snapshot.json`
+root must be a JSON object: `null`, scalars, arrays and other non-object roots are
+one typed `MALFORMED_ARCHIVE` (null preview/plan) on import and a typed `corrupt`
+row in list/Verify/cadence/retention with `CORRUPT_ARCHIVE` on export.
 
 - success: `{ok:true, code:'ok', issues:[], preview, applyPlan:null}`, where
   `preview` is `{format, schema, source, itemCount, fileCount, omissionCount,
