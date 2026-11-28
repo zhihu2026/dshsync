@@ -1585,3 +1585,80 @@ M11 review-c will change cadence (`classification-inconclusive`,
 `cadenceStatus`) and folder-authoritative settings; M7 intentionally does not
 cache cadence/retention authority and will project the new reason when the final
 pin lands. M11 remains an independent merged-dependency obligation.
+
+## 33. Cadence authority, owner off→on timer and the WebDAV backup collection
+
+At code tip `47e5c7d`; `node --test 'test/plugin/*.test.mjs'` → 207 pass / 0
+fail. M11 merged pin `0d760a6` (reviewed tip `34363a6`).
+
+**Cadence (backup).** `backupStatus` plans from the cadence probe and the
+folder settings read for that call, never from the service instance's cached
+copy:
+
+- The deadline follows `cadence.createdAt` (epoch ms → ISO), falling back to the
+  listed rows only when the cadence API is absent. The earlier 201-row fixture
+  reported `due:true` with a now-deadline while the real `runScheduledBackup`
+  said `not-due` at `createdAt + 1h`; this is the fix.
+- The cadence DTO also projects `unresolved` when M11 supplies it.
+- `backupTick` reads the persisted folder settings before deciding `disabled`,
+  so a tick invoked after another process enables backups reaches the
+  scheduler. RED→GREEN: source fix stashed, 4 regressions failed; restored, all
+  green.
+- Ordinary owner off→on: `backupUpdateSettings({enabled:false})` arms no timer,
+  then `{enabled:true}` arms exactly one; its delivered callback is wired to
+  `service.backupTick()` exactly as `src/plugin/index.mjs:169` wires it and
+  reaches M11 `runScheduledBackup`. This path already worked, so it is a
+  regression guard, not a fix.
+
+**Scope of the claim.** A tick reads the folder settings for that tick. No claim
+is made that a stopped timer autonomously notices another process turning
+backups on; no cross-Desktop preference watching was added for a local-only
+setting.
+
+**WebDAV backup collection (native configuration).**
+
+- The named collection is the **last segment of the effective base URL**. With
+  an explicit `collection`, the base URL is a server root and the single
+  validated segment is appended; without one the URL is stored **verbatim**, so
+  existing connections and owner callers never migrate silently. The native
+  page defaults the field to `dsh备份`; the server invents no default.
+- The segment is validated as one path segment (no `/`, `\`, `.`/`..`, control
+  characters; ≤64 chars) before it reaches the wire, and is carried **decoded**
+  through resolve → provision → transport, which percent-encodes it exactly
+  once. A name containing `%` (`a%b`) resolves to `/a%25b` and round-trips.
+- **Provisioning is an explicit owner action.** The sole target derives from the
+  **saved binding**; a requested collection is a consistency check and a
+  mismatch is refused with `DSHSYNC_WEBDAV_COLLECTION_MISMATCH` before any
+  transport is constructed (RED→GREEN verified by removing the gate). An
+  optional `expectedUrl` lets the native Connect assert the destination it
+  renders, so a stale page cannot provision a changed binding.
+- The call issues **MKCOL on the child, then a depth-0 PROPFIND on that same
+  child**. The parent and any sibling are never touched. The transport base is
+  the collection's immediate parent, so the child wire URL is exactly the
+  effective approved child URL.
+- The collection proof requires a **successful (2xx) property status on the
+  requested resource whose `resourcetype` carries a `DAV:collection` child**.
+  Refused: an explicitly closed empty `resourcetype` (the typical Apache plain
+  file), a populated but childless one, a missing property, a failed property
+  status, and a response about a different resource. The XML reader resolves
+  prefixes through the document's `xmlns` declarations — an earlier version
+  compared the literal prefix `D` against the namespace URI `DAV:` and rejected
+  every real collection.
+- Idempotent: an existing collection is verified, not recreated (MKCOL
+  405/409/200 → probe). The plain-HTTP approval is checked against the effective
+  **child** URL. The result exposes the destination and never the credential
+  (an allowlist test fails if a password field is added).
+- The vault library is loaded as an optional sibling module
+  (`src/plugin/vault.mjs`); a package without it reports `not-installed` rather
+  than faking a connection.
+
+**Known divergence, pending rebase.** `parseMultiStatus` in
+`src/vault/webdav.mjs` is module-private, and `src/vault` is not present on this
+branch. M7 therefore carries a small namespace-aware reader inside
+`src/plugin/webdav-provision.mjs` applying the same rule. The tower granted a
+scope for a narrow read-only export; it will be implemented against the true
+repo files after the M7 branch is rebased onto the merged vault, and the
+independent reader removed at that point.
+
+**Not done.** No native GUI run, no live DAV access, no real user data. The
+package has not been rebuilt or finalized while M6 review is pending.
