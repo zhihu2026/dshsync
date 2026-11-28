@@ -81,6 +81,7 @@ function responseTable() {
     },
     lastResult: { at: '2026-11-28T00:00:00.000Z', status: 'applied', undoRevision: 'undo-1', replacement: { local: 1, remote: 0 } },
     lastRestore: null,
+    undoRevision: 'undo-1',
     transaction: { state: 'restart-required', reason: 'no-hmr', restartRequired: true },
   }
   const preview = {

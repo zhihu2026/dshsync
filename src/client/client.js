@@ -388,6 +388,12 @@ window.__ModuleLoader__.load({
       }
 
       function reconcileConsent() {
+        if (state.preview === null) {
+          if (state.consentKey !== null || state.repairConsentKey !== null) {
+            publish({ consentKey: null, conflicts: {}, resolvedChoices: null, seed: false, repairConsentKey: null, repairConfirmed: false })
+          }
+          return
+        }
         const key = observationKey()
         const repairKey = repairConsentKeyOf()
         const patch = {}
@@ -407,6 +413,38 @@ window.__ModuleLoader__.load({
 
       function resetConsent() {
         publish({ conflicts: {}, resolvedChoices: null, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+      }
+      function clearPreviewConsent() {
+        publish({ preview: null, conflicts: {}, resolvedChoices: null, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+      }
+
+      function clearReceipts(data) {
+        if (data === null || data === undefined) return data
+        return {
+          ...data,
+          undoRevision: null,
+          lastRestore: null,
+          sync: data.sync === null || data.sync === undefined ? data.sync : {
+            ...data.sync,
+            undoAvailable: false,
+            undoRevision: null,
+            restoreAvailable: false,
+            restoreRevision: null,
+          },
+        }
+      }
+
+      function reconcilePreviewValidity(data) {
+        const validity = data?.preview
+        if (state.preview === null) return
+        if (validity?.invalidated === true) {
+          clearPreviewConsent()
+          return
+        }
+        const currentRevision = state.preview?.observation?.planRevision
+        if (typeof currentRevision === 'string' && typeof validity?.planRevision === 'string' && currentRevision !== validity.planRevision) {
+          clearPreviewConsent()
+        }
       }
 
       function bindingOf() {
@@ -472,6 +510,7 @@ window.__ModuleLoader__.load({
           try {
             const data = await call('status')
             publish({ phase: 'ready', data })
+            reconcilePreviewValidity(data)
             reconcileConsent()
             seedDrafts(data)
           } catch (error) {
@@ -491,6 +530,7 @@ window.__ModuleLoader__.load({
           return await controller.run('refresh', async () => {
             const data = await call('status')
             publish({ phase: 'ready', data, error: null })
+            reconcilePreviewValidity(data)
             reconcileConsent()
             seedDrafts(data)
           }, { preserveNotice: true })
@@ -521,14 +561,19 @@ window.__ModuleLoader__.load({
             })
             const data = state.data
             if (data !== null) {
+              const old = data.secrets?.webdav
+              const bindingChanged = old?.configured === true
+                && (old.baseUrl !== result.baseUrl || old.username !== result.username || (old.vaultId ?? 'default') !== (result.vaultId ?? 'default'))
+              const nextData = bindingChanged ? clearReceipts(data) : data
               publish({
                 data: {
-                  ...data,
-                  secrets: { ...data.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username, vaultId: result.vaultId ?? 'default', namespace: result.namespace ?? `dshsync/v1/${result.vaultId ?? 'default'}/` } },
+                  ...nextData,
+                  secrets: { ...nextData.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username, vaultId: result.vaultId ?? 'default', namespace: result.namespace ?? `dshsync/v1/${result.vaultId ?? 'default'}/` } },
                 },
                 drafts: { ...state.drafts, password: '' },
                 notice: { kind: 'ok', message: 'WebDAV connection saved' },
               })
+              if (bindingChanged) clearPreviewConsent()
               reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
@@ -541,7 +586,8 @@ window.__ModuleLoader__.load({
             const result = await call('forgetWebDav')
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...data, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              publish({ data: { ...clearReceipts(data), secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              clearPreviewConsent()
               reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' } })
@@ -615,7 +661,24 @@ window.__ModuleLoader__.load({
             const seed = seedRequired && state.seed === true
             const confirmFirstPull = firstPull && state.seed === true
             const applyRevision = state.preview?.observation?.planRevision ?? plan.revision
-            const result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull })
+            let result
+            try {
+              result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull })
+            } catch (error) {
+              if (error?.code === 'DSHSYNC_RECONNECT_REQUIRED' || error?.code === 'stale-preview') {
+                clearPreviewConsent()
+                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The preview is no longer valid; run Preview again.' } })
+                await controller.refreshStatus()
+                return
+              }
+              throw error
+            }
+            if (result?.status === 'stale-preview') {
+              clearPreviewConsent()
+              publish({ notice: noticeForStatus(result.status, result) })
+              await controller.refreshStatus()
+              return
+            }
             publish({ notice: noticeForStatus(result?.status, result) })
             if (result?.status === 'applied' || result?.status === 'noop') {
               const data = state.data
@@ -671,7 +734,7 @@ window.__ModuleLoader__.load({
             const data = state.data
             const revision = typeof data?.undoRevision === 'string'
               ? data.undoRevision
-              : (data?.sync?.undoAvailable === false ? undefined : (data?.sync?.undoRevision ?? data?.lastResult?.undoRevision))
+              : (data?.sync?.undoAvailable === false ? undefined : data?.sync?.undoRevision)
             if (typeof revision !== 'string' || revision.length === 0) {
               publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
               return
@@ -914,7 +977,8 @@ window.__ModuleLoader__.load({
             }
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
+              publish({ data: { ...clearReceipts(data), sync: { ...data.sync, ...result, undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
+              clearPreviewConsent()
             }
           })
         },
@@ -1206,9 +1270,7 @@ window.__ModuleLoader__.load({
           || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
         const undoRevision = typeof snapshot.data?.undoRevision === 'string'
           ? snapshot.data.undoRevision
-          : (snapshot.data?.sync?.undoAvailable === false
-            ? undefined
-            : (snapshot.data?.sync?.undoRevision ?? snapshot.data?.lastResult?.undoRevision))
+          : (snapshot.data?.sync?.undoAvailable === false ? undefined : snapshot.data?.sync?.undoRevision)
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
         const restoreUndoAvailable = snapshot.data?.sync?.restoreAvailable === false

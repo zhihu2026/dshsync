@@ -10,7 +10,7 @@
 const SECRET_NAME = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
 const REDACTED = '[redacted]'
 
-const STATUS_KEYS = ['schemaVersion', 'desktop', 'mode', 'settings', 'secrets', 'coordinator', 'sync', 'lastResult', 'lastRestore', 'undoRevision', 'undoAvailable', 'restoreAvailable', 'transaction', 'writeStrategy', 'capabilities', 'limits', 'localOverrides']
+const STATUS_KEYS = ['schemaVersion', 'desktop', 'preview', 'mode', 'settings', 'secrets', 'coordinator', 'sync', 'lastResult', 'lastRestore', 'undoRevision', 'undoAvailable', 'restoreAvailable', 'transaction', 'writeStrategy', 'capabilities', 'limits', 'localOverrides']
 const SYNC_KEYS = ['schemaVersion', 'vaultId', 'deviceId', 'connected', 'paired', 'mode', 'devices', 'upgradeFirst', 'version', 'remote', 'transaction', 'lastResult', 'undoAvailable', 'undoRevision', 'restoreAvailable', 'restoreRevision', 'follow', 'localOverrides', 'writeStrategy', 'capabilities', 'limits', 'code', 'confirmation']
 const PREVIEW_KEYS = ['schemaVersion', 'status', 'operation', 'code', 'message', 'guidance', 'plan', 'observation', 'confirmation', 'firstSeed', 'localOnly', 'settings']
 const PLAN_KEYS = ['mode', 'status', 'firstJoin', 'firstJoinAuthority', 'categories', 'version', 'guidance', 'digests', 'summary', 'items', 'sides', 'conflicts', 'resolved', 'excluded', 'revision', 'confirmation']
@@ -214,6 +214,7 @@ export function projectStatus(status, secrets = []) {
   if (isPlainObject(status.sync)) out.sync = projectSync(status.sync, secrets)
   if (isPlainObject(status.lastResult)) out.lastResult = projectResult(status.lastResult, secrets)
   if (isPlainObject(status.lastRestore)) out.lastRestore = projectResult(status.lastRestore, secrets)
+  if (isPlainObject(status.preview)) out.preview = pickKeys(status.preview, ['invalidated', 'valid', 'planRevision', 'headGeneration'], secrets, 2)
   if (isPlainObject(status.transaction)) out.transaction = pickKeys(status.transaction, ['state', 'reason', 'restartRequired', 'code', 'operation'], secrets, 2)
   if (Array.isArray(status.localOverrides)) out.localOverrides = status.localOverrides.map(entry => pickKeys(entry, LOCAL_ONLY_KEYS, secrets, 2))
   return out

@@ -154,6 +154,7 @@ export class DshSyncService extends ServiceBase {
   invalidatePreview() {
     if (this.lastPreview === null) return
     this.lastPreview = null
+    this.previewInvalidated = true
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
     this.lastPreviewEpoch = this.stateEpoch + 1
@@ -166,6 +167,7 @@ export class DshSyncService extends ServiceBase {
     this.lastPreview = null
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
+    this.previewInvalidated = true
     this.reconciled = null
     try {
       await this.settings.clearUndoRevision()
@@ -280,6 +282,15 @@ export class DshSyncService extends ServiceBase {
       const decision = mountDecision({ profileName: this.desktop?.profile, platform: this.desktop?.platform })
       const secrets = await this.secrets.describe()
       const sync = await this.syncStatus()
+      if (isPlainObject(sync) && (sync.connectionChanged === true || sync.code === 'connection-changed')) {
+        try {
+          if (settings.undoRevision !== null) await this.settings.clearUndoRevision()
+          if (settings.lastRestore !== null) await this.settings.clearLastRestore()
+          settings = this.settings.get()
+        } catch {
+          // Status stays readable; a mismatched binding never exposes old action handles.
+        }
+      }
       if (isPlainObject(sync) && Object.hasOwn(sync, 'undoAvailable')) {
         try {
           if (sync.undoAvailable === false) {
@@ -330,6 +341,12 @@ export class DshSyncService extends ServiceBase {
         undoRevision: settings.undoRevision,
         undoAvailable: typeof settings.undoRevision === 'string' && settings.undoRevision.length > 0,
         restoreAvailable: typeof settings.lastRestore?.revision === 'string',
+        preview: {
+          invalidated: this.previewInvalidated === true,
+          valid: this.lastPreview !== null && this.lastPreviewEpoch === this.stateEpoch,
+          planRevision: this.lastPreview?.observation?.planRevision ?? null,
+          headGeneration: this.lastPreview?.observation?.headGeneration ?? null,
+        },
         transaction: sync?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false },
       }
     })
@@ -384,6 +401,7 @@ export class DshSyncService extends ServiceBase {
       this.lastPreviewEpoch = this.stateEpoch
       this.lastPreviewSilent = request.silent === true
       this.lastPreviewSignature = this.reconcileSignature()
+      this.previewInvalidated = false
       return withFirstSeed
     })
   }
@@ -415,6 +433,7 @@ export class DshSyncService extends ServiceBase {
         this.lastPreview = null
         this.lastPreviewSilent = null
         this.lastPreviewSignature = null
+        this.previewInvalidated = false
       }
       return result
     })

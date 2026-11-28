@@ -110,6 +110,8 @@ function makeCoordinator() {
     async undo(input) { state.calls.push(['undo', input]); return { status: 'undone' } },
     async recover() { state.calls.push(['recover']); return state.recover },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
+    async automaticTick() { state.calls.push(['automaticTick']); return state.tick ?? { status: 'noop' } },
+    async connect(input) { state.calls.push(['connect', input]); return { ...(state.connectResult ?? {}), paired: true, deviceId: 'device-local', vaultId: 'vault-2' } },
     async follow(input) { state.calls.push(['follow', input]); return input },
     async devices() { state.calls.push(['devices']); return state.status.devices },
   }
@@ -125,7 +127,7 @@ async function makeService(coordinator) {
     settings, secrets, desktop: createDesktopFacts(),
     coordinator: { available: true, reason: null, coordinator },
   })
-  return { service, settings, dir }
+  return { service, settings, dir, secrets }
 }
 
 const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover'])
@@ -408,6 +410,88 @@ test('restore keeps the ordinary undo receipt independent from the restore recei
   assert.deepEqual(coordinator.state.calls.filter(([method]) => method === 'undo').at(-1), ['undo', { revision: 'undo-prior' }])
   await controller.restoreUndo()
   assert.deepEqual(coordinator.state.calls.filter(([method]) => method === 'restoreUndo').at(-1), ['restoreUndo', { restoreRevision: 'receipt-restore' }])
+})
+
+test('a writing automatic tick invalidates the open page preview and allows a fresh unbound Preview', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  coordinator.state.tick = { status: 'applied', transaction: null, changed: { local: 1, remote: 0 } }
+  await service.pollScheduled()
+  await controller.refreshStatus()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.preview, null, 'refresh consumes the authoritative invalidation')
+  assert.equal(snapshot.consentKey, null)
+  assert.deepEqual(snapshot.conflicts, {})
+  assert.equal(snapshot.seed, false)
+  const { Page } = loadPlugin().__test
+  const applyButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'apply')
+  assert.equal(applyButton.props.disabled, true)
+  await controller.preview({ silent: false })
+  const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
+  assert.equal(Object.hasOwn(lastPreview[1], 'planRevision'), false, 'a fresh preview after invalidation is unbound')
+  assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
+})
+
+test('a stale/reconnect Apply rejection clears preview and consent before any M6 apply', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  controller.setSeed(true)
+  service.invalidatePreview()
+  await controller.apply()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.preview, null)
+  assert.equal(snapshot.consentKey, null)
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false, 'M7 refused before M6 apply')
+  assert.equal(snapshot.notice.kind, 'stale')
+})
+
+test('a binding edit or successful pairing clears both action receipts immediately', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoRevision: 'undo-current', undoAvailable: true, restoreAvailable: true, restoreRevision: 'restore-current' })
+  const { service, settings, secrets } = await makeService(coordinator)
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: 'dav-draft-u2jv70' })
+  await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-current' })
+  const controller = makeController(service)
+  await controller.load()
+  controller.setDraft('baseUrl', 'https://dav-new.example.test/dav')
+  controller.setDraft('username', 'alice-new')
+  controller.setDraft('password', 'dav-secret-value')
+  await controller.saveConnection()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.data.undoRevision, null, 'binding edit clears ordinary undo before a separate refresh')
+  assert.equal(snapshot.data.sync.undoAvailable, false)
+  assert.equal(snapshot.data.lastRestore, null, 'binding edit clears restore undo before a separate refresh')
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(buttons.find(node => node.props.children === 'undo').props.disabled, true)
+  assert.equal(buttons.find(node => node.props.children === 'restoreUndo').props.disabled, true)
+
+  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-2' }
+  controller.setDraft('pairWith', 'device-peer')
+  await controller.pairDevice()
+  assert.equal(controller.getSnapshot().data.undoRevision, null)
+  assert.equal(controller.getSnapshot().data.sync.undoAvailable, false)
+  assert.equal(controller.getSnapshot().data.lastRestore, null)
+})
+
+test('a fresh reload never lets historical lastResult re-enable a cleared undo', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({
+    undoRevision: null, undoAvailable: false, restoreAvailable: false, restoreRevision: null,
+    lastResult: { at: '2026-11-28T00:00:00.000Z', status: 'applied', undoRevision: 'undo-historical' },
+  })
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  const { Page } = loadPlugin().__test
+  const undoButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'undo')
+  assert.equal(undoButton.props.disabled, true)
+  await controller.undo()
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'undo'), false, 'old history is not an action handle')
 })
 
 test('the page names the lower version peer instead of this device', async () => {

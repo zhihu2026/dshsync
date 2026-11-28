@@ -475,12 +475,21 @@ test('an authoritative cleared receipt removes the stale ordinary cache; degrade
   assert.equal(settings.get().undoRevision, null)
 
   const degraded = createFakeCoordinator({
-    async status() { return { transaction: { state: 'confirmed' }, devices: [], code: 'connection-changed' } },
+    async status() { return { transaction: { state: 'confirmed' }, devices: [], code: 'not-configured' } },
   })
   const { service: second, settings: secondSettings } = await harness(degraded)
   await secondSettings.setUndoRevision('undo-cached')
   const omitted = await second.status()
   assert.equal(omitted.undoRevision, 'undo-cached', 'a degraded status without availability fields does not clear the cache')
+
+  const mismatched = createFakeCoordinator({
+    async status() { return { transaction: { state: 'confirmed' }, devices: [], code: 'connection-changed', connectionChanged: true } },
+  })
+  const { service: third, settings: thirdSettings } = await harness(mismatched)
+  await thirdSettings.setUndoRevision('undo-old-binding')
+  const changed = await third.status()
+  assert.equal(changed.undoRevision, null, 'a connection-changed status clears receipts from the old binding')
+  assert.equal(thirdSettings.get().undoRevision, null)
 })
 
 test('a vault rebind clears cached ordinary and restore receipts and the preview epoch', async () => {
