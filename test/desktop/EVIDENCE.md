@@ -1355,8 +1355,11 @@ checks make no claim that it is resolved.
 
 ## Reviewer-p follow-up
 
-The exact parent was `8a50fad923c7119114f6fc192538a1d40e5d7a19`. In a clean
-archive of that parent, the final `r15-regressions.test.mjs` overlay failed
+Reviewer-p independently reported that the seven R14 tests overlaid on their
+exact parent `bfb8d837` all failed: five transaction regressions, one staging
+probe and one full product-driver test. The reviewer-p follow-up parent was
+`8a50fad923c7119114f6fc192538a1d40e5d7a19`. In a clean archive of that
+parent, the final `r15-regressions.test.mjs` overlay failed
 both cases: the linked-skill case changed the manifest before refusing, and
 `assert.doesNotReject` caught the deferred-set writer exception. The final
 `r15-driver.test.mjs` overlay also failed both relative-tarball cases, at the
