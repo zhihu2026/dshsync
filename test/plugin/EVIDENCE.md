@@ -1550,3 +1550,38 @@ Actual pin proof (synthetic, disposable):
   `12c386898330d4cb3f051e6ce8e42de6f41642d97dc3cb8f55fe3964a78dd6ef`.
   M11 remains a separate merged-dependency obligation; this is a provisional
   integration against its final green candidate, not a final release claim.
+
+## 32. Backup pagination, deadlines and safe import file (review-c prep)
+
+At behavior `508e5ff`, M7 backup owner/UI fixes (M11 pin `9ab60dc`; review-c
+changes still pending, not cached by M7):
+
+- Pagination: backup status returns a bounded first page (`versionsTotal`,
+  `versionsOffset`, `versionsLimit`) and `backupList({offset,limit})` returns
+  older rows as bounded pages. The native page has “load older versions”;
+  `verifyVersion` returns the exact verified row and the controller merges it
+  into the current page, so a row beyond the first 200 is not hidden. Tests use
+  260 synthetic rows including `unclassified` beyond the cap.
+- Deadlines: M11 numeric `nextDueAt` epoch milliseconds project to an exact ISO
+  string; test covers the numeric boundary. Disabled `backupTick` checks
+  persisted settings and returns `disabled` without listing versions or running
+  a scan; no full listing is a routine scheduler prerequisite. `armBackupTimer`
+  reads folder-owned settings first and disables the timer without a list.
+- Safe import read: `.dshbackup` extension required; one regular-file
+  `O_NOFOLLOW` handle; actual-size bounded read (≤536,870,981) with size-change
+  rejection; wrong extension, symlink, directory and oversize are invalid with
+  zero writes. DTO never contains the path or bytes. Tests cover wrong
+  extension, symlink, directory; disposable proof also covers a real symlink.
+- Actual M11 `9ab60dc` disposable proof: backupNow durable version; status
+  total/page and ISO nextDue; verify `ok`; pre-existing lock → `BACKUP_BUSY`
+  preserved; export 865-byte sealed file; import preview bounded with source
+  `dsh-desktop` and no applyPlan; symlink import rejected; disabled tick
+  `{ran:false,reason:'disabled'}`; no absolute path/passphrase in output.
+- Package: M7+M4+M11 `npm pack --ignore-scripts` 66 files, 191,155 bytes,
+  SHA-256 `27f915737478bbe50ab4b6295ab233b15151a82f8aea816603a9e459c93ec963`,
+  includes `package/src/backup/*`.
+
+M11 review-c will change cadence (`classification-inconclusive`,
+`cadenceStatus`) and folder-authoritative settings; M7 intentionally does not
+cache cadence/retention authority and will project the new reason when the final
+pin lands. M11 remains an independent merged-dependency obligation.
