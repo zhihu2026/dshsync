@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { createRunRoot, removeRunRoot } from './lib/run-root.mjs'
 import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/report.mjs'
 import { startTestDav, checkConditionalMatrix } from './lib/webdav.mjs'
+import { approveExternalHttp, consumeExternalInput, createExternalDav, retainExternalReports, sanitizeExternalReport } from './lib/external-dav.mjs'
 import { startStockApache, apacheMatrix, lockMatrix } from './lib/apache.mjs'
 import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
@@ -43,6 +44,7 @@ function parseArguments(argv) {
   for (const argument of argv) {
     if (argument.startsWith('--layers=')) options.layers = argument.slice('--layers='.length).split(',').filter(Boolean)
     else if (argument === '--keep') options.keep = true
+    else if (argument === '--external-dav') options.externalDav = true
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
     else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
@@ -53,6 +55,19 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${argument}`)
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
+  if (options.externalDav) {
+    const safeDrivers = new Set(['F0', 'F1', 'F2', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P9', 'P10', 'P11', 'P17', 'P18', 'P19'])
+    if (options.keep || options.preinitVault || options.layers.includes('apache') || !options.layers.includes('desktop')
+        || !options.layers.includes('product') || !options.tarball || !options.drivers?.length
+        || options.drivers.some(id => !safeDrivers.has(id))) {
+      throw new Error('external DAV requires disposable desktop/product execution with an explicit supported driver list and tarball')
+    }
+    if (!process.env.DSH_ACCEPTANCE_DAV_ORIGIN || !process.env.DSH_ACCEPTANCE_DAV_USERNAME || !process.env.DSH_ACCEPTANCE_DAV_PASSWORD) {
+      throw new Error('external DAV requires transient origin, username and password environment inputs')
+    }
+    if (!/^[a-f0-9]{64}$/u.test(process.env.DSH_ACCEPTANCE_PACKAGE_SHA256 ?? '')) throw new Error('external DAV requires an exact package SHA-256')
+    options.abortOnFail = true
+  }
   return options
 }
 
@@ -228,7 +243,8 @@ function transactionDriverFor() {
 
 function davTargets({ run, dav, apache }) {
   const targets = []
-  if (dav !== undefined) targets.push({ mode: 'strong', origin: dav.origin, username: dav.username, password: dav.password, namespace: `${run.namespace}-strong` })
+  if (dav?.mode === 'external') targets.push({ mode: 'external', origin: dav.origin, username: dav.username, password: dav.password, namespace: dav.namespace })
+  else if (dav !== undefined) targets.push({ mode: 'strong', origin: dav.origin, username: dav.username, password: dav.password, namespace: `${run.namespace}-strong` })
   if (apache !== undefined) targets.push({ mode: 'lock', origin: apache.origin, username: apache.username, password: apache.password, namespace: `${run.namespace}-lock` })
   return targets
 }
@@ -302,6 +318,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       { source: 'observed', detail: `installed client bundle ${clientBundle.bytes} bytes; contains settings.plugins.tab=${String(clientBundle.tab)}; service key=${String(clientBundle.service)}` },
     ],
   })
+  if (dav?.mode === 'external' && (!contracts.every(contract => contractComplete(contract, REQUIRED_ENDPOINTS).complete && contract.coordinatorPresent)
+      || !nativeEvidence.ok || !clientBundle.ok)) {
+    throw new Error('external DAV installed package preflight failed')
+  }
   if (!completeness.complete || !contracts[0].coordinatorPresent || !contracts[1].installed) {
     const reason = !completeness.complete
       ? `installed package is missing endpoints: ${completeness.missing.join(', ')}`
@@ -501,8 +521,8 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     : requested.includes(scenario.id)))
     .sort((left, right) => orderFor(left.id) - orderFor(right.id))
   for (const target of davTargets({ run, dav, apache })) {
-    const request = target.mode === 'strong' ? dav.request : apache.request
-    await mkcolIfNeeded(request, `/${target.namespace}`)
+    const request = target.mode === 'external' || target.mode === 'strong' ? dav.request : apache.request
+    if (target.mode !== 'external') await mkcolIfNeeded(request, `/${target.namespace}`)
     const vaultBaseUrl = `${target.origin}/${target.namespace}`
     if (preinitVault) {
       await preinitVaultNamespace({ request, baseUrl: vaultBaseUrl, vaultId: 'default' })
@@ -542,11 +562,23 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       readFixtureLabel: (instance, name) => readFixtureLabel(instance.profilePath, name),
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
+    if (target.mode === 'external') {
+      await approveExternalHttp([session.rpcA, session.rpcB], vaultBaseUrl)
+      await dav.acquire()
+      recordScenario(report, { id: 'S2', title: 'External DAV test collection', status: 'pass', evidence: [{ source: 'observed', detail: 'Unique collection created and ownership marker independently verified' }] })
+    }
     await session.rpcA.saveConnection(session.connection)
     await session.rpcA.savePassphrase(passphrase)
     await session.rpcB.saveConnection(session.connection)
     await session.rpcB.savePassphrase(passphrase)
-    const outcomes = await runProductDrivers({ session, scenarios: runnable })
+    const outcomes = []
+    for (const scenario of runnable) {
+      if (abortOnFail && outcomes.some(outcome => outcome.status !== 'pass')) {
+        outcomes.push({ id: scenario.id, title: scenario.title, status: 'blocked', reason: 'aborted after a failed or blocked scenario' })
+        continue
+      }
+      outcomes.push(...await runProductDrivers({ session, scenarios: [scenario] }))
+    }
     let abortNext = false
     for (const outcome of outcomes) {
       if (abortNext) {
@@ -580,6 +612,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
 
 async function main() {
   const options = parseArguments(process.argv.slice(2))
+  const externalInput = options.externalDav ? consumeExternalInput(process.env) : null
   const run = createRunRoot({})
   const report = createReport({ runId: run.namespace, startedAt: Date.now() })
   report.notes.push(`run root ${run.root} (disposable; nothing under ~/.dsh or the user workspace is used)`)
@@ -588,9 +621,13 @@ async function main() {
   let dav
   let apache
   let instances
+  let desktopsStopped = true
   const before = snapshotUserSurfaces()
   try {
-    if (options.layers.includes('dav') || options.layers.includes('product')) dav = await runDavLayer(report, run)
+    if (options.externalDav) {
+      if (createHash('sha256').update(readFileSync(options.tarball)).digest('hex') !== process.env.DSH_ACCEPTANCE_PACKAGE_SHA256) throw new Error('external DAV package SHA-256 mismatch')
+      dav = await createExternalDav({ ...externalInput, deferAcquire: true })
+    } else if (options.layers.includes('dav') || options.layers.includes('product')) dav = await runDavLayer(report, run)
     if (options.layers.includes('apache')) apache = await startApacheLayer(report, run)
     if (options.layers.includes('desktop')) {
       instances = await launchIsolatedDesktops({ run, appPaths: options.lowerApp === null ? [] : [undefined, options.lowerApp] })
@@ -605,12 +642,24 @@ async function main() {
       })
     }
   } catch (error) {
+    if (error?.cleanupUnconfirmed === true) desktopsStopped = false
+    if (options.externalDav && typeof error?.namespace === 'string' && /^dshsync-acc-[a-f0-9]{32}$/u.test(error.namespace)) report.notes.push(`Unverified external collection random identifier: ${error.namespace.slice(-32)}; retained for manual inspection`)
     report.notes.push(`run aborted: ${failing(error)}`)
     recordScenario(report, { id: 'H1', title: 'Harness completed without an exception', status: 'fail', reason: `harness-defect: ${failing(error)}` })
   } finally {
-    if (instances !== undefined) await stopIsolatedDesktops(instances).catch(() => {})
+    if (instances !== undefined) {
+      try { await stopIsolatedDesktops(instances) } catch { desktopsStopped = false }
+    }
     if (apache !== undefined) await apache.stop().catch(() => {})
-    if (dav !== undefined) await dav.stop().catch(() => {})
+    if (dav !== undefined && (!options.externalDav || dav.acquisitionAttempted)) {
+      try {
+        if (options.externalDav && !desktopsStopped) throw new Error('test desktop shutdown unconfirmed')
+        await dav.stop()
+        if (options.externalDav) recordScenario(report, { id: 'S12', title: 'Owned external collection cleanup', status: 'pass', evidence: [{ source: 'observed', detail: 'Ownership marker verified and the collection deletion was confirmed' }] })
+      } catch (error) {
+        if (options.externalDav) recordScenario(report, { id: 'S12', title: 'Owned external collection cleanup', status: 'fail', reason: 'External collection cleanup could not be confirmed; inspect the owned test collection', evidence: [] })
+      }
+    }
     const diff = diffUserSurfaces(before, snapshotUserSurfaces())
     const safe = before.desktopPids.length === 0 || userDesktopAlive(before.desktopPids)
     recordScenario(report, {
@@ -623,7 +672,9 @@ async function main() {
       ],
     })
     report.notes.push('Limitation: shared macOS bookkeeping may be touched (~/Library/Preferences/com.deepseek.dsh.plist metadata, a 0-byte crash log, one update check); no user values are read or replaced, no log is deleted, and no user process is stopped.')
-    if (options.layers.includes('product') && options.drivers === null) {
+    if (options.externalDav) {
+      recordScenario(report, { id: 'S10', title: 'Full product acceptance', status: 'blocked', reason: 'External mode currently covers only an explicitly selected subset; final full matrix remains open' })
+    } else if (options.layers.includes('product') && options.drivers === null) {
       const recorded = new Set(report.scenarios.map(scenario => scenario.id.split('/')[0]))
       const omitted = PLANNED_SCENARIO_IDS.filter(id => !recorded.has(id))
       recordScenario(report, {
@@ -633,6 +684,9 @@ async function main() {
         reason: omitted.length === 0 ? undefined : `planned cases omitted: ${omitted.join(', ')}`,
         evidence: [{ source: 'observed', detail: `planned ${String(PLANNED_SCENARIO_IDS.length)} product cases; recorded ${String(PLANNED_SCENARIO_IDS.length - omitted.length)}` }],
       })
+    }
+    if (options.externalDav) {
+      Object.assign(report, sanitizeExternalReport(report, externalInput))
     }
     writeFileSync(run.paths.report, renderJson(report))
     writeFileSync(run.paths.markdown, renderMarkdown(report))
@@ -647,7 +701,13 @@ async function main() {
   for (const scenario of report.scenarios) {
     console.log(`${scenario.status.toUpperCase()} ${scenario.id} ${scenario.title}${scenario.reason === undefined ? '' : ` — ${scenario.reason}`}`)
   }
-  if (options.keep) console.log(`kept ${run.root}`)
+  if (options.externalDav && desktopsStopped) {
+    retainExternalReports(run.root)
+    console.log(`sanitized reports retained in ${run.root}`)
+  } else if (options.externalDav) {
+    console.error('Test desktop shutdown was not confirmed; isolated run root retained for safe inspection')
+    exitCode = 1
+  } else if (options.keep) console.log(`kept ${run.root}`)
   else removeRunRoot(run)
   process.exit(exitCode)
 }

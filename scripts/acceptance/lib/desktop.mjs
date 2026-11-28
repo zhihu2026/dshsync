@@ -196,16 +196,20 @@ export function assertDesktopIsolation(instances, { withinRoot } = {}) {
 }
 
 /** Launch both instances, wait for both, and return them ready for assertions. */
-export async function launchIsolatedDesktops({ run, timeoutMs = 180_000, appPaths = [] } = {}) {
+export async function launchIsolatedDesktops({ run, timeoutMs = 180_000, appPaths = [], makeInstance = createInstance, launch = launchInstance, wait = waitReady, stop = stopIsolatedDesktops } = {}) {
   const instances = [
-    createInstance({ run, id: 'A', appPath: appPaths[0] ?? DEFAULT_APP }),
-    createInstance({ run, id: 'B', appPath: appPaths[1] ?? DEFAULT_APP }),
+    makeInstance({ run, id: 'A', appPath: appPaths[0] ?? DEFAULT_APP }),
+    makeInstance({ run, id: 'B', appPath: appPaths[1] ?? DEFAULT_APP }),
   ]
-  for (const instance of instances) launchInstance(instance)
   try {
-    await Promise.all(instances.map(instance => waitReady(instance, { timeoutMs })))
+    for (const instance of instances) launch(instance)
+    await Promise.all(instances.map(instance => wait(instance, { timeoutMs })))
   } catch (error) {
-    await stopIsolatedDesktops(instances)
+    try { await stop(instances) } catch {
+      const failure = new Error('isolated desktop cleanup was not confirmed')
+      failure.cleanupUnconfirmed = true
+      throw failure
+    }
     throw error
   }
   return instances
