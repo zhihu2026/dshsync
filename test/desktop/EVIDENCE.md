@@ -966,6 +966,84 @@ P2. **Status identity.** `status()`/`recover()` bind `mode` and `reason` with st
 - The driver actions use absolute `file:` tarball URLs; the relative-path rebase is
   proven by `R9-7` + `absolutizeStagedLockfile` rather than by that driver.
 
+## R10 review fixes (reviewer-k 6 P1 + P2)
+
+The R10 suite is 187/187 at tip `5ffa7d2` (rebased base product `ba392b0`);
+`test/desktop/r10-regressions.test.mjs` holds the ten focused tests, each written
+against exact-parent RED first.
+
+1. **Every inverse entry guards the physical slot; retry keeps preserved bytes.**
+   The physical guard now runs for all offline `rollbackTo` entries (apply failure,
+   undo failure, recovery) and reads the slot through `readInventory` plus a direct
+   on-disk check, so an untracked occupant under the slot path refuses the inverse
+   instead of being replaced. The refusal happens before the journal flips, so a
+   repeated `rollbackAfterQuit` keeps `restart-pending` and the bytes the first
+   attempt preserved. Recorded-presence with a byte backup is accepted as a
+   mid-repair state the inverse rebuilds; own-install residue during a mid-apply
+   rollback is removable, while the same drift after a verified install stays
+   `package-third-state`. Tests: `R10-1` (+ `R9-1`, `R9-1b`, `R5-5b`).
+2. **Canonical identity round-trip.** `reason` is part of the compared identity, so
+   `recover({expectedTransaction: (await tx.status()).transaction})` is accepted, and
+   the envelope digest is a single `sha256:` prefix. Verified pending raw-digest
+   semantics: a deferred journal keeps `rawAfterDigest: null` until recovery verifies
+   the applied units; old journals recover through the same path. Tests: `R10-2`,
+   `R9-P2a`.
+3. **Trusted loaded Host proof for activation.** The running-Host observation must
+   report `loadedOriginVerified` for every slot the after-proof expects active; an
+   alive pid with a fresh boot label and a disk inventory is refused
+   (`restart-not-observed`). The observation is accepted through the actual M6
+   argument name `runningHost` as well as `runningHostProvider`, and activation
+   verifies with loaded proof even when the transaction was written under
+   `runtimeProof:'disk'`. Quiescent `rollbackAfterQuit` stays a separate,
+   disk-only proof. Tests: `R10-3a`, `R10-3b`; M6 contract note sent before landing.
+4. **Approval YAML agrees with packaged pnpm grammar.** A new child is inserted at
+   the existing block children's depth (no two-space insert above a four-space map),
+   scalar headers (`allowBuilds: null`/`~`) are rewritten into a block map instead of
+   duplicating the root key, wrapped multiline flow maps parse and approve, and flow
+   edits split on commas outside quotes. Tests: `R10-4` (+ prior `R8-4`, `R7-4`,
+   `R9-4b`).
+5. **Deferred recovery reuses the validated unset policy and keeps the pending
+   identity.** Each replayed unset re-runs `unsetPolicyRefusal` against the current
+   trusted inventory, so a row that became protected/device-local since apply returns
+   `row-policy-changed`/`row-protected` with the journal still `restart-pending` and
+   no value removed; mid-resume progress no longer flips the journal to `applying`.
+   Tests: `R10-5`.
+6. **Lockfile relocation quotes what pnpm requires, keys and values in lockstep.**
+   Rebases of `file:` tarball paths are serialized as flow scalars (paths containing
+   flow indicators, e.g. a folder named `run, local`, are quoted), and the mapping
+   keys that embed a `file:` reference are rewritten with the same rule before the
+   values, so the key's terminator colon survives and pnpm never reads
+   `file:"…tgz:"`. Tests: `R10-6`, `R10-6b` (+ `R9-7`, real M8-depth drivers).
+
+P2. **Created-row absence is proven for the whole row.** The undo proof adds
+   `rowsAbsent` for `created:true` rows; an observation that still reports the row
+   with any config fails `undo-verify-failed` with `row-still-present` instead of
+   checking only the owned leaves. Test: `R10-8`.
+
+Standards follow-up: the dead `offlineRestartGate` (superseded by the in-lock
+revalidation) was removed.
+
+### R10 exact-tip real runs
+
+- Fixture rebuilt from `8fa0ea9`: tarball SHA-256
+  `ab945e0a58c62e1e57d84b2fc034ee8945fcda1da1cc9ff970dd588683a333eb`
+  (`/tmp/m5-host-r22/m5hostsmoke-1.0.0-rc.1.tgz`).
+- Real isolated packaged rc.5 fixed owner endpoint `{args:{}}`, HTTP 200 at
+  product `8fa0ea9`: v1 committed, v1b same-version reinstall committed, broken
+  v2 `install-failed` and rolled back `previousUsable:true`; owner inventory v1
+  active in `base, web, v1` bundle order. No user profile/credentials/NAS/DAV
+  touched. The `5ffa7d2` lockfile-rebase fix only affects offline staging, so
+  the live smoke result carries.
+- Bundled-pnpm offline driver at M8 ordinary depth `home/state/acceptance-stage`
+  (isolated fresh HOME, app-bundled pnpm 11.28.5), at tip `5ffa7d2`:
+  hoisted linker — v1 committed; v2 `verify-failed` rolled back
+  `previousUsable:true`, `targetUntouched:true`, identical profile digest and
+  managed order `['m5host-fixture']`. Isolated linker — same v1 commit and v2
+  rollback, `targetUntouched:true`, digest identical. The first driver attempt
+  at `8fa0ea9` failed the frozen install with `ERR_PNPM_BROKEN_LOCKFILE` and
+  produced the `5ffa7d2` key/value lockstep rebase fix (`R10-6b`); the runs
+  above are that fix's positive controls.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is

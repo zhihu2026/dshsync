@@ -140,25 +140,32 @@ verified install back.
 
 The staged profile lives at a different depth than the final profile, so relative
 `file:` tarball references in the staged lockfile are rebased to absolute paths
-before the lockfile is moved; the frozen install then reads the same archive the
-staged install verified.
+before the lockfile is moved — both the resolution values and the mapping keys
+that embed a `file:` reference, each serialized with the quoting pnpm's YAML
+reader requires; the frozen install then reads the same archive the staged
+install verified.
 
 Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 `setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
-`restart-pending` until a trusted `runningHostProvider` (configured on the
-transaction, or supplied by internal code as `runningHostProvider`) observes
+`restart-pending` until a trusted running-Host observation — supplied as a
+`runningHost` DTO (the M6 port argument) or a `runningHostProvider` function on
+the transaction or the recover call — observes
 the real running Host for this profile: alive pid, matching profileDir, pinned
-version and loaded inventory. That observation is re-taken inside the writer
+version, loaded inventory (every slot the after-proof expects active must report
+`loadedOriginVerified`; a disk-only inventory is refused) and a different boot. That observation is re-taken inside the writer
 lock and the observed inventory must differ in boot identity from the
 transaction, so a stale pre-lock proof cannot commit. Arbitrary labels,
 caller/disk facts alone or a live/offline writer-mode mismatch stay
 `restart-not-observed`/`host-mode-mismatch`. `recover({rollbackAfterQuit:true})`
 performs a disk-restoration rollback without a loaded origin: before any
-package inverse it re-reads the actual slot and refuses `package-third-state`
-unless the slot matches the recorded after or before physical identity
-(version, fingerprint, source, or recorded absence).
+package inverse it re-reads the actual slot on disk (beyond the inventory) and
+refuses `package-third-state` unless the slot matches the recorded after or
+before physical identity (version, fingerprint, source, or recorded absence);
+a recorded presence with a byte backup counts as rebuildable mid-repair state.
+The same physical guard runs on every offline inverse entry, and a refusal
+happens before the journal flips, so retrying keeps the preserved bytes.
 
 `facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
 credentials-local resolution when supplied (otherwise the real Host cwd and HOME
