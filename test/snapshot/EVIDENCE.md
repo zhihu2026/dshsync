@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 26)
+# M4 evidence — portable snapshot and privacy boundary (review round 27)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -241,14 +241,22 @@ node --test 'test/snapshot/*.test.mjs'
    otherwise valid marker and blamed the marker path. Sibling-skill, second-AGENTS and
    directory-scoped omission assertions were not reached. Ordinary synthetic names only,
    below the shared entry budget; no race or disclosure reproduction.
-27. Existing tests were updated only for intentional API/reason shifts; failures
+27. After reviewer-z, `test/snapshot/review-z.test.mjs` added 2 tests and was run at the
+   exact reviewed tip **d3f8539** (`/tmp/m4-review-z-d3f-red.log`): **0 pass, 2 fail**.
+   Both ordinary alias fixtures (default and 600-entry cap) stopped at the first failing
+   assertion: a second `beta/SKILL.md` existed although `beta` is a stable alias of the
+   overflowed `alpha` directory. The alias had rescanned the canonical directory because
+   the name-overflow exit returned before the common canonical-directory registration;
+   at 600 entries that rescan also suppressed the later sibling and second AGENTS. No
+   exploit or race reproduction.
+28. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **157 tests, 157 pass, 0 fail** (`/tmp/m4-review-y-scoped.log`).
-Combined vault/plan/snapshot suite: **397 tests, 397 pass, 0 fail**
-(`/tmp/m4-review-y-combined.log`).
+Final run: **159 tests, 159 pass, 0 fail** (`/tmp/m4-review-z-scoped.log`).
+Combined vault/plan/snapshot suite: **399 tests, 399 pass, 0 fail**
+(`/tmp/m4-review-z-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -274,6 +282,7 @@ Combined vault/plan/snapshot suite: **397 tests, 397 pass, 0 fail**
 | `review-w.test.mjs` | 4 | round-23 reviewer: the byte-cap crossing entry is counted as inspected, a wrong nested chain emits no names, admitted parent identity is immutable in the capture map, and ordinary nested marker/resource/dual-AGENTS capture stays deterministic |
 | `review-x.test.mjs` | 3 | round-24 reviewer: top-level skill origin is admitted/list-verified before a cross-grant linked marker, linked-home AGENTS uses the admitted canonical home identity under its explicit ancestor, and inert admission ids keep a parent while recording a child |
 | `review-y.test.mjs` | 1 | round-25 reviewer: a valid top-level marker survives a resource-only name-byte overflow, the omission is scoped to the directory, sibling skill and both AGENTS roots continue; ordinary synthetic names only |
+| `review-z.test.mjs` | 2 | round-26 reviewer: after the verified overflow marker is accepted, the canonical directory is registered for alias dedup at default and 600-entry limits; alias `duplicate-target`, one marker, later sibling and both AGENTS; ordinary synthetic alias only |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -449,9 +458,12 @@ Evidence highlights:
   outcome: once the origin chain has been verified, an individually in-budget marker
   is still accepted, the redacted omission is reported against the directory logical
   path, no resource names are consumed, and later sibling skills and the other
-  AGENTS root continue. Other listing failures (identity/unreadable/shared work limit)
-  omit the directory scope before marker capture. The listing itself remains
-  all-or-nothing.
+  AGENTS root continue. When the marker is successfully accepted on this branch, the
+  canonical directory is registered in `traversedDirectories` before returning, so a
+  later stable alias follows the existing deterministic `duplicate-target` policy
+  instead of rescanning and emitting a second marker. Other listing failures
+  (identity/unreadable/shared work limit) omit the directory scope before marker
+  capture. The listing itself remains all-or-nothing; no bound is widened.
 - Listings call the same native helper's bounded `list` operation. The anchor is
   resolved through the no-follow canonical component walk; every intermediate and final
   chain identity is verified before `fdopendir` returns names. Entry count exhaustion

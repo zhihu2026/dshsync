@@ -869,6 +869,7 @@ async function captureSkillRoot(state, options) {
         scopeKey,
       });
       if (resourceByteLimited) {
+        if (markerCaptured) state.traversedDirectories.add(resolved.realPath);
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'name-bytes-limit');
         continue;
       }
