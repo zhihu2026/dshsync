@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -115,22 +116,22 @@ static int open_approved_anchor(const char *path, uint64_t dev, uint64_t ino) {
   return current;
 }
 
-int main(void) {
-  size_t length = 0;
-  char *request = read_request(&length);
-  const char *fields[MAX_FIELDS];
-  int count = 0;
-  size_t position = 0;
-  while (position < length) {
-    if (count >= MAX_FIELDS) fail("unavailable");
-    const char *field = request + position;
-    const char *nul = memchr(field, '\0', length - position);
-    if (nul == NULL) fail("unavailable");
-    fields[count++] = field;
-    position += (size_t)(nul - field) + 1;
+static int open_chain(const char *anchor, uint64_t anchor_dev, uint64_t anchor_ino,
+                      const char **names, uint64_t *devs, uint64_t *inos, uint64_t count) {
+  int current = open_approved_anchor(anchor, anchor_dev, anchor_ino);
+  for (uint64_t i = 0; i < count; i++) {
+    if (!valid_component(names[i])) fail("approved-directory-unavailable");
+    int next = openat(current, names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (next < 0) fail("approved-directory-changed");
+    require_directory(next, devs[i], inos[i]);
+    close(current);
+    current = next;
   }
-  if (count < 8) fail("unavailable");
+  return current;
+}
 
+static int run_read(const char *fields[], int count) {
+  if (count < 8) fail("unavailable");
   int index = 0;
   const char *anchor = fields[index++];
   uint64_t anchor_dev = 0, anchor_ino = 0;
@@ -159,16 +160,7 @@ int main(void) {
     if (!parse_id(fields[index++], &deny_dev[i], &deny_ino[i])) fail("unavailable");
   }
 
-  int current = open_approved_anchor(anchor, anchor_dev, anchor_ino);
-  for (uint64_t i = 0; i < dir_count; i++) {
-    if (!valid_component(dir_names[i])) fail("approved-directory-unavailable");
-    int next = openat(current, dir_names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (next < 0) fail("approved-directory-changed");
-    require_directory(next, dir_dev[i], dir_ino[i]);
-    close(current);
-    current = next;
-  }
-
+  int current = open_chain(anchor, anchor_dev, anchor_ino, dir_names, dir_dev, dir_ino, dir_count);
   if (!valid_component(leaf)) fail("approved-object-mismatch");
   int file = openat(current, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (file < 0) fail("approved-object-mismatch");
@@ -201,6 +193,94 @@ int main(void) {
   fprintf(stderr, "OK mode=%o size=%llu\n", (unsigned)(st.st_mode & 07777), (unsigned long long)st.st_size);
   close(file);
   close(current);
-  free(request);
   return 0;
+}
+
+static int run_list(const char *fields[], int count) {
+  if (count < 6) fail("unavailable");
+  int index = 1;
+  const char *anchor = fields[index++];
+  uint64_t anchor_dev = 0, anchor_ino = 0;
+  if (!parse_id(fields[index++], &anchor_dev, &anchor_ino)) fail("unavailable");
+  uint64_t dir_count = 0;
+  if (!parse_u64(fields[index++], &dir_count) || dir_count > MAX_DIRS) fail("unavailable");
+  uint64_t available = (uint64_t)(count - index);
+  if (available < 2 || dir_count > (available - 2) / 2) fail("unavailable");
+  const char *dir_names[MAX_DIRS];
+  uint64_t dir_dev[MAX_DIRS], dir_ino[MAX_DIRS];
+  for (uint64_t i = 0; i < dir_count; i++) {
+    dir_names[i] = fields[index++];
+    if (!parse_id(fields[index++], &dir_dev[i], &dir_ino[i])) fail("unavailable");
+  }
+  uint64_t max_entries = 0, max_bytes = 0;
+  if (!parse_u64(fields[index++], &max_entries)) fail("unavailable");
+  if (!parse_u64(fields[index++], &max_bytes)) fail("unavailable");
+  if (index != count) fail("unavailable");
+  if (max_bytes > MAX_REQUEST) fail("unavailable");
+
+  int current = open_chain(anchor, anchor_dev, anchor_ino, dir_names, dir_dev, dir_ino, dir_count);
+  DIR *directory = fdopendir(current);
+  if (directory == NULL) {
+    close(current);
+    fail("approved-directory-unavailable");
+  }
+
+  char *buffer = malloc(max_bytes + 1);
+  if (buffer == NULL) {
+    closedir(directory);
+    fail("unavailable");
+  }
+  uint64_t entries = 0;
+  uint64_t bytes = 0;
+  while (1) {
+    errno = 0;
+    struct dirent *entry = readdir(directory);
+    if (entry == NULL) {
+      if (errno != 0) {
+        closedir(directory);
+        fail("approved-directory-unavailable");
+      }
+      break;
+    }
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    size_t name_length = strlen(entry->d_name);
+    if (entries >= max_entries) {
+      closedir(directory);
+      fail("work-limit");
+    }
+    if (bytes + name_length + 1 > max_bytes) {
+      closedir(directory);
+      fail("work-limit");
+    }
+    memcpy(buffer + bytes, entry->d_name, name_length);
+    bytes += name_length;
+    buffer[bytes++] = '\0';
+    entries++;
+  }
+  closedir(directory);
+  if (entries > 0) fwrite(buffer, 1, (size_t)bytes, stdout);
+  fflush(stdout);
+  fprintf(stderr, "OK entries=%llu bytes=%llu\n", (unsigned long long)entries, (unsigned long long)bytes);
+  free(buffer);
+  return 0;
+}
+
+int main(void) {
+  size_t length = 0;
+  char *request = read_request(&length);
+  const char *fields[MAX_FIELDS];
+  int count = 0;
+  size_t position = 0;
+  while (position < length) {
+    if (count >= MAX_FIELDS) fail("unavailable");
+    const char *field = request + position;
+    const char *nul = memchr(field, '\0', length - position);
+    if (nul == NULL) fail("unavailable");
+    fields[count++] = field;
+    position += (size_t)(nul - field) + 1;
+  }
+  if (count == 0) fail("unavailable");
+  int result = strcmp(fields[0], "list") == 0 ? run_list(fields, count) : run_read(fields, count);
+  free(request);
+  return result;
 }

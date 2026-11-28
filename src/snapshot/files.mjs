@@ -1,5 +1,5 @@
 import { lstatSync } from 'node:fs';
-import { lstat, opendir, realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeRelativePath,
@@ -21,7 +21,7 @@ import {
   isWithin,
 } from './paths.mjs';
 import { validateSnapshotFiles } from './layout.mjs';
-import { readAnchoredFile } from './native-read.mjs';
+import { listAnchoredDirectory, readAnchoredFile } from './native-read.mjs';
 
 export const SNAPSHOT_CATEGORIES = Object.freeze({
   PLUGIN: 'plugin',
@@ -74,43 +74,6 @@ function addOmission(state, category, scope, path, reason) {
     return;
   }
   state.omissions.push({ category, scope, path, reason });
-}
-
-function enterWork(state) {
-  if (state.workExhausted) return false;
-  if (state.visitedEntries >= state.limits.maxVisitedEntries) {
-    state.workExhausted = true;
-    addOmission(state, 'global', '$', undefined, 'work-limit');
-    return false;
-  }
-  state.visitedEntries += 1;
-  return true;
-}
-
-async function listDirBounded(state, directory) {
-  const entries = [];
-  let dir;
-  try {
-    dir = await opendir(directory);
-  } catch {
-    return { entries, reason: 'directory-unreadable' };
-  }
-  try {
-    for await (const entry of dir) {
-      if (state.workExhausted) break;
-      if (!enterWork(state)) break;
-      entries.push(entry);
-    }
-  } catch {
-    return { entries, reason: 'directory-unreadable' };
-  } finally {
-    try {
-      await dir.close();
-    } catch (error) {
-      if (error?.code !== 'ERR_DIR_CLOSED') return { entries, reason: 'directory-unreadable' };
-    }
-  }
-  return { entries: sortEntries(entries) };
 }
 
 async function canonicalPrivateRoots(paths) {
@@ -323,15 +286,86 @@ function validComponentName(name) {
     && name !== '.' && name !== '..' && name.includes('/') === false && name.includes('\0') === false;
 }
 
+const MAX_LIST_BYTES = 65536;
+
+function resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath) {
+  const scoped = typeof scopeKey === 'string' ? scopedBindings.get(scopeKey) : undefined;
+  if (scoped !== undefined && isWithin(scoped.anchor, realPath) && isWithin(scoped.anchor, rootReal)) {
+    return scoped;
+  }
+  return explicitBindings.get(rootReal);
+}
+
+async function observeAnchoredDirectory(roots, scopedBindings, explicitBindings, scopeKey, realPath) {
+  const rootReal = containingRoot(roots, realPath);
+  if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
+  const binding = resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath);
+  if (binding === undefined || !isWithin(binding.anchor, realPath)) {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  const relativePath = relative(binding.anchor, realPath);
+  if (isAbsolute(relativePath) || relativePath.startsWith(`..${sep}`) || relativePath === '..') {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  const components = relativePath.split(sep).filter((name) => name.length > 0);
+  if (components.some((name) => !validComponentName(name))) {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  const directories = [];
+  let current = binding.anchor;
+  for (const name of components) {
+    current = join(current, name);
+    let info;
+    try {
+      info = await stat(current, { bigint: true });
+    } catch {
+      return { reason: 'approved-directory-unavailable' };
+    }
+    if (!info.isDirectory()) return { reason: 'approved-directory-changed' };
+    directories.push({ name, identity: identityKey(info) });
+  }
+  return { anchor: binding.anchor, anchorIdentity: binding.identity, directories };
+}
+
+async function listDirectoryVerified(state, directoryReal, roots, scopeKey) {
+  const remaining = state.limits.maxVisitedEntries - state.visitedEntries;
+  if (remaining <= 0) {
+    state.workExhausted = true;
+    return { reason: 'work-limit' };
+  }
+  const observed = await observeAnchoredDirectory(
+    roots,
+    state.rootBindings,
+    state.explicitBindings,
+    scopeKey,
+    directoryReal,
+  );
+  if (observed.reason !== undefined) return { reason: 'directory-unreadable' };
+  const listed = await listAnchoredDirectory({
+    anchor: observed.anchor,
+    anchorIdentity: observed.anchorIdentity,
+    directories: observed.directories,
+    maxEntries: remaining,
+    maxBytes: MAX_LIST_BYTES,
+  });
+  if (listed.reason === 'work-limit') {
+    state.workExhausted = true;
+    return { reason: 'work-limit' };
+  }
+  if (listed.reason !== undefined) return { reason: 'directory-unreadable' };
+  state.visitedEntries += listed.count;
+  return { entries: listed.entries.map((name) => ({ name })).sort((left, right) => left.name.localeCompare(right.name)) };
+}
+
 /**
  * Observe the anchor, every directory component and the leaf identity that the
  * native helper must re-establish through descriptor-relative opens. A missing
  * or non-directory observation fails closed before a subprocess is started.
  */
-async function observeAnchoredTarget(roots, rootBindings, explicitBindings, realPath, expectedInfo) {
+async function observeAnchoredTarget(roots, scopedBindings, explicitBindings, scopeKey, realPath, expectedInfo) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
-  const binding = rootBindings.get(rootReal) ?? explicitBindings.get(rootReal);
+  const binding = resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath);
   if (binding === null || typeof binding !== 'object'
     || typeof binding.anchor !== 'string' || typeof binding.identity !== 'string') {
     return { reason: 'approved-boundary-unavailable' };
@@ -405,6 +439,7 @@ async function captureFile(state, options) {
     roots,
     state.rootBindings,
     state.explicitBindings,
+    options.scopeKey,
     realPath,
     options.info,
   );
@@ -456,7 +491,7 @@ async function captureFile(state, options) {
 }
 
 async function captureSkillTree(state, options) {
-  const { directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker } = options;
+  const { directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker, scopeKey } = options;
   if (state.outputExhausted || state.workExhausted) return;
   if (depth > state.limits.maxDepth) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, 'too-deep');
@@ -472,7 +507,7 @@ async function captureSkillTree(state, options) {
   }
   state.activeDirectories.add(directoryReal);
   state.traversedDirectories.add(directoryReal);
-  const listing = await listDirBounded(state, directoryReal);
+  const listing = await listDirectoryVerified(state, directoryReal, state.allowedRoots, scopeKey);
   if (listing.reason !== undefined) {
     state.activeDirectories.delete(directoryReal);
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, listing.reason);
@@ -543,6 +578,7 @@ async function captureSkillTree(state, options) {
         rootId,
         logicalPrefix: logicalPath,
         depth: depth + 1,
+        scopeKey,
       });
     } else {
       await captureFile(state, {
@@ -552,6 +588,7 @@ async function captureSkillTree(state, options) {
         rootId,
         info: resolved.info,
         allowedRoots: state.allowedRoots,
+        scopeKey,
       });
     }
   }
@@ -590,6 +627,13 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
+  if (!rootInfo.isSymbolicLink()
+    && (!isWithin(homeAdmission.canonicalPath, rootReal)
+      || !isWithin(homeAdmission.binding.anchor, rootReal))) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-outside-approved');
+    return;
+  }
+  const scopeKey = `skill:${rootId}`;
   const exactExplicit = state.explicitBindings.get(rootReal);
   let selection;
   if (exactExplicit !== undefined) {
@@ -613,7 +657,7 @@ async function captureSkillRoot(state, options) {
     });
   }
   if (selection.reason !== undefined
-    || !registerRootBinding(state.rootBindings, rootReal, selection.binding.anchor, selection.binding.identity)) {
+    || !registerRootBinding(state.rootBindings, scopeKey, selection.binding.anchor, selection.binding.identity)) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', selection.reason ?? 'approved-boundary-unavailable');
     return;
   }
@@ -630,7 +674,7 @@ async function captureSkillRoot(state, options) {
   const scopedRoots = [rootReal, ...state.approvedRoots];
   const previousAllowed = state.allowedRoots;
   state.allowedRoots = scopedRoots;
-  const rootListing = await listDirBounded(state, rootReal);
+  const rootListing = await listDirectoryVerified(state, rootReal, scopedRoots, scopeKey);
   if (rootListing.reason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', rootListing.reason);
     return;
@@ -740,6 +784,7 @@ async function captureSkillRoot(state, options) {
         rootId,
         info: skillResolved.info,
         allowedRoots: scopedRoots,
+        scopeKey,
       });
       if (!markerCaptured) continue;
       await captureSkillTree(state, {
@@ -749,6 +794,7 @@ async function captureSkillRoot(state, options) {
         logicalPrefix: entry.name,
         depth: 0,
         skipMarker: true,
+        scopeKey,
       });
     } else if (entry.name.endsWith('.md')) {
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;
@@ -759,6 +805,7 @@ async function captureSkillRoot(state, options) {
         rootId,
         info: resolved.info,
         allowedRoots: scopedRoots,
+        scopeKey,
       });
     }
   }
@@ -787,6 +834,7 @@ async function captureInstruction(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'home-credential');
     return;
   }
+  const scopeKey = `instruction:${rootId}`;
   const allowed = [homeReal, ...state.approvedRoots];
   let resolved;
   try {
@@ -824,6 +872,7 @@ async function captureInstruction(state, options) {
     rootId,
     info: resolved.info,
     allowedRoots: allowed,
+    scopeKey,
   });
 }
 
@@ -964,7 +1013,12 @@ export async function captureGlobalFiles(options) {
       explicitBinding,
     });
     if (selection.reason !== undefined
-      || !registerRootBinding(state.rootBindings, homeReal, selection.binding.anchor, selection.binding.identity)) {
+      || !registerRootBinding(
+        state.rootBindings,
+        `instruction:${home.rootId}`,
+        selection.binding.anchor,
+        selection.binding.identity,
+      )) {
       addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'approved-boundary-unavailable');
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'approved-boundary-unavailable');
       continue;

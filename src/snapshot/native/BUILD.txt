@@ -10,3 +10,6 @@ File mode: 0755 (executable)
 Runtime requirement: none; app/target machines execute the committed binary and need no compiler.
 Reproduce: run ./build-native.sh, then ./verify-native.sh
 Request: NUL-separated fields on stdin, max 65536 bytes. File bytes on stdout; one status line on stderr.
+List operation: request first field 'list', then anchor/id/dirCount/dirs/ids,
+maxEntries, maxBytes; stdout is NUL-terminated names, stderr OK entries/bytes.
+Read operation keeps the original frame (anchor first field).
