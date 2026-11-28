@@ -400,7 +400,6 @@ async function listDirectoryVerified(state, directoryReal, roots, scopeKey, admi
   }
   if (listed.reason === 'name-bytes-limit') {
     state.visitedEntries += listed.scannedEntries ?? 0;
-    if (state.visitedEntries >= state.limits.maxVisitedEntries) state.workExhausted = true;
     return { reason: 'name-bytes-limit' };
   }
   if (listed.reason !== undefined) return { reason: 'directory-unreadable' };
@@ -797,7 +796,8 @@ async function captureSkillRoot(state, options) {
     }
     if (resolved.kind === 'directory') {
       if (isExcludedDirectory(entry.name)) continue;
-      if (state.traversedDirectories.has(resolved.realPath)) {
+      if (state.traversedDirectories.has(resolved.realPath)
+        || state.enumeratedDirectories.has(resolved.realPath)) {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'duplicate-target');
         continue;
       }
@@ -855,6 +855,9 @@ async function captureSkillRoot(state, options) {
         identityKey(resolved.info),
       );
       const resourceByteLimited = skillListing.reason === 'name-bytes-limit';
+      if (skillListing.reason === undefined || resourceByteLimited) {
+        state.enumeratedDirectories.add(resolved.realPath);
+      }
       if (skillListing.reason !== undefined && !resourceByteLimited) {
         addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, skillListing.reason);
         continue;
@@ -1045,6 +1048,7 @@ export async function captureGlobalFiles(options) {
     paths: new Set(),
     activeDirectories: new Set(),
     traversedDirectories: new Set(),
+    enumeratedDirectories: new Set(),
     allowedRoots: [],
     approvedRoots,
     rootBindings: new Map(),
