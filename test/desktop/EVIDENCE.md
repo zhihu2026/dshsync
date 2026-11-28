@@ -66,6 +66,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R5 GREEN (after the reviewer-e fixes, from committed `6a80e4c`):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 132
+# pass 132
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -609,6 +618,65 @@ The R4 suite is 120/120 at `c377b5f`.
   `previousUsable:true`; owner inventory after the failure still v1 active.
 - Bundled-pnpm offline driver: v1 committed; v2 verify-failed, rolled back
   `previousUsable:true`, `targetUntouched:true`, identical digest/order, disk
+  proof only (`activeFiberProof:null`).
+
+## R5 review fixes (reviewer-e 9 P1 items)
+
+The R5 suite is 132/132 at `6a80e4c`.
+
+1. **Stable imported generation.** On a stale namespace the adapter keeps the
+   previously bound version instead of adopting the resolver's new one, so
+   repeated reads stay `stale-module-namespace` until the namespace identity
+   actually changes. Same-version reinstalls additionally require
+   `loadedGeneration:'advanced'` before verification. The committed fixed-action
+   fixture now performs v1 → same-version v1 reinstall → broken v2; the
+   same-version step committed with `loadedGeneration:'advanced'`. Tests:
+   extended `R4-1` repeated read and `R5-1`; real Host v1b.
+2. **Trusted-inventory unset policy.** Unset shape/secret/typed-path/protected/
+   device-local checks run after each inventory read, offline planning receives
+   the trusted inventory, live re-checks the post-staging inventory before the
+   journal, and a later rejection uses rollback (never `targetUntouched`). Tests:
+   `R5-2` offline and post-staging live.
+3. **One presence-aware encoded leaf effect.** `leaves:[{segments,before,after}]`
+   drives apply, undo, apply/undo rollback, recovery and typed proof; nested
+   siblings survive and keys containing dots are encoded (`%2E`) instead of
+   split. Tests: `R4-3`, `R5-3`, existing inherited-row undo.
+4. **Package identity and direction-specific undo recovery.** Effects journal
+   before/after version/fingerprint/source and undo progress; undo and
+   interrupted-undo recovery reject a same-version third state before the Host
+   writer and keep the journal. Tests: `R5-4` undo and recovery.
+5. **Exact prior bytes and symlink text.** `cp` uses `verbatimSymlinks`; offline
+   frozen-install failures also back up the installed slot and restore its exact
+   bytes when the published reinstall differs. Tests: `R5-5` relative symlink
+   undo and `R5-5b` offline locally modified tree.
+6. **Canonical approval policy.** `allowBuilds` parsing treats zero-indent
+   comments inside the block as YAML comments, removes duplicate key lines,
+   restores only the recorded prior pending/absent line, verifies a single exact
+   value, and refuses to overwrite a newer explicit value. Tests: `R5-6` comment/
+   duplicate and newer-false cases; R3/R4 expectations corrected.
+7. **Order recorded even without explicit order input.** A replace/remove without
+   an explicit order records the full prior order and managed slots, and preflight
+   refuses `bundle-order-unrecoverable` when the slot is not the last profile
+   bundle, so rollback cannot strand an appended selection. Test: `R5-7`.
+8. **File in-flight after image.** Each portable write records its expected after
+   digest/mode in the journal before the write; recovery distinguishes an
+   unwritten before state from newer third-state bytes and keeps the journal on
+   conflict. Test: `R5-8`.
+9. **Offline restart evidence.** A restart-pending offline journal only proceeds
+   with a validated running Host generation (`recover({bootId})`/Host boot)
+   different from the recorded one; no evidence stays `restart-not-observed`.
+   Tests: `R4-9`, `R5-9`.
+
+### R5 exact-tip real runs
+
+- Fixture rebuilt from `6a80e4c`: SHA-256
+  `ede9506a46216c487645c9778b36b2811baddb87bec6c1070ffa7d9086c2961b`.
+- Real isolated rc.5 Host, owner-only `{args:{}}`, HTTP 200: v1 committed; the
+  **same-version reinstall** committed with `loadedGeneration:'advanced'`; broken
+  v2 install-failed and rolled back `previousUsable:true`; owner inventory after
+  the failure still v1 active in base/web/v1 order.
+- Bundled-pnpm offline driver: v1 committed; v2 verify-failed rolled back
+  `previousUsable:true`, `targetUntouched:true`, identical digest/order; disk
   proof only (`activeFiberProof:null`).
 
 ## Known limits

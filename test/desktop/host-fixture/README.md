@@ -2,8 +2,8 @@
 
 No generic command/file endpoint. One owner-only Remote method `run` performs one
 fixed sequence in the running rc.5 Host: install fixture v1 from a verified file
-tarball, then replace it with a broken-patch v2 and report the real M5 result and
-inventories. Build from the committed M5 source:
+tarball, reinstall the exact same version (generation proof), then replace it with
+a broken-patch v2 and report the real M5 results and inventories. Build from the committed M5 source:
 
 ```bash
 node test/desktop/host-fixture/build.mjs /tmp/m5-host-smoke
