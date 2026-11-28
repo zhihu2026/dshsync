@@ -1,7 +1,7 @@
 // Desktop profile transactions: preflight, exact staged install, anchored
 // writes, load verification, rollback, durable recovery and local undo.
 import { createHash } from 'node:crypto'
-import { cp, mkdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises'
+import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
@@ -991,12 +991,7 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
     // directory is an occupant the inventory may not report. A historical
     // byte backup is NOT evidence of current ownership: an unexpected
     // manifest-less occupant refuses the inverse.
-    try {
-      await stat(slotPath)
-      return false
-    } catch {
-      return expected === undefined
-    }
+    return (await optionalLstat(slotPath)) === undefined && expected === undefined
   }
   if (expected === undefined || typeof expected.fingerprint !== 'string') return false
   let fingerprint
@@ -1023,7 +1018,7 @@ async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDi
   try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch {
     // Only physical absence is transaction-owned: a manifest-less directory
     // can be a legitimate local folder populated after the interruption.
-    try { await stat(slotPath); return false } catch { return true }
+    return (await optionalLstat(slotPath)) === undefined
   }
   if (afterExpected !== undefined && manifest.version === afterExpected.version) return false
   let fingerprint

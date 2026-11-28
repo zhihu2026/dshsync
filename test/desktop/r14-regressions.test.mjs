@@ -76,3 +76,15 @@ test('rollback prechecks portable conflicts before changing control files', asyn
   assert.equal(await readFile(join(fixture.profileDir, 'package.json'), 'utf8'), manifest)
   assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), 'local edit\n')
 })
+
+test('an interrupted install keeps an existing local link when its target is unavailable', async () => {
+  const fixture = await makeFixture()
+  const tx = await createTransaction(fixture, { testHooks: { interruptDuring: 'frozen-install' } })
+  assert.equal((await tx.apply(requestWith({ packages: [await action(fixture)] }))).code, 'interrupted')
+  const slot = join(fixture.profileDir, 'node_modules', 'dsh-new-bundle')
+  const { symlink, lstat } = await import('node:fs/promises')
+  await symlink('temporarily-unavailable-package', slot)
+  const result = await tx.recover({ rollbackAfterQuit: true })
+  assert.equal(result.code, 'package-third-state', JSON.stringify(result))
+  assert.equal((await lstat(slot)).isSymbolicLink(), true)
+})

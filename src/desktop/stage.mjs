@@ -43,28 +43,6 @@ export function installSpecs(installPlans) {
   return installPlans.map((plan) => plan.spec)
 }
 
-function yamlFlowReference(reference) {
-  // Serialize a whole `file:` reference as ONE flow scalar. A quote placed
-  // after `file:` becomes part of the plain scalar and pnpm resolves the
-  // literal quote as a path segment; the pinned pnpm quotes the entire
-  // reference (opening quote before `file:`) when the path holds a flow
-  // indicator such as a comma.
-  if (/^[^\s"'\[\]{}*,]*$/.test(reference) && !reference.includes(',')) return reference
-  return `'${reference.replace(/'/g, "''")}'`
-}
-
-function yamlFlowScalar(value) {
-  if (/^[^\s"'\[\]{}*,]*$/.test(value) && !value.includes(',')) return value
-  return `'${value.replace(/'/g, "''")}'`
-}
-
-function yamlKeyScalar(value) {
-  // The pinned pnpm emits keys as unquoted plain scalars even with spaces or
-  // commas; only the `file:` prefix keeps the key from reading as a nested
-  // mapping, and that is already part of the key text.
-  return value
-}
-
 /**
  * pnpm resolves `file:` tarballs relative to the directory that reads the
  * lockfile. The staged lock carries references relative to the staging

@@ -1298,17 +1298,19 @@ P2. **Self-contained fixtures and corrected provenance.** `R12-6b` now packs
 ## R14 review fixes (reviewer-o 3 P1 + P2)
 
 The starting point was `bfb8d837c1ba54ec482808dbbab4e9d234157732`. A clean
-archive of that parent with `r14-regressions.test.mjs` overlaid produced four
-failures: the interrupted first-install occupant, partial control rollback,
-scalar ancestor during deferred unset, and partial rollback on a portable-file
-conflict. The full product-driver relative-dependency test also failed against
+archive of that parent with the final `r14-regressions.test.mjs` overlaid
+produced five failures: the interrupted first-install occupant, partial control
+rollback, scalar ancestor during deferred unset, partial rollback on a
+portable-file conflict, and a local link whose target was unavailable. The full product-driver relative-dependency test also failed against
 that parent, at its first `run local` / hoisted case. These are ordinary
 sequential isolated fixtures; no DAV service or real profile was used.
 
 - Interrupted rollback no longer treats an arbitrary mismatching occupied
   slot as owned residue. Genuine absence, matching before/after bytes, and a
   fingerprinted image recorded immediately after the transaction's installer
-  are distinguished. The later-package test retains the file and journal.
+  are distinguished. The later-package test retains the file and journal;
+  a slot link whose target is unavailable is also preserved. Absence uses
+  `lstat`, so an unreadable or dangling link is not mistaken for an absent slot.
 - Rollback prechecks all profile control files and their modes before the
   first control write. It also prechecks portable inverse conflicts before
   those writes. The workspace conflict case retries successfully after the
@@ -1338,6 +1340,12 @@ and base/web/fixture order. This Host smoke is distinct from the synthetic
 Host test for deferred unset. Reviewer-o independently verified the genuine
 two-boot built-in Host positive on the parent; the retained Desktop suite also
 covers the built-in case, but the genuine two-boot probe was not repeated here.
+
+A follow-up physical-absence check and removal of unused staging serializers
+were verified with `node --test test/desktop/*.test.mjs`: 217 passed, zero
+failed or skipped. The packaged Host smoke above was rebuilt at `a58b019`,
+before this follow-up; the follow-up changes the offline physical check, not
+the fixture's live Host write path.
 
 The M6 pending-digest gate remains a separate integration dependency; these
 checks make no claim that it is resolved.
