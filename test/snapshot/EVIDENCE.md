@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 20)
+# M4 evidence — portable snapshot and privacy boundary (review round 21)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -184,14 +184,26 @@ node --test 'test/snapshot/*.test.mjs'
    linked-skill and unapproved-target assertions were not reached and are separately
    verified on the fix. Production callers now use this single selector; the helper is
    not exercised by the inert test itself.
-21. Existing tests were updated only for intentional API/reason shifts; failures
+21. After reviewer-t, `test/snapshot/review-t.test.mjs` added 3 tests and was run at the
+   exact reviewed tip **901fd61** after only a mechanical export of `homeLinkReason`
+   (`/tmp/m4-review-t-901-red.log`): **0 pass, 3 fail**. Actual outcomes: the
+   ordinary-skill containment test returned the home binding where
+   `root-outside-approved` was required; the alias test's initial fixture used an
+   external symlink and therefore returned `home-outside-approved` before the intended
+   alias-only classification could be observed — the fixture was corrected to a real
+   directory reached only through `/tmp` and separately verified on the fix; and the
+   exact explicit `skills` directory capture omitted its marker
+   (`approved-boundary-unavailable`). These are inert selector cases plus ordinary
+   synthetic directories, not race/attack reproduction. The corrected alias and
+   explicit-root controls were verified GREEN on the fix.
+22. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **137 tests, 137 pass, 0 fail** (`/tmp/m4-review-s-scoped.log`).
-Combined vault/plan/snapshot suite: **377 tests, 377 pass, 0 fail**
-(`/tmp/m4-review-s-combined.log`).
+Final run: **140 tests, 140 pass, 0 fail** (`/tmp/m4-review-t-scoped.log`).
+Combined vault/plan/snapshot suite: **380 tests, 380 pass, 0 fail**
+(`/tmp/m4-review-t-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -211,6 +223,7 @@ Combined vault/plan/snapshot suite: **377 tests, 377 pass, 0 fail**
 | `review-q.test.mjs` | 5 | round-17 reviewer: native anchor is a no-follow canonical-component walk; distinct per-file/total outcomes incl. empty file at limit zero; synchronous launch failure returns the redacted omission; exact final-NUL and short/extra-field-count framing; empty eligible AGENTS file with `maxFileBytes:0`; contained synthetic inputs only |
 | `review-r.test.mjs` | 1 | round-18 reviewer: approved root bindings are immutable and linked descendants keep their authorization-base anchor; inert strings/maps only |
 | `review-s.test.mjs` | 1 | round-19 reviewer: one production admission selector keeps the explicit ancestor for linked homes, the own home for ordinary homes/skills, the explicit grant for linked skills, and rejects unapproved canonical targets; inert strings/maps only |
+| `review-t.test.mjs` | 3 | round-20 reviewer: ordinary-skill containment in admitted canonical home + anchor, trusted-alias-only home retains own binding under broad approval, exact explicit `skills` directory stays usable; inert selector values plus ordinary synthetic paths |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -346,20 +359,30 @@ Evidence highlights:
   valid siblings continue; only an unrecoverable identity probe emits
   `file-identity-unavailable`.
 - Production admission uses one selector and one record per admitted directory.
-  Explicit roots are registered once through `registerRootBinding` (a repeated canonical
-  path with a different identity is rejected). Each home is resolved once to a
-  `{canonicalPath, binding}` record: linked homes keep the explicit ancestor binding;
-  ordinary homes keep their own admitted identity. `captureInstruction` and
-  `captureSkillRoot` receive that exact record unchanged. An ordinary skill root maps to
-  its home record's binding (never a broader explicit approval); a linked skill root
-  maps to the explicit ancestor when one authorizes the target, otherwise to the home
-  binding only if the canonical target is inside it, otherwise it is rejected
-  (`root-outside-approved`). The admitted canonical root (not the original spelling) is
-  enumerated and used to resolve children. `observeAnchoredTarget` consumes the
-  immutable `{anchor, identity}` binding for the selected allowed path, computes
-  components from that anchor, and the native helper verifies that same anchor. A
-  conflicting registration or missing base yields a redacted
-  `approved-boundary-unavailable`.
+  Immutable explicit registrations live in `state.explicitBindings`; per-capture scoped
+  home/skill admissions live in a separate `state.rootBindings`. The same canonical path
+  may therefore carry its exact explicit grant and an ordinary-home admission without
+  colliding, while repeat explicit registration with a different identity still fails
+  closed. Explicit root stat failures are value-free `INVALID_APPROVED_ROOT`.
+- Each home is resolved once to a `{canonicalPath, binding}` record. A home reached
+  through a genuine external symlink keeps the explicit ancestor binding; a home reached
+  only through a trusted macOS canonical alias keeps its own admitted identity even when
+  a broader explicit root contains it; an ordinary home keeps its own identity.
+  `captureInstruction` and `captureSkillRoot` receive that record unchanged.
+- Ordinary skill admission requires the canonical root to be inside both the admitted
+  canonical home and its bound anchor before any registration or listing; disagreement
+  is one root-level redacted `root-outside-approved` omission with no child discovery.
+  An ordinary skill root maps to its home record's binding (never a broader explicit
+  approval). A linked skill root maps to the explicit ancestor when one authorizes the
+  target, otherwise to the home binding only if the canonical target is inside it,
+  otherwise it is rejected. When the canonical root exactly matches an explicit root,
+  the earlier explicit `{anchor, identity}` is reused instead of creating a conflicting
+  admission.
+- The admitted canonical root (not the original spelling) is enumerated and used to
+  resolve children. `observeAnchoredTarget` checks scoped admissions first and falls
+  back to immutable explicit bindings, computes components from the recorded anchor,
+  and the native helper verifies that same anchor. A conflicting registration or
+  missing/inconsistent base yields a redacted `approved-boundary-unavailable`.
 - Missing or unverifiable capture-time metadata is converted to value-free per-scope
   omissions while siblings continue: explicit-root stat failure is an
   `INVALID_APPROVED_ROOT` without a raw path, skill/entry/instruction `lstat`/`realpath`/

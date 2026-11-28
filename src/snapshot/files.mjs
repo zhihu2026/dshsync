@@ -173,7 +173,7 @@ async function canonicalApprovedRoots(paths) {
  * binding of its own admitted home so a broader approval cannot widen it.
  */
 export function selectAdmissionBase({
-  kind, linked, canonicalPath, ownIdentity, explicitBase, explicitBinding, homeBinding,
+  kind, linked, canonicalPath, ownIdentity, explicitBase, explicitBinding, homeCanonicalPath, homeBinding,
 }) {
   if (kind === 'home') {
     if (linked && explicitBase !== undefined) {
@@ -184,9 +184,13 @@ export function selectAdmissionBase({
     return { binding: { anchor: canonicalPath, identity: ownIdentity } };
   }
   if (!linked) {
-    return homeBinding === undefined
-      ? { reason: 'approved-boundary-unavailable' }
-      : { binding: homeBinding };
+    if (homeBinding === undefined || typeof homeCanonicalPath !== 'string') {
+      return { reason: 'approved-boundary-unavailable' };
+    }
+    if (!isWithin(homeCanonicalPath, canonicalPath) || !isWithin(homeBinding.anchor, canonicalPath)) {
+      return { reason: 'root-outside-approved' };
+    }
+    return { binding: homeBinding };
   }
   if (explicitBase !== undefined) {
     return explicitBinding === undefined
@@ -324,10 +328,10 @@ function validComponentName(name) {
  * native helper must re-establish through descriptor-relative opens. A missing
  * or non-directory observation fails closed before a subprocess is started.
  */
-async function observeAnchoredTarget(roots, rootBindings, realPath, expectedInfo) {
+async function observeAnchoredTarget(roots, rootBindings, explicitBindings, realPath, expectedInfo) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
-  const binding = rootBindings.get(rootReal);
+  const binding = rootBindings.get(rootReal) ?? explicitBindings.get(rootReal);
   if (binding === null || typeof binding !== 'object'
     || typeof binding.anchor !== 'string' || typeof binding.identity !== 'string') {
     return { reason: 'approved-boundary-unavailable' };
@@ -397,7 +401,13 @@ async function captureFile(state, options) {
     return false;
   }
   const roots = Array.isArray(options.allowedRoots) ? options.allowedRoots : state.allowedRoots;
-  const observed = await observeAnchoredTarget(roots, state.rootBindings, realPath, options.info);
+  const observed = await observeAnchoredTarget(
+    roots,
+    state.rootBindings,
+    state.explicitBindings,
+    realPath,
+    options.info,
+  );
   if (observed.reason !== undefined) {
     addOmission(state, category, rootId, logicalPath, observed.reason);
     return false;
@@ -580,17 +590,28 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
-  const explicitBase = containingRoot(state.approvedRoots, rootReal);
-  const explicitBinding = explicitBase === undefined ? undefined : state.rootBindings.get(explicitBase);
-  const selection = selectAdmissionBase({
-    kind: 'skill',
-    linked: rootInfo.isSymbolicLink(),
-    canonicalPath: rootReal,
-    ownIdentity: identityKey(info),
-    explicitBase,
-    explicitBinding,
-    homeBinding: homeAdmission.binding,
-  });
+  const exactExplicit = state.explicitBindings.get(rootReal);
+  let selection;
+  if (exactExplicit !== undefined) {
+    if (identityKey(info) !== exactExplicit.identity) {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'approved-boundary-unavailable');
+      return;
+    }
+    selection = { binding: exactExplicit };
+  } else {
+    const explicitBase = containingRoot(state.approvedRoots, rootReal);
+    const explicitBinding = explicitBase === undefined ? undefined : state.explicitBindings.get(explicitBase);
+    selection = selectAdmissionBase({
+      kind: 'skill',
+      linked: rootInfo.isSymbolicLink(),
+      canonicalPath: rootReal,
+      ownIdentity: identityKey(info),
+      explicitBase,
+      explicitBinding,
+      homeCanonicalPath: homeAdmission.canonicalPath,
+      homeBinding: homeAdmission.binding,
+    });
+  }
   if (selection.reason !== undefined
     || !registerRootBinding(state.rootBindings, rootReal, selection.binding.anchor, selection.binding.identity)) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', selection.reason ?? 'approved-boundary-unavailable');
@@ -812,8 +833,8 @@ const KNOWN_SYSTEM_ALIASES = new Map([
   ['/etc', '/private/etc'],
 ]);
 
-async function homeLinkReason(home, realHome, approvedRoots) {
-  let linked = false;
+export async function homeLinkReason(home, realHome, approvedRoots) {
+  let requiresGrant = false;
   if (credentialPathReason(home) !== undefined || credentialPathReason(realHome) !== undefined) {
     return { reason: 'home-credential' };
   }
@@ -825,11 +846,10 @@ async function homeLinkReason(home, realHome, approvedRoots) {
     try {
       info = await lstat(current);
     } catch (error) {
-      if (error?.code === 'ENOENT') return { linked };
+      if (error?.code === 'ENOENT') return { linked: requiresGrant };
       return { reason: 'home-unreadable' };
     }
     if (!info.isSymbolicLink()) continue;
-    linked = true;
     let aliasTarget;
     try {
       aliasTarget = await realpath(current);
@@ -838,11 +858,14 @@ async function homeLinkReason(home, realHome, approvedRoots) {
     }
     const known = KNOWN_SYSTEM_ALIASES.get(current);
     const knownAlias = known !== undefined && resolve(aliasTarget) === resolve(known);
-    if (!knownAlias && containingRoot(approvedRoots, realHome) === undefined) {
-      return { reason: 'home-outside-approved' };
+    if (!knownAlias) {
+      if (containingRoot(approvedRoots, realHome) === undefined) {
+        return { reason: 'home-outside-approved' };
+      }
+      requiresGrant = true;
     }
   }
-  return { linked };
+  return { linked: requiresGrant };
 }
 
 /**
@@ -872,7 +895,7 @@ export async function captureGlobalFiles(options) {
   }
   const approved = await canonicalApprovedRoots(options.approvedSourceRoots);
   const approvedRoots = approved.roots;
-  const rootBindings = approved.bindings;
+  const explicitBindings = approved.bindings;
   const privateRoots = await canonicalPrivateRoots(options.privateRoots);
   const privateIdentities = await privateIdentityState(privateRoots);
   const state = {
@@ -884,7 +907,8 @@ export async function captureGlobalFiles(options) {
     traversedDirectories: new Set(),
     allowedRoots: [],
     approvedRoots,
-    rootBindings,
+    rootBindings: new Map(),
+    explicitBindings,
     privateRoots,
     privateIdentities,
     limits,
@@ -930,7 +954,7 @@ export async function captureGlobalFiles(options) {
       continue;
     }
     const explicitBase = containingRoot(approvedRoots, homeReal);
-    const explicitBinding = explicitBase === undefined ? undefined : state.rootBindings.get(explicitBase);
+    const explicitBinding = explicitBase === undefined ? undefined : state.explicitBindings.get(explicitBase);
     const selection = selectAdmissionBase({
       kind: 'home',
       linked: homeReason.linked,

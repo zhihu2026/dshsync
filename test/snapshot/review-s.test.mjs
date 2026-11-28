@@ -38,6 +38,7 @@ test('production admission selection keeps the authorizing base for homes and sk
     ownIdentity: '5:6',
     explicitBase: '/fixture/approved',
     explicitBinding: EXPLICIT,
+    homeCanonicalPath: '/fixture/home',
     homeBinding: HOME,
   });
   assert.deepEqual(ordinarySkill, { binding: HOME });
