@@ -445,7 +445,7 @@ test('the real facade preserves a preview across an unchanged settings mirror an
   await stateStore.write(initial);
   const preview = await coordinator.preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
-  await coordinator.updateSettings({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin', 'instruction', 'skill'] });
+  await coordinator.updateSettings({ mode: 'follow-server', follow: true, intervalMinutes: 15, categories: ['plugin', 'instruction', 'skill'] });
   assert.ok(mirrored);
   const tick = await coordinator.automaticTick();
   assert.equal(['blocked', 'stale-preview', 'conflict'].includes(tick.status), true, JSON.stringify(tick));

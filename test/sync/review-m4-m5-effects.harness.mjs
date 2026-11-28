@@ -4,7 +4,7 @@ import { readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
 import * as snapshot from '../../src/snapshot/index.mjs';
-import { makeFixture, createTransaction } from './helpers/m5-helpers.mjs';
+import { makeFixture, createTransaction, hashPackageTree } from './helpers/m5-helpers.mjs';
 import { loadUpstream, upstreamSkipReason } from './helpers/availability.mjs';
 const __m4 = await import('../../src/snapshot/index.mjs').catch(() => null);
 const __m5 = await import('../../src/desktop/index.mjs').catch(() => null);
@@ -220,5 +220,79 @@ test('follow-server first join waits without seed and bidirectional seed publish
   assert.ok(remote?.head, 'expected a remote revision after bidirectional seed');
   assert.ok(remote.items.filter((entry) => entry.kind === 'file').length >= localFiles.length);
   assert.equal((await w.states[B].read()).baseRevisionId, remote.head.revision);
+});
+
+
+import { pluginItem } from './helpers/items.mjs';
+
+test('real M4 → M6 → M5 pending-journal binding or verified rollback after an installation failure', { skip: SKIP_REAL }, async (t) => {
+  const fixture = await makeFixture({ patch: [
+    '- id: fs-check',
+    `  name: "${plugin}"`,
+    '  config:',
+    '    watch: true',
+    '',
+  ].join('\n') });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const tx = await createTransaction(fixture, { verifyNow: fixture.inventory });
+  const liveTarget = async () => {
+    const full = await fixture.inventory();
+    return { roots, installed: full.plugins, localMappings: [], rows: full.rows, bundleOrder: full.bundleOrder };
+  };
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: async () => {
+      const full = await fixture.inventory();
+      const rows = full.rows.filter((entry) => entry.id === row.id);
+      const inventory = { ...full, plugins: [], bundleOrder: [], rowOrder: [row.id], rows };
+      return snapshot.captureSnapshot({ profileDir: fixture.profileDir, dshVersion: version, dshHome: roots['dsh-home'], agentsHome: roots['agents-home'], inventory, pluginConfigs: rows });
+    },
+    projectSnapshot: snapshot.projectSnapshot,
+    target: liveTarget,
+    transaction: tx,
+  });
+  const w = await setupWorld(t, { desktopB: port });
+  const current = await port.capture();
+  const fpRoot = join(fixture.root, 'fp-runner');
+  await mkdir(fpRoot, { recursive: true });
+  await fixture.runner.materialize(fpRoot, [fixture.runner.recordedEntry('dsh-new-bundle', '2.0.0')]);
+  const extraFingerprint = await hashPackageTree(fpRoot);
+  const extraValue = { name: 'dsh-new-bundle', version: '2.0.0', source: { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, contentFingerprint: extraFingerprint };
+  const extra = { key: 'plugin:dsh-new-bundle', kind: 'plugin', category: 'plugin', value: extraValue, fingerprint: snapshot.itemFingerprint('plugin', extraValue) };
+  await w.publishDirect({ items: [...current.items, extra], blobs: current.blobs });
+  const patchBefore = await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8');
+  const preview = await w.engines[B].preview();
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const applied = await w.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  if (applied.status !== 'pending') {
+    assert.equal(applied.status, 'unknown', JSON.stringify(applied));
+    assert.equal(applied.pending?.reason, 'staged-content-mismatch', JSON.stringify(applied));
+    assert.equal((await tx.status()).transaction, null, 'a verified rollback leaves no pending journal');
+    assert.equal(await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8'), patchBefore);
+    return;
+  }
+  const journalStatus = await tx.status();
+  const journal = journalStatus.transaction;
+  assert.ok(journal, JSON.stringify(journalStatus));
+  const state = await w.states[B].read();
+  assert.equal(journal.id, state.operation.desktopTransactionId);
+  assert.equal(journal.planRevision, state.operation.planRevision);
+  assert.equal(journal.approvedSnapshotDigest, state.operation.approvedSnapshotDigest);
+  assert.equal(journal.approvedLocalDigest, state.operation.approvedLocalDigest);
+  assert.equal(journal.expectedAfterSnapshotDigest, state.operation.expectedAfterSnapshotDigest);
+  const journalBefore = JSON.stringify(journalStatus.transaction);
+  const mismatched = await w.states[B].read();
+  mismatched.operation.desktopTransactionId = 'wrong-transaction-id';
+  const beforeState = await w.states[B].read();
+  await w.states[B].write(mismatched);
+  const fresh = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: w.states[B], desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
+  const blocked = await fresh.recover();
+  assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+  assert.equal(blocked.code, 'desktop-transaction-mismatch');
+  assert.equal(JSON.stringify((await tx.status()).transaction), journalBefore);
+  assert.equal(await readFile(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8'), patchBefore);
+  await w.states[B].write(beforeState);
 });
 

@@ -3815,7 +3815,9 @@ export function createSyncEngine(ports = {}) {
       const newlyEnabled = settings.categories.filter((category) => !beforeCategories.includes(category));
       state.rejoinCategories = [...(state.rejoinCategories ?? []), ...newlyEnabled]
         .filter((category) => settings.categories.includes(category));
-      const effectiveChanged = JSON.stringify(normalizeSettings(state.settings)) !== JSON.stringify(settings)
+      const beforeSettings = normalizeSettings(state.settings);
+      const effectiveChanged = beforeSettings.mode !== settings.mode
+        || JSON.stringify(beforeSettings.categories) !== JSON.stringify(settings.categories)
         || newlyEnabled.length > 0;
       state.settings = settings;
       if (effectiveChanged) lastPreview = null;

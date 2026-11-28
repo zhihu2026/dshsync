@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | M3 planner | 已合入 main | `f5dba38`（含 `8605c85` recordDigest / 52d0f5f undo coverage） |
 | M2 vault / peer / Docker-free WebDAV | 已合入 main | `ff10882`（含 `fd38b3c`、`9bed77e`） |
-| M4 snapshot | wt-4 工作树 | `901fd61` |
+| M4 snapshot | merged main | `33d717e` |
 | M5 desktop transaction | wt-5 工作树 | `2284bfc`（R7 契约提交；文档 tip `2bb6610`） |
 | M10 WebDAV lock/repair | main | `f727960` |
 | M10 lock 写适配 | 仅契约（未合入 main） | 最终 `revisionToken`/`etag` 分离契约；未执行真实 Apache |
@@ -24,8 +24,8 @@ test/sync/harness.sh
 harness 输出：
 
 ```text
-# tests 107
-# pass 107
+# tests 108
+# pass 108
 # fail 0
 # skipped 0
 # duration_ms ~18s
@@ -40,7 +40,7 @@ node --test test/sync/*.test.mjs
 # 8 个不依赖上游的是 adapter before-image、rows.unset/remove、state 损坏/保留测试
 ```
 
-这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 107/107 harness。
+这不是伪装通过：依赖缺失时集成断言不会执行；真实行为证据只来自上面的 108/108 harness。
 
 ## RED 基线（回溯可运行基线，非 contemporaneous）
 
@@ -309,7 +309,7 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 ### 验证
 
-- harness：M4 `901fd61`、M5 R7 `2284bfc`、M10 `f727960` → **107 tests / 107 pass / 0 fail / 0 skip**。
+- harness：M4 `33d717e`、M5 R7 `2284bfc`、M10 `f727960` → **108 tests / 108 pass / 0 fail / 0 skip**。
 - worktree 直接：**67 total / 8 pass / 59 explicit skip**。
 - `git diff --check` clean；EVIDENCE 的 probe 文件名与计数已修正。
 
@@ -393,3 +393,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - sync mode（planner `mode`）与 M5 `live|offline` transaction mode 分离：只比较持久化 desktop mode，不与 planner mode 混用。
 - `configure` 仅在 effective settings/newly-enabled 变化时清 foreground preview；未变化 mirror 保留，随后 blocked/settled-noop tick 也保留；changed intent 后 owner apply 返回 stale。实际 facade 回归覆盖 preview→unchanged configure→blocked tick→apply、recover runningHost 透传、intent change stale。
 - M5 reviewer-h：restart-pending evidence 仍 provisional，M6 只透传 trusted Host 证据并 fail closed；真实 M4→M6→M5 expected-journal recovery 与 M7/M8 packaged F1/F2 尚未运行。
+
+
+## R11（实际 M4→M6→M5 交易尝试）证据
+
+- pin：M4 merged `33d717e`、M5 R7 `2284bfc`、M10 `f727960`。harness 108/108；直接 81/12/69。
+- 新 harness 测试使用真实 M4 capture/projection + 真实 M5 transaction（离线 fixture），不是 spy：远端加入一个合规 registry 包，B 首次采用先生效；本机实际执行到 M5 的安装/校验路径。
+- 当前结果：M5 返回 `staged-content-mismatch`（其 staging 指纹与 fixture 生成的包树不匹配），随后普通验证失败回滚；M6 得到 `unknown/local-apply-unknown`，真实 M5 `transaction.status()` 无 pending journal，patch 字节未变化。该分支作为“普通安装失败后的 verified rollback、零本机改动”证据保留。
+- 未达成：正向 pending live journal 未出现，因此无法从真实 M5 journal 观察 `semanticIdentity` 持久化、exact `expectedTransaction`、mismatch no-op 和 replay；测试已保留 pending 分支（若真实 M5 产出 journal，则读实际 status、semanticIdentity、错误 id mismatch 不 mutate、恢复前 journal/patch 不变）。
+- 依赖：M5 的 restore/restart 或 staging 指纹契约需给出可验证的普通 pending 交易（非暂停/worker），或由 M5 提供正确的 fixture 包树指纹；当前 restart 证明也 provisional（reviewer-h）。
