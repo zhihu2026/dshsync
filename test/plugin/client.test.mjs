@@ -483,3 +483,35 @@ test('the backup section renders image-1 options, bounded statuses and import pr
   assert.equal(exportButtons[0].props.disabled, false)
   assert.equal(exportButtons[1].props.disabled, true, 'locked versions are preserved but not exportable')
 })
+
+test('an inconclusive backup cadence shows verification-needed and only Verify on unclassified rows', async () => {
+  const { plugin, controller, table } = harness()
+  table.backupStatus = {
+    available: true,
+    directoryConfigured: true,
+    directoryName: 'Backups',
+    passphraseConfigured: true,
+    settings: { enabled: true, frequency: '1h', retain: 7 },
+    schedule: { enabled: true, frequency: '1h', due: false, nextDueAt: null, verificationRequired: true, cadence: { status: 'inconclusive', scanned: 200, total: 201, limit: 200 } },
+    versions: [{ id: 'old-1', createdAtIso: '2026-01-01T00:00:00.000Z', sizeBytes: 10, status: 'unclassified' }],
+    versionsTotal: 201,
+    versionsOffset: 0,
+    versionsLimit: 50,
+  }
+  await controller.load()
+  const { Page } = plugin.__test
+  const tree = Page({ t: key => key, controller })
+  const text = JSON.stringify(tree)
+  assert.ok(text.includes('backupVerificationNeeded'), 'no false next deadline; verification-needed is shown')
+  assert.ok(text.includes('backupOlder'), 'older rows remain selectable')
+  const nodes = []
+  const walk = node => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node === 'object' && node.props) { nodes.push(node); walk(node.props.children) }
+  }
+  walk(tree)
+  const buttons = nodes.filter(node => node.type === 'Button')
+  assert.ok(buttons.some(node => node.props.children === 'backupVerify'))
+  assert.equal(buttons.find(node => node.props.children === 'backupExport').props.disabled, true)
+})

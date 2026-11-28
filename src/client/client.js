@@ -111,6 +111,7 @@ window.__ModuleLoader__.load({
       backupExportDone: '已导出 {filename}（{size} 字节）',
       backupPreviewDone: '校验完成：{items} 项 / {files} 文件',
       backupNextDue: '下次自动备份：{time}',
+      backupVerificationNeeded: '备份分类超出上限：需要验证一个未分类版本后才会决定下次自动备份；当前没有伪造的截止时间。',
       backupFolderName: '当前文件夹：{name}',
       localOnlyHeading: '仅本机保留',
       sourceRootsHeading: '已批准的技能来源',
@@ -271,6 +272,7 @@ window.__ModuleLoader__.load({
       backupExportDone: 'Exported {filename} ({size} bytes)',
       backupPreviewDone: 'Validation: {items} items / {files} files',
       backupNextDue: 'Next automatic backup: {time}',
+      backupVerificationNeeded: 'Backup classification is inconclusive: verify an unclassified version before the next automatic run; no deadline is shown until then.',
       backupFolderName: 'Folder: {name}',
       localOnlyHeading: 'Kept only on this device',
       sourceRootsHeading: 'Approved skill sources',
@@ -1212,11 +1214,14 @@ window.__ModuleLoader__.load({
           await controller.run('verifyBackupVersion', async () => {
             const result = await call('backupVerifyVersion', { id })
             const current = state.backup ?? {}
-            const existing = Array.isArray(current.versions) ? current.versions : []
+            let latest = null
+            try { latest = await call('backupStatus') } catch { latest = null }
+            const baseBackup = latest ?? current
+            const existing = Array.isArray(baseBackup.versions) ? baseBackup.versions : []
             const nextRows = existing.some(entry => entry.id === result.verified?.id)
               ? existing.map(entry => entry.id === result.verified?.id ? { ...entry, ...result.verified } : entry)
               : [result.verified, ...existing]
-            publish({ backup: { ...current, versions: nextRows }, notice: result.verified?.status === 'ok'
+            publish({ backup: { ...baseBackup, versions: nextRows }, notice: result.verified?.status === 'ok'
               ? { kind: 'ok', message: 'Backup version verified' }
               : { kind: 'error', message: result.verified?.reason ?? result.verified?.status ?? 'Backup version is not usable' } })
           })
@@ -1671,9 +1676,11 @@ window.__ModuleLoader__.load({
               onChange: value => { void controller.setBackupRetain(Number(value)) },
             }),
             h(Button, { variant: 'outline', disabled: backup.directoryConfigured !== true || backup.passphraseConfigured !== true, onClick: () => { void controller.backupNow() } }, t('backupNow'))),
-          backup.schedule?.nextDueAt !== undefined && backup.schedule?.nextDueAt !== null
-            ? h('p', { className: 'dshsync-hint' }, tr(t, 'backupNextDue', { time: backup.schedule.nextDueAt }))
-            : null,
+          backup.schedule?.verificationRequired === true
+            ? h('p', { className: 'dshsync-hint' }, t('backupVerificationNeeded'))
+            : backup.schedule?.nextDueAt !== undefined && backup.schedule?.nextDueAt !== null
+              ? h('p', { className: 'dshsync-hint' }, tr(t, 'backupNextDue', { time: backup.schedule.nextDueAt }))
+              : null,
           h('h4', null, t('backupVersions')),
           versions.length === 0
             ? h('p', { className: 'dshsync-hint' }, t('backupEmpty'))

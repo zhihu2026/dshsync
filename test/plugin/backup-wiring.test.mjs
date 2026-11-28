@@ -226,3 +226,42 @@ test('import preview rejects wrong extension, symlinks, directories and oversize
   assert.equal(preview.ok, true)
   assert.equal(JSON.stringify(preview).includes(backing), false)
 })
+
+test('classification-inconclusive cadence surfaces verification-needed with no false deadline', async () => {
+  const backing = await tempDir()
+  let cadence = { status: 'inconclusive', scanned: 200, total: 201, limit: 200 }
+  const module = fakeBackupModule({ versions: Array.from({ length: 201 }, (_, index) => ({ id: `row-${String(index).padStart(3, '0')}`, createdAtIso: new Date(Date.UTC(2025, 0, 1, 0, 0, index)).toISOString(), sizeBytes: 1, status: index < 200 ? 'ok' : 'unclassified' })) })
+  module.state.settings = { enabled: true, frequency: '1h', retain: 7 }
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { ...module.state.settings } },
+    async listVersions() { return module.state.versions.map(entry => ({ ...entry })) },
+    async cadenceStatus() { return { ...cadence } },
+    planSchedule() { return { enabled: true, frequency: '1h', intervalMs: 3_600_000, due: true, nextDueAt: 1_767_225_600_000 } },
+    async verifyVersion(id) { cadence = { status: 'ok', scanned: 200, total: 201, limit: 200 }; return { id, status: 'ok', sizeBytes: 1 } },
+    async updateSettings(patch) { module.state.settings = { ...module.state.settings, ...patch }; return module.state.settings },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'inconclusive-pass-2' })
+  const status = await service.backupStatus()
+  assert.equal(status.schedule.verificationRequired, true)
+  assert.equal(status.schedule.due, false)
+  assert.equal(status.schedule.nextDueAt, null)
+  assert.deepEqual(status.schedule.cadence, { status: 'inconclusive', scanned: 200, total: 201, limit: 200 })
+  const verified = await service.backupVerifyVersion({ id: 'row-200' })
+  assert.equal(verified.version.status, 'ok')
+  const after = await service.backupStatus()
+  assert.equal(after.schedule.verificationRequired, false)
+  assert.equal(after.schedule.due, true)
+  assert.equal(typeof after.schedule.nextDueAt, 'string')
+})
+
+test('folder-owned settings changed by another service are reflected without M7 cache', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: true, frequency: '6h', retain: 14 }
+  const { service } = await harness({ module, directory: backing, passphrase: 'folder-authority-pass-3' })
+  const first = await service.backupStatus()
+  assert.deepEqual(first.settings, { enabled: true, frequency: '6h', retain: 14 })
+  module.state.settings = { enabled: false, frequency: 'off', retain: 30 }
+  const second = await service.backupStatus()
+  assert.deepEqual(second.settings, { enabled: false, frequency: 'off', retain: 30 })
+})

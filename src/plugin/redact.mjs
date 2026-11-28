@@ -275,7 +275,10 @@ export function projectBackupPayload(value, secrets = []) {
   if (Array.isArray(value.versions)) {
     out.versions = value.versions.slice(0, 200).filter(isPlainObject).map(entry => pickKeys(entry, ['id', 'createdAtIso', 'sizeBytes', 'status', 'dshVersion'], secrets, 2))
   }
-  if (isPlainObject(value.schedule)) out.schedule = pickKeys(value.schedule, ['enabled', 'frequency', 'nextDueAt', 'due'], secrets, 2)
+  if (isPlainObject(value.schedule)) {
+    out.schedule = pickKeys(value.schedule, ['enabled', 'frequency', 'nextDueAt', 'due', 'verificationRequired'], secrets, 2)
+    if (isPlainObject(value.schedule.cadence)) out.schedule.cadence = pickKeys(value.schedule.cadence, ['status', 'scanned', 'total', 'limit'], secrets, 3)
+  }
   if (isPlainObject(value.run)) {
     out.run = pickKeys(value.run, ['id', 'createdAtIso', 'durable'], secrets, 2)
     if (isPlainObject(value.run.retention)) out.run.retention = pickKeys(value.run.retention, ['pruned', 'retained', 'failures', 'skipped'], secrets, 2)

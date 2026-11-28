@@ -789,6 +789,34 @@ export class DshSyncService extends ServiceBase {
       const versions = await service.listVersions()
       const safeVersions = this.projectVersions(versions, 0, 50)
       const lastOk = this.projectVersions(versions, 0, 200).find(entry => entry.status === 'ok')
+      let cadence = null
+      if (typeof service.cadenceStatus === 'function') {
+        try { cadence = await service.cadenceStatus() } catch { cadence = null }
+      }
+      const projectedCadence = cadence === null ? null : {
+        status: ['ok', 'empty', 'inconclusive'].includes(cadence.status) ? cadence.status : 'inconclusive',
+        scanned: Number.isSafeInteger(cadence.scanned) ? cadence.scanned : null,
+        total: Number.isSafeInteger(cadence.total) ? cadence.total : null,
+        limit: Number.isSafeInteger(cadence.limit) ? cadence.limit : null,
+      }
+      if (projectedCadence?.status === 'inconclusive' && backupSettings?.enabled === true) {
+        return {
+          ...base,
+          versions: safeVersions,
+          versionsTotal: Array.isArray(versions) ? versions.length : 0,
+          versionsOffset: 0,
+          versionsLimit: 50,
+          schedule: {
+            enabled: true,
+            frequency: typeof backupSettings.frequency === 'string' ? backupSettings.frequency : null,
+            intervalMs: null,
+            due: false,
+            nextDueAt: null,
+            verificationRequired: true,
+            cadence: projectedCadence,
+          },
+        }
+      }
       const schedule = typeof service.planSchedule === 'function'
         ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ? new Date(lastOk.createdAtIso) : null })
         : null
@@ -804,6 +832,8 @@ export class DshSyncService extends ServiceBase {
           intervalMs: Number.isSafeInteger(schedule.intervalMs) ? schedule.intervalMs : null,
           due: schedule.due === true,
           nextDueAt: this.deadlineIso(schedule.nextDueAt),
+          verificationRequired: false,
+          cadence: projectedCadence,
         },
       }
     } catch (error) {
@@ -1023,7 +1053,18 @@ export class DshSyncService extends ServiceBase {
       if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
       const captureOptions = await this.backupCaptureOptions()
       const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
-      if (result?.ran !== true) return { ran: false, reason: typeof result?.reason === 'string' ? result.reason : 'not-due', cadence: result?.cadence ?? null }
+      if (result?.ran !== true) {
+        const reason = typeof result?.reason === 'string' ? result.reason : 'not-due'
+        const cadence = isPlainObject(result?.cadence)
+          ? {
+            status: ['ok', 'empty', 'inconclusive'].includes(result.cadence.status) ? result.cadence.status : 'inconclusive',
+            scanned: Number.isSafeInteger(result.cadence.scanned) ? result.cadence.scanned : null,
+            total: Number.isSafeInteger(result.cadence.total) ? result.cadence.total : null,
+            limit: Number.isSafeInteger(result.cadence.limit) ? result.cadence.limit : null,
+          }
+          : null
+        return { ran: false, reason, ...(reason === 'classification-inconclusive' ? { verificationRequired: true, nextDueAt: null } : {}), cadence }
+      }
       return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: this.deadlineIso(result.nextDueAt) }
     } catch {
       return { ran: false, reason: 'backup-failed' }
