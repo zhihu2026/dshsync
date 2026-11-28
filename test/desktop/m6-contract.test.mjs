@@ -180,7 +180,7 @@ test('recovery refuses a pinned version mismatch before destructive rollback and
   const mismatched = await createTransaction(fixture, {
     readInventory: async () => ({ ...(await fixture.inventory()), dshVersion: '0.2.1' }),
   })
-  const recovered = await mismatched.recover({ runningHost: { pid: process.pid,  bootId: 'boot-after-version-gate', inventory: { ...(await fixture.inventory()), dshVersion: '0.2.1' } } })
+  const recovered = await mismatched.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-after-version-gate', inventory: { ...(await fixture.inventory()), dshVersion: '0.2.1' } }) })
   assert.equal(recovered.ok, false)
   assert.equal(recovered.status, 'needs-attention')
   assert.equal(recovered.code, 'version-mismatch')

@@ -159,6 +159,9 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     if (options.requireLoadedOrigin === false) {
       // A disk-only transaction proves selected bytes and versions; it never
       // claims the running Host's Loader binding.
+    } else if (expected.active !== true) {
+      // A prior dependency the target intentionally left unselected has no
+      // loaded fiber to prove; its exact identity and inactivity are checked.
     } else if (actual.loadedOriginVerified !== true) {
       mismatches.push({ code: 'loaded-origin-unverified', slot: expected.slot, plugin: expected.name })
     } else if (expected.version !== undefined && actual.loadedVersion === undefined) {

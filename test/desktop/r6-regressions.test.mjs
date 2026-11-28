@@ -190,9 +190,9 @@ test('R6-9 restart-pending needs a running compatible Host, not an arbitrary lab
   const labelled = await tx.recover({ bootId: 'arbitrary-label' })
   assert.equal(labelled.ok, false, JSON.stringify(labelled))
   assert.equal(labelled.code, 'restart-not-observed')
-  const wrongVersion = await tx.recover({ runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: { dshVersion: '0.2.1' } } })
+  const wrongVersion = await tx.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: { dshVersion: '0.2.1' } }) })
   assert.equal(wrongVersion.code, 'version-mismatch')
-  const committed = await tx.recover({ runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: await fixture.inventory() } })
+  const committed = await tx.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: await fixture.inventory() }) })
   assert.equal(committed.ok, true, JSON.stringify(committed))
 })
 
@@ -253,7 +253,7 @@ test('R6-11 status exposes journal identity and recover rechecks it inside the w
 
   const committed = await tx.recover({
     expectedTransaction: { id: status.transaction.id, direction: 'apply', planRevision: 'plan-r1', envelopeDigest: status.transaction.envelopeDigest },
-    runningHost: { pid: process.pid,  bootId: 'boot-later', inventory: await fixture.inventory() },
+    runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: await fixture.inventory() }),
   })
   assert.equal(committed.ok, true, JSON.stringify(committed))
 })
@@ -292,7 +292,7 @@ test('R7-3b recovered deferred reinstall keeps its byte backup for undo', async 
     })],
   }))
   assert.equal(applied.status, 'restart-pending')
-  const recovered = await tx.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() } })
+  const recovered = await tx.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: await fixture.inventory() }) })
   assert.equal(recovered.ok, true, JSON.stringify(recovered))
   const undo = await tx.undo()
   assert.equal(undo.ok, true, JSON.stringify(undo))
@@ -323,9 +323,9 @@ test('R7-7 config-only restart-pending needs an alive running Host; live journal
     files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: 'x\n', contentDigest: digestFile('x\n'), mode: 0o644 }] },
   }))
   assert.equal(applied.status, 'restart-pending')
-  const diskOnly = await tx.recover({ runningHost: { bootId: 'boot-later', inventory: await fixture.inventory() } })
+  const diskOnly = await tx.recover({ runningHostProvider: async () => ({ bootId: 'boot-later', inventory: await fixture.inventory() }) })
   assert.equal(diskOnly.code, 'restart-not-observed')
-  const committed = await tx.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() } })
+  const committed = await tx.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: await fixture.inventory() }) })
   assert.equal(committed.ok, true, JSON.stringify(committed))
 
   const liveFixture = await makeFixture()
@@ -338,7 +338,7 @@ test('R7-7 config-only restart-pending needs an alive running Host; live journal
   }))
   assert.equal(pending.status, 'restart-pending')
   const offline = await createTransaction(liveFixture)
-  const refused = await offline.recover({ runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await liveFixture.inventory() } })
+  const refused = await offline.recover({ runningHostProvider: async () => ({ pid: process.pid, profileDir: liveFixture.profileDir, bootId: 'boot-later', inventory: await liveFixture.inventory() }) })
   assert.equal(refused.ok, false, JSON.stringify(refused))
   assert.equal(refused.code, 'host-mode-mismatch')
 })
@@ -385,7 +385,7 @@ test('R7-8 semantic identity fields are persisted separately and rechecked in-lo
       expectedAfterSnapshotDigest: semanticIdentity.expectedAfterSnapshotDigest,
       state: status.transaction.state, startedAt: status.transaction.startedAt,
     },
-    runningHost: { pid: process.pid, bootId: 'boot-later', inventory: await fixture.inventory() },
+    runningHostProvider: async () => ({ pid: process.pid, profileDir: fixture.profileDir, bootId: 'boot-later', inventory: await fixture.inventory() }),
   })
   assert.equal(committed.ok, true, JSON.stringify(committed))
 })
@@ -468,4 +468,64 @@ test('R7-5 a protected layer after the touched package is refused before mutatio
   assert.equal(result.ok, false, JSON.stringify(result.refusals))
   assert.equal(result.code, 'bundle-order-unrecoverable')
   assert.deepEqual(withoutJournal(await fixture.snapshot()), before)
+})
+
+test('R8-5 replacement plus a new install plans both forward and inverse order', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-other-bundle': '1.0.0' } })
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dsh.profile.bundles.push('dsh-other-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const host = makeLiveHost(fixture, { bundleReorder: true })
+  const tx = await createTransaction(fixture, { host })
+  const expected = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-other-bundle', 'dsh-new-bundle']
+  const result = await tx.apply(requestWith({
+    packages: [
+      installAction('dsh-old-bundle', '1.0.0', { kind: 'registry', name: 'dsh-old-bundle', version: '1.0.0' }, {
+        contentFingerprint: await fixture.packageFingerprint('dsh-old-bundle', '1.0.0'),
+      }),
+      installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+        contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+      }),
+    ],
+    target: { installed: [], localMappings: [], protectedPackages: ['dsh-build-bundle'] },
+  }))
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(JSON.parse(await fixture.file('package.json')).dsh.profile.bundles, expected)
+  host.calls.length = 0
+  const undo = await tx.undo()
+  assert.equal(undo.ok, true, JSON.stringify(undo))
+  assert.deepEqual(JSON.parse(await fixture.file('package.json')).dsh.profile.bundles.slice(0, 4), ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-old-bundle', 'dsh-other-bundle'])
+})
+
+test('R8-8 a package-introduced row is configured after verified install without touching unrelated rows', async () => {
+  const fixture = await makeFixture()
+  const host = makeLiveHost(fixture)
+  const install = host.pluginManager.installBundle
+  host.pluginManager.installBundle = async (spec, options) => {
+    const result = await install(spec, options)
+    if (String(spec).includes('dsh-new-bundle')) {
+      host.entries.push({ options: { id: 'new-row', name: 'dsh-new-bundle', config: { defaultKey: 'package-default' } }, entryId: 'entry:new-row', fiber: {} })
+    }
+    return result
+  }
+  const realInventory = host.inventory.bind(host)
+  host.inventory = async () => {
+    const inventory = await realInventory()
+    const newEntry = host.entries.find((entry) => entry.options.id === 'new-row')
+    if (newEntry !== undefined && !inventory.rows.some((row) => row.id === 'new-row')) {
+      inventory.rows.push({ id: 'new-row', entryId: 'entry:new-row', slot: 'dsh-new-bundle', name: 'dsh-new-bundle', disabled: false, config: JSON.parse(JSON.stringify(newEntry.options.config)) })
+    }
+    return inventory
+  }
+  const tx = await createTransaction(fixture, { host })
+  const beforeOther = JSON.parse(JSON.stringify(host.entries[0].options.config))
+  const result = await tx.apply(requestWith({
+    packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
+    })],
+    rows: [{ row: { id: 'new-row', name: 'dsh-new-bundle', config: { approved: 'yes' } }, change: { id: 'new-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
+  }))
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(host.entries.find((entry) => entry.options.id === 'new-row').options.config.approved, 'yes')
+  assert.deepEqual(host.entries[0].options.config, beforeOther)
 })

@@ -34,9 +34,10 @@ Methods:
   `rawBeforeDigest`/`rawAfterDigest`), `invalidJournal`, `undoAvailable`, last
   commit/undo. Callers supply `semanticIdentity` on `apply`; those three
   caller digests are persisted separately from the raw profile digest.
-  `recover()` accepts `expectedTransaction` with the same fields (including
-  `approvedLocalDigest`, `state`, `startedAt`) and rechecks them before and
-  inside the writer lock (`desktop-transaction-mismatch` /
+  `recover()` accepts `expectedTransaction` with the same fields, including
+  `approvedLocalDigest`, `state`, `startedAt`, `rawBeforeDigest` and
+  `rawAfterDigest`; every supplied field is compared with strict equality
+  before and inside the writer lock (`desktop-transaction-mismatch` /
   `desktop-transaction-unverified`, `targetUntouched:true`).
 
 `request` (M6 builds it from M4 projections):
@@ -126,10 +127,13 @@ Writes are either offline (app fully quit; bundled pnpm staged, frozen install,
 journal and rollback) or live (rc.5 `installBundle`/`removeBundle`/
 `setBundleEnabled`/`setPluginEnabled` and `configEditor.edit`, HMR-lived). Packaged
 rc.5 has no restart RPC, so a successful offline/restart-requiring change is
-`restart-pending` until `recover({runningHost:{pid,bootId,inventory}})` provides
-a validated compatible running Host (alive pid, pinned version, loaded
-inventory); an arbitrary label, disk-only inventory or live/offline writer-mode
-mismatch stays `restart-not-observed`/`host-mode-mismatch`.
+`restart-pending` until a trusted `runningHostProvider` (configured on the
+transaction, or supplied by internal code as `runningHostProvider`) observes
+the real running Host for this profile: alive pid, matching profileDir, pinned
+version and loaded inventory. Arbitrary labels, caller/disk facts alone or a
+live/offline writer-mode mismatch stay `restart-not-observed`/
+`host-mode-mismatch`; a failed activation can still be rolled back after quit
+with `recover({rollbackAfterQuit:true})`.
 
 `facts` exposes the trusted absolute `hostCwd`/`hostHome` for M4's
 credentials-local resolution when supplied (otherwise the real Host cwd and HOME

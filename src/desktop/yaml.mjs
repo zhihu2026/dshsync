@@ -474,7 +474,7 @@ function escapeRegExp(value) {
 }
 
 function yamlKey(key) {
-  return /^[A-Za-z0-9_.@/-]+$/.test(key) ? key : JSON.stringify(key)
+  return /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(key) ? key : JSON.stringify(key)
 }
 
 const UNDECIDED_BUILD_VALUE = 'set this to true or false'
@@ -527,13 +527,14 @@ export function parseAllowBuildsPolicy(text) {
     if (!/^["']?allowBuilds["']?\s*:\s*(.*)$/.test(lines[index])) continue
     const rest = lines[index].slice(lines[index].indexOf(':') + 1).trim()
     if (rest.startsWith('{')) {
-      let body = rest.slice(1, rest.endsWith('}') ? -1 : undefined)
+      const close = rest.indexOf('}', 1)
+      const body = rest.slice(1, close === -1 ? undefined : close)
       const items = body.split(',')
       for (const item of items) {
         const match = /^\s*("(?:[^"\\]|\\.)*"|'(?:[^']*)'|[^:]+?)\s*:\s*(.*?)\s*$/.exec(item)
         if (match === null) continue
         const parsed = yamlScalarValue(match[2])
-        entries.push({ key: yamlPolicyKey(match[1]), value: parsed?.value, valueRaw: parsed?.raw, style: 'flow', index })
+        entries.push({ key: yamlPolicyKey(match[1]), keyToken: match[1].trim(), value: parsed?.value, valueRaw: parsed?.raw, style: 'flow', index, rawItem: item.trim() })
       }
     } else {
       for (let look = index + 1; look < lines.length; look++) {
@@ -545,8 +546,8 @@ export function parseAllowBuildsPolicy(text) {
         const pair = splitYamlKeyValue(line.slice(indent.length))
         if (pair.key.length === 0) continue
         const parsed = yamlScalarValue(pair.value)
-        entries.push({ key: yamlPolicyKey(pair.key), value: parsed?.value, valueRaw: parsed?.raw, comment: parsed?.comment,
-          style: 'block', index: look, indent })
+        entries.push({ key: yamlPolicyKey(pair.key), keyToken: pair.key, value: parsed?.value, valueRaw: parsed?.raw, comment: parsed?.comment,
+          style: 'block', index: look, indent, rawLine: line })
       }
     }
     break
@@ -582,14 +583,14 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
         return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
       }
       if (entry.style === 'flow') {
-        working = working.replace(/allowBuilds:\s*\{[^}]*\}/, (flow) => {
+        working = working.replace(/(["']?allowBuilds["']?\s*:)\s*\{([^}]*)\}/, (flow, prefix, bodyRaw) => {
           const body = flow.slice(flow.indexOf('{') + 1, flow.lastIndexOf('}')).trim()
           const items = body.length === 0 ? [] : body.split(',')
           const replaced = items.map((item) => {
             const match = /^\s*(.+?)\s*:\s*.*$/.exec(item)
             return match !== null && yamlPolicyKey(match[1]) === key ? ` ${match[1]}: true` : item
           })
-          return `allowBuilds: {${replaced.join(', ')}}`
+          return `${prefix} {${replaced.join(', ')}}`
         })
       } else {
         working = working.split('\n').map((line, index) => index === entry.index
@@ -600,18 +601,18 @@ export function applyBuildApprovals(text, keys, { allowAdd = false } = {}) {
       continue
     }
     if (!allowAdd) return { ok: false, code: 'stale-approval', message: `build approval ${key} is not pending in this profile` }
-    const flowLine = working.split('\n').findIndex((line) => /^allowBuilds:\s*\{/.test(line))
+    const flowLine = working.split('\n').findIndex((line) => /^["']?allowBuilds["']?\s*:\s*\{/.test(line))
     if (flowLine !== -1) {
       working = working.split('\n').map((line, index) => {
         if (index !== flowLine) return line
-        return line.replace(/allowBuilds:\s*\{([^}]*)\}/, (_match, body) => {
+        return line.replace(/(["']?allowBuilds["']?\s*:)\s*\{([^}]*)\}/, (_match, prefix, body) => {
           const existing = body.trim()
-          return `allowBuilds: {${existing.length === 0 ? ' ' : `${existing}, `}${yamlKey(key)}: true}`
+          return `${prefix} {${existing.length === 0 ? ' ' : `${existing}, `}${yamlKey(key)}: true}`
         })
       }).join('\n')
     } else {
       const lines = working.split('\n')
-      const header = lines.findIndex((line) => /^allowBuilds:\s*$/.test(line))
+      const header = lines.findIndex((line) => /^["']?allowBuilds["']?\s*:\s*$/.test(line))
       if (header === -1) working = `${working.replace(/\n*$/, '')}\nallowBuilds:\n  ${yamlKey(key)}: true\n`
       else working = [...lines.slice(0, header + 1), `  ${yamlKey(key)}: true`, ...lines.slice(header + 1)].join('\n')
     }
@@ -626,10 +627,10 @@ export function removeBuildApprovals(text, keys) {
   let buildLine = -1
   let blockEnd = lines.length
   for (let index = 0; index < lines.length; index++) {
-    if (/^allowBuilds:\s*$/.test(lines[index])) {
+    if (/^["']?allowBuilds["']?\s*:\s*$/.test(lines[index])) {
       buildLine = index
       for (let look = index + 1; look < lines.length; look++) {
-        if (isSkippable(lines[look])) continue
+        if (isSkippable(lines[look]) || /^\s*#/.test(lines[look])) continue
         if (leadingSpaces(lines[look]) <= 0) { blockEnd = look; break }
       }
       break
