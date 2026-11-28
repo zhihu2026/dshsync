@@ -125,10 +125,8 @@ test('R10-4 staged pnpm-accepted approval YAML is still accepted after M5 writes
 test('R10-6 lockfile rebase quotes a folder name containing a comma', async () => {
   const { absolutizeStagedLockfile } = await import('../../src/desktop/stage.mjs')
   const rewritten = absolutizeStagedLockfile("resolution: {tarball: file:../fixtures/pkg.tgz}\n", '/tmp/run, local/state/acceptance-stage')
-  assert.match(rewritten, /file:("|')\/tmp\/run, local\/state\/fixtures\/pkg\.tgz\1/, rewritten)
-  // A space is captured by the existing character class only up to the space;
-  // the original relative reference survives untouched and pnpm reads it as
-  // before, so quoting only needs to cover flow indicators (comma).
+  assert.match(rewritten, /'file:\/tmp\/run, local\/state\/fixtures\/pkg\.tgz'/, rewritten)
+  // Spaces stay unquoted exactly as pnpm emits them.
   assert.equal(absolutizeStagedLockfile("resolution: {tarball: file:../my dir/pkg.tgz}\n", '/tmp/base'),
     "resolution: {tarball: file:/tmp/my dir/pkg.tgz}\n")
   const plain = absolutizeStagedLockfile("resolution: {tarball: file:../fixtures/pkg.tgz}\n", '/tmp/plain')

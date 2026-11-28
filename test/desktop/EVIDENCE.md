@@ -1134,8 +1134,12 @@ RED cases correctly.
 ## R12 review fixes (reviewer-m 6 P1 + P2)
 
 The R12 suite is 204/204 at product commit `4f2d89e`;
-`test/desktop/r12-regressions.test.mjs` holds seven focused tests, each
-confirmed RED at the exact parent `3af697f` before the fix.
+`test/desktop/r12-regressions.test.mjs` holds eight distinct committed tests.
+Provenance correction (reviewer-n): the exact-parent overlay at `3af697f`
+yielded 6 failed / 2 passed (`R12-6b` and `R12-P2b` passed unchanged on the
+parent). `R12-1b` first failed on a newly added hook and `R12-P2a` on the
+previous `transaction-changed` diagnostic; a separate ordinary writer-stop
+probe confirmed the underlying interruption failure.
 
 1. **Compensation replaces a newer package / interruption strands the old slot.**
    The physical guard now covers undo-direction compensation too: `rollbackTo`

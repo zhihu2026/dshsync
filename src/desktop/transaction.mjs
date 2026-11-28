@@ -1020,7 +1020,11 @@ async function slotMatchesEffect(slot, expected, { inventory, profileDir, finger
 async function slotMatchesOwnResidue(slot, afterExpected, { inventory, profileDir, fingerprintPackage, beforeExpected }) {
   const slotPath = join(profileDir, 'node_modules', slot)
   let manifest
-  try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch { return true }
+  try { manifest = JSON.parse(await readFile(join(slotPath, 'package.json'), 'utf8')) } catch {
+    // Only physical absence is transaction-owned: a manifest-less directory
+    // can be a legitimate local folder populated after the interruption.
+    try { await stat(slotPath); return false } catch { return true }
+  }
   if (afterExpected !== undefined && manifest.version === afterExpected.version) return false
   let fingerprint
   try { fingerprint = await fingerprintPackage(await realpath(slotPath)) } catch { fingerprint = undefined }
@@ -1046,10 +1050,11 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
       const proof = { inventory: packageInventory, profileDir, fingerprintPackage }
       let matches
       if (journal.direction === 'undo') {
-        // Compensation restores the committed after images: the slot must
-        // physically match them, or be physically absent when the undo
-        // removed it (clean install).
+        // Compensation restores the committed after image. It can start from
+        // either that image or the exact undo target before image (including
+        // physical absence for a clean-install undo); a third state refuses.
         matches = await slotMatchesEffect(slot, afterExpected, proof)
+          || await slotMatchesEffect(slot, beforeExpected, proof)
       } else {
         const afterOk = await slotMatchesEffect(slot, afterExpected, proof)
         const ownBoundary = journal.state === 'applying'
@@ -1935,7 +1940,14 @@ export function createDesktopTransaction(options = {}) {
                   beforeConfig: cloneJson(liveEntry?.options?.config ?? {}),
                 }
               }),
-              unset: (request.rows.unset ?? []).map((entry) => ({ rowId: entry.rowId, field: entry.field })),
+              unset: (request.rows.unset ?? []).map((entry) => {
+                const liveEntry = host.configEditor.entries().find((candidate) => candidate.options?.id === entry.rowId)
+                const segments = decodeConfigFieldPath(entry.field)
+                return {
+                  rowId: entry.rowId, field: entry.field,
+                  beforeLeaves: segments === undefined ? undefined : leavesForUnset(segments, liveEntry?.options?.config ?? {}),
+                }
+              }),
               enablement: plan.changes.filter((entry) => typeof entry.disabled === 'boolean').map((entry) => ({ id: entry.id, disabled: entry.disabled })),
               files: serializeFileEffects(plan.fileEffects.map((effect) => ({ ...effect,
                 after: effect.after ?? (effect.operation === 'delete' ? { kind: 'absent' } : { digest: effect.digest, mode: effect.mode }) }))),
@@ -2340,8 +2352,10 @@ export function createDesktopTransaction(options = {}) {
       return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the running Host boot matches the transaction; restart the Host first', transaction: { state: journal.state } }
     }
     const loadedPlugins = (observed.inventory.plugins ?? []).filter((plugin) => plugin.loadedOriginVerified === true)
-    if (loadedPlugins.length === 0) {
-      return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the observation carries no loaded-origin evidence; a disk-only inventory cannot pass as a running Host', transaction: { state: journal.state } }
+    const activeBuiltIns = (observed.inventory.plugins ?? []).filter((plugin) => plugin.source?.kind === 'built-in'
+      && plugin.loadedEvidence === 'built-in' && plugin.active === true && plugin.enabled === true)
+    if (loadedPlugins.length === 0 && activeBuiltIns.length === 0) {
+      return { ok: false, status: 'needs-attention', code: 'restart-not-observed', message: 'the observation carries no Host-loaded evidence; a disk-only inventory cannot pass as a running Host', transaction: { state: journal.state } }
     }
     const loadedBy = new Set(loadedPlugins.map((plugin) => plugin.slot ?? plugin.name))
     for (const expected of journal.after?.inventory?.plugins ?? []) {
@@ -2432,7 +2446,25 @@ export function createDesktopTransaction(options = {}) {
         if (entry === undefined) return { ok: true, deferredPending: true, status: 'restart-pending', code: 'row-not-yet-addressable', message: `row ${unset.rowId} is still not addressable`, transaction: { state: journal.state } }
         const segments = decodeConfigFieldPath(unset.field)
         if (segments === undefined) throw new Error(`invalid deferred unset ${unset.field}`)
-        const rowEffect = { rowId: unset.rowId, name: unset.rowId, created: false, leaves: leavesForUnset(segments, entry.options?.config ?? {}), liveBeforeConfig: cloneJson(entry.options?.config ?? {}), unset: [unset.field], inflight: true, applied: false }
+        if (unset.beforeLeaves === undefined) {
+          // A legacy deferred unset has no approved before-image, so it cannot
+          // safely adopt the current value as a new baseline.
+          return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'unset', rel: unset.rowId, message: `row ${unset.rowId} has no persisted approved unset before-image`, transaction: { state: journal.state } }
+        }
+        const currentConfig = cloneJson(entry.options?.config ?? {})
+        const matches = unset.beforeLeaves.every((leaf) => {
+          let cursor = currentConfig
+          let present = true
+          for (const segment of leaf.segments) {
+            if (cursor === null || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.hasOwn(cursor, segment)) { present = false; break }
+            cursor = cursor[segment]
+          }
+          return present === leaf.before.present && (!present || JSON.stringify(cursor) === JSON.stringify(leaf.before.value))
+        })
+        if (!matches) {
+          return { deferredConflict: true, ok: false, status: 'needs-attention', code: 'deferred-conflict', phase: 'unset', rel: unset.rowId, message: `row ${unset.rowId} carries a newer local unset leaf than the approved preview`, transaction: { state: journal.state } }
+        }
+        const rowEffect = { rowId: unset.rowId, name: unset.rowId, created: false, leaves: unset.beforeLeaves, liveBeforeConfig: currentConfig, unset: [unset.field], inflight: true, applied: false }
         appliedJournal.effects.rows.push(rowEffect)
         await writeJournal(profileDir, { ...appliedJournal, state: journal.state })
         await host.configEditor.edit(entry, (current) => transformRowLeaves(current, rowEffect.leaves, { from: 'before', to: 'after' }))
@@ -2549,7 +2581,7 @@ export function createDesktopTransaction(options = {}) {
       : await portableWritesRestored(hydrateFileEffects(journal.effects.files ?? []))
     return {
       complete: journal.state !== 'applying' && targetInventory.ok && targetFiles && targetModes && portableOk,
-      inventory, targetInventory, targetFiles, portableOk,
+      inventory, targetInventory, targetFiles, targetModes, portableOk,
     }
   }
 
@@ -2644,11 +2676,27 @@ export function createDesktopTransaction(options = {}) {
             if (target.deferredConflict === true) {
               return { ok: false, status: 'needs-attention', code: target.code, phase: target.phase, rel: target.rel, message: target.message, transaction: journalIdentity(fresh.journal) }
             }
-            if (target.complete !== true && fresh.journal.direction !== 'undo') {
-              return {
-                ok: false, status: 'needs-attention', code: 'transaction-changed',
-                message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved',
-                transaction: journalIdentity(fresh.journal),
+            if (target.complete !== true) {
+              // Pending undo may use a stricter typed proof than the plain
+              // after-inventory, but it must never bypass the independently
+              // verified controls bytes/modes or portable inverse state.
+              if (fresh.journal.direction !== 'undo' || target.targetFiles !== true || target.targetModes !== true || target.portableOk !== true) {
+                return {
+                  ok: false, status: 'needs-attention', code: 'transaction-changed',
+                  message: 'the observed Host state changed while waiting for the writer lock; the newer state was preserved',
+                  transaction: journalIdentity(fresh.journal),
+                }
+              }
+            }
+            if (fresh.journal.direction === 'undo') {
+              for (const effect of fresh.journal.effects.dependencies ?? []) {
+                const slot = effect.slot ?? effect.name
+                const expected = effect.beforeVersion === undefined ? undefined
+                  : { version: effect.beforeVersion, fingerprint: effect.beforeFingerprint, source: effect.beforeSource }
+                const physical = await slotMatchesEffect(slot, expected, { inventory: validated.observed.inventory, profileDir, fingerprintPackage })
+                if (!physical) {
+                  return { ok: false, status: 'needs-attention', code: 'package-third-state', message: `slot ${slot} changed after undo; the journal was kept`, transaction: journalIdentity(fresh.journal) }
+                }
               }
             }
             const undoCommit = await commitVerifiedJournal(fresh.journal, target.targetInventory, validated.observed.inventory)

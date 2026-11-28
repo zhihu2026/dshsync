@@ -43,9 +43,17 @@ export function installSpecs(installPlans) {
   return installPlans.map((plan) => plan.spec)
 }
 
+function yamlFlowReference(reference) {
+  // Serialize a whole `file:` reference as ONE flow scalar. A quote placed
+  // after `file:` becomes part of the plain scalar and pnpm resolves the
+  // literal quote as a path segment; the pinned pnpm quotes the entire
+  // reference (opening quote before `file:`) when the path holds a flow
+  // indicator such as a comma.
+  if (/^[^\s"'\[\]{}*,]*$/.test(reference) && !reference.includes(',')) return reference
+  return `'${reference.replace(/'/g, "''")}'`
+}
+
 function yamlFlowScalar(value) {
-  // A flow scalar containing a flow indicator (,[]{}) must be quoted; the
-  // pinned pnpm single-quotes exactly those. Spaces stay unquoted.
   if (/^[^\s"'\[\]{}*,]*$/.test(value) && !value.includes(',')) return value
   return `'${value.replace(/'/g, "''")}'`
 }
@@ -58,29 +66,74 @@ function yamlKeyScalar(value) {
 }
 
 /**
- * pnpm resolves `file:` tarballs relative to the staging directory. Rewrite
- * relative archive references to absolute paths before the lockfile is moved
- * to the target profile, whose depth differs. Both the value references and
- * the mapping keys that embed a `file:` reference are rewritten in lockstep,
- * otherwise pnpm reads a stale relative key against an absolute resolution.
+ * pnpm resolves `file:` tarballs relative to the directory that reads the
+ * lockfile. The staged lock carries references relative to the staging
+ * directory; rewrite every `file:` reference (values, package keys and
+ * snapshot keys) to the path pnpm will compute from the target profile,
+ * where the manifest specifier is absolute. Keys stay pnpm's unquoted plain
+ * scalars; flow values with commas are single-quoted exactly like pnpm's
+ * own emission.
  */
-export function absolutizeStagedLockfile(text, baseDir) {
-  if (typeof text !== 'string' || typeof baseDir !== 'string') return text
-  // Keys of the form `<name>@file:<relative-path>:` are rewritten first, as
-  // one quoted plain scalar whose value matches the rewritten resolution.
-  let output = text.replace(/^(\s*)([^\s#'"][^:]*?@)file:([^\s:]+)(:\s*)$/gm, (match, indent, prefix, reference, colon) => {
-    if (reference.startsWith('/')) return match
+export function absolutizeStagedLockfile(text, baseDir, targetDir = baseDir) {
+  if (typeof text !== 'string' || typeof baseDir !== 'string' || typeof targetDir !== 'string') return text
+  const rewrite = (reference, quoted) => {
     try {
-      return `${indent}${yamlKeyScalar(`${prefix}file:${resolve(baseDir, decodeURIComponent(reference))}`)}${colon}`
-    } catch { return match }
-  })
-  output = output.replace(/file:((?:\.\.?\/|\/)[^\s"',}:]+)/g, (match, reference) => {
-    if (reference.startsWith('/')) return match
+      const resolved = reference.startsWith("'") && reference.endsWith("'")
+        ? reference.slice(1, -1)
+        : reference
+      const absolute = resolved.startsWith('/') ? resolved : resolve(baseDir, decodeURIComponent(resolved))
+      return serializeFileReference(absolute, { quoted })
+    } catch { return `file:${reference}` }
+  }
+  const rewriteKey = (match, indent, prefix, reference, colon) => {
+    // Keys stay pnpm's unquoted plain scalars — a quoted key is invalid YAML
+    // in a block mapping and pnpm never emits one, so the key reference is
+    // rewritten to the absolute path without quoting.
     try {
-      return `file:${yamlFlowScalar(resolve(baseDir, decodeURIComponent(reference)))}`
+      const resolved = reference.startsWith("'") && reference.endsWith("'")
+        ? reference.slice(1, -1)
+        : reference
+      const absolute = resolved.startsWith('/') ? resolved : resolve(baseDir, decodeURIComponent(resolved))
+      return `${indent}${prefix}file:${absolute}${colon}`
     } catch { return match }
-  })
+  }
+  // Per line: a package/snapshot key line uses the key rewrite; every other
+  // line uses the value rewrite (flow context decides quoting). Doing this
+  // per line prevents the value pass from re-processing rewritten keys.
+  const keyLineSnapshot = /^(\s*)([^\s#][^:]*?@)file:(.+):(\s*\{\}\s*)$/
+  const keyLinePlain = /^(\s*)([^\s#][^:]*?@)file:(.+):(\s*)$/
+  const versionLine = /^(\s*version:\s*)([^\s#][^:]*?@)file:(.+)$/
+  const valueLine = /'file:([^']+)'|(?<![\w'/])file:(.+)$/
+  const output = text.split('\n').map((line) => {
+    const version = versionLine.exec(line)
+    if (version !== null) {
+      const rewritten = rewriteKey(line, version[1], version[2], version[3], '')
+      return rewritten
+    }
+    const snapshot = keyLineSnapshot.exec(line)
+    if (snapshot !== null) {
+      return `${rewriteKey(line, snapshot[1], snapshot[2], snapshot[3], ':')}${snapshot[4]}`
+    }
+    const plain = keyLinePlain.exec(line)
+    if (plain !== null) return rewriteKey(line, plain[1], plain[2], plain[3], ':')
+    const value = valueLine.exec(line)
+    if (value === null) return line
+    if (value[1] !== undefined) return line.slice(0, value.index) + rewrite(value[1], true) + line.slice(value.index + value[0].length)
+    const structural = /[:}]\s*$/.exec(value[2])?.[0] ?? ''
+    const reference = value[2].slice(0, value[2].length - structural.length).trimEnd()
+    if (reference.length === 0) return line
+    return line.slice(0, value.index) + rewrite(reference, false) + structural
+  }).join('\n')
   return output
+}
+
+function serializeFileReference(reference, { quoted }) {
+  // The whole reference is one scalar: pnpm resolves a quote after `file:`
+  // as a literal path segment, so quoting must wrap the entire reference.
+  // Only flow indicators (a comma inside a flow mapping) force quotes;
+  // spaces stay unquoted exactly as pnpm emits them.
+  if (quoted || /[,"'\[\]{}]/.test(reference)) return `'file:${reference.replace(/'/g, "''")}'`
+  return `file:${reference}`
 }
 
 /**

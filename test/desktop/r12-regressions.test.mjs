@@ -148,16 +148,20 @@ test('R12-6b the staged lockfile rebases on real emitted locks and frozen-instal
   const { execFileSync } = await import('node:child_process')
   const { mkdtemp, writeFile, readFile, mkdir, copyFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
+  const { join, dirname } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
   const APP = '/Applications/DeepSeek Harness.app'
   const node = join(APP, 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node')
   const pnpm = join(APP, 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
   const { absolutizeStagedLockfile } = await import('../../src/desktop/stage.mjs')
   const holder = await mkdtemp(join(tmpdir(), 'r12-6-'))
+  const HERE = dirname(fileURLToPath(import.meta.url))
+  const fixtureSource = join(HERE, 'host-fixture', 'fixture-packages', 'v1')
+  const packed = execFileSync('npm', ['pack', fixtureSource, '--pack-destination', holder, '--silent'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   for (const name of ['run, local', 'run local']) {
     const dir = join(holder, name)
     await mkdir(dir, { recursive: true })
-    await copyFile('/tmp/m5-host-r23/package/fixtures/m5host-fixture-1.0.0.tgz', join(dir, 'pkg.tgz'))
+    await copyFile(join(holder, packed), join(dir, 'pkg.tgz'))
   }
   const stage = join(holder, 'home', 'state', 'acceptance-stage', 'stage-x')
   await mkdir(stage, { recursive: true })
@@ -177,9 +181,14 @@ test('R12-6b the staged lockfile rebases on real emitted locks and frozen-instal
   await writeFile(join(profile, 'package.json'), await readFile(join(stage, 'package.json'), 'utf8'))
   await writeFile(join(profile, 'pnpm-workspace.yaml'), await readFile(join(stage, 'pnpm-workspace.yaml'), 'utf8'))
   await writeFile(join(profile, 'pnpm-lock.yaml'), rebased)
-  const out = execFileSync(node, [pnpm, 'install', '--frozen-lockfile', '--ignore-scripts'], {
-    cwd: profile, env: { ...process.env, CI: 'true' }, encoding: 'utf8', timeout: 120000,
-  })
+  let out
+  try {
+    out = execFileSync(node, [pnpm, 'install', '--frozen-lockfile', '--ignore-scripts'], {
+      cwd: profile, env: { ...process.env, CI: 'true' }, encoding: 'utf8', timeout: 120000,
+    })
+  } catch (error) {
+    assert.fail(`frozen install failed: ${String(error.stdout ?? '') + String(error.stderr ?? error.message)}`)
+  }
   assert.match(out, /Done in|added/, out.slice(-300))
 })
 
