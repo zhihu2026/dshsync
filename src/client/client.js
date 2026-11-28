@@ -50,6 +50,7 @@ window.__ModuleLoader__.load({
       collectionDestination: '实际写入位置',
       provisionCollection: '创建此文件夹',
       connectAndProvision: '连接并创建备份文件夹',
+      connectionNextSteps: '连接已保存，服务器上的文件夹也已就绪。接下来仍需要：保存本机密封口令，并与另一台设备配对后才会开始同步。',
       provisionCollectionOk: '服务器上的备份文件夹已就绪。',
       provisionCollectionExists: '服务器上的备份文件夹已存在，已确认可用。',
       username: '用户名',
@@ -218,6 +219,7 @@ window.__ModuleLoader__.load({
       collectionDestination: 'Actual destination',
       provisionCollection: 'Create this folder',
       connectAndProvision: 'Connect and create the backup folder',
+      connectionNextSteps: 'The connection is saved and the folder on the server is ready. Sync still needs the device-local seal passphrase and a paired second device.',
       provisionCollectionOk: 'The backup folder on the server is ready.',
       provisionCollectionExists: 'The backup folder already exists on the server and is confirmed usable.',
       username: 'Username',
@@ -393,9 +395,15 @@ window.__ModuleLoader__.load({
 
     /**
      * The actual server destination for the current draft: the server address
-     * with the named collection as its last path segment. Returns null when the
-     * draft does not form a usable URL, so the page never shows an invented
-     * location.
+     * with the named collection as its last path segment.
+     *
+     * The address may already name the collection, because a saved connection
+     * stores the effective base URL. Appending the name again would produce a
+     * doubled path that names a different resource, so an address that
+     * already ends with the collection is used as it is.
+     *
+     * Returns null when the draft does not form a usable URL, so the page
+     * never shows an invented location.
      */
     function effectiveDestination(snapshot) {
       const raw = String(snapshot?.drafts?.baseUrl ?? '').trim()
@@ -408,6 +416,15 @@ window.__ModuleLoader__.load({
         return null
       }
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+      const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
+      const last = segments.length === 0 ? '' : segments.at(-1)
+      let decodedLast = ''
+      try {
+        decodedLast = decodeURIComponent(last)
+      } catch {
+        decodedLast = last
+      }
+      if (decodedLast === name) return `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
       const root = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
       return `${root}/${encodeURIComponent(name)}`
     }
@@ -1474,6 +1491,11 @@ window.__ModuleLoader__.load({
           effectiveDestination(snapshot) === null
             ? null
             : h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('collectionDestination')}: ${effectiveDestination(snapshot)}`),
+          // A saved connection is not a working sync: the seal passphrase and
+          // a paired second device are still required.
+          webdav?.configured === true && (passphrase?.configured !== true || data?.sync?.paired !== true)
+            ? h('p', { className: 'dshsync-hint' }, t('connectionNextSteps'))
+            : null,
           h('div', { className: 'dshsync-row' },
             h(Button, { variant: 'primary', onClick: () => { void controller.connectAndProvision() } }, t('connectAndProvision')),
             h(Button, { variant: 'outline', onClick: () => { void controller.provisionCollection() } }, t('provisionCollection'))),

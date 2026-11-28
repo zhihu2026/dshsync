@@ -98,7 +98,9 @@ function responseTable() {
   return {
     status,
     preview,
-    saveWebDav: { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD, collection: 'dsh备份' },
+    // The real service stores the effective base URL, which already names the
+    // collection as its last segment.
+    saveWebDav: { baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice', password: DAV_PASSWORD, collection: 'dsh备份' },
     provisionWebDavCollection: { collection: 'dsh备份', collectionUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', parentUrl: 'https://dav.example.test/dav', created: true, alreadyExisted: false },
     savePassphrase: { passphrase: { configured: true } },
     forgetPassphrase: { passphrase: { configured: false } },
@@ -534,4 +536,42 @@ test('the native Connect flow saves the connection and provisions its own saved 
   assert.equal(provisioned[1].collection, 'dsh备份')
   assert.equal(provisioned[1].expectedUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
   assert.equal(controller.getSnapshot().drafts.password, '')
+})
+
+test('the native Connect asserts the destination the saved connection actually names', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'https://dav.example.test/dav')
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'alice')
+  controller.setDraft('password', DAV_PASSWORD)
+  await controller.connectAndProvision()
+  const provisioned = calls.find(([method]) => method === 'provisionWebDavCollection')
+  assert.ok(provisioned !== undefined)
+  // The saved base URL already names the collection, so the asserted
+  // destination must be that URL and not the collection appended twice.
+  assert.equal(provisioned[1].expectedUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(provisioned[1].collection, 'dsh备份')
+})
+
+test('the native Connect reports an existing collection as usable rather than newly created', async () => {
+  const { controller, calls, table } = harness()
+  await controller.load()
+  table.provisionWebDavCollection = {
+    collection: 'dsh备份',
+    collectionUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD',
+    parentUrl: 'https://dav.example.test/dav',
+    created: false,
+    alreadyExisted: true,
+  }
+  controller.setDraft('baseUrl', 'https://dav.example.test/dav')
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'alice')
+  controller.setDraft('password', DAV_PASSWORD)
+  await controller.connectAndProvision()
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.collection?.alreadyExisted, true)
+  assert.equal(snapshot.collection?.created, false)
+  assert.equal(snapshot.notice?.kind, 'ok')
+  assert.equal(calls.some(([method]) => method === 'provisionWebDavCollection'), true)
 })

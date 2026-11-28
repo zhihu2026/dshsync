@@ -705,3 +705,30 @@ test('the page names the lower version peer instead of this device', async () =>
     assert.equal(text.includes('upgradeFirst'), false, `${entry.name}: never names this device via the old string`)
   }
 })
+
+test('a saved connection still says the seal passphrase and pairing are needed', async () => {
+  const coordinator = makeCoordinator()
+  const { service, secrets } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', collection: 'dsh备份', username: 'alice', password: 'dav-password-value' })
+  const controller = makeController(service)
+  await controller.load()
+  const { Page } = loadPlugin().__test
+  const nodes = collect(Page({ t: key => key, controller }))
+  const hints = nodes.filter(node => node.type === 'p' && node.props.children === 'connectionNextSteps')
+  assert.equal(hints.length, 1, 'the page says a saved connection is not a working sync yet')
+  assert.equal(await secrets.describe().then(value => value.passphrase.configured), false)
+})
+
+test('the next-steps hint disappears once the passphrase is saved and a device is paired', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ paired: true })
+  const { service } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', collection: 'dsh备份', username: 'alice', password: 'dav-password-value' })
+  await service.savePassphrase({ passphrase: 'seal-passphrase-value' })
+  const controller = makeController(service)
+  await controller.load()
+  const { Page } = loadPlugin().__test
+  const nodes = collect(Page({ t: key => key, controller }))
+  const hints = nodes.filter(node => node.type === 'p' && node.props.children === 'connectionNextSteps')
+  assert.equal(hints.length, 0, 'a fully set up connection needs no further step')
+})
