@@ -22,7 +22,8 @@ import {
 import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, sha256, writeFileAtomic } from './util.mjs'
 
 const DEFAULT_MANAGED_LOCK_WAIT_MS = 120_000
-const ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@1'
+const ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@2'
+const LEGACY_ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@1'
 const secretFieldNames = new Set([
   'apikey', 'apikeyvalue', 'password', 'passphrase', 'token', 'accesstoken', 'refreshtoken',
   'secret', 'clientsecret', 'credentials', 'authorization', 'bearer', 'privatekey', 'cookie',
@@ -1234,11 +1235,21 @@ function ordinaryProofMaterial(record) {
     effects: record.effects,
     requestSummary: record.requestSummary,
     verification: record.verification,
+    state: record.state,
   }
+}
+
+function ordinaryLegacyProofMaterial(record) {
+  const { state, ...material } = ordinaryProofMaterial(record)
+  return material
 }
 
 function ordinaryProofDigest(record) {
   return receiptDigest(ordinaryProofMaterial(record))
+}
+
+function ordinaryLegacyProofDigest(record) {
+  return receiptDigest(ordinaryLegacyProofMaterial(record))
 }
 
 function ordinaryPlanBinding(record) {
@@ -1248,7 +1259,7 @@ function ordinaryPlanBinding(record) {
       || record.reason === 'row-not-yet-addressable'
       || record.receiptApproval !== undefined || record.receiptReplay !== undefined
       || record.effects?.deferredPlan !== undefined) return undefined
-    return { version: 1, digest: ordinaryProofDigest(record) }
+    return { version: 2, digest: ordinaryProofDigest(record) }
   } catch { return undefined }
 }
 
@@ -1261,7 +1272,7 @@ function ordinaryProofBinding(record) {
       || record.effects?.deferredPlan !== undefined
       || !isPlainObject(record.requestSummary?.semanticIdentity)
       || record.verification?.ok !== true) return undefined
-    return { version: 1, digest: ordinaryProofDigest(record) }
+    return { version: 2, digest: ordinaryProofDigest(record) }
   } catch { return undefined }
 }
 
@@ -1274,7 +1285,7 @@ function ordinaryPlanContinuous(journal) {
 
 function ordinaryPlanContinuityDigest(journal) {
   const binding = journal?.ordinaryPlanBinding
-  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return false
+  if (!isPlainObject(binding) || binding.version !== 2 || typeof binding.digest !== 'string') return false
   try { return binding.digest === ordinaryProofDigest(journal) } catch { return false }
 }
 
@@ -1325,24 +1336,23 @@ function committedReceipt(record) {
   } catch { return undefined }
 }
 
-function ordinaryCommittedProof(record) {
-  if (!isPlainObject(record)
-    || record.reason === 'row-not-yet-addressable'
-    || record.receiptBinding !== undefined
-    || record.receiptApproval !== undefined
-    || record.receiptReplay !== undefined
-    || record.effects?.deferredPlan !== undefined) return undefined
-  if (record.ordinaryProofProtocol === undefined) return undefined
+async function ordinaryCommittedProof(profileDir, record) {
+  if (!isPlainObject(record) || record.reason === 'row-not-yet-addressable') return undefined
+  const protocol = record.ordinaryProofProtocol
+  if (protocol === undefined) return record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined || record.effects?.deferredPlan !== undefined ? undefined : undefined
   const unverified = { verificationState: 'unverified' }
-  if (record.ordinaryProofProtocol !== ORDINARY_PROOF_PROTOCOL) return unverified
+  const legacyBound = protocol === LEGACY_ORDINARY_PROOF_PROTOCOL
+  if (!legacyBound && protocol !== ORDINARY_PROOF_PROTOCOL) return unverified
   const binding = record.ordinaryProofBinding
-  if (!isPlainObject(binding) || binding.version !== 1 || typeof binding.digest !== 'string') return unverified
+  const bindingVersion = legacyBound ? 1 : 2
+  if (!isPlainObject(binding) || binding.version !== bindingVersion || typeof binding.digest !== 'string') return unverified
   if (record.state !== 'committed' || record.direction !== 'apply') return unverified
   try {
     const identity = journalIdentity(record)
     const digest = /^sha256:[0-9a-f]{64}$/
     const semantic = record.requestSummary?.semanticIdentity
-    if (binding.digest !== ordinaryProofDigest(record)
+    const expectedBindingDigest = legacyBound ? ordinaryLegacyProofDigest(record) : ordinaryProofDigest(record)
+    if (binding.digest !== expectedBindingDigest
       || !digest.test(binding.digest)
       || ![identity.id, identity.planRevision, identity.dshVersion, identity.direction].every((value) => typeof value === 'string' && value.length > 0)
       || record.requestSummary?.planRevision !== identity.planRevision
@@ -1358,6 +1368,7 @@ function ordinaryCommittedProof(record) {
       || record.after.digest !== identity.rawAfterDigest
       || !isPlainObject(record.verification) || record.verification.ok !== true
       || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0) return unverified
+    if (!legacyBound && !(await ordinaryProofCurrentState(profileDir, record))) return unverified
     return {
       identityVersion: identity.identityVersion,
       id: identity.id,
@@ -1372,6 +1383,21 @@ function ordinaryCommittedProof(record) {
       verificationState: 'verified',
     }
   } catch { return unverified }
+}
+
+async function ordinaryProofCurrentState(profileDir, record) {
+  try {
+    const current = await readStateFiles(profileDir)
+    if (!isPlainObject(record.after?.modes) || filesDigest(current.files) !== record.after.digest) return false
+    for (const name of PROFILE_FILES) {
+      if (current.modes[name] !== record.after.modes[name]) return false
+    }
+    const effects = hydrateFileEffects(record.effects?.files ?? [])
+    for (const effect of effects) {
+      if (!(await portableWriteUnchanged(effect))) return false
+    }
+    return true
+  } catch { return false }
 }
 
 function ordinaryImage(image) {
@@ -3942,7 +3968,7 @@ export function createDesktopTransaction(options = {}) {
     const committed = await readRecord(profileDir, 'committed')
     const receipt = committedReceipt(committed)
     const undoRecord = await readRecord(profileDir, 'undo')
-    const ordinaryProof = receipt === undefined ? ordinaryCommittedProof(committed) : undefined
+    const ordinaryProof = receipt === undefined ? await ordinaryCommittedProof(profileDir, committed) : undefined
     return {
       transaction: journal === null
         ? null

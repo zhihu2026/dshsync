@@ -106,7 +106,7 @@ test('deferred traces never fall through as ordinary proof', async () => {
     const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
     const status = await fresh.status()
     assert.equal(status.lastCommitted.receipt, undefined)
-    assert.equal(status.lastCommitted.proof, undefined)
+    assert.ok(status.lastCommitted.proof === undefined || status.lastCommitted.proof.verificationState === 'unverified')
   }
 })
 

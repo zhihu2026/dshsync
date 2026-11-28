@@ -92,7 +92,7 @@ test('offline guarded completion exposes the same ordinary committed proof', asy
   assert.equal(status.lastCommitted.receipt, undefined)
 })
 
-test('a stale current raw image remains consumer-rejected while the committed proof stays readable', async () => {
+test('a stale current raw image becomes explicitly unverified while the committed summary remains readable', async () => {
   const fixture = await makeFixture()
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   await tx.apply(await committedRequest(fixture, 'ordinary-stale-attempt'))
@@ -103,7 +103,9 @@ test('a stale current raw image remains consumer-rejected while the committed pr
   const changed = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   const current = await changed.status()
   assert.notEqual(await changed.localDigest(), committed.proof.rawAfterDigest)
-  assert.deepEqual(current.lastCommitted, committed)
+  assert.equal(current.lastCommitted.state, committed.state)
+  assert.equal(current.lastCommitted.transactionId, committed.transactionId)
+  assert.deepEqual(current.lastCommitted.proof, { verificationState: 'unverified' })
 })
 
 test('independent attempts with identical target semantics remain distinct by planRevision', async () => {

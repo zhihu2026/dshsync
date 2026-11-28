@@ -1,6 +1,6 @@
 // Small, dependency-free filesystem helpers used by the Desktop transaction.
 import { createHash, randomUUID } from 'node:crypto'
-import { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, open, readdir } from 'node:fs/promises'
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, open, readdir } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -47,6 +47,7 @@ export async function writeFileAtomic(path, text, options = {}) {
     await handle.close()
   }
   try {
+    await chmod(temporary, mode)
     await rename(temporary, path)
   } catch (error) {
     await rm(temporary, { force: true })
@@ -66,7 +67,7 @@ export async function writeFileAtomicBytes(path, bytes, options = {}) {
   const temporary = join(dirname(path), `.${requireBasename(path)}.tmp-${String(process.pid)}-${randomUUID()}`)
   const handle = await open(temporary, 'wx', mode)
   try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
-  try { await rename(temporary, path) } catch (error) { await rm(temporary, { force: true }); throw error }
+  try { await chmod(temporary, mode); await rename(temporary, path) } catch (error) { await rm(temporary, { force: true }); throw error }
   return path
 }
 
