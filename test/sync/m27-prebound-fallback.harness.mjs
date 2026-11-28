@@ -185,13 +185,16 @@ test('an unreadable Desktop status keeps the bound record pending', async (t) =>
 
 test('a legacy record with an unreadable live image never falls back to its before-image', async (t) => {
   const bound = await bindRecord(t, { legacy: true, after: 'live' });
+  // A Desktop that predates the ordinary proof contract: the legacy record
+  // keeps its own image gate.
+  const old = observing(bound.port, undefined);
   const desktop = {
-    ...bound.port,
+    ...old,
     async localDigest() { throw new Error('temporary digest failure'); },
   };
   const recovered = await engine(bound.world, desktop).recover();
   assert.notEqual(recovered.status, 'applied', JSON.stringify(recovered));
-  assert.ok(['desktop-local-digest-unavailable', 'desktop-after-image-unverified'].includes(recovered.code), JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-local-digest-unavailable', JSON.stringify(recovered));
   const after = await bound.world.stateOf(B);
   assert.ok(after.operation);
   assert.equal(after.baseRevisionId, null);
@@ -199,8 +202,9 @@ test('a legacy record with an unreadable live image never falls back to its befo
 
 test('a legacy record with a mismatched live image never falls back to its before-image', async (t) => {
   const bound = await bindRecord(t, { legacy: true, after: 'live' });
+  const old = observing(bound.port, undefined);
   const desktop = {
-    ...bound.port,
+    ...old,
     async localDigest() { return STALE; },
   };
   const recovered = await engine(bound.world, desktop).recover();

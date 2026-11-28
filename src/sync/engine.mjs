@@ -2264,8 +2264,13 @@ export function createSyncEngine(ports = {}) {
     }
     const committed = status.lastCommitted ?? null;
     if (!committed || typeof committed.transactionId !== 'string') return { ok: false, code: 'desktop-commit-unproven' };
-    const proof = committed.proof ?? null;
-    if (proof && typeof proof === 'object') {
+    // A proof that is present but unusable is not "no proof": it never falls
+    // through to the writer's own id. Only an absent proof — a Desktop that
+    // predates the ordinary proof contract — may be stood in for by the id
+    // this call's writer returned.
+    if (committed.proof !== undefined) {
+      if (!isPlainObject(committed.proof)) return { ok: false, code: 'desktop-commit-unproven' };
+      const proof = committed.proof;
       const semantic = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
       const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
         ? op.desktopTransactionId
@@ -2281,9 +2286,13 @@ export function createSyncEngine(ports = {}) {
         && isDigestValue(proof.rawAfterDigest);
       if (!matches) return { ok: false, code: 'desktop-commit-unproven' };
       // The proof's raw before-image comes from the verified persistent image
-      // of this transaction; it must be the one this operation approved.
-      if (typeof proof.rawBeforeDigest === 'string' && typeof op.approvedTransactionDigest === 'string'
-        && proof.rawBeforeDigest !== op.approvedTransactionDigest) {
+      // of this transaction; it must be a usable digest and it must be the
+      // exact image this operation approved. A missing, unusable or different
+      // image never completes the operation.
+      if (!isDigestValue(proof.rawBeforeDigest) || !isDigestValue(op.approvedTransactionDigest)) {
+        return { ok: false, code: 'desktop-commit-unproven' };
+      }
+      if (proof.rawBeforeDigest !== op.approvedTransactionDigest) {
         return { ok: false, code: 'desktop-before-image-unverified' };
       }
       // The proof's raw after-image is the image the commit produced at that
@@ -3938,10 +3947,13 @@ export function createSyncEngine(ports = {}) {
       // the writer's own id, or a verified journal.
       if (!hasTrustedIdentity(op)) return { ok: false, code: 'desktop-commit-unproven', landed: true };
       const legacyRecord = isLegacyBoundRecord(op);
-      // A per-call record completed by a Desktop that reports an ordinary
-      // proof must be proven by that proof: verified or not, it never degrades
-      // into accepting the bound id, and an unusable proof stays pending.
-      if (!legacyRecord && committed.proof !== undefined) {
+      // A proof reported for this commit governs every record. For a per-call
+      // record it is the modern contract; for a legacy record it means the
+      // commit was re-issued by a writer that speaks the proof contract, so an
+      // unverified or unusable proof never falls back to the historical
+      // evidence. A record whose Desktop reports no proof at all keeps its own
+      // identity and raw-image gate below.
+      if (committed.proof !== undefined) {
         const proof = await correlatedCommitProof(op, desktopStatus);
         return { ok: proof.ok, code: proof.code, landed: true };
       }
@@ -4687,6 +4699,20 @@ export function createSyncEngine(ports = {}) {
               for (const [digest, encoded] of Object.entries(retained)) blobs.set(digest, Buffer.from(encoded, 'base64'));
             }
             op.phase = 'local-pending';
+            // A replay is a new writer call. A legacy durable record has no
+            // per-call identity, so the replay would otherwise go to the
+            // writer under the bare approved plan revision and could not be
+            // correlated with this call afterwards. Give the replay its own
+            // identity and persist it before the write, so the modern
+            // ordinary proof can name it.
+            if (isLegacyBoundRecord(op)) {
+              op.desktopAttemptId = `attempt-${randomUUID()}`;
+              // The replay is a new transaction; the old binding described the
+              // record that failed, not this write.
+              op.desktopTransactionId = undefined;
+              op.desktopIdentitySource = undefined;
+              op.desktopRawAfterDigest = null;
+            }
             state.operation = op;
             await writeState(state);
             const applied = await writeThroughDesktop(op, {

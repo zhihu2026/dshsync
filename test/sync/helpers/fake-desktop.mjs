@@ -124,6 +124,7 @@ export function createFakeDesktop(options = {}) {
               approvedSnapshotDigest: identity.approvedSnapshotDigest ?? null,
               approvedLocalDigest: identity.approvedLocalDigest ?? null,
               expectedAfterSnapshotDigest: identity.expectedAfterSnapshotDigest ?? null,
+              rawBeforeDigest: request.expectedLocalDigest ?? null,
               rawAfterDigest: stateDigest(),
               verificationState: 'verified',
             },

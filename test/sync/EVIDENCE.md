@@ -782,3 +782,43 @@ MATRIX_EXPECT=legacy node --test test/sync/m25-m13-integration.harness.mjs
 与 M13 的契约协调（经 tower）：M13 侧采用「持久普通证明协议标记存在 ⇒ `lastCommitted.proof` 必定 verified 或 unverified，只有 M13 之前的普通记录才省略 proof」的形状；M6 侧据此把「proof 存在」视为现代写者，「proof 缺失」视为旧协议，二者不再靠 `semanticIdentity` 猜测。公开 DTO 不新增字段、不透露内部证明。
 
 既有断言调整：`m20`/`m22`/`m23` 三处断言结案 code 为 `desktop-commit-verified`，现在普通提交由证明结案，code 为更强的 `desktop-commit-proof-verified`；这三处放宽为二者皆可（与 `m25`、`reviewer-l` 一致），行为未退化。
+
+## R28（raw before 严格相等、proof 结构、旧 WAL 重放）证据
+
+复现目录 `/tmp/m6-red`（engine 取自精确父提交 `25cf4f9`，`shasum` 与 `git show 25cf4f9:src/sync/engine.mjs` 一致；其余为当前测试与 `7b8ffec` 精确归档的 M4/M5 端口）。
+
+新增 `test/sync/m28-raw-before-and-proof-types.harness.mjs`，18 条用例，全部为普通临时 fixture（一次性 profile、loopback DAV、真实 M4/M5 端口）。
+
+父提交 `25cf4f9` 上 **18 条中 13 条失败**，修复后 **18/18 通过**。
+
+### raw before 必须严格相等
+
+- proof 缺 `rawBeforeDigest` / `rawBeforeDigest` 不是摘要 / `rawBeforeDigest` 为 null → 父提交会结案（proof 与 WAL 只要「都是字符串」才比，任一缺失即放行），修复后 `desktop-commit-unproven`。
+- proof 的 `rawBeforeDigest` 与 WAL 批准的前像不同 → `desktop-before-image-unverified`，保持 pending。
+
+### 存在但不可用的 proof
+
+`proof` 为 null / 字符串 / 数字时，父提交会把 `committed.proof ?? null` 当成「没有 proof」，落到「本次 writer 直接返回的事务 ID」这条通行分支而错误结案。修复后一律 `desktop-commit-unproven`，基线与撤销都不推进。
+
+### 旧 WAL 重放进新 writer（可达性已确证）
+
+塔台要求先用真实 fixture 判定可达性。可达：**会**发生。
+
+fixture 让一次普通拉取的真实 writer 从未运行（返回 `unknown`），随后把持久记录改成旧格式（无 `desktopAttemptId`、无绑定事务），再让 `recover()` 走重放路径。父提交上：
+
+- 重放写给 writer 的 `planRevision` 是**裸的已批准修订**（`desktopAttemptId` 为 `undefined`），任何同计划的独立调用都能用它冒充本次写入，也无法与本次调用关联；
+- 重放丢回执后拿不到可关联的普通证明。
+
+修复后重放前会持久化一次新的 `attempt-<uuid>` 并清掉旧绑定（`desktopTransactionId`、`desktopIdentitySource`、`desktopRawAfterDigest`），因此：
+
+- 写给 writer 的 `planRevision` 是 `<已批准修订>#<本次重放标识>`，且该标识在写入前已持久化；
+- 重放丢回执时，升级后的 writer 报告 verified 的普通证明，重建的协调器以 `desktop-commit-proof-verified` 结案；
+- 已绑定事务的旧记录重放时同样丢弃旧绑定，避免旧事务被误当作本次重放的完成身份。
+
+### 保留的既有行为
+
+- Desktop 明确**不报告** proof 时，无调用标识的旧记录仍按其历史前像结案（`desktop-commit-verified`），不因新增的严格判断而被删掉。
+- 真正需要 M5 回执的 deferred 路径未改动。
+- 明确 unverified 的现代 proof 仍只保持 pending，不降级。
+
+与 M13 的合同协调（经 tower）：M13 保持 `localDigest`/receipt 格式不变，普通 status 只读核对当前已批准 control 与受影响文件的内容/权限，漂移时发内部 `{verificationState:'unverified'}`，不新增公开字段。M6 侧既有「明确 unverified 不降级」的规则直接适用；等正式合并 pin 到位后，再把「普通丢回执 + 受影响文件权限被 chmod 改变」的两种情形纳入真实端口测试。
