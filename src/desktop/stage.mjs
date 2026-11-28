@@ -50,19 +50,37 @@ function yamlFlowScalar(value) {
   return JSON.stringify(value)
 }
 
+function yamlKeyScalar(value) {
+  // A mapping key that is not a plain scalar must be quoted; an unquoted key
+  // holding a colon reads as a nested mapping and breaks the lockfile.
+  if (/^[A-Za-z0-9_@/.-]+$/.test(value)) return value
+  return JSON.stringify(value)
+}
+
 /**
  * pnpm resolves `file:` tarballs relative to the staging directory. Rewrite
  * relative archive references to absolute paths before the lockfile is moved
- * to the target profile, whose depth differs.
+ * to the target profile, whose depth differs. Both the value references and
+ * the mapping keys that embed a `file:` reference are rewritten in lockstep,
+ * otherwise pnpm reads a stale relative key against an absolute resolution.
  */
 export function absolutizeStagedLockfile(text, baseDir) {
   if (typeof text !== 'string' || typeof baseDir !== 'string') return text
-  return text.replace(/file:((?:\.\.?\/|\/)[^\s"',}]+)/g, (match, reference) => {
+  // Keys of the form `<name>@file:<relative-path>:` are rewritten first, as
+  // one quoted plain scalar whose value matches the rewritten resolution.
+  let output = text.replace(/^(\s*)([^\s#'"][^:]*?@)file:([^\s:]+)(:\s*)$/gm, (match, indent, prefix, reference, colon) => {
+    if (reference.startsWith('/')) return match
+    try {
+      return `${indent}${yamlKeyScalar(`${prefix}file:${resolve(baseDir, decodeURIComponent(reference))}`)}${colon}`
+    } catch { return match }
+  })
+  output = output.replace(/file:((?:\.\.?\/|\/)[^\s"',}:]+)/g, (match, reference) => {
     if (reference.startsWith('/')) return match
     try {
       return `file:${yamlFlowScalar(resolve(baseDir, decodeURIComponent(reference)))}`
     } catch { return match }
   })
+  return output
 }
 
 /**

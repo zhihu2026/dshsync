@@ -203,3 +203,14 @@ test('R10-8 undo of a created row proves the whole row is absent, not only its l
   assert.equal(undo.code, 'undo-verify-failed', JSON.stringify(undo))
   assert.ok((undo.verification?.mismatches ?? []).some((mismatch) => mismatch.code === 'row-still-present'), JSON.stringify(undo.verification))
 })
+
+test('R10-6b lockfile key lines keep their terminator colon when rebased', async () => {
+  const { absolutizeStagedLockfile } = await import('../../src/desktop/stage.mjs')
+  const text = "  m5host-fixture@file:../../../fixtures/pkg.tgz:\n    resolution: {tarball: file:../../../fixtures/pkg.tgz}\n"
+  const rewritten = absolutizeStagedLockfile(text, '/base/stage')
+  assert.match(rewritten, /"m5host-fixture@file:\/fixtures\/pkg\.tgz":\n/, rewritten)
+  assert.match(rewritten, /tarball: file:\/fixtures\/pkg\.tgz\}/, rewritten)
+  // The idempotent double application must not nest quotes.
+  const twice = absolutizeStagedLockfile(rewritten, '/base/stage')
+  assert.equal(twice, rewritten, twice)
+})
