@@ -1221,6 +1221,80 @@ P2. **Pending-undo package absence and compensation direction.** The typed
   engine change at d9aca146 is theirs to land. No M5 commit claims M6
   completion.
 
+## R13 review fixes (reviewer-n 5 P1 + P2)
+
+The R13 suite is 210/210 at product commit `c39ce5f`;
+`test/desktop/r13-regressions.test.mjs` holds six focused tests, all written
+against an ordinary exact-parent RED first (the shared-root pnpm matrix is an
+external real-toolchain probe, not a test-only wrapper).
+
+1. **Shared-root literal space/comma stage/profile/source path.** A true
+   exact-parent RED was established with the full unmodified committed
+   `fixture-transaction-driver.mjs`: the shared `run local` component
+   contained fixtures, `state/acceptance-stage` and `profiles/desktop`; v1
+   failed `install-failed` and restored the baseline. After the `stage.mjs`
+   fix, the same driver was GREEN across `run local` / `run, local` ×
+   hoisted / isolated linkers (v1 commit, v2 deliberate verify-failure
+   rollback, `previousUsable:true`, `targetUntouched:true`, digest identical,
+   exact on-disk selected fingerprint/order). `absolutizeStagedLockfile`
+   now rewrites package and snapshot key lines separately from value lines,
+   and serializes an entire `file:` reference as one scalar (quote BEFORE
+   `file:` in flow values, never `file:'/…'`); the real emitted/rebased lock
+   forms and target-depth frozen install were exercised by the driver.
+2. **Interrupted removal and direction-aware undo compensation.** A monitored
+   mid-apply removal is transaction-owned only when the slot is physically
+   absent: a manifest-less directory populated independently with a local note
+   is a newer state and survives quit recovery (`R13-2`); the genuine empty
+   slot in `R12-1b` still restores. A pending undo's compensation accepts
+   either exact physical image (the undo target before image or the committed
+   after image); an exact v1→v2 replacement undone to v1 can be rolled forward
+   to v2 (`R13-2b`), while later v9 occupants stay refused (`R12-1a`, `R11-1b`).
+3. **Pending undo completion proof.** Before clearing an undo journal, recovery
+   requires the approved control bytes/modes and portable inverse state, then
+   directly checks every affected physical slot against its undo target image
+   and verifies the typed row/inventory proof. A newer workspace and portable
+   edit are preserved with the journal pending (`R13-3`); an untracked v9
+   directory inventory omits is also refused (`R13-3b`).
+4. **Deferred unset-only before-image.** `effects.deferredPlan.unset` now
+   persists `beforeLeaves` at deferral for unset-only rows, and replay
+   compares the approved before-image before the writer. A later local
+   `providers.zai.reasoning=max` survives a deferred unset with structured
+   `deferred-conflict/unset` and the journal pending (`R13-4`). Legacy
+   deferred unsets without a persisted before-image fail closed with the
+   same structured conflict rather than adopting a current value.
+5. **Built-ins-only later Host.** A genuine adapter-shaped inventory may
+   contain no third-party `loadedOriginVerified` records: active built-ins
+   carry `loadedEvidence:'built-in'` and `loadedOriginVerified:false`. Such an
+   observation now satisfies independent Host/profile/boot evidence for a
+   file/config-only transaction (`R13-5`); the bare disk DTO remains refused
+   (`R12-3`), and affected third-party slots still require loaded-origin proof.
+
+P2. **Self-contained fixtures and corrected provenance.** `R12-6b` now packs
+   the tarball from checked-in `test/desktop/host-fixture/fixture-packages/v1`
+   rather than relying on `/tmp/m5-host-r23`; the product driver remains
+   unmodified for the shared-root matrix. The R12 overlay count above is
+   corrected to eight distinct committed tests, 6 failed / 2 passed on the
+   exact parent (`R12-6b` and `R12-P2b` passed unchanged).
+
+### R13 exact-tip real runs
+
+- Fixture rebuilt from `c39ce5f`: tarball SHA-256
+  `e3a3a4e80bd54758a784a1027014c1257e5332cdf963aa0d39fd0b4c5efef734`
+  (`/tmp/m5-host-r25/m5hostsmoke-1.0.0-rc.1.tgz`).
+- Real isolated packaged rc.5 fixed owner endpoint `{args:{}}`, HTTP 200:
+  v1 committed (verification ok), v1b same-version reinstall committed
+  (verification ok), broken v2 `install-failed` rolled back
+  `previousUsable:true`; final active order `base, web, m5host-fixture`. Real
+  packaged Host evidence is distinct from the synthetic Host fixture tests.
+- The shared-root matrix uses an independently packed disposable local tarball
+  and the complete product driver, app-bundled pnpm 11.28.5, no real user
+  profile/data/server; `run local` / `run, local` × hoisted / isolated all
+  committed v1 and rolled back the deliberately failed v2 with identical
+  profile digest and selected package order. The real packaged Host smoke is
+  distinct from synthetic Host fixture proofs (`R13-4`, `R13-5`).
+- M6's string-only pending digest gate remains a separately tracked integration
+  dependency at M6 tip `d9aca146`; this M5 branch does not claim M6 completion.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
