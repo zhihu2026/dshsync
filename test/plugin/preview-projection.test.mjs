@@ -66,6 +66,9 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
           { area: 'file', reason: 'private-profile', path: 'skills/example/linked-profile.yml' },
           { area: 'config', key: 'plugin-config:llm#apiKey', reason: 'device-local-field' },
           { area: 'plugin', name: 'example-plugin', reason: 'not-installed', value: 'should-not-surface' },
+          { area: 'file', reason: 'private-profile/x', key: 'file:/Users/private/secret' },
+          { area: 'file', reason: 'hardlink-unverified', name: '../../etc/passwd' },
+          { area: 'host', reason: 'unknown-area' },
         ],
         message: 'the projection omitted a changed protected file',
       }
@@ -83,7 +86,8 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
     { area: 'file', reason: 'private-profile' },
     { area: 'config', key: 'plugin-config:llm#apiKey', reason: 'device-local-field' },
     { area: 'plugin', name: 'example-plugin', reason: 'not-installed' },
-  ], 'safe codes/categories/identifiers only; no path or values')
+    { area: 'file', reason: 'hardlink-unverified' },
+  ], 'safe codes/categories/identifiers only; malformed code/key/name and unknown area are dropped')
   assert.equal(JSON.stringify(value).includes('/Users/private'), false)
   assert.deepEqual(coordinator.calls.at(-1), ['apply', { revision: 'rev-1', choices: [], seed: false, confirmFirstPull: false }])
 })

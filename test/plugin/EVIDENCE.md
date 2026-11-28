@@ -798,9 +798,11 @@ root was removed; no user DSH/DAV/profile was read or written.
 
 M8's B first adoption returned `blocked/projection-incomplete` after the apply
 projection dropped M6's `refusals`, leaving no reason codes. `projectResult`
-now carries a bounded `refusals` array with only `area`, `reason`, logical
-`key`/`name`/`category`; `path`, `value` and any other member are dropped and
-strings are secret-redacted. The page's apply notice appends the refusal codes
+now carries a bounded (20) `refusals` array with only a known `area`, a
+shape-validated `reason` code, and shape-validated logical `key`/`name` plus a
+known `category`; `path`, `value` and any other member are dropped, malformed
+identifiers (any absolute/`..`/backslash shape, unknown area, invalid code) are
+dropped, and strings are secret-redacted. The page's apply notice appends the refusal codes
 (`area:reason`), so the owner sees why the plan was blocked without physical
 paths or values. Regression: a blocked apply preserves safe identifiers, drops
 path/value, and the client notice shows the codes only. Suite **107/107**.

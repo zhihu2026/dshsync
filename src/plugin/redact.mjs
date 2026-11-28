@@ -80,6 +80,39 @@ export function projectSettings(settings, secrets = []) {
   return out
 }
 
+const REFUSAL_AREAS = new Set(['file', 'config', 'plugin', 'setting', 'skill', 'instruction'])
+const REFUSAL_CATEGORIES = new Set(['plugin', 'instruction', 'skill'])
+const REFUSAL_CODE = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+const LOGICAL_KEY = /^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9@._#-]+(?:\/[A-Za-z0-9@._#-]+){0,8}$/u
+const LOGICAL_NAME = /^@?[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$/u
+const MAX_REFUSALS = 20
+
+function logicalRefusalValue(value, pattern) {
+  return typeof value === 'string'
+    && value.length <= 300
+    && !value.includes('..')
+    && !value.includes('\0')
+    && !value.includes('\\')
+    && pattern.test(value)
+    ? value
+    : undefined
+}
+
+/** Allow only a known area/code plus a validated logical key or name; paths are never forwarded. */
+function projectRefusal(entry, secrets) {
+  if (!isPlainObject(entry)) return null
+  if (!REFUSAL_AREAS.has(entry.area)) return null
+  const reason = logicalRefusalValue(entry.reason, REFUSAL_CODE)
+  if (reason === undefined) return null
+  const out = { area: entry.area, reason: redactText(reason, secrets) }
+  const key = logicalRefusalValue(entry.key, LOGICAL_KEY)
+  if (key !== undefined) out.key = redactText(key, secrets)
+  const name = logicalRefusalValue(entry.name, LOGICAL_NAME)
+  if (name !== undefined) out.name = redactText(name, secrets)
+  if (REFUSAL_CATEGORIES.has(entry.category)) out.category = entry.category
+  return out
+}
+
 export function projectResult(result, secrets = []) {
   if (!isPlainObject(result)) return null
   const out = pickKeys(result, RESULT_KEYS, secrets)
@@ -87,7 +120,7 @@ export function projectResult(result, secrets = []) {
   if (isPlainObject(result.pending)) out.pending = pickKeys(result.pending, ['kind', 'reason', 'headGeneration', 'attemptedRevisionId'], secrets)
   if (isPlainObject(result.changed)) out.changed = pickKeys(result.changed, ['local', 'remote', 'applied', 'skipped', 'conflicts'], secrets)
   if (isPlainObject(result.replacement)) out.replacement = sanitizeValue(result.replacement, secrets, 2)
-  if (Array.isArray(result.refusals)) out.refusals = result.refusals.map(entry => pickKeys(entry, ['area', 'reason', 'key', 'name', 'category'], secrets, 2))
+  if (Array.isArray(result.refusals)) out.refusals = result.refusals.slice(0, MAX_REFUSALS).map(entry => projectRefusal(entry, secrets)).filter(entry => entry !== null)
   if (Array.isArray(result.keys)) out.keys = result.keys.map(key => redactText(String(key), secrets))
   return out
 }
