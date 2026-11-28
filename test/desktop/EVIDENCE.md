@@ -84,6 +84,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R7 GREEN (after the reviewer-g fixes, from committed `2284bfc`):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 154
+# pass 154
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -757,6 +766,62 @@ The R6 suite is 145/145 at `880f589`.
   transaction with AGENTS + skill commits and materializes both files
   (`R6-10`); the B adoption unknown is M6's zero-write/guard path, and M6
   c0af466 added `no-file-effects` refusal plus request summaries.
+
+## R7 review fixes (reviewer-g 8 P1 items)
+
+The R7 suite is 154/154 at `2284bfc`.
+
+1. **Writer-boundary activation modes.** Same-version proof baseline is rebuilt
+   from the pre-write inventory (post-staging), so staging-side reloads cannot
+   satisfy the Host write. Advance proof is required only for same-boot apply;
+   later-boot recovery uses loaded-origin proof and offline uses disk proof, so
+   regenerated tokens or a new boot do not reject valid restarts. Tests:
+   `R6-1`, real Host v1b, offline disk driver.
+2. **In-lock typed shape and in-flight before images.** Ancestor shape is
+   checked inside the ConfigEditor callback; apply refuses a newly appearing
+   scalar, undo/rollback refuse third state, and a ConfigEditor refusal before
+   its callback rolls back the untouched row and clears the journal. Offline
+   row effects now journal the same presence-aware leaf list and offline undo
+   mutates only those leaves. Tests: `R6-3`, `R7-2b`, `R4-3`.
+3. **Offline package images and backup ownership.** Offline undo verifies the
+   installed after fingerprint before any write and refuses `package-third-state`;
+   restart-recovered commits keep their byte backup for a later undo. Tests:
+   `R7-3`, `R7-3b`.
+4. **Pinned YAML policy everywhere.** Quoted top-level `allowBuilds`, flow maps
+   including empty `{}`, inline comments and duplicate detection use one parser;
+   offline undo restores the exact prior pending/absent approval line instead of
+   deleting it. Tests: `R7-3c`, `R7-4`, `R6-6`.
+5. **Reachable protected order.** Preflight computes the minimal suffix toggle
+   set; a protected/built-in layer after the touched package refuses before
+   mutation; contiguous restorable tails are recomposed before verification;
+   only the necessary bundle set is journaled. Tests: `R7-5`, `R6-7`, `R6-7b`.
+6. **Mode and lock-boundary recovery proof.** Journal after modes are recorded;
+   recovery rechecks control text, modes and portable after-images inside the
+   writer lock and preserves a newer mode/edit (`control-file-third-state`).
+   Tests: `R7-6`, `R6-8`.
+7. **Running Host/mode evidence.** Restart activation requires an alive
+   `runningHost.pid`, pinned version and loaded inventory; config-only pending no
+   longer commits from disk; a live journal recovered through an offline
+   transaction refuses `host-mode-mismatch` before effects. Tests: `R7-7`,
+   `R6-9`.
+8. **Separate semantic binding.** `apply.semanticIdentity` persists the caller's
+   approved/expected digests separately from raw profile digests; `status()` and
+   `recover({expectedTransaction})` compare `approvedLocalDigest`, `state` and
+   `startedAt` before and inside the lock. Tests: `R7-8`, `R6-11`.
+
+### R7 exact-tip real runs
+
+- Fixture rebuilt from `2284bfc`: SHA-256
+  `f2a1c65092d5b53cb71be4e7035243d4adf1050c351c035754c018182943df52`.
+- Real isolated packaged rc.5 fixed owner action `{args:{}}`, HTTP 200: v1
+  committed; same-version reinstall committed under the writer-boundary baseline;
+  broken v2 install-failed/rolled-back (`previousUsable:true`); owner inventory
+  still v1 active in base/web/v1 order.
+- Bundled-pnpm offline driver, hoisted and isolated (`nodeLinker: isolated`)
+  linker layout: v1 committed; v2 verify-failed rolled back
+  `previousUsable:true`, `targetUntouched:true`, identical digest/order, disk
+  proof only.
+- No real user credentials/files/NAS/DAV or user profile touched.
 
 ## Known limits
 
