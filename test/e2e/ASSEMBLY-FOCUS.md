@@ -171,3 +171,18 @@ Fresh empty DAV, managed wrapper omitted from focused runs.
 `
 
 B adoption retest additions (pending fixed pin): plain preview must be read-only with real head/confirmation, a supplied wrong `expectedHeadGeneration` stays stale, adoption updates local bytes with no remote revision change.
+
+
+## Seventh focused run (M7 db0ce91, M6 cfd7a88)
+
+Pins: M7 `db0ce91`, M4 `fd049de`, M5 `c377b5f`, M6 `cfd7a88`, M10 main
+`f727960`, plan `ff10882`. Fresh empty DAV.
+
+- PASS M7 native helper in package (`S11`: mode 0755, SHA-256 `3e981e68…`).
+- PASS F0 and A-side explicit bidirectional seed (plan ready, seed applied,
+  archive marker verified).
+- FAIL F1 at B first adoption: `apply` → `{status:'blocked',code:'projection-incomplete',
+  message:'本机应用被拒绝，本机未修改。', replacement:{localCount:0,remoteCount:0,keys:[]},
+  headGeneration:'ff224b84-…'}`. M6 `desktop-port.mjs` rejects when projected file
+  omissions overlap changed/deleted files; the DTO does not expose the refusal
+  reasons, so the exact omission is hidden. F2/P2 held; no further mutations.

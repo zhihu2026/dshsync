@@ -380,7 +380,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         assert(compareScopes(localBeforeB.scopes, session.stateOf(session.b).scopes).equal,
           'follower preview mutated local bytes')
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
-        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}`)
+        assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}: ${JSON.stringify(pulled ?? null).slice(0, 1200)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
         const afterA = await session.rpcA.status()
         const afterB = await session.rpcB.status()

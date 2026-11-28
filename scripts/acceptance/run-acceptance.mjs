@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { randomBytes } from 'node:crypto'
 
 import { createRunRoot, removeRunRoot } from './lib/run-root.mjs'
 import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/report.mjs'
@@ -26,7 +26,6 @@ import {
   loadSnapshotModule, assertPortableLeaf, assertNonPortableFileSource, assertPortableRegistrySource,
   findManagedRow, effectiveLeafValue,
 } from './lib/policy-fixture.mjs'
-import { appendFileSync, readFileSync } from 'node:fs'
 import {
   createProductRpc, createProductSession, runProductDrivers,
   PRODUCT_SCENARIO_DRIVERS, PENDING_SCENARIOS, PENDING_TITLES, PLANNED_SCENARIO_IDS, REQUIRED_ENDPOINTS, probeContractReadOnly,
@@ -270,6 +269,28 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       { source: 'observed', detail: `endpoints ${String(contracts[0].endpoints.length)}; coordinator module present=${String(contracts[0].coordinatorPresent)}; bundle platforms=${JSON.stringify(contracts[0].platformBundle)}` },
       { source: 'derived', detail: 'version and endpoint list are read from the installed package source, not a copied contract' },
     ],
+  })
+  const nativePath = join(contracts[0].packageDir, 'src', 'snapshot', 'native', 'anchor-read')
+  let nativeEvidence
+  try {
+    const stat = statSync(nativePath)
+    const sha256 = createHash('sha256').update(readFileSync(nativePath)).digest('hex')
+    const expected = process.env.DSH_SYNC_ACCEPTANCE_NATIVE_SHA256
+      ?? '3e981e68f4db012d3f878c16acb0bc6567c38c07c74088931a06e72c7fb526df'
+    nativeEvidence = { present: true, mode: stat.mode & 0o777, sha256, expected, ok: (stat.mode & 0o777) === 0o755 && sha256 === expected }
+  } catch (error) {
+    nativeEvidence = { present: false, reason: error instanceof Error ? error.message : String(error), ok: false }
+  }
+  recordScenario(report, {
+    id: 'S11',
+    title: 'Packaged native anchored-read helper keeps its mode and bytes',
+    status: nativeEvidence.ok ? 'pass' : 'fail',
+    reason: nativeEvidence.ok ? undefined : nativeEvidence.present
+      ? `mode=${String(nativeEvidence.mode)} sha256=${String(nativeEvidence.sha256)}`
+      : `helper missing from package: ${String(nativeEvidence.reason)}`,
+    evidence: [{ source: 'observed', detail: nativeEvidence.present
+      ? `mode ${String(nativeEvidence.mode)}, sha256 ${String(nativeEvidence.sha256)}`
+      : 'src/snapshot/native/anchor-read absent from the installed package' }],
   })
   const clientBundle = await readClientBundle({ contract: contracts[0] })
   recordScenario(report, {
