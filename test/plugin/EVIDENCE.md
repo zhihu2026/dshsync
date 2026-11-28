@@ -763,8 +763,13 @@ Tarball and binary:
   it.
 - `file`: Mach-O universal, `x86_64` + `arm64`; `lipo -info` lists both slices;
   both `LC_BUILD_VERSION` entries report `minos 12.0`.
-- `codesign -dv`: ad-hoc/linker-signed, `Signature=adhoc`; `xattr` shows only
-  `com.apple.provenance`, no `com.apple.quarantine`.
+- `codesign` per slice: arm64 has an ad-hoc/linker-signed CodeDirectory and
+  `LC_CODE_SIGNATURE`, and `codesign --verify --arch arm64` passes; x86_64 has
+  no signature command and no `LC_CODE_SIGNATURE`, so `codesign --verify
+  --arch x86_64` reports it as unsigned and strict fat-file verification fails.
+  `xattr` shows only `com.apple.provenance`, no `com.apple.quarantine`. Runtime
+  execution was observed on arm64 only; the Intel slice is present and
+  structurally valid but its runtime is unverified.
 - `verify-native.sh`: executable, both slices present, `BUILD.sha256` matches
   `anchor_read.c` (`d1963256…8f`) and `anchor-read` (`017b8b56…ad`), matching
   M4's reported `67dd952` hashes. Rebuild reproducibility is M4's claim; M7
@@ -811,3 +816,80 @@ dropped, and strings are secret-redacted. The page's apply notice appends the re
 (`area:reason`), so the owner sees why the plan was blocked without physical
 paths or values. Regression: a blocked apply preserves safe identifiers, drops
 path/value, and the client notice shows the codes only. Suite **107/107**.
+
+
+## 20. Reviewer-b round: adoption, restore receipt, recovery, scheduling and DTO fixes
+
+Exact review commit `4682289`; fixes below are verified through the actual
+owner projection wrapper joined to a real `DshSyncService` and the native page
+controller (`test/plugin/contract-ui.test.mjs`), not a handcrafted client fixture.
+
+1. **Existing-server adoption and category rejoin.** `projectPreview` now
+   preserves `confirmation.firstPullConfirmationRequired` (and the typed
+   `requiredInput`). The client accepts either `firstPullConfirmationRequired`
+   or `requiredInput:'confirmFirstPull'` as the explicit first-pull requirement,
+   labels the switch `Adopt the server snapshot` (distinct from `seed`), and
+   sends `confirmFirstPull:true, seed:false`. Tests cover first
+   `first-join-server-authority` and `category-rejoin` through projection → page
+   render → apply.
+2. **Restore undo receipt.** A successful restore stores the coordinator's
+   `restoreRevision` (local receipt) alongside the server-visible `revision`;
+   `restoreUndo` prefers an explicit receipt, then the coordinator status
+   `restoreRevision`, then the retained local receipt. It never sends the server
+   head revision. A blocked/noop restore no longer overwrites the last
+   successful receipt; the UI's undo-restore action and availability use the
+   local receipt. A real-shaped test asserts server revision and local receipt
+   differ and that the undo call carries only the latter.
+3. **Owner recovery.** New Remote endpoint `recover` (owner-gated, no input). It
+   refuses to call M6 when status shows no pending/unknown transaction, calls
+   `coordinator.recover()` only on explicit owner action, then refreshes
+   `status`, persists the authoritative `undoRevision`/`restoreRevision`, and
+   records the outcome. The page exposes `Recover the unfinished sync` only
+   while the transaction is pending/unknown/restart-required, with a hint that
+   M6 verifies server/local state and never uploads twice.
+4. **One authoritative settings state for automatic effects.** `pollScheduled`
+   is serialized with `updateSettings`/`follow` through one promise queue. Before
+   `automaticTick` it calls M6 `updateSettings(coordinatorSettingsOf(latest
+   local settings))`; if that rebind fails (for example a missing passphrase)
+   the tick is blocked (`settings-reconcile-failed`) and no automatic write runs.
+   The M6 settings mirror callback now maps `intervalMinutes` and the canonical
+   categories array back to M7's `autoIntervalMinutes`/booleans. Tests cover a
+   credential outage then recovery, concurrent settings edit + tick ordering,
+   and a restart that reconciles persisted settings before its first tick.
+5. **Device direction.** The page uses `sync.version.lowerDevice` and authenticated
+   rows: `local` lower → upgrade this device; `remote` lower → name the peer; unknown
+   direction → a separate version-identity message. It never names a newer peer
+   as the device to upgrade. Tests cover both directions and the unknown case.
+6. **Normal success with `transaction:null`.** `recordOutcome` omits optional
+   null fields and the settings normalizer drops a null transaction instead of
+   rejecting it, so an ordinary applied result persists and survives reload/
+   restart.
+7. **Request-local secret isolation.** `run` captures stored + submitted secret
+   values once per call and uses that same list on both the result and exception
+   paths; the shared `operationSecrets` array is gone. A concurrent test keeps
+   a failing credential write's draft redacted while another owner call
+   completes.
+8. **Signature evidence correction.** See the corrected §19.4 per-slice result:
+   arm64 signed and run-verified; x86_64 unsigned and runtime-unverified. Strict
+   fat-file signature verification legitimately fails.
+
+Diagnostic-only additions on top of the reviewed tip: `projectResult` now forwards
+bounded `desktopOutcome` (known status/code/reason, transaction tri-state,
+changed counts, nested `request` counts, no roots/paths/values) and normalizes
+those counts into `requestSummary`. These pins (`40e54f2`, `72e9bd4`) are
+diagnostic for M8 and do not claim M6 `c0af466` acceptance.
+
+Both deliverables at fix tip `906e94c`:
+
+- Dependency-free M7 package (`npm pack --ignore-scripts`): **16 files,
+  44,489 bytes**, SHA-256
+  `dd3170662dce1f2d04f0730df924d6467273d987954f17d90bcd0f066ee962c0`;
+  it intentionally ships no `src/sync`/`src/snapshot`/`src/desktop` modules.
+- Full diagnostic assembly (M7 `906e94c`, M4 `5257d74`, M5 `6a80e4c`, M6
+  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 273,912 bytes**,
+  SHA-256 `535e7bd3865c94bd4a2228c701afe177911138b991c76d0450257b3dca1bcb47`;
+  `src/snapshot/native/anchor-read` `-rwxr-xr-x`, sha `017b8b56…ad`.
+
+Exact suite **119/119**. M4/M5/M6 remain unmerged at this diagnostic pin; M8
+owns the merged two-desktop acceptance, including the native page adoption and
+restore-undo paths.
