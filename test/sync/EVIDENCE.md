@@ -757,3 +757,28 @@ MATRIX_EXPECT=legacy node --test test/sync/m25-m13-integration.harness.mjs
 默认 harness 在 `7b8ffec` 上 **230/230**；在旧候选 `f9dbfca` 上默认期望 **3 条失败**（正是普通证明缺失的三例），而 `MATRIX_EXPECT=legacy` 下 **8/8** 通过。这说明默认套件确实能捕获 M13 回归。
 
 否定例仍独立保留：独立编辑的独立尝试不被认领、旧 pin 的 `desktop-commit-unproven`、陈旧 raw 的 `desktop-after-image-unverified`。
+
+## R27（预绑定普通提交的证据边界）证据
+
+复现目录 `/tmp/m6-red`（engine 取自精确父提交 `01e76a0`，`shasum` 与 `git show 01e76a0:src/sync/engine.mjs` 一致，其余为当前测试与 `7b8ffec` 精确归档的 M4/M5 端口）。
+
+新增 `test/sync/m27-prebound-fallback.harness.mjs`，10 条用例全部使用普通临时 fixture（`makeFixture` 的一次性 profile、loopback DAV、真实 M4/M5 端口），覆盖塔台要求的四类形状：
+
+1. **现代 unverified**：`lastCommitted.proof` 存在但 `verificationState='unverified'` → 保持 pending，`desktop-commit-unproven`，基线与撤销不推进。
+2. **现代缺 proof**：Desktop 报告提交但不带 proof → 保持 pending，`desktop-commit-unproven`。父提交会把它当成已完成并清掉 WAL。
+3. **现代 proof 陈旧**：proof 的 raw after 与当前控制镜像不符 → `desktop-after-image-unverified`，保持 pending。
+4. **已绑定旧记录**：无调用标识的旧 WAL 记录，保留原身份与原镜像门禁 —— 有可读当前镜像时按镜像相等结案；只有历史前像时，仅当 `desktopRawBeforeDigest === approvedTransactionDigest` 才结案；前像不符则保持 pending。
+5. **状态不可读**：Desktop status 抛错 → `desktop-status-failed`，记录保留。
+6. **旧记录的镜像不可读 / 失配**：不得回退到历史前像，保持 pending。
+
+父提交 `01e76a0` 上 **10 条中 4 条失败**（现代三例 + 旧记录前像不符），修复后 **10/10 通过**。
+
+修复（`src/sync/engine.mjs`）：预绑定分支不再仅凭事务 ID 结案。
+
+- 带**每次调用标识**的记录，只要 Desktop 报告 `lastCommitted.proof`，该证明即裁决：verified 才通过，unverified / 无法关联 / 读回当前控制镜像不匹配一律保持待核对，**不退化为绑定 ID**。
+- 没有 proof 可查时（真正的旧记录，或写该提交的 Desktop 早于证明协议），记录保持自己的身份与 raw 镜像门禁：需要可读且等于记录值的当前控制镜像；无调用标识的旧记录另有历史前像这一条确证路径。
+- **无调用标识的旧记录即使面对会报告 proof 的 Desktop，也只按原身份与原镜像门禁结案**，不被现代证明改判、不铸新证明；真正的 deferred receipt 路径完全未改动。
+
+与 M13 的契约协调（经 tower）：M13 侧采用「持久普通证明协议标记存在 ⇒ `lastCommitted.proof` 必定 verified 或 unverified，只有 M13 之前的普通记录才省略 proof」的形状；M6 侧据此把「proof 存在」视为现代写者，「proof 缺失」视为旧协议，二者不再靠 `semanticIdentity` 猜测。公开 DTO 不新增字段、不透露内部证明。
+
+既有断言调整：`m20`/`m22`/`m23` 三处断言结案 code 为 `desktop-commit-verified`，现在普通提交由证明结案，code 为更强的 `desktop-commit-proof-verified`；这三处放宽为二者皆可（与 `m25`、`reviewer-l` 一致），行为未退化。

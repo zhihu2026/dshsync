@@ -2312,6 +2312,19 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether the operation is a legacy durable record that predates the
+   * per-call attempt identity.
+   *
+   * A legacy record carries no attempt identity, so its journal matched only
+   * the bare plan revision and its raw after-image came from the same
+   * offline activation path. It is still honoured, but only through the
+   * legacy evidence rules — never through the modern ordinary proof path.
+   */
+  function isLegacyBoundRecord(op) {
+    return typeof op.desktopAttemptId !== 'string' || op.desktopAttemptId.length === 0;
+  }
+
+  /**
    * Whether the operation holds an identity that was observed for this call:
    * the writer's own transaction id, or a verified journal.
    */
@@ -2320,7 +2333,7 @@ export function createSyncEngine(ports = {}) {
     if (op.desktopIdentitySource === 'writer' || op.desktopIdentitySource === 'journal') return true;
     // A legacy durable record has no source field; it only ever carried an
     // identity that its own call observed.
-    return typeof op.desktopAttemptId !== 'string' || op.desktopAttemptId.length === 0;
+    return isLegacyBoundRecord(op);
   }
 
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
@@ -3922,16 +3935,41 @@ export function createSyncEngine(ports = {}) {
     if (committed && bound && committed.transactionId === op.desktopTransactionId && committed.state === 'committed') {
       // A normal Desktop commit whose transaction identity this operation
       // already holds. The identity must have been observed for this call —
-      // the writer's own id, or a verified journal — and the raw after-image
-      // the commit produced is compared with the live control image.
+      // the writer's own id, or a verified journal.
       if (!hasTrustedIdentity(op)) return { ok: false, code: 'desktop-commit-unproven', landed: true };
-      const recorded = typeof op.desktopRawAfterDigest === 'string' ? op.desktopRawAfterDigest : null;
-      if (recorded !== null && typeof desktop.localDigest === 'function') {
-        let controlDigest;
-        try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
-        if (controlDigest !== recorded) return { ok: false, code: 'desktop-after-image-unverified', landed: true };
+      const legacyRecord = isLegacyBoundRecord(op);
+      // A per-call record completed by a Desktop that reports an ordinary
+      // proof must be proven by that proof: verified or not, it never degrades
+      // into accepting the bound id, and an unusable proof stays pending.
+      if (!legacyRecord && committed.proof !== undefined) {
+        const proof = await correlatedCommitProof(op, desktopStatus);
+        return { ok: proof.ok, code: proof.code, landed: true };
       }
-      return { ok: true, code: 'desktop-commit-verified', landed: true };
+      // A record without a proof to consult — a genuine legacy record, or a
+      // per-call record completed by a writer that predates the proof
+      // contract — keeps its own identity and raw-image gate. A legacy record
+      // is never re-proven by the modern contract; it keeps the gate it was
+      // bound with.
+      const recorded = typeof op.desktopRawAfterDigest === 'string' ? op.desktopRawAfterDigest : null;
+      if (recorded !== null) {
+        if (!isDigestValue(recorded)) return { ok: false, code: 'desktop-commit-unproven', landed: true };
+        if (typeof desktop.localDigest !== 'function') return { ok: false, code: 'desktop-local-digest-unavailable', landed: true };
+        let controlDigest = null;
+        try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
+        if (!isDigestValue(controlDigest)) return { ok: false, code: 'desktop-local-digest-unavailable', landed: true };
+        if (controlDigest !== recorded) return { ok: false, code: 'desktop-after-image-unverified', landed: true };
+        return { ok: true, code: 'desktop-commit-verified', landed: true };
+      }
+      // A legacy record without a recorded after-image is only accepted through
+      // the verified historical before-image that bound it, and only when the
+      // record really predates the per-call attempt identity.
+      if (legacyRecord
+        && typeof op.desktopRawBeforeDigest === 'string' && op.desktopRawBeforeDigest.length > 0
+        && typeof op.approvedTransactionDigest === 'string' && op.approvedTransactionDigest.length > 0
+        && op.desktopRawBeforeDigest === op.approvedTransactionDigest) {
+        return { ok: true, code: 'desktop-commit-verified', landed: true };
+      }
+      return { ok: false, code: 'desktop-commit-unproven', landed: true };
     }
     // An ordinary commit that this operation never observed is only proven by
     // M13's correlated proof.

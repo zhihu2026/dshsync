@@ -227,7 +227,7 @@ test('the recovery settles an activated ordinary M5 write and allows a later und
   assert.equal(journal.rawAfterDigest, await transaction.localDigest());
   failStatus = false;
   const recovered = await coordinator.recover({ runningHostProvider: activation(files) });
-  assert.equal(recovered.code, 'desktop-commit-verified', JSON.stringify(recovered));
+  assert.ok(['desktop-commit-proof-verified', 'desktop-commit-verified'].includes(recovered.code), JSON.stringify(recovered));
   const status = await transaction.status();
   assert.equal(status.transaction, null);
   assert.equal(status.lastCommitted.transactionId, journal.id);

@@ -255,7 +255,7 @@ test('an ordinary restored-file undo is recovered offline without any DAV call',
   const offlinePeers = { ...world.peerRegistries[B], list: unreachable('peer list') };
   const recovered = await engine(world, wrapped, offlineStore, offlinePeers).recover();
   const state = await world.stateOf(B);
-  assert.equal(recovered.code, 'desktop-commit-verified');
+  assert.ok(['desktop-commit-proof-verified', 'desktop-commit-verified'].includes(recovered.code), JSON.stringify(recovered));
   assert.deepEqual(calls, []);
   assert.equal(writes, 1);
   assert.equal(state.operation, null);

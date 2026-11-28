@@ -166,7 +166,7 @@ for (const failFirstStatus of [false, true]) {
     assert.equal((await world.stateOf(B)).operation.desktopTransactionId ?? null, failFirstStatus ? null : journal.id);
     failuresOn = false;
     const recovered = await engine(world, wrapped).recover({ runningHostProvider: activation(files) });
-    assert.equal(recovered.code, 'desktop-commit-verified');
+    assert.ok(['desktop-commit-proof-verified', 'desktop-commit-verified'].includes(recovered.code), JSON.stringify(recovered));
     const desktopStatus = await transaction.status();
     assert.equal(desktopStatus.transaction, null);
     assert.equal(desktopStatus.lastCommitted.transactionId, journal.id);
