@@ -545,3 +545,12 @@ planned for test cleanup.
   profiles; otherwise the run is listed as unverified and contributes nothing,
   while blocked/failed cases stay visible. The runner records
   `report.install` and `report.packaging` (per-profile client bundle digest).
+- Attach-only mode prepared (no launch/quit/relaunch): `lib/attach.mjs` reads
+  the process and listener tables only, finds already-running Desktop instances
+  under one acceptance root, identifies each instance's own `--user-data-dir`
+  and its owner Host process plus the single listening port it owns, and
+  validates the pair. A missing owner host, a shared user-data directory, a
+  shared port, a duplicate instance or an instance outside the acceptance root
+  is reported as a concrete blocker; the user instance is never a candidate
+  because the acceptance root is required. Nothing in this path launches,
+  stops, signals or writes to a process.
