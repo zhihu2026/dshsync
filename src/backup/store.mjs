@@ -107,7 +107,7 @@ export function createBackupArchiveStore({
   }
 
   function cacheKey(entry) {
-    return `${entry.id}\u0000${entry.mtimeMs}\u0000${entry.sizeBytes}`;
+    return `${entry.id}\u0000${entry.mtimeMs}\u0000${entry.sizeBytes}\u0000${entry.ino}\u0000${entry.dev}`;
   }
 
   function cachedClassification(candidate) {
@@ -167,6 +167,8 @@ export function createBackupArchiveStore({
         digest8: parsed.digest8,
         sizeBytes: info.size,
         mtimeMs: info.mtimeMs,
+        ino: info.ino,
+        dev: info.dev,
       });
     }
     candidates.sort((left, right) => (
@@ -208,11 +210,25 @@ export function createBackupArchiveStore({
     }
     const bytes = await readFile(path);
     const classification = await classify({ bytes, name: id });
+    const identity = {
+      id,
+      path,
+      sizeBytes: bytes.length,
+      mtimeMs: info.mtimeMs,
+      ino: info.ino,
+      dev: info.dev,
+    };
+    rememberClassification(identity, {
+      status: classification.status,
+      reason: classification.reason,
+      ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
+    });
     return {
       ...parsed,
       path,
       bytes,
       sizeBytes: bytes.length,
+      identity,
       classification,
     };
   }
@@ -284,21 +300,53 @@ export function createBackupArchiveStore({
     throw new BackupError('BACKUP_NAME_EXHAUSTED', 'could not find a free backup version name');
   }
 
-  async function pruneOwned(retain, protectId) {
+  function sameIdentity(left, right) {
+    const rightSize = right.sizeBytes === undefined ? right.size : right.sizeBytes;
+    return left.ino === right.ino
+      && left.dev === right.dev
+      && left.sizeBytes === rightSize
+      && left.mtimeMs === right.mtimeMs;
+  }
+
+  function classificationMeta(classification) {
+    return {
+      status: classification.status,
+      reason: classification.reason,
+      ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
+    };
+  }
+
+  async function pruneOwned(retain, protect) {
     if (!Number.isSafeInteger(retain) || retain < 1) {
       throw new BackupError('INVALID_RETENTION', 'backup retention must be a positive integer');
     }
-    const entries = await list();
-    if (entries.some((entry) => entry.status === 'unclassified')) {
+    const candidates = await collectCandidates();
+    if (candidates.length > classificationLimit) {
       return { pruned: [], retained: 0, failures: [], skipped: 'classification-limit' };
     }
+
+    const entries = [];
+    for (const candidate of candidates) {
+      let classification;
+      if (protect !== undefined
+        && candidate.id === protect.id
+        && protect.classification.status === 'ok'
+        && sameIdentity(candidate, protect.identity)) {
+        classification = classificationMeta(protect.classification);
+      } else {
+        classification = await classifyCandidate(candidate, { cache: false });
+      }
+      rememberClassification(candidate, classification);
+      entries.push({ ...candidate, ...classification });
+    }
+
     const identified = entries.filter((entry) => entry.status === 'ok');
-    const protectedEntry = protectId === undefined
+    const protectedEntry = protect === undefined
       ? undefined
-      : identified.find((entry) => entry.id === protectId);
+      : identified.find((entry) => entry.id === protect.id);
     let kept;
     if (protectedEntry !== undefined) {
-      const others = identified.filter((entry) => entry.id !== protectId);
+      const others = identified.filter((entry) => entry.id !== protect.id);
       kept = [protectedEntry, ...others.slice(0, Math.max(0, retain - 1))];
     } else {
       kept = identified.slice(0, retain);
@@ -308,6 +356,11 @@ export function createBackupArchiveStore({
     const pruned = [];
     const failures = [];
     for (const entry of removed) {
+      const current = await lstatOrNull(entry.path);
+      if (current === null || !current.isFile() || !sameIdentity(entry, current)) {
+        failures.push({ id: entry.id, reason: 'identity-changed' });
+        continue;
+      }
       try {
         await unlink(entry.path);
         pruned.push(entry.id);
@@ -334,27 +387,54 @@ export function createBackupArchiveStore({
     };
   }
 
-  async function commit(bytes, { createdAt, retain }) {
+  async function commit(bytes, {
+    createdAt,
+    retain,
+    settingsProvider,
+    requireEnabled = false,
+  } = {}) {
     const guard = await acquireCoordinator();
     if (guard === null) {
       throw new BackupError('BACKUP_BUSY', 'another backup writer holds the folder coordinator');
     }
     try {
+      let activeSettings = null;
+      let activeRetain = retain;
+      if (settingsProvider !== undefined) {
+        activeSettings = await settingsProvider();
+        if (requireEnabled && (!activeSettings.enabled || activeSettings.frequency === 'off')) {
+          return {
+            record: null,
+            durability: null,
+            prune: { pruned: [], retained: 0, failures: [], skipped: null },
+            skipped: 'scheduling-disabled',
+            activeSettings,
+          };
+        }
+        if (Number.isSafeInteger(activeSettings.retain) && activeSettings.retain >= 1) {
+          activeRetain = activeSettings.retain;
+        }
+      }
+
       const record = await publish(bytes, { createdAt });
       let prune = { pruned: [], retained: 0, failures: [], skipped: null };
       let skipped = null;
       if (!record.durability.durable) {
         skipped = 'durability-unconfirmed';
       } else {
-        const replacement = await classifyVersion(record.id);
-        if (replacement.status !== 'ok') {
+        const replacement = await inspectVersion(record.id);
+        if (replacement.classification.status !== 'ok') {
           skipped = 'replacement-unverified';
         } else {
-          prune = await pruneOwned(retain, record.id);
+          prune = await pruneOwned(activeRetain, {
+            id: record.id,
+            identity: replacement.identity,
+            classification: replacement.classification,
+          });
           skipped = prune.skipped;
         }
       }
-      return { record, durability: record.durability, prune, skipped };
+      return { record, durability: record.durability, prune, skipped, activeSettings };
     } finally {
       await guard.release();
     }
@@ -392,14 +472,69 @@ export function createBackupArchiveStore({
     };
   }
 
-  async function latestCreatedAt() {
+  async function withCoordinator(fn) {
+    const guard = await acquireCoordinator();
+    if (guard === null) {
+      throw new BackupError('BACKUP_BUSY', 'another backup writer holds the folder coordinator');
+    }
+    try {
+      return await fn();
+    } finally {
+      await guard.release();
+    }
+  }
+
+  async function latestValidVersion() {
     const candidates = await collectCandidates();
     const bound = Math.min(candidates.length, classificationLimit);
     for (let index = 0; index < bound; index += 1) {
       const classification = await classifyCandidate(candidates[index], { cache: true });
-      if (classification.status === 'ok') return candidates[index].createdAt;
+      if (classification.status === 'ok') {
+        return {
+          status: 'ok',
+          createdAt: candidates[index].createdAt,
+          id: candidates[index].id,
+          scanned: index + 1,
+          total: candidates.length,
+          limit: classificationLimit,
+        };
+      }
     }
-    return null;
+    for (let index = bound; index < candidates.length; index += 1) {
+      const cached = cachedClassification(candidates[index]);
+      if (cached !== null && cached.status === 'ok') {
+        return {
+          status: 'ok',
+          createdAt: candidates[index].createdAt,
+          id: candidates[index].id,
+          scanned: bound,
+          total: candidates.length,
+          limit: classificationLimit,
+          fromVerifiedCache: true,
+        };
+      }
+    }
+    if (candidates.length <= classificationLimit) {
+      return {
+        status: 'empty',
+        createdAt: null,
+        scanned: candidates.length,
+        total: candidates.length,
+        limit: classificationLimit,
+      };
+    }
+    return {
+      status: 'inconclusive',
+      createdAt: null,
+      scanned: bound,
+      total: candidates.length,
+      limit: classificationLimit,
+    };
+  }
+
+  async function latestCreatedAt() {
+    const result = await latestValidVersion();
+    return result.status === 'ok' ? result.createdAt : null;
   }
 
   return Object.freeze({
@@ -410,5 +545,7 @@ export function createBackupArchiveStore({
     readEnvelope,
     exportVersion,
     latestCreatedAt,
+    latestValidVersion,
+    withCoordinator,
   });
 }

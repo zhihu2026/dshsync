@@ -23,7 +23,7 @@ function validPassphrase(passphrase) {
 
 /**
  * Asynchronous envelope authentication using M2's exported seal header,
- * parameters and limits but the non-blocking crypto.pbkdf2 API, so routine
+ * parameters and limits but the non-blocking Node `pbkdf2` API, so routine
  * Desktop list/cadence scans do not occupy the event loop for each version.
  * The M2 seal module itself is not modified.
  */
@@ -104,6 +104,20 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
     }
     if (error instanceof ZipError) return malformed(error.code, error.message);
     throw error;
+  }
+
+  const manifestEntry = entries.find((entry) => entry.path === 'snapshot.json');
+  if (manifestEntry !== undefined) {
+    let rawManifest;
+    try {
+      rawManifest = JSON.parse(Buffer.from(manifestEntry.data).toString('utf8'));
+    } catch {
+      return malformed('INVALID_MANIFEST', 'snapshot.json is not valid JSON');
+    }
+    if (Object.prototype.hasOwnProperty.call(rawManifest, 'omissions')
+      && !Array.isArray(rawManifest.omissions)) {
+      return malformed('INVALID_METADATA', 'explicit snapshot omissions must be an array');
+    }
   }
 
   let snapshot;

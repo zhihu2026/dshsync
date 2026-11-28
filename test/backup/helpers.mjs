@@ -174,6 +174,7 @@ export async function makeBackupService(t, options = {}) {
     settings: options.settings,
     now: () => new Date(clock.current),
     lockWaitMs: options.lockWaitMs,
+    classificationLimit: options.classificationLimit,
     syncDirectory: options.syncDirectory,
   });
   return { root, directory, clock, service };

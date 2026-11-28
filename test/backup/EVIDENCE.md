@@ -1,4 +1,4 @@
-# M11 evidence — DSHSYNC local encrypted backup options (review round 3)
+# M11 evidence — DSHSYNC local encrypted backup options (review round 4)
 
 Environment: Node v22.22.3 on macOS. No package manifest and no third-party
 dependencies. Sources: `src/backup/*.mjs`; tests: `test/backup/*.test.mjs`.
@@ -89,6 +89,37 @@ The ambiguous lock-directory case (old directory at `.dshsync-backup.lock`)
 is covered by the final GREEN with a bounded test timeout; it was not part of the
 contemporaneous parent run because the parent loops past its deadline there.
 
+### review-c RED on exact parent f8331d8
+
+`review-c.test.mjs` was authored first and run against the reviewed tip
+`f8331d89615c9af696284eb8167e45d44c29b384` using a `git archive` checkout with
+the current test/helper overlay:
+
+```sh
+node --test 'test/backup/review-c.test.mjs'
+```
+
+`/tmp/m11-reviewc-red-final2.log`: **1 pass / 7 fail**. The one pass is the
+settings-read-with-listing-denied coverage case (execute-only directory), which
+is expected to pass before and after. The seven ordinary failures:
+
+```
+not ok 1 - on-disk replacement with the same size and timestamp is not trusted or pruned
+  'ok' !== 'corrupt'
+not ok 2 - retention and direct verification ignore a stale presentation cache
+  direct verify returned corrupt but the cached list still reported ok
+not ok 3 - a stale open service cannot publish or prune after the folder is disabled
+  stale scheduled service published and pruned despite disabled/retain 30
+not ok 4 - settings patches merge over the latest persisted record
+  stale instance reset retain to 7
+not ok 5 - retention uses the current persisted retain value, not the instance snapshot
+  5 versions remained instead of 3
+not ok 6 - an inconclusive capped cadence defers instead of treating the group as empty
+  capped tick ran instead of returning classification-inconclusive
+not ok 7 - explicit null omissions is malformed while omitted omissions stays compatible
+  parent accepted omissions:null as ok with zero omissions
+```
+
 ## GREEN
 
 Final scoped run:
@@ -98,16 +129,16 @@ node --test 'test/backup/*.test.mjs'
 ```
 
 ```
-1..43
-# tests 43
-# pass 43
+1..51
+# tests 51
+# pass 51
 # fail 0
 # cancelled 0
 # skipped 0
 # todo 0
 ```
 
-(`/tmp/m11-scoped-reviewb2.log`.)
+(`/tmp/m11-scoped-reviewc2.log`.)
 
 Full available suite:
 
@@ -116,29 +147,20 @@ node --test 'test/*/*.test.mjs'
 ```
 
 ```
-1..572
-# tests 572
-# pass 569
+1..580
+# tests 580
+# pass 577
 # fail 0
 # cancelled 0
 # skipped 3
 # todo 0
 ```
 
-(`/tmp/m11-full-reviewb.log`.) The 3 skips are the pre-existing stock Apache
+(`/tmp/m11-full-reviewc.log`.) The 3 skips are the pre-existing stock Apache
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
-Committed-tip verification (`git archive` of **9ab60dc** extracted to
-`/tmp/m11-tip4`, no `.git`, no build outputs):
-
-```sh
-cd /tmp/m11-tip4
-node --test 'test/backup/*.test.mjs'   # 43 pass, 0 fail, 0 skipped
-node --test 'test/*/*.test.mjs'        # 572 tests, 569 pass, 3 pre-existing skips, 0 fail
-```
-
-(`/tmp/m11-tip4-scoped.log`, `/tmp/m11-tip4-full.log`.)
+Committed-tip verification is recorded after the final review-c commit below.
 
 ## review-b fixes and their regressions
 
@@ -205,6 +227,43 @@ node --test 'test/*/*.test.mjs'        # 572 tests, 569 pass, 3 pre-existing ski
 8. **Evidence labels corrected.** The green-4 label is 21 tests, green-5/6 are 22;
    review-a RED description now matches `m11-reviewa-red2.log`; this file records
    the review-b RED separately.
+
+## review-c fixes and their regressions
+
+1. **Fresh, identity-checked destructive retention.**
+   `pruneOwned` no longer consumes the presentation `list()` cache. It collects
+   candidates with inode/device/mtime/size, re-reads and re-authenticates each
+   candidate fresh (reusing only the just-published replacement when identity
+   still matches), reconciles the cache with the fresh result, and re-checks
+   inode/device/size/mtime immediately before unlink. Direct `verifyVersion`
+   rewrites the cached status via `inspectVersion`. Regressions: "on-disk
+   replacement with the same size and timestamp is not trusted or pruned",
+   "retention and direct verification ignore a stale presentation cache". The
+   cache key now includes inode/device, so ordinary replacements invalidate it.
+2. **Folder-authoritative settings across instances.**
+   `updateSettings` merges its patch over the latest persisted record under the
+   folder coordinator; commits/scheduled ticks re-read the owned settings under
+   the same lock before publishing/pruning. Scheduled commits abort without
+   publishing when the folder is disabled/off. Retention always uses the active
+   persisted `retain`; foreign/invalid settings fail conservatively. Regressions:
+   "a stale open service cannot publish or prune after the folder is disabled",
+   "settings patches merge over the latest persisted record", "retention uses the
+   current persisted retain value, not the instance snapshot".
+3. **Inconclusive cadence and bounded continuation.**
+   `latestValidVersion` distinguishes `ok`/`empty`/`inconclusive`; the service
+   exposes `cadenceStatus()` and returns `ran:false,
+   reason:'classification-inconclusive'` with the cadence object instead of
+   running when the cap hides a possible restore point. `verifyVersion` records a
+   verified status that a later tick can use as the continuation. Regression:
+   "an inconclusive capped cadence defers instead of treating the group as
+   empty" (including a successful retry after on-demand verification).
+4. **Raw manifest metadata type before M4 normalization.**
+   The classifier parses `snapshot.json` and rejects an explicitly present
+   non-array `omissions` before `snapshotFromEntries` normalizes null to `[]`;
+   an omitted field remains compatible. Regression: "explicit null omissions is
+   malformed while omitted omissions stays compatible".
+5. **Documentation/API nit.** async crypto is documented as Node `pbkdf2`
+   (no stale API name); the low-level settings writer is no longer exported.
 
 ## Changed behavior covered by ordinary tests
 

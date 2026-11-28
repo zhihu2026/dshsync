@@ -21,10 +21,14 @@ but are never opened, exported, counted for cadence or deleted by retention.
 One bounded authenticated classification is shared by list, read, export,
 cadence and retention: envelope size/magic, seal authentication, M2 ZIP limits,
 full snapshot layout/fingerprints, bounded source/omission/stat metadata and the
-filename sha256 prefix. Authentication uses `crypto.pbkdf2` asynchronously with
+filename sha256 prefix. Authentication uses Node `pbkdf2` asynchronously with
 M2's exported header/parameters, so routine list/cadence scans do not occupy the
-Desktop event loop; M2 itself is unchanged. Results are cached per
-id/mtime/size for routine scans.
+Desktop event loop; M2 itself is unchanged. Routine list results are a
+presentation cache keyed by id/mtime/size/inode/device; `verifyVersion` rewrites
+that entry with the freshly observed status. Destructive retention never consumes
+this cache: it re-reads and re-authenticates every candidate fresh, reuses only
+the just-published replacement when its identity still matches, and checks
+inode/device/size/mtime again immediately before any unlink.
 
 `listVersions` statuses:
 
@@ -34,12 +38,15 @@ id/mtime/size for routine scans.
 - `foreign` — authentic but from another DSH build; carries `dshVersion`.
 - `corrupt` — bad name/digest, authentication/format/snapshot/metadata failure or
   oversize; preserved and never exported/opened.
-- `unclassified` — beyond the bounded classification scan (200 own-named files);
-  preserved. `verifyVersion(id)` performs one on-demand authenticated
-  verification, and `openVersion`/`exportVersion` perform their own single
-  verification, so a capped row can become usable when requested. The UI should
-  show `unclassified` with a Verify action rather than offering open/export
-  unconditionally. Retention is skipped while any such row remains.
+- `unclassified` — beyond the bounded classification scan (200 own-named files by
+  default); preserved. `verifyVersion(id)` performs one on-demand authenticated
+  verification and reconciles the presentation status, and
+  `openVersion`/`exportVersion` perform their own single verification, so a
+  capped row can become usable when requested. The UI should show
+  `unclassified` with a Verify action rather than offering open/export
+  unconditionally. If a capped scan cannot decide cadence, the run is deferred as
+  `classification-inconclusive` rather than treated as empty; retention is
+  skipped when the candidate set exceeds the bound.
 
 ## Service
 
@@ -53,6 +60,7 @@ const service = await createLocalBackupService({
   dshVersion,       // exact trusted Desktop version
   now,              // optional injectable clock; M7 passes the real clock
   lockWaitMs,       // optional bounded coordinator wait (default 1000)
+  classificationLimit, // optional bounded scan size (default 200)
   syncDirectory,    // optional deterministic fsync seam for tests/integration
 });
 ```
@@ -77,7 +85,8 @@ snapshot layout/fingerprints are revalidated before sealing.
 | `service.captureAndBackup(captureOptions)` | Version object (below). |
 | `service.runScheduledBackup({ captureOptions, now, lastBackupAt })` | `{ran:false,reason,nextDueAt,plan}` or `{ran:true,version,nextDueAt,plan}`; captures internally. |
 | `service.listVersions()` | Newest first, bounded projection: `{id, createdAt, createdAtIso, sequence, sizeBytes, status, reason?, dshVersion?}`. No paths/private data. |
-| `service.verifyVersion(id)` | Single authenticated classification: `{id,status,reason,sizeBytes,dshVersion?}`. |
+| `service.verifyVersion(id)` | Single authenticated classification that also reconciles the presentation status: `{id,status,reason,sizeBytes,dshVersion?}`. |
+| `service.cadenceStatus()` | `{status:'ok'\|'empty'\|'inconclusive', createdAt?, scanned, total, limit}` bounded cadence probe. |
 | `service.openVersion(id)` | `{snapshot, metadata}` after one authenticated classification; `ok` only. |
 | `service.exportVersion(id)` | `{filename, bytes, createdAtIso, envelopeSha256, sizeBytes}`; sealed envelope, `ok` only. |
 | `service.updateSettings(patch)` | Validated settings persisted atomically and returned. |
@@ -111,17 +120,38 @@ whole second; `nextDueAt` is computed from that committed value
 - A foreign, partial or malformed settings file is never adopted or overwritten
   (`INVALID_SETTINGS_FILE`). With an owned file present, an explicit `settings`
   option must match it (`SETTINGS_CONFLICT`), otherwise the file is authoritative.
+- The persisted record is authoritative across service instances. `updateSettings`
+  merges the patch over the latest persisted record and writes it under the same
+  folder coordinator, so a second instance cannot reset fields changed elsewhere.
+  Every commit and scheduled tick re-reads the owned settings under that
+  coordinator; a stale in-memory `enabled`/`retain` cannot publish or prune after
+  the folder has been disabled. A scheduled commit that finds the folder
+  disabled/off before publishing returns without a new archive. If the settings
+  file has become foreign/invalid, M11 fails conservatively
+  (`INVALID_SETTINGS_FILE`) rather than acting on its snapshot.
+- Settings are written only through `updateSettings`; the low-level writer is not
+  part of the public module.
 
 ## Cadence
 
-`planBackupSchedule` is pure; M11 never starts timers. If no valid `ok` version
-exists, the first tick after enabling is due immediately. If a manual or
-automatic `ok` version exists (including one made just before enabling), the
-first automatic run is due one full interval after that version; manual backup
-therefore defers the first automatic run. `runScheduledBackup` short-circuits
-disabled and `frequency:'off'` polling before any folder scan, captures at most
-once and returns a post-commit deadline. Disabled/off scheduling captures and
-prunes nothing.
+`planBackupSchedule` is pure; M11 never starts timers. `runScheduledBackup`
+re-reads the folder-owned settings, returns disabled/`frequency:'off'` without
+listing the folder, and captures at most once. If no valid `ok` version exists,
+the first tick after enabling is due immediately. If a manual or automatic `ok`
+version exists (including one made just before enabling), the first automatic run
+is due one full interval after that version; manual backup therefore defers the
+first automatic run. It returns a post-commit deadline
+(`committed createdAt + interval`).
+
+When no explicit `lastBackupAt` is supplied, the bounded cadence probe
+(`latestValidVersion`, limit `classificationLimit`) returns `ok`, `empty` or
+`inconclusive`. `inconclusive` means the cap prevented a decision; the tick then
+returns `ran:false, reason:'classification-inconclusive', nextDueAt:null,
+cadence:{status,scanned,total,limit}` and publishes nothing. `service.cadenceStatus()`
+exposes the same probe. `verifyVersion(id)` on a capped row records its verified
+status; a subsequent tick can use that verified-cache continuation and decide
+normally. Caller-supplied `lastBackupAt` remains an explicit trusted cadence
+input and bypasses the probe.
 
 ## Publication, durability and coordination
 
@@ -135,10 +165,14 @@ prunes nothing.
    (`skipped:'replacement-unverified'`).
 5. Retention runs only inside the same lock and only with positive directory
    fsync evidence, and always keeps the just-committed version even if the local
-   clock moved backward. Outcomes: `skipped:null` (ran),
-   `'durability-unconfirmed'`, `'replacement-unverified'`,
-   `'classification-limit'`. Deletion failures are reported in
-   `retention.failures`.
+   clock moved backward. It uses the current persisted `retain` read under the
+   lock, never an instance snapshot. Retention re-reads and authenticates every
+   candidate fresh (reusing only the just-published replacement when its
+   inode/device/size/mtime still match), reconciles presentation status, and
+   checks identity again immediately before unlink. Outcomes: `skipped:null`
+   (ran), `'durability-unconfirmed'`, `'replacement-unverified'`,
+   `'classification-limit'`. Deletion failures and identity changes are reported
+   in `retention.failures`.
 6. Retention keeps up to `retain` `ok` versions of the same restore group,
    including the just-committed version, and deletes only those; `locked`,
    `foreign`, `corrupt`, `unclassified` and unrelated files are never deleted.
@@ -161,6 +195,9 @@ and opened when they belong to the current restore group.
 authenticated inspection as the store. Preview counts and total file bytes are
 derived from the verified archive entries, never copied from untrusted manifest
 stats; omission/stat metadata must pass the same bounded consistency check.
+An explicitly present `omissions` value must be an array at the raw manifest
+level (M4's null normalization is not allowed to hide a malformed value); an
+omitted `omissions` field remains accepted for compatibility.
 
 - success: `{ok:true, code:'ok', issues:[], preview, applyPlan:null}`, where
   `preview` is `{format, schema, source, itemCount, fileCount, omissionCount,
@@ -186,8 +223,11 @@ import; ZIP and snapshot limits from M2/M4 apply inside.
 4. Version list → `listVersions`; enable `openVersion`/`exportVersion` only for
    `ok`; for `unclassified` offer `verifyVersion` first. Show `locked`/`foreign`/
    `corrupt` with explanations and never delete/export their bytes.
-5. Export destination writing is Desktop's job; import is preview-only here.
-6. M7 owns one backup timer (separate from the WebDAV timer) and passes the real
+5. Scheduled tick → surface `classification-inconclusive` with
+   `cadence:{status,scanned,total,limit}` and a Verify/retry affordance; do not
+   treat it as no-backup/due. `cadenceStatus()` may be polled for the same state.
+6. Export destination writing is Desktop's job; import is preview-only here.
+7. M7 owns one backup timer (separate from the WebDAV timer) and passes the real
    clock; M11 stays timer-free.
 
 ## Failure codes

@@ -12,7 +12,6 @@ export {
   readBackupSettings,
   settingsEqual,
   validateBackupSettings,
-  writeBackupSettings,
 } from './settings.mjs';
 
 export {

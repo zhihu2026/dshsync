@@ -193,7 +193,7 @@ test('disabled scheduling returns without scanning the folder', async (t) => {
   const { service, directory } = await makeBackupService(t, {
     settings: { enabled: false, frequency: '6h', retain: 7 },
   });
-  await chmod(directory, 0o000);
+  await chmod(directory, 0o100);
   try {
     const result = await service.runScheduledBackup({
       captureOptions: profile.captureOptions,

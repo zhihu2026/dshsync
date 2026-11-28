@@ -133,6 +133,7 @@ export async function createLocalBackupService(options = {}) {
   const store = createBackupArchiveStore({
     directory,
     lockWaitMs: options.lockWaitMs,
+    classificationLimit: options.classificationLimit,
     syncDirectory: options.syncDirectory,
     classify: ({ bytes, name }) => classifyBackupArchive({
       bytes,
@@ -141,6 +142,12 @@ export async function createLocalBackupService(options = {}) {
       expectedDshVersion: dshVersion,
     }),
   });
+
+  async function loadActiveSettings() {
+    const state = await loadBackupSettings(directory);
+    if (state.found) currentSettings = state.settings;
+    return currentSettings;
+  }
 
   function currentDate() {
     return new Date(normalizeTime(clock(), 'now'));
@@ -160,12 +167,16 @@ export async function createLocalBackupService(options = {}) {
     return { snapshot, entries };
   }
 
-  async function writeCaptured({ snapshot, entries, createdAt }) {
+  async function writeCaptured({ snapshot, entries, createdAt, scheduled = false }) {
     const envelope = packSnapshot(entries, passphrase);
     const commit = await store.commit(envelope, {
       createdAt,
       retain: currentSettings.retain,
+      requireEnabled: scheduled,
+      settingsProvider: loadActiveSettings,
     });
+    if (commit.activeSettings !== null) currentSettings = commit.activeSettings;
+    if (commit.skipped === 'scheduling-disabled') return null;
     const record = commit.record;
     return Object.freeze({
       id: record.id,
@@ -195,29 +206,65 @@ export async function createLocalBackupService(options = {}) {
     return writeCaptured({ snapshot, entries, createdAt: currentDate() });
   }
 
+  async function cadenceStatus() {
+    return store.latestValidVersion();
+  }
+
   async function runScheduledBackup({ captureOptions, now, lastBackupAt } = {}) {
     const nowMs = normalizeTime(now ?? currentDate(), 'now');
+    const active = await loadActiveSettings();
     const disabledPlan = planBackupSchedule({
-      settings: currentSettings,
+      settings: active,
       now: nowMs,
       lastBackupAt: null,
     });
-    if (!currentSettings.enabled || disabledPlan.intervalMs === null) {
+    if (!active.enabled || disabledPlan.intervalMs === null) {
       return { ran: false, reason: disabledPlan.reason, nextDueAt: disabledPlan.nextDueAt, plan: disabledPlan };
     }
-    const last = lastBackupAt === undefined ? await store.latestCreatedAt() : lastBackupAt;
-    const plan = planBackupSchedule({ settings: currentSettings, now: nowMs, lastBackupAt: last });
+
+    let last = lastBackupAt;
+    let cadence = null;
+    if (last === undefined) {
+      cadence = await store.latestValidVersion();
+      if (cadence.status === 'inconclusive') {
+        return {
+          ran: false,
+          reason: 'classification-inconclusive',
+          nextDueAt: null,
+          cadence,
+          plan: disabledPlan,
+        };
+      }
+      last = cadence.status === 'ok' ? cadence.createdAt : null;
+    }
+
+    const plan = planBackupSchedule({ settings: active, now: nowMs, lastBackupAt: last });
     if (!plan.due) {
-      return { ran: false, reason: plan.reason, nextDueAt: plan.nextDueAt, plan };
+      return { ran: false, reason: plan.reason, nextDueAt: plan.nextDueAt, plan, cadence };
     }
     const { snapshot, entries } = await capturePortable(captureOptions);
-    const version = await writeCaptured({ snapshot, entries, createdAt: new Date(nowMs) });
+    const version = await writeCaptured({
+      snapshot,
+      entries,
+      createdAt: new Date(nowMs),
+      scheduled: true,
+    });
+    if (version === null) {
+      return {
+        ran: false,
+        reason: currentSettings.enabled ? 'frequency-off' : 'disabled',
+        nextDueAt: null,
+        plan,
+        cadence,
+      };
+    }
     return {
       ran: true,
       reason: 'due',
       version,
       nextDueAt: version.createdAt + plan.intervalMs,
       plan,
+      cadence,
     };
   }
 
@@ -275,8 +322,14 @@ export async function createLocalBackupService(options = {}) {
     if (!isPlainObject(patch)) {
       throw new BackupError('INVALID_SETTINGS', 'backup settings patch must be an object');
     }
-    const next = validateBackupSettings({ ...currentSettings, ...patch });
-    currentSettings = await writeBackupSettings(directory, next);
+    const next = await store.withCoordinator(async () => {
+      const state = await loadBackupSettings(directory);
+      const base = state.found ? state.settings : currentSettings;
+      const candidate = validateBackupSettings({ ...base, ...patch });
+      await writeBackupSettings(directory, candidate);
+      return candidate;
+    });
+    currentSettings = next;
     return currentSettings;
   }
 
@@ -301,6 +354,7 @@ export async function createLocalBackupService(options = {}) {
     exportVersion,
     verifyVersion,
     planSchedule,
+    cadenceStatus,
     updateSettings,
     validateImport,
   });
