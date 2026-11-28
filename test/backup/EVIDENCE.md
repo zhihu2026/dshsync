@@ -90,6 +90,17 @@ node --test 'test/*/*.test.mjs'
 mod_dav cases gated on `DSHSYNC_APACHE_DAV_URL` in
 `test/vault/dav-lock-apache.test.mjs`; backup tests have no skips.
 
+Committed-tip verification (`git archive` of **de8f25a** extracted to
+`/tmp/m11-tip3`, no `.git`, no build outputs):
+
+```sh
+cd /tmp/m11-tip3
+node --test 'test/backup/*.test.mjs'   # 32 pass, 0 fail, 0 skipped
+node --test 'test/*/*.test.mjs'        # 561 tests, 558 pass, 3 pre-existing skips, 0 fail
+```
+
+(`/tmp/m11-tip3-scoped.log`, `/tmp/m11-tip3-full.log`.)
+
 ## review-a fixes and their regressions
 
 1. **One bounded authenticated classification for list/read/export/cadence/
