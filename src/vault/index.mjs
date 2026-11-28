@@ -20,6 +20,7 @@ export {
   createVaultStore,
   createWebDavTransport,
   davStatusError,
+  verifyRequestedCollection,
 } from './webdav.mjs';
 
 export {

@@ -135,9 +135,11 @@ test('provisioning refuses a name that is not a single collection folder', async
 })
 
 test('a PROPFIND body without a DAV collection resourcetype is not a collection', () => {
-  assert.equal(describesCollection(COLLECTION_BODY), true)
-  assert.equal(describesCollection(FILE_BODY), false)
-  assert.equal(describesCollection(NOT_COLLECTION_BODY), false)
-  assert.equal(describesCollection(FAILED_PROPSTAT_BODY), false)
-  assert.equal(describesCollection(Buffer.alloc(0)), false)
+  const base = '/owned'
+  const requested = `/${HREF}`
+  assert.equal(describesCollection(COLLECTION_BODY, requested, base), true)
+  assert.equal(describesCollection(FILE_BODY, requested, base), false)
+  assert.equal(describesCollection(NOT_COLLECTION_BODY, requested, base), false)
+  assert.equal(describesCollection(FAILED_PROPSTAT_BODY, requested, base), false)
+  assert.equal(describesCollection(Buffer.alloc(0), requested, base), false)
 })
