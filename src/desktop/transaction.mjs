@@ -263,6 +263,30 @@ function failedCompletionVerification(verification, code) {
   return verification
 }
 
+function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false } = {}) {
+  for (const name of PROFILE_FILES) {
+    if (name === 'package.json') continue
+    if (actualFiles[name] !== expectedFiles[name]) return false
+  }
+  try {
+    const actualManifest = JSON.parse(actualFiles['package.json'])
+    const expectedManifest = JSON.parse(expectedFiles['package.json'])
+    if (!exactBundleOrder) {
+      const actualOrder = actualManifest.dsh?.profile?.bundles
+      const expectedOrder = expectedManifest.dsh?.profile?.bundles
+      if (Array.isArray(actualOrder) && Array.isArray(expectedOrder)) {
+        actualManifest.dsh.profile.bundles = [...actualOrder].sort()
+        expectedManifest.dsh.profile.bundles = [...expectedOrder].sort()
+      }
+    }
+    return isDeepStrictEqual(actualManifest, expectedManifest)
+  } catch { return false }
+}
+
+function controlModesMatch(actualModes, expectedModes) {
+  return PROFILE_FILES.every((name) => actualModes[name] === expectedModes[name])
+}
+
 function filesDigest(files) {
   const hash = createHash('sha256')
   hash.update('dshsync-desktop-profile@1')
@@ -1289,12 +1313,12 @@ function ordinaryPlanContinuityDigest(journal) {
   try { return binding.digest === ordinaryProofDigest(journal) } catch { return false }
 }
 
+function strictDeferredJournal(journal) {
+  return journal?.reason === 'row-not-yet-addressable'
+}
+
 function ordinaryContinuityRefusal(journal) {
-  if (journal?.reason === 'row-not-yet-addressable'
-    || journal?.receiptBinding !== undefined
-    || journal?.receiptApproval !== undefined
-    || journal?.receiptReplay !== undefined
-    || journal?.effects?.deferredPlan !== undefined) return undefined
+  if (strictDeferredJournal(journal)) return undefined
   if (ordinaryPlanContinuous(journal)) return undefined
   return {
     ok: false,
@@ -1368,7 +1392,7 @@ async function ordinaryCommittedProof(profileDir, record) {
       || record.after.digest !== identity.rawAfterDigest
       || !isPlainObject(record.verification) || record.verification.ok !== true
       || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0) return unverified
-    if (!legacyBound && !(await ordinaryProofCurrentState(profileDir, record))) return unverified
+    if (!(await ordinaryProofCurrentState(profileDir, record))) return unverified
     return {
       identityVersion: identity.identityVersion,
       id: identity.id,
@@ -2347,6 +2371,7 @@ export function createDesktopTransaction(options = {}) {
     }
     const restarted = []
     let touched = false
+    let controlBeforeVerify
     try {
       for (const planAction of plan.installPlans) {
         const slot = planAction.slot ?? planAction.name
@@ -2590,6 +2615,7 @@ export function createDesktopTransaction(options = {}) {
         }
       }
       const controlBeforePortable = await readStateFiles(profileDir)
+      controlBeforeVerify = controlBeforePortable
       journal.after = { files: controlBeforePortable.files, digest: controlBeforePortable.digest, modes: controlBeforePortable.modes, inventory: plan.expectedProof }
       if (plan.fileEffects.length > 0) {
         const fileState = plan.fileEffects.map((effect) => ({ ...effect, after: effect.after ?? (effect.operation === 'delete' ? { kind: 'absent' } : { digest: effect.digest, mode: effect.mode }), inflight: false, applied: false }))
@@ -2657,6 +2683,13 @@ export function createDesktopTransaction(options = {}) {
         ok: true, status: 'restart-pending', transactionId,
         application: { application: 'restart-required', restartReason: restarted[0].reason }, evidence,
       }
+    }
+    controlBeforeVerify ??= await readStateFiles(profileDir)
+    const controlBeforeCheck = await readStateFiles(profileDir)
+    if (!controlFilesMatchExpected(controlBeforeCheck.files, controlBeforeVerify.files)
+      || !controlModesMatch(controlBeforeCheck.modes, controlBeforeVerify.modes)) {
+      const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
+      return { ok: false, status: 'failed', code: 'verify-failed', verification: { ok: false, mismatches: [{ code: 'control-file-independent-edit' }] }, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
     }
     const actualInventory = await host.inventory()
     const verification = verifyProof(plan.expectedProof, actualInventory)
