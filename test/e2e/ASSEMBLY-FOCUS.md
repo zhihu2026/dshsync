@@ -574,3 +574,11 @@ planned for test cleanup.
   imports no install/launch/desktop-cleanup code and has no delete/forget path;
   a test asserts that. Ordinary cases are planned for the attached pair and
   lifecycle cases (P7/P8/P15/P20/N0) are reported blocked.
+- Attach-only measurement hardening: the installed package is only hashed
+  after exact canonical containment is proven — the profile must resolve inside
+  the expected acceptance root, the `node_modules/<pkg>` entry may be an
+  in-profile symlink resolved exactly once, and every file inside must resolve
+  inside the package itself (a link escaping the package is reported as
+  unverifiable rather than hashed through). The acceptance role is independent
+  of the observed instance letter, so two instances from different owned roots
+  can fill role A and role B; two descriptors claiming one role are refused.

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 
 import { profilePathFromHostLine } from './process-scan.mjs'
+import { verifyPackageContainment } from './attach-containment.mjs'
 import { attachPlan, collectAttachedInstances } from './attach-run.mjs'
 
 const PACKAGE_NAME = 'dshsync'
@@ -43,8 +44,15 @@ function profileFromHostArgs(psText, home, hostPid) {
 export async function runAttachEntry({ descriptors, cases, expectedDigest, execute = false }, deps = {}) {
   const readPs = deps.readPs ?? (() => readPsText())
   const readLsof = deps.readLsof ?? (() => readLsofText())
-  const digestOf = deps.packageDigest ?? (profilePath => {
-    try { return packageContentDigest(join(profilePath, 'node_modules', PACKAGE_NAME)) } catch { return null }
+  const digestOf = deps.packageDigest ?? ((profilePath, expectedRoot) => {
+    const containment = verifyPackageContainment({ profilePath, expectedRoot, packageName: PACKAGE_NAME })
+    if (containment.ok !== true) return { digest: null, reason: containment.reason }
+    const hash = createHash('sha256')
+    for (const file of containment.files) {
+      hash.update(`${file.path}\0${file.mode.toString(8)}\0`)
+      hash.update(file.bytes)
+    }
+    return { digest: `sha256:${hash.digest('hex')}`, reason: null }
   })
   if (!Array.isArray(descriptors) || descriptors.length !== 2) return { status: 'blocked', problems: ['exactly two explicit instance descriptors are required'] }
   if (typeof expectedDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(expectedDigest)) {
@@ -59,12 +67,13 @@ export async function runAttachEntry({ descriptors, cases, expectedDigest, execu
   }))
   const missingProfile = resolved.filter(instance => instance.profilePath === null)
     .map(instance => `role ${instance.role}: the Host argv does not name an acceptance profile`)
-  const digests = resolved.map(instance => ({
-    role: instance.role,
-    digest: instance.profilePath === null ? null : digestOf(instance.profilePath),
-  }))
+  const digests = resolved.map(instance => {
+    if (instance.profilePath === null) return { role: instance.role, digest: null, reason: 'the profile path is unknown' }
+    const measured = digestOf(instance.profilePath, instance.root)
+    return { role: instance.role, digest: measured?.digest ?? null, reason: measured?.reason ?? null }
+  })
   const unobservable = digests.filter(entry => entry.digest === null)
-    .map(entry => `role ${entry.role}: the installed package content is not observable at ${PACKAGE_NAME}`)
+    .map(entry => `role ${entry.role}: the installed package content is not observable at ${PACKAGE_NAME} (${String(entry.reason ?? 'unknown')})`)
   const mismatched = digests.filter(entry => entry.digest !== null && entry.digest !== expectedDigest)
     .map(entry => `role ${entry.role}: installed content ${String(entry.digest)} does not match the approved package content`)
   const plan = attachPlan({ instances: resolved, cases })
