@@ -920,20 +920,46 @@ function journalIdentity(journal) {
   }
 }
 
+function stringList(value) {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+}
+
+function receiptTargetProof(proof, dshVersion) {
+  if (!isPlainObject(proof) || proof.dshVersion !== dshVersion) return false
+  const packageIdentity = (entry) => isPlainObject(entry) && typeof entry.slot === 'string' && typeof entry.name === 'string'
+  const rowIdentity = (entry) => isPlainObject(entry) && typeof entry.id === 'string'
+  return (proof.managedBundleOrder === null || stringList(proof.managedBundleOrder))
+    && (proof.bundleOrder === null || stringList(proof.bundleOrder))
+    && stringList(proof.managedNames) && stringList(proof.rowOrder)
+    && Array.isArray(proof.plugins) && proof.plugins.every((entry) => packageIdentity(entry)
+      && typeof entry.version === 'string' && typeof entry.family === 'string' && typeof entry.fingerprint === 'string'
+      && typeof entry.enabled === 'boolean' && typeof entry.active === 'boolean'
+      && (entry.source === undefined || entry.source === null || isPlainObject(entry.source))
+      && (entry.activationBaseline === undefined || Array.isArray(entry.activationBaseline))
+      && (entry.generationRequired === undefined || typeof entry.generationRequired === 'boolean'))
+    && Array.isArray(proof.pluginsAbsent) && proof.pluginsAbsent.every(packageIdentity)
+    && Array.isArray(proof.rowsDisabled) && proof.rowsDisabled.every((entry) => rowIdentity(entry) && typeof entry.disabled === 'boolean')
+    && Array.isArray(proof.rowConfigs) && proof.rowConfigs.every((entry) => rowIdentity(entry) && isPlainObject(entry.config))
+    && Array.isArray(proof.rowUnsets) && proof.rowUnsets.every((entry) => rowIdentity(entry) && typeof entry.field === 'string')
+}
+
+function receiptVerifiedInventory(inventory, dshVersion) {
+  return isPlainObject(inventory) && inventory.dshVersion === dshVersion
+    && Array.isArray(inventory.plugins) && inventory.plugins.every(isPlainObject)
+    && stringList(inventory.bundleOrder) && stringList(inventory.rowOrder)
+    && Array.isArray(inventory.rows) && inventory.rows.every(isPlainObject)
+}
+
 function committedReceipt(record) {
   if (!isPlainObject(record) || record.state !== 'committed' || record.direction !== 'apply'
     || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
     || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
-    || !isPlainObject(record.after) || !isPlainObject(record.after.inventory)
-    || record.after.inventory.dshVersion !== record.dshVersion
-    || !['plugins', 'pluginsAbsent', 'managedNames', 'rowOrder', 'rowsDisabled', 'rowConfigs', 'rowUnsets']
-      .every((field) => Array.isArray(record.after.inventory[field]))
+    || !isPlainObject(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
     || !isPlainObject(record.after.files) || Object.keys(record.after.files).length === 0
     || !Object.entries(record.after.files).every(([name, text]) => PROFILE_FILES.includes(name) && typeof text === 'string')
     || !isPlainObject(record.verification) || record.verification.ok !== true
     || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
-    || !isPlainObject(record.verification.actual) || record.verification.actual.dshVersion !== record.dshVersion
-    || !['plugins', 'bundleOrder', 'rowOrder', 'rows'].every((field) => Array.isArray(record.verification.actual[field]))) return undefined
+    || !receiptVerifiedInventory(record.verification.actual, record.dshVersion)) return undefined
 
   const identity = journalIdentity(record)
   const digest = /^sha256:[0-9a-f]{64}$/

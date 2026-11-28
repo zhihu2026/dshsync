@@ -56,6 +56,8 @@ receipt: {
 The receipt is available only after a `row-not-yet-addressable` replay commits
 with no remaining deferred plan, successful inventory verification and a
 persisted control-file after-image matching its recorded SHA-256 digest. The
+stored target proof must contain both bundle-order fields as `null` or arrays
+of strings and must retain its required package, row and order structures. The
 transaction ID, plan revision and DSH version must be non-empty strings, and
 all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
 Older, incomplete, unverified or malformed records omit `receipt`. The semantic
