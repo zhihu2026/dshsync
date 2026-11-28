@@ -1006,12 +1006,18 @@ function receiptVerifiedInventory(inventory, dshVersion, proof) {
 
 function receiptCandidate(record) {
   if (!isPlainObject(record) || !isPlainObject(record.receiptApproval)
-    || record.receiptApproval.version !== 1 || typeof record.receiptApproval.digest !== 'string'
+    || record.receiptApproval.version !== 2 || typeof record.receiptApproval.digest !== 'string'
     || !/^sha256:[0-9a-f]{64}$/.test(record.receiptApproval.digest)
+    || !isPlainObject(record.receiptReplay) || record.receiptReplay.version !== 1
+    || record.receiptReplay.state !== 'complete'
+    || ![record.receiptReplay.planDigest, record.receiptReplay.filesDigest].every((digest) => typeof digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(digest))
     || record.receiptApproval.digest !== receiptApprovalDigest(record)
     || record.state !== 'committed' || record.direction !== 'apply'
     || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
     || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
+    || !Array.isArray(record.effects.files) || !record.effects.files.every((effect) => effect?.applied === true)
+    || receiptFilesDigest(record.effects.files) !== record.receiptReplay.filesDigest
+    || !receiptRowsCovered(record.receiptReplay.rows, record.effects.rows)
     || !isPlainObject(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
     || !receiptInstalledSources(record)
     || !isPlainObject(record.after.files) || Object.keys(record.after.files).length === 0
@@ -1047,9 +1053,96 @@ function receiptDigest(material) {
     : value))
 }
 
+function receiptFileExpectations(effects) {
+  if (!Array.isArray(effects)) return undefined
+  const result = []
+  for (const effect of effects) {
+    if (!isPlainObject(effect) || effect.key === undefined || effect.key === null
+      || !['root', 'rootAbs', 'abs', 'rel'].every((field) => typeof effect[field] === 'string' && effect[field].length > 0)
+      || !isPlainObject(effect.prior) || !isPlainObject(effect.after)) return undefined
+    let prior
+    if (effect.prior.kind === 'absent') prior = { kind: 'absent' }
+    else if (effect.prior.kind === 'file' && typeof effect.prior.base64 === 'string' && typeof effect.prior.mode === 'number') {
+      const bytes = Buffer.from(effect.prior.base64, 'base64')
+      if (bytes.toString('base64') !== effect.prior.base64) return undefined
+      prior = { kind: 'file', digest: sha256(bytes), mode: effect.prior.mode }
+    } else if (effect.prior.kind === 'symlink' && typeof effect.prior.target === 'string') {
+      prior = { kind: 'symlink', target: effect.prior.target }
+    } else return undefined
+    let after
+    if (effect.operation === 'write' && typeof effect.dataBase64 === 'string' && [0o644, 0o755].includes(effect.mode)) {
+      const bytes = Buffer.from(effect.dataBase64, 'base64')
+      if (bytes.toString('base64') !== effect.dataBase64) return undefined
+      const digest = sha256(bytes)
+      if (effect.after.digest !== digest || effect.after.mode !== effect.mode) return undefined
+      after = { digest, mode: effect.mode }
+    } else if (effect.operation === 'delete' && effect.after.kind === 'absent' && effect.dataBase64 === undefined) {
+      after = { kind: 'absent' }
+    } else return undefined
+    result.push({ key: effect.key, root: effect.root, rootAbs: effect.rootAbs, abs: effect.abs, rel: effect.rel, operation: effect.operation, prior, after })
+  }
+  return result
+}
+
+function receiptFilesDigest(effects) {
+  const files = receiptFileExpectations(effects)
+  return files === undefined ? undefined : receiptDigest({ format: 'dshsync/desktop-receipt-files@1', files })
+}
+
+function receiptLeafDigest(leaves) {
+  if (!Array.isArray(leaves) || !leaves.every((leaf) => isPlainObject(leaf) && stringList(leaf.segments) && isPlainObject(leaf.after))) return undefined
+  return receiptDigest({ format: 'dshsync/desktop-receipt-leaves@1', leaves: leaves.map(({ segments, after }) => ({ segments, after })) })
+}
+
+function receiptRowExpectations(deferred) {
+  try {
+    if (!Array.isArray(deferred?.rows) || !Array.isArray(deferred?.unset)) return undefined
+    const rows = deferred.rows.map((change) => ({
+      action: 'row', id: change.id, name: change.name, created: change.patch === 'create',
+      leavesDigest: receiptLeafDigest(leavesForChange(change.config, {})),
+    }))
+    const unsets = deferred.unset.map((unset) => ({
+      action: 'unset', id: unset.rowId, field: unset.field, leavesDigest: receiptLeafDigest(unset.beforeLeaves),
+    }))
+    const result = [...rows, ...unsets]
+    if (!result.every((item) => typeof item.id === 'string' && typeof item.leavesDigest === 'string'
+      && (item.action !== 'unset' || typeof item.field === 'string'))) return undefined
+    return result
+  } catch { return undefined }
+}
+
+function receiptRowsCovered(expected, effects) {
+  if (!Array.isArray(expected) || !Array.isArray(effects)) return false
+  const used = new Set()
+  for (const item of expected) {
+    if (!isPlainObject(item) || typeof item.id !== 'string' || typeof item.leavesDigest !== 'string') return false
+    const index = effects.findIndex((effect, position) => !used.has(position) && isPlainObject(effect)
+      && effect.applied === true && effect.rowId === item.id && receiptLeafDigest(effect.leaves) === item.leavesDigest
+      && (item.action === 'row'
+        ? effect.unset === undefined && effect.name === item.name && effect.created === item.created
+        : item.action === 'unset' && typeof item.field === 'string' && isDeepStrictEqual(effect.unset, [item.field])))
+    if (index === -1) return false
+    used.add(index)
+  }
+  return true
+}
+
+function receiptReplayDigest(deferred) {
+  if (!isPlainObject(deferred) || !Array.isArray(deferred.rows) || !deferred.rows.every(isPlainObject)
+    || !Array.isArray(deferred.unset) || !deferred.unset.every(isPlainObject)
+    || !Array.isArray(deferred.enablement) || !deferred.enablement.every(isPlainObject)
+    || !(deferred.expectedOrder === null || stringList(deferred.expectedOrder))) return undefined
+  const files = receiptFileExpectations(deferred.files)
+  if (files === undefined) return undefined
+  return receiptDigest({
+    format: 'dshsync/desktop-receipt-replay@1', rows: deferred.rows, unset: deferred.unset,
+    enablement: deferred.enablement, expectedOrder: deferred.expectedOrder, files,
+  })
+}
+
 function receiptApprovalDigest(record) {
   return receiptDigest({
-    format: 'dshsync/desktop-receipt-approval@1',
+    format: 'dshsync/desktop-receipt-approval@2',
     schema: record.schema,
     id: record.id,
     direction: record.direction,
@@ -1063,6 +1156,12 @@ function receiptApprovalDigest(record) {
     beforeDigest: record.before?.digest,
     requestSummary: record.requestSummary,
     targetProof: record.after?.inventory,
+    replay: {
+      version: record.receiptReplay?.version,
+      planDigest: record.receiptReplay?.planDigest,
+      filesDigest: record.receiptReplay?.filesDigest,
+      rows: record.receiptReplay?.rows,
+    },
   })
 }
 
@@ -1078,6 +1177,7 @@ function receiptBindingDigest(record) {
     effects: record.effects,
     targetProof: record.after?.inventory,
     receiptApproval: record.receiptApproval,
+    receiptReplay: record.receiptReplay,
     afterDigest: record.after?.digest,
     afterModes: record.after?.modes,
     verification: record.verification,
@@ -2147,7 +2247,13 @@ export function createDesktopTransaction(options = {}) {
               progress: { rowIndex: 0, unsetIndex: 0, fileIndex: 0, orderDone: false, enablementDone: false },
             }
             const pending = { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'row-not-yet-addressable' }
-            pending.receiptApproval = { version: 1, digest: receiptApprovalDigest(pending) }
+            pending.receiptReplay = {
+              version: 1, state: 'pending',
+              planDigest: receiptReplayDigest(pending.effects.deferredPlan),
+              filesDigest: receiptFilesDigest(pending.effects.deferredPlan.files),
+              rows: receiptRowExpectations(pending.effects.deferredPlan),
+            }
+            pending.receiptApproval = { version: 2, digest: receiptApprovalDigest(pending) }
             await writeJournal(profileDir, pending)
             return {
               ok: true, status: 'activation-deferred', transactionId,
@@ -2578,6 +2684,13 @@ export function createDesktopTransaction(options = {}) {
     }
     if (journal.mode === 'live' && host !== undefined && journal.effects.deferredPlan !== undefined) {
       const deferred = journal.effects.deferredPlan
+      if (isPlainObject(journal.receiptReplay) && journal.receiptReplay.state !== 'invalid'
+        && (journal.receiptReplay.state !== 'pending' || journal.receiptReplay.version !== 1
+          || typeof journal.receiptReplay.planDigest !== 'string'
+          || journal.receiptReplay.planDigest !== receiptReplayDigest(deferred))) {
+        journal.receiptReplay.state = 'invalid'
+        await writeJournal(profileDir, journal)
+      }
       const appliedJournal = { ...journal, state: 'applying' }
       deferred.progress ??= { rowIndex: 0, unsetIndex: 0, fileIndex: 0, orderDone: false, enablementDone: false }
       for (let index = deferred.progress.rowIndex; index < deferred.rows.length; index++) {
@@ -2714,6 +2827,7 @@ export function createDesktopTransaction(options = {}) {
         deferred.progress.orderDone = true
         await writeJournal(profileDir, appliedJournal)
       }
+      if (appliedJournal.receiptReplay?.state === 'pending') appliedJournal.receiptReplay.state = 'complete'
       delete appliedJournal.effects.deferredPlan
       // The replayed units are durable now: persist the verified control image
       // so the committed record carries a real raw digest for M6's binding.

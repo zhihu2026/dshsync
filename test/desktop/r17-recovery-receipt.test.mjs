@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { captureSnapshot } from '../../src/snapshot/index.mjs'
@@ -29,7 +29,7 @@ function addCreatedRow(host, slot = 'dsh-new-bundle') {
   }
 }
 
-async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false, keepLocal = false, aliasInstall = false, rowConfig = { approved: 'yes' }, disabled, evidenceVariant, pendingEdit } = {}) {
+async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false, keepLocal = false, aliasInstall = false, rowConfig = { approved: 'yes' }, disabled, evidenceVariant, pendingEdit, portableFiles, prepare, hostEdit } = {}) {
   const canonicalGit = { kind: 'git', url: 'https://example.test/bundle.git', commit: 'd'.repeat(40) }
   const git = gitSource === 'raw'
     ? { ...canonicalGit, url: `git+${canonicalGit.url}`, commit: canonicalGit.commit.toUpperCase() }
@@ -38,6 +38,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
     packages: { 'dsh-new-bundle': { name: 'dsh-new-bundle', version: '2.0.0', bundle: true, gitCommit: canonicalGit.commit, url: canonicalGit.url } },
   } : {})
   t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  if (prepare !== undefined) await prepare(fixture)
   const installedSlot = aliasInstall ? 'dsh-alias' : 'dsh-new-bundle'
   if (aliasInstall) {
     const recordedEntry = fixture.runner.recordedEntry.bind(fixture.runner)
@@ -75,7 +76,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
       }), ...extraPackages],
       rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: rowConfig, ...(requestedDisabled === undefined ? {} : { disabled: requestedDisabled }) }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
       rowsUnset: otherProofFields ? [{ rowId: 'llm-pi-ai', field: 'providers.zai.reasoning' }] : [],
-      files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+      files: portableFiles ?? { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
       target: localMapping === undefined ? undefined : { installed: [], localMappings: [localMapping] },
       order,
     }),
@@ -92,7 +93,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   const journalPath = join(fixture.profileDir, '.dshsync', 'transaction.json')
   const pendingJournal = JSON.parse(await readFile(journalPath, 'utf8'))
   assert.equal(pendingJournal.receiptBinding, undefined)
-  assert.equal(pendingJournal.receiptApproval.version, 1)
+  assert.equal(pendingJournal.receiptApproval.version, 2)
   assert.match(pendingJournal.receiptApproval.digest, /^sha256:[0-9a-f]{64}$/)
   if (pendingEdit !== undefined) {
     pendingEdit(pendingJournal)
@@ -102,6 +103,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   const secondHost = makeLiveHost(fixture, { bundleReorder: order !== null })
   secondHost.bootId = 'boot-after-restart'
   addCreatedRow(secondHost, installedSlot)
+  if (hostEdit !== undefined) hostEdit(secondHost)
   if (evidenceVariant !== undefined) {
     const inventory = secondHost.inventory.bind(secondHost)
     secondHost.inventory = async () => {
@@ -125,7 +127,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   const recovery = await restarted.recover({ expectedTransaction: pending.transaction })
   assert.equal(recovery.status, 'committed', JSON.stringify(recovery))
   assert.equal(recovery.verification.ok, true)
-  assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  if (portableFiles === undefined) assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
   return fixture
 }
 
@@ -197,6 +199,116 @@ test('pending target proof omissions withhold the receipt after successful repla
   }
 })
 
+test('portable replay retains every initially approved file before issuing a receipt', async (t) => {
+  for (const omitSecond of [false, true]) {
+    await t.test(omitSecond ? 'one pending replay item omitted' : 'both files retained', async (subtest) => {
+      const name = '@deepseek-ai/dsh-skill-filesystem'
+      const version = '0.2.2-rc.5'
+      const rowId = 'portable-skill-row'
+      const files = [
+        { root: 'agents-home', data: '# agents instructions\n' },
+        { root: 'dsh-home', data: '# dsh instructions\n' },
+      ]
+      const fixture = await makeFixture({ packages: { [name]: { name, version, bundle: true } } })
+      subtest.after(() => rm(fixture.root, { recursive: true, force: true }))
+      const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      const apply = await tx.apply({
+        ...requestWith({
+          packages: [installAction(name, version, { kind: 'registry', name, version }, { contentFingerprint: await fixture.packageFingerprint(name, version) })],
+          rows: [{ row: { id: rowId, name, config: { watch: true } }, change: { id: rowId, name, changed: true, patch: 'create' } }],
+          files: { writes: files.map(({ root, data }) => ({ key: `file:instruction/${root}/AGENTS.md`, category: 'instruction', root, path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 })) },
+        }),
+        semanticIdentity,
+      })
+      assert.equal(apply.status, 'activation-deferred', JSON.stringify(apply))
+      const pending = (await tx.status()).transaction
+      assert.equal(pending.rawAfterDigest, null)
+      const journalPath = join(fixture.profileDir, '.dshsync', 'transaction.json')
+      const initial = JSON.parse(await readFile(journalPath, 'utf8'))
+      assert.deepEqual(initial.effects.files.map((file) => file.root), files.map((file) => file.root))
+      assert.deepEqual(initial.effects.deferredPlan.files.map((file) => file.root), files.map((file) => file.root))
+      const approval = structuredClone(initial.receiptApproval)
+      if (omitSecond) {
+        initial.effects.deferredPlan.files.splice(1, 1)
+        await writeFile(journalPath, JSON.stringify(initial))
+      }
+
+      const host = makeLiveHost(fixture)
+      host.bootId = 'boot-portable'
+      host.entries.push({ options: { id: rowId, name, config: {} }, entryId: `entry:${rowId}`, fiber: {} })
+      const inventory = host.inventory.bind(host)
+      host.inventory = async () => {
+        const result = await inventory()
+        const entry = host.entries.find((candidate) => candidate.options.id === rowId)
+        if (!result.rows.some((row) => row.id === rowId)) result.rows.push({ id: rowId, entryId: entry.entryId, slot: name, name, disabled: false, config: structuredClone(entry.options.config) })
+        if (!result.rowOrder.includes(rowId)) result.rowOrder.push(rowId)
+        return result
+      }
+      const restarted = await createTransaction(fixture, { host })
+      const recovery = await restarted.recover({ expectedTransaction: pending })
+      assert.equal(recovery.status, 'committed', JSON.stringify(recovery))
+      assert.equal(recovery.verification.ok, true)
+      assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), files[0].data)
+      if (omitSecond) await assert.rejects(readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), { code: 'ENOENT' })
+      else assert.equal(await readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), files[1].data)
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.deepEqual(record.receiptApproval, approval)
+      assert.deepEqual(record.effects.files.map((file) => file.root), files.slice(0, omitSecond ? 1 : 2).map((file) => file.root))
+      assert.equal(record.receiptReplay.state, omitSecond ? 'invalid' : 'complete')
+      if (omitSecond) assert.equal(record.receiptBinding, undefined)
+      const snapshot = await captureSnapshot({
+        profileDir: fixture.profileDir, dshHome: fixture.dshHome, agentsHome: fixture.agentsHome,
+        dshVersion: version, inventory: await host.inventory(),
+        pluginConfigs: host.entries.map((entry) => ({ id: entry.options.id, name: entry.options.name, config: entry.options.config })),
+      })
+      assert.equal(snapshot.items.find((item) => item.key === `plugin-config:${rowId}#${name}#watch`)?.value, true)
+      assert.equal(snapshot.items.some((item) => item.key === 'file:instruction/agents-home/AGENTS.md'), true)
+      assert.equal(snapshot.items.some((item) => item.key === 'file:instruction/dsh-home/AGENTS.md'), !omitSecond)
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      const status = await fresh.status()
+      assert.equal(status.undoAvailable, true)
+      if (omitSecond) {
+        assert.deepEqual(status.lastCommitted, {
+          state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+        })
+      } else {
+        assert.equal(status.lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+      }
+    })
+  }
+})
+
+test('changed pending file content or mode withholds the receipt after replay', async (t) => {
+  for (const changed of ['content', 'mode']) {
+    await t.test(changed, async (subtest) => {
+      const approved = '# approved file\n'
+      const replacement = '# different file\n'
+      const fixture = await committedDeferredFixture(subtest, {
+        portableFiles: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data: approved, contentDigest: digestFile(approved), mode: 0o644 }] },
+        pendingEdit: (journal) => {
+          const file = journal.effects.deferredPlan.files[0]
+          if (changed === 'content') {
+            file.dataBase64 = Buffer.from(replacement).toString('base64')
+            file.after.digest = digestFile(replacement)
+          } else {
+            file.mode = 0o755
+            file.after.mode = 0o755
+          }
+        },
+      })
+      assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), changed === 'content' ? replacement : approved)
+      assert.equal((await stat(join(fixture.agentsHome, 'AGENTS.md'))).mode & 0o777, changed === 'mode' ? 0o755 : 0o644)
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.equal(record.receiptReplay.state, 'invalid')
+      assert.equal(record.receiptBinding, undefined)
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      assert.deepEqual((await fresh.status()).lastCommitted, {
+        state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+      })
+    })
+  }
+})
+
 test('deferred recovery exposes its verified committed receipt after the return is lost', async (t) => {
   const fixture = await committedDeferredFixture(t)
   const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
@@ -222,7 +334,7 @@ test('deferred recovery exposes its verified committed receipt after the return 
   assert.match(actualLocalDigest, /^sha256:[0-9a-f]{64}$/)
   const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
   assert.deepEqual(Object.keys(record.receiptApproval).sort(), ['digest', 'version'])
-  assert.equal(record.receiptApproval.version, 1)
+  assert.equal(record.receiptApproval.version, 2)
   assert.match(record.receiptApproval.digest, /^sha256:[0-9a-f]{64}$/)
   assert.deepEqual(Object.keys(record.receiptBinding).sort(), ['digest', 'version'])
   assert.equal(record.receiptBinding.version, 1)
@@ -266,8 +378,13 @@ test('missing, unverified, malformed and ineligible committed records do not exp
   assert.equal((await tx.status()).lastCommitted.receipt.verificationState, 'verified')
 
   const cases = [
+    ['receipt replay proof missing', (record) => { delete record.receiptReplay }],
+    ['receipt replay state incomplete', (record) => { record.receiptReplay.state = 'pending' }],
+    ['receipt replay digest missing', (record) => { delete record.receiptReplay.filesDigest }],
+    ['receipt replay row expectations missing', (record) => { delete record.receiptReplay.rows }],
+    ['legacy receipt approval version', (record) => { record.receiptApproval.version = 1; delete record.receiptReplay }],
     ['receipt approval missing', (record) => { delete record.receiptApproval }],
-    ['receipt approval version unsupported', (record) => { record.receiptApproval.version = 2 }],
+    ['receipt approval version unsupported', (record) => { record.receiptApproval.version = 3 }],
     ['receipt approval digest malformed', (record) => { record.receiptApproval.digest = 'invalid' }],
     ['receipt binding missing', (record) => { delete record.receiptBinding }],
     ['receipt binding version unsupported', (record) => { record.receiptBinding.version = 2 }],
@@ -593,16 +710,101 @@ test('explicit disable and unset survive a verified deferred recovery', async (t
   assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })
 
-test('approval continuity survives replay progress, a portable write and a later retry', async (t) => {
+test('empty portable expectations remain eligible after replay', async (t) => {
+  for (const writeEmpty of [false, true]) {
+    await t.test(writeEmpty ? 'empty file' : 'no files', async (subtest) => {
+      const writes = writeEmpty ? [{ root: 'agents-home', path: 'AGENTS.md', data: '', contentDigest: digestFile(''), mode: 0o644 }] : []
+      const fixture = await committedDeferredFixture(subtest, { portableFiles: { writes } })
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.equal(record.effects.files.length, writes.length)
+      if (writeEmpty) assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), '')
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+    })
+  }
+})
+
+test('portable write mode and deletion retain their approved identities', async (t) => {
+  for (const omitDelete of [false, true]) {
+    await t.test(omitDelete ? 'deletion omitted' : 'write and deletion retained', async (subtest) => {
+      const data = '# executable instruction\n'
+      const old = '# deleted instruction\n'
+      const fixture = await committedDeferredFixture(subtest, {
+        prepare: (created) => writeFile(join(created.dshHome, 'AGENTS.md'), old),
+        portableFiles: {
+          writes: [{ key: 'agents-file', root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o755 }],
+          deletes: [{ key: 'dsh-file', root: 'dsh-home', path: 'AGENTS.md', expectedContentDigest: digestFile(old), expectedMode: 0o644 }],
+        },
+        ...(omitDelete ? { pendingEdit: (journal) => { journal.effects.deferredPlan.files.pop() } } : {}),
+      })
+      assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+      assert.equal((await stat(join(fixture.agentsHome, 'AGENTS.md'))).mode & 0o777, 0o755)
+      if (omitDelete) assert.equal(await readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), old)
+      else await assert.rejects(readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), { code: 'ENOENT' })
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.deepEqual(record.effects.files.map((file) => file.operation), omitDelete ? ['write'] : ['write', 'delete'])
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      if (omitDelete) {
+        assert.deepEqual((await fresh.status()).lastCommitted, {
+          state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+        })
+      } else {
+        assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+      }
+    })
+  }
+})
+
+test('missing empty-config row execution evidence withholds the receipt', async (t) => {
+  for (const omission of ['plan row', 'applied row']) {
+    await t.test(omission, async (subtest) => {
+      const fixture = await committedDeferredFixture(subtest, {
+        rowConfig: {},
+        pendingEdit: (journal) => {
+          if (omission === 'plan row') journal.effects.deferredPlan.rows = []
+          else journal.effects.deferredPlan.progress.rowIndex = 1
+        },
+      })
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.deepEqual(record.after.inventory.rowConfigs, [])
+      assert.deepEqual(record.effects.rows, [])
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      assert.deepEqual((await fresh.status()).lastCommitted, {
+        state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+      })
+    })
+  }
+})
+
+test('missing unset execution evidence withholds the receipt when the target already matches', async (t) => {
+  const fixture = await committedDeferredFixture(t, {
+    otherProofFields: true,
+    pendingEdit: (journal) => { journal.effects.deferredPlan.progress.unsetIndex = 1 },
+    hostEdit: (host) => { delete host.entries.find((entry) => entry.options.id === 'llm-pi-ai').options.config.providers.zai.reasoning },
+  })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  assert.deepEqual(record.after.inventory.rowUnsets, [{ id: 'llm-pi-ai', field: 'providers.zai.reasoning' }])
+  assert.equal(record.effects.rows.some((row) => row.unset?.includes('providers.zai.reasoning')), false)
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.deepEqual((await fresh.status()).lastCommitted, {
+    state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+  })
+})
+
+async function replayRetryFixture(t, omitCompletedEffect) {
   const fixture = await makeFixture()
   t.after(() => rm(fixture.root, { recursive: true, force: true }))
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture, { bundleReorder: true }) })
   const data = '# replay retry fixture\n'
+  const dshData = '# second replay file\n'
   const apply = await tx.apply({
     ...requestWith({
       packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, { contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0') })],
       rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: { approved: 'yes' } }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
-      files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+      files: { writes: [
+        { root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 },
+        { root: 'dsh-home', path: 'AGENTS.md', data: dshData, contentDigest: digestFile(dshData), mode: 0o644 },
+      ] },
       order: { bundles: ['dsh-new-bundle', 'dsh-old-bundle'], rows: [] },
     }),
     semanticIdentity,
@@ -612,7 +814,7 @@ test('approval continuity survives replay progress, a portable write and a later
   assert.equal(pending.rawAfterDigest, null)
   const journalPath = join(fixture.profileDir, '.dshsync', 'transaction.json')
   const initial = JSON.parse(await readFile(journalPath, 'utf8'))
-  assert.equal(initial.receiptApproval.version, 1)
+  assert.equal(initial.receiptApproval.version, 2)
 
   const host = makeLiveHost(fixture, { bundleReorder: true })
   host.bootId = 'boot-after-restart'
@@ -624,13 +826,20 @@ test('approval continuity survives replay progress, a portable write and a later
   assert.equal(interrupted.code, 'deferred-conflict')
   assert.equal(interrupted.phase, 'order')
   assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  assert.equal(await readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), dshData)
   assert.deepEqual(host.entries.find((entry) => entry.options.id === 'receipt-row').options.config, { approved: 'yes' })
   const progressed = JSON.parse(await readFile(journalPath, 'utf8'))
   assert.equal(progressed.effects.deferredPlan.progress.rowIndex, 1)
-  assert.equal(progressed.effects.deferredPlan.progress.fileIndex, 1)
+  assert.equal(progressed.effects.deferredPlan.progress.fileIndex, 2)
   assert.equal(progressed.after.digest, null)
   assert.deepEqual(progressed.receiptApproval, initial.receiptApproval)
+  assert.deepEqual(progressed.receiptReplay, initial.receiptReplay)
+  assert.equal(progressed.receiptReplay.state, 'pending')
   assert.deepEqual((await restarted.status()).transaction, pending)
+  if (omitCompletedEffect) {
+    progressed.effects.files.pop()
+    await writeFile(journalPath, JSON.stringify(progressed))
+  }
 
   const retryHost = makeLiveHost(fixture, { bundleReorder: true })
   retryHost.bootId = 'boot-after-restart'
@@ -642,18 +851,35 @@ test('approval continuity survives replay progress, a portable write and a later
   assert.equal(recovered.verification.ok, true)
   assert.equal(retryHost.calls.filter((call) => call.method === 'edit' && call.entryId === 'receipt-row').length, 0)
   assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  assert.equal(await readFile(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), dshData)
   const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
   assert.deepEqual(record.receiptApproval, initial.receiptApproval)
+  assert.deepEqual(record.receiptReplay, { ...initial.receiptReplay, state: 'complete' })
   assert.equal(record.effects.rows.filter((row) => row.rowId === 'receipt-row' && row.applied === true).length, 1)
   assert.match(record.after.digest, /^sha256:[0-9a-f]{64}$/)
   const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
-  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+  if (omitCompletedEffect) {
+    assert.equal(record.receiptBinding, undefined)
+    assert.deepEqual((await fresh.status()).lastCommitted, {
+      state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+    })
+  } else {
+    assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+  }
+}
+
+test('approval continuity survives replay progress, portable writes and a later retry', async (t) => {
+  for (const omitted of [false, true]) {
+    await t.test(omitted ? 'completed file evidence omitted' : 'all evidence retained', (subtest) => replayRetryFixture(subtest, omitted))
+  }
 })
 
 test('unmarked or unsupported pending approval still permits recovery but not a receipt', async (t) => {
   const cases = [
     ['legacy missing approval', (journal) => { delete journal.receiptApproval }],
-    ['unsupported approval version', (journal) => { journal.receiptApproval.version = 2 }],
+    ['legacy version without replay proof', (journal) => { journal.receiptApproval.version = 1; delete journal.receiptReplay }],
+    ['missing replay proof', (journal) => { delete journal.receiptReplay }],
+    ['unsupported approval version', (journal) => { journal.receiptApproval.version = 3 }],
     ['invalid approval digest', (journal) => { journal.receiptApproval.digest = 'invalid' }],
     ['different approval digest', (journal) => { journal.receiptApproval.digest = `sha256:${'0'.repeat(64)}` }],
   ]

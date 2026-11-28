@@ -65,19 +65,23 @@ version and fingerprint. Keep and keep-local target proofs may omit their
 source. The projection retains the source kind but not the full source
 descriptor, so the original successful verification remains the proof that the
 full descriptor matched. At the initial deferral, a versioned, unkeyed local
-consistency digest binds the stable transaction identity, request summary and
-complete target proof. Receipt eligibility requires the same digest after
-replay; replay progress and the completed control-file after-image may change
-without changing this approval. A second consistency digest in the verified
+consistency digest binds the stable transaction identity, request summary,
+complete target proof and immutable deferred replay plan. The plan covers row
+changes, unsets, enablement, order and normalized portable file expectations,
+including destinations, operations, content digests and modes. Replay must
+retain the same plan on each attempt, and the completed file effects and applied
+row and unset identities must match the approved expectations. Progress,
+backup bookkeeping and the completed control-file after-image may change
+without changing the approval. A second consistency digest in the verified
 committed record binds that approval, the committed identity, target proof,
 verification, after digest and modes, request summary and effects. `status()`
 checks both bindings before issuing a receipt. Recovery can still commit when
-the original approval is missing or differs, but the receipt is withheld. Older
-pending or committed records without these bindings retain their existing
+continuity evidence is missing or differs, but the receipt is withheld. Older
+pending or committed records without the current evidence retain their existing
 commit summary and undo behavior but omit `receipt`. A coordinator must keep
 such a recovery unverified and pending. The transaction ID, plan revision and
-DSH version must be non-empty strings, and
-all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
+DSH version must be non-empty strings, and all four receipt digests must be
+`sha256:` followed by 64 lowercase hexadecimal digits.
 Incomplete, unverified or malformed records omit `receipt`. The semantic
 digests are the caller's persisted identity, not a semantic snapshot verified
 by M5. The raw digest describes the verified committed image and is not updated
