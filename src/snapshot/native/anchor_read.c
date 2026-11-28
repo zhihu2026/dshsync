@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #define MAX_REQUEST 65536
-#define MAX_FIELDS 8192
+#define MAX_FIELDS 9224
 #define MAX_COMPONENT 255
 #define MAX_DIRS 4096
 #define MAX_DENY 1024
@@ -129,7 +129,7 @@ int main(void) {
     fields[count++] = field;
     position += (size_t)(nul - field) + 1;
   }
-  if (count < 6) fail("unavailable");
+  if (count < 8) fail("unavailable");
 
   int index = 0;
   const char *anchor = fields[index++];
@@ -137,7 +137,8 @@ int main(void) {
   if (!parse_id(fields[index++], &anchor_dev, &anchor_ino)) fail("unavailable");
   uint64_t dir_count = 0;
   if (!parse_u64(fields[index++], &dir_count) || dir_count > MAX_DIRS) fail("unavailable");
-  if (dir_count > (uint64_t)(count - index - 4) / 2) fail("unavailable");
+  uint64_t available = (uint64_t)(count - index);
+  if (available < 5 || dir_count > (available - 5) / 2) fail("unavailable");
   const char *dir_names[MAX_DIRS];
   uint64_t dir_dev[MAX_DIRS], dir_ino[MAX_DIRS];
   for (uint64_t i = 0; i < dir_count; i++) {
@@ -152,7 +153,7 @@ int main(void) {
   if (!parse_u64(fields[index++], &total_max)) fail("unavailable");
   uint64_t deny_count = 0;
   if (!parse_u64(fields[index++], &deny_count) || deny_count > MAX_DENY) fail("unavailable");
-  if ((uint64_t)(count - index) != deny_count) fail("unavailable");
+  if (index > count || (uint64_t)(count - index) != deny_count) fail("unavailable");
   uint64_t deny_dev[MAX_DENY], deny_ino[MAX_DENY];
   for (uint64_t i = 0; i < deny_count; i++) {
     if (!parse_id(fields[index++], &deny_dev[i], &deny_ino[i])) fail("unavailable");

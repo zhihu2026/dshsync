@@ -6,6 +6,7 @@ const BINARY = join(dirname(fileURLToPath(import.meta.url)), 'native', 'anchor-r
 const MAX_REQUEST_BYTES = 65536;
 const MAX_STDERR_BYTES = 4096;
 const TIMEOUT_MS = 10_000;
+const MAX_FIELDS = 9224;
 const ID_PATTERN = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/;
 const REASONS = new Set([
   'approved-directory-unavailable',
@@ -53,6 +54,7 @@ function encodeRequest({ anchor, anchorIdentity, directories, leaf, maxFileBytes
     String(denyIdentities.length),
     ...denyIdentities,
   );
+  if (fields.length > MAX_FIELDS) return undefined;
   const request = Buffer.from(`${fields.join('\0')}\0`, 'utf8');
   return request.length <= MAX_REQUEST_BYTES ? request : undefined;
 }

@@ -72,9 +72,11 @@ async function readFixture(t, label, content, { fileMaxBytes, totalBytes }) {
   }));
 }
 
-/* Spec P1 RED at 9134e44: the helper opened the anchor's absolute spelling and
- * followed intermediate symlinks. Canonical approved paths are link-free, and a
- * component no-follow walk must reject this inert synthetic link. */
+/* Spec P1 at 9134e44: the baseline run's anchor test passed the exit-code
+ * assertion but failed the reason match with `ERR reason=unavailable` (the old
+ * parser rejected the new request frame); the absolute-path anchor open is a
+ * separate source observation. This inert synthetic link verifies the
+ * canonical-component no-follow contract on the fixed helper. */
 
 test('native anchor resolution is a no-follow walk of the canonical components', async (t) => {
   const parent = await makeTemp(t, 'anchor-parent');
@@ -157,9 +159,39 @@ test('native request framing requires the final NUL and exact field count', asyn
   const result = await runNative(unterminated);
   assert.equal(result.code, 2);
   assert.match(result.stderr, /^ERR reason=unavailable\n$/);
+
+  const fieldRoot = await makeTemp(t, 'framing-fields');
+  const fieldFile = join(fieldRoot, 'leaf.txt');
+  await writeText(fieldFile, 'ordinary\n');
+  const short = Buffer.from([
+    fieldRoot,
+    await identity(fieldRoot),
+    '0',
+    'leaf.txt',
+    await identity(fieldFile),
+    '4096',
+    '4096',
+  ].join('\0') + '\0', 'utf8');
+  const shortResult = await runNative(short);
+  assert.equal(shortResult.code, 2);
+  assert.match(shortResult.stderr, /^ERR reason=unavailable\n$/);
+
+  const exact = request({
+    anchor: fieldRoot,
+    anchorIdentity: await identity(fieldRoot),
+    leaf: { name: 'leaf.txt', identity: await identity(fieldFile) },
+    fileMaxBytes: 4096,
+    totalBytes: 4096,
+  });
+  const extra = Buffer.concat([exact.subarray(0, exact.length - 1), Buffer.from('\0extra\0', 'utf8')]);
+  const extraResult = await runNative(extra);
+  assert.equal(extraResult.code, 2);
+  assert.match(extraResult.stderr, /^ERR reason=unavailable\n$/);
 });
 
-/* Capture-level zero file limit still admits an empty regular file. */
+/* Capture-level zero file limit still admits an empty regular file. The
+ * historical baseline attempt used an empty skill and stopped at its non-empty
+ * marker; this committed fixture uses an eligible instruction file. */
 
 test('an empty eligible instruction file captures when the per-file byte limit is zero', async (t) => {
   const profile = await makeProfile(t);

@@ -151,12 +151,31 @@ async function canonicalApprovedRoots(paths) {
     } catch {
       throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root does not exist');
     }
-    const info = await stat(real, { bigint: true });
+    let info;
+    try {
+      info = await stat(real, { bigint: true });
+    } catch {
+      throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root is unavailable');
+    }
     if (!info.isDirectory()) throw new SnapshotError('INVALID_APPROVED_ROOT', 'an approved source root is not a directory');
     if (!roots.includes(real)) roots.push(real);
-    bindings.set(real, identityKey(info));
+    bindings.set(real, { anchor: real, identity: identityKey(info) });
   }
   return { roots, bindings };
+}
+
+/**
+ * Record an authorization binding for one allowed root path. The anchor is the
+ * approved root/home object that authorized this root; identities captured
+ * earlier are immutable for the capture.
+ */
+export function registerRootBinding(bindings, rootPath, anchor, identity) {
+  const existing = bindings.get(rootPath);
+  if (existing !== undefined) {
+    return existing.anchor === anchor && existing.identity === identity;
+  }
+  bindings.set(rootPath, { anchor, identity });
+  return true;
 }
 
 function containingRoot(roots, candidate) {
@@ -273,9 +292,15 @@ function validComponentName(name) {
 async function observeAnchoredTarget(roots, rootBindings, realPath, expectedInfo) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
-  const anchorIdentity = rootBindings.get(rootReal);
-  if (typeof anchorIdentity !== 'string') return { reason: 'approved-boundary-unavailable' };
-  const relativePath = relative(rootReal, realPath);
+  const binding = rootBindings.get(rootReal);
+  if (binding === null || typeof binding !== 'object'
+    || typeof binding.anchor !== 'string' || typeof binding.identity !== 'string') {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  if (!isWithin(binding.anchor, realPath) || !isWithin(binding.anchor, rootReal)) {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  const relativePath = relative(binding.anchor, realPath);
   if (relativePath.length === 0 || isAbsolute(relativePath)) {
     return { reason: 'approved-boundary-unavailable' };
   }
@@ -285,7 +310,7 @@ async function observeAnchoredTarget(roots, rootBindings, realPath, expectedInfo
   }
 
   const directories = [];
-  let current = rootReal;
+  let current = binding.anchor;
   for (const name of components.slice(0, -1)) {
     current = join(current, name);
     let info;
@@ -302,8 +327,8 @@ async function observeAnchoredTarget(roots, rootBindings, realPath, expectedInfo
     return { reason: 'approved-boundary-unavailable' };
   }
   return {
-    anchor: rootReal,
-    anchorIdentity,
+    anchor: binding.anchor,
+    anchorIdentity: binding.identity,
     directories,
     leaf: { name: components[components.length - 1], identity: identityKey(expectedInfo) },
   };
@@ -437,7 +462,13 @@ async function captureSkillTree(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unsafe-path');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, state.allowedRoots, state.privateRoots);
+    let resolved;
+    try {
+      resolved = await resolveEntry(absolutePath, state.allowedRoots, state.privateRoots);
+    } catch {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'unreadable-entry');
+      continue;
+    }
     if (resolved.kind === 'private') {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPath, 'private-profile');
       continue;
@@ -487,8 +518,14 @@ function rootBoundaryCredentialReason(rootReal) {
 }
 
 async function captureSkillRoot(state, options) {
-  const { rootId, rootDir } = options;
-  const rootInfo = await lstatOrNull(rootDir);
+  const { rootId, rootDir, homeReal } = options;
+  let rootInfo;
+  try {
+    rootInfo = await lstatOrNull(rootDir);
+  } catch {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-unreadable');
+    return;
+  }
   if (rootInfo === null) return;
   let rootReal;
   try {
@@ -501,12 +538,28 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'root-outside-approved');
     return;
   }
-  const info = await stat(rootReal, { bigint: true });
+  let info;
+  try {
+    info = await stat(rootReal, { bigint: true });
+  } catch {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
+    return;
+  }
   if (!info.isDirectory()) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'skill-root-unusable');
     return;
   }
-  state.rootBindings.set(rootReal, identityKey(info));
+  const approvedBase = containingRoot(state.approvedRoots, rootReal);
+  const homeBase = typeof homeReal === 'string' && isWithin(homeReal, rootReal) ? homeReal : undefined;
+  const base = approvedBase ?? homeBase ?? rootReal;
+  const baseBinding = base === rootReal
+    ? { anchor: rootReal, identity: identityKey(info) }
+    : state.rootBindings.get(base);
+  if (baseBinding === undefined
+    || !registerRootBinding(state.rootBindings, rootReal, baseBinding.anchor, baseBinding.identity)) {
+    addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', 'approved-boundary-unavailable');
+    return;
+  }
   const privateRootReason = privateBoundaryReason(rootReal, state.privateRoots);
   if (privateRootReason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', privateRootReason);
@@ -555,7 +608,13 @@ async function captureSkillRoot(state, options) {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'unsafe-path');
       continue;
     }
-    const resolved = await resolveEntry(absolutePath, scopedRoots, state.privateRoots);
+    let resolved;
+    try {
+      resolved = await resolveEntry(absolutePath, scopedRoots, state.privateRoots);
+    } catch {
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'unreadable-entry');
+      continue;
+    }
     if (resolved.kind === 'private') {
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name, 'private-profile');
       continue;
@@ -650,29 +709,16 @@ async function captureSkillRoot(state, options) {
 }
 
 async function captureInstruction(state, options) {
-  const { rootId, home } = options;
-  const path = join(home, 'AGENTS.md');
-  let homeReal;
+  const { rootId, homeReal } = options;
+  const path = join(homeReal, 'AGENTS.md');
+  let info;
   try {
-    homeReal = await realpath(home);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return;
-    throw error;
-  }
-  const info = await lstatOrNull(path);
-  if (info === null) return;
-  let homeInfo;
-  try {
-    homeInfo = await stat(homeReal, { bigint: true });
+    info = await lstatOrNull(path);
   } catch {
-    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'approved-boundary-unavailable');
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'unreadable-entry');
     return;
   }
-  if (!homeInfo.isDirectory()) {
-    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'approved-boundary-unavailable');
-    return;
-  }
-  state.rootBindings.set(homeReal, identityKey(homeInfo));
+  if (info === null) return;
   const privateHome = privateBoundaryReason(homeReal, state.privateRoots);
   if (privateHome !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', privateHome);
@@ -684,7 +730,13 @@ async function captureInstruction(state, options) {
     return;
   }
   const allowed = [homeReal, ...state.approvedRoots];
-  const resolved = await resolveEntry(path, allowed, state.privateRoots);
+  let resolved;
+  try {
+    resolved = await resolveEntry(path, allowed, state.privateRoots);
+  } catch {
+    addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'unreadable-entry');
+    return;
+  }
   if (resolved.kind === 'private') {
     addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, rootId, 'AGENTS.md', 'private-profile');
     return;
@@ -723,14 +775,7 @@ const KNOWN_SYSTEM_ALIASES = new Map([
   ['/etc', '/private/etc'],
 ]);
 
-async function homeLinkReason(home, approvedRoots) {
-  let realHome;
-  try {
-    realHome = await realpath(home);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return undefined;
-    return 'home-unreadable';
-  }
+async function homeLinkReason(home, realHome, approvedRoots) {
   if (credentialPathReason(home) !== undefined || credentialPathReason(realHome) !== undefined) {
     return 'home-credential';
   }
@@ -817,16 +862,44 @@ export async function captureGlobalFiles(options) {
     { rootId: 'agents-home', home: options.agentsHome, skipSystem: false },
   ];
   for (const home of homes) {
-    const homeReason = await homeLinkReason(home.home, approvedRoots);
+    let homeReal;
+    try {
+      homeReal = await realpath(home.home);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue;
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'home-unreadable');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'home-unreadable');
+      continue;
+    }
+    const homeReason = await homeLinkReason(home.home, homeReal, approvedRoots);
     if (homeReason !== undefined) {
       addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', homeReason);
       addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', homeReason);
       continue;
     }
-    await captureInstruction(state, { rootId: home.rootId, home: home.home });
+    let homeInfo;
+    try {
+      homeInfo = await stat(homeReal, { bigint: true });
+    } catch {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'home-unreadable');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'home-unreadable');
+      continue;
+    }
+    if (!homeInfo.isDirectory()) {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'home-unreadable');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'home-unreadable');
+      continue;
+    }
+    if (!registerRootBinding(state.rootBindings, homeReal, homeReal, identityKey(homeInfo))) {
+      addOmission(state, SNAPSHOT_CATEGORIES.INSTRUCTION, home.rootId, 'AGENTS.md', 'approved-boundary-unavailable');
+      addOmission(state, SNAPSHOT_CATEGORIES.SKILL, home.rootId, '$', 'approved-boundary-unavailable');
+      continue;
+    }
+    await captureInstruction(state, { rootId: home.rootId, homeReal });
     await captureSkillRoot(state, {
       rootId: home.rootId,
-      rootDir: join(home.home, 'skills'),
+      rootDir: join(homeReal, 'skills'),
+      homeReal,
       skipSystem: home.skipSystem,
     });
   }
