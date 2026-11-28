@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  createTransaction, digestFile, installAction, makeFixture, makeLiveHost, RELEASE, requestWith,
+  createTransaction, digestFile, hashPackageTree, installAction, makeFixture, makeLiveHost, RELEASE, requestWith,
 } from './helpers.mjs'
 
 const semanticIdentity = {
@@ -12,7 +12,7 @@ const semanticIdentity = {
   expectedAfterSnapshotDigest: `sha256:${'c'.repeat(64)}`,
 }
 
-function addCreatedRow(host) {
+function addCreatedRow(host, slot = 'dsh-new-bundle') {
   host.entries.push({
     options: { id: 'receipt-row', name: 'dsh-new-bundle', config: {} },
     entryId: 'entry:receipt-row', fiber: {},
@@ -22,33 +22,56 @@ function addCreatedRow(host) {
     const result = await inventory()
     const entry = host.entries.find((candidate) => candidate.options.id === 'receipt-row')
     if (!result.rows.some((row) => row.id === 'receipt-row')) {
-      result.rows.push({ id: 'receipt-row', entryId: entry.entryId, slot: 'dsh-new-bundle', name: entry.options.name, disabled: false, config: structuredClone(entry.options.config) })
+      result.rows.push({ id: 'receipt-row', entryId: entry.entryId, slot, name: entry.options.name, disabled: false, config: structuredClone(entry.options.config) })
     }
     return result
   }
 }
 
-async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false } = {}) {
+async function committedDeferredFixture(t, { order = null, otherProofFields = false, gitSource = false, keepLocal = false, aliasInstall = false } = {}) {
   const git = { kind: 'git', url: 'https://example.test/bundle.git', commit: 'd'.repeat(40) }
   const fixture = await makeFixture(gitSource ? {
     packages: { 'dsh-new-bundle': { name: 'dsh-new-bundle', version: '2.0.0', bundle: true, gitCommit: git.commit, url: git.url } },
   } : {})
   t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const installedSlot = aliasInstall ? 'dsh-alias' : 'dsh-new-bundle'
+  if (aliasInstall) {
+    const recordedEntry = fixture.runner.recordedEntry.bind(fixture.runner)
+    fixture.runner.recordedEntry = (name, specifier) => name === installedSlot && specifier === '2.0.0'
+      ? fixture.runner.resolveSpec(`${installedSlot}@npm:dsh-new-bundle@2.0.0`)
+      : recordedEntry(name, specifier)
+  }
+  let localMapping
+  if (keepLocal) {
+    const slot = 'dsh-old-bundle'
+    const linkPath = join(fixture.profileDir, 'node_modules', slot)
+    const localPath = join(fixture.root, 'local-old-bundle')
+    await rename(linkPath, localPath)
+    await symlink(localPath, linkPath, 'junction')
+    fixture.localMappings.set(localPath, { name: slot, version: '1.0.0', bundle: true })
+    const manifest = JSON.parse(await fixture.file('package.json'))
+    manifest.dependencies[slot] = `link:${localPath}`
+    await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+    await fixture.runner.writeLockfile(fixture.profileDir, [])
+    localMapping = { slot, name: slot, version: '1.0.0', contentFingerprint: await hashPackageTree(localPath), spec: `link:${localPath}` }
+  }
   const firstHost = makeLiveHost(fixture, { bundleReorder: order !== null })
   const tx = await createTransaction(fixture, { host: firstHost })
   const data = '# deferred receipt fixture\n'
   const extraPackages = otherProofFields ? [
-    { name: 'dsh-old-bundle', action: 'keep', version: '1.0.0', contentFingerprint: await fixture.packageFingerprint('dsh-old-bundle', '1.0.0') },
+    { name: 'dsh-old-bundle', action: keepLocal ? 'keep-local' : 'keep', version: '1.0.0', contentFingerprint: localMapping?.contentFingerprint ?? await fixture.packageFingerprint('dsh-old-bundle', '1.0.0') },
     { name: 'dsh-other-bundle', action: 'remove' },
   ] : []
   const applied = await tx.apply({
     ...requestWith({
-      packages: [installAction('dsh-new-bundle', '2.0.0', gitSource ? git : { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, {
+      packages: [installAction('dsh-new-bundle', '2.0.0', gitSource ? git : { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', ...(aliasInstall ? { alias: installedSlot } : {}) }, {
+        ...(aliasInstall ? { slot: installedSlot } : {}),
         contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0'),
       }), ...extraPackages],
       rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: { approved: 'yes' }, ...(otherProofFields ? { disabled: false } : {}) }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
       rowsUnset: otherProofFields ? [{ rowId: 'llm-pi-ai', field: 'providers.zai.reasoning' }] : [],
       files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+      target: localMapping === undefined ? undefined : { installed: [], localMappings: [localMapping] },
       order,
     }),
     semanticIdentity,
@@ -64,7 +87,7 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
 
   const secondHost = makeLiveHost(fixture, { bundleReorder: order !== null })
   secondHost.bootId = 'boot-after-restart'
-  addCreatedRow(secondHost)
+  addCreatedRow(secondHost, installedSlot)
   const restarted = await createTransaction(fixture, { host: secondHost })
   const recovery = await restarted.recover({ expectedTransaction: pending.transaction })
   assert.equal(recovery.status, 'committed', JSON.stringify(recovery))
@@ -103,6 +126,20 @@ test('deferred recovery exposes its verified committed receipt after the return 
   assert.deepEqual((await changed.status()).lastCommitted.receipt, committed.lastCommitted.receipt)
 })
 
+function verifiedInstalledProof(record) {
+  const slot = 'dsh-new-bundle'
+  const action = record.requestSummary.actions.find((entry) => (entry.slot ?? entry.name) === slot)
+  const effect = record.effects.dependencies.find((entry) => entry.slot === slot)
+  const proof = record.after.inventory.plugins.find((entry) => entry.slot === slot)
+  const actual = record.verification.actual.plugins.find((entry) => entry.slot === slot)
+  assert.equal(action.action, 'install')
+  assert.equal(effect.afterVersion, action.version)
+  assert.deepEqual(proof.source, effect.afterSource)
+  assert.deepEqual(proof.source, action.source)
+  assert.equal(actual.family, proof.source.kind)
+  return proof
+}
+
 test('missing, unverified, malformed and ineligible committed records do not expose a receipt', async (t) => {
   const fixture = await committedDeferredFixture(t)
   const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
@@ -133,6 +170,20 @@ test('missing, unverified, malformed and ineligible committed records do not exp
     ['plugin proof missing version', (record) => { delete record.after.inventory.plugins[0].version }],
     ['plugin proof missing family', (record) => { delete record.after.inventory.plugins[0].family }],
     ['plugin proof missing fingerprint', (record) => { delete record.after.inventory.plugins[0].fingerprint }],
+    ['installed package source omitted', (record) => { delete verifiedInstalledProof(record).source }],
+    ['installed package source null', (record) => { verifiedInstalledProof(record).source = null }],
+    ['installed source has unexpected alias', (record) => { verifiedInstalledProof(record).source.alias = 'other-slot' }],
+    ['installed dependency effect missing', (record) => { verifiedInstalledProof(record); record.effects.dependencies = [] }],
+    ['installed dependency source missing', (record) => { verifiedInstalledProof(record); delete record.effects.dependencies.find((entry) => entry.slot === 'dsh-new-bundle').afterSource }],
+    ['installed dependency source differs', (record) => { verifiedInstalledProof(record); record.effects.dependencies.find((entry) => entry.slot === 'dsh-new-bundle').afterSource.version = '2.0.1' }],
+    ['installed dependency fingerprint differs', (record) => { verifiedInstalledProof(record); record.effects.dependencies.find((entry) => entry.slot === 'dsh-new-bundle').afterFingerprint = `sha256:${'0'.repeat(64)}` }],
+    ['installed dependency version differs', (record) => { verifiedInstalledProof(record); record.effects.dependencies.find((entry) => entry.slot === 'dsh-new-bundle').afterVersion = '2.0.1' }],
+    ['installed dependency spec differs', (record) => { verifiedInstalledProof(record); record.effects.dependencies.find((entry) => entry.slot === 'dsh-new-bundle').afterSpec = 'dsh-new-bundle@2.0.1' }],
+    ['installed request missing', (record) => { verifiedInstalledProof(record); record.requestSummary.actions = [] }],
+    ['installed request source differs', (record) => { verifiedInstalledProof(record); record.requestSummary.actions[0].source.version = '2.0.1' }],
+    ['installed request version differs', (record) => { verifiedInstalledProof(record); record.requestSummary.actions[0].version = '2.0.1' }],
+    ['installed request fingerprint differs', (record) => { verifiedInstalledProof(record); record.requestSummary.actions[0].contentFingerprint = `sha256:${'0'.repeat(64)}` }],
+    ['installed target proof missing', (record) => { verifiedInstalledProof(record); record.after.inventory.plugins = [] }],
     ['plugin proof with invalid source', (record) => { record.after.inventory.plugins[0].source = 'registry' }],
     ['plugin source missing registry name', (record) => { delete record.after.inventory.plugins[0].source.name }],
     ['plugin source missing registry version', (record) => { delete record.after.inventory.plugins[0].source.version }],
@@ -325,6 +376,76 @@ test('a genuinely verified deferred Git package keeps its receipt', async (t) =>
   assert.equal(actual.family, 'git')
   assert.equal(actual.source, undefined)
   assert.equal(actual.loadedOriginVerified, true)
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+})
+
+test('installed Git target source remains bound to the recorded request and effect', async (t) => {
+  const fixture = await committedDeferredFixture(t, { gitSource: true })
+  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
+  const record = JSON.parse(await readFile(recordPath, 'utf8'))
+  const target = verifiedInstalledProof(record)
+  assert.equal(target.source.kind, 'git')
+  target.source.url = 'https://example.test/other-bundle.git'
+  await writeFile(recordPath, JSON.stringify(record))
+  assert.deepEqual((await tx.status()).lastCommitted, {
+    state: record.state, transactionId: record.id, committedAt: record.committedAt,
+  })
+})
+
+test('equivalent installed source descriptors keep their receipt regardless of key order', async (t) => {
+  const fixture = await committedDeferredFixture(t)
+  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
+  const record = JSON.parse(await readFile(recordPath, 'utf8'))
+  const receipt = (await tx.status()).lastCommitted.receipt
+  const proof = verifiedInstalledProof(record)
+  const source = proof.source
+  proof.source = { version: source.version, name: source.name, kind: source.kind }
+  record.effects.dependencies.find((entry) => entry.slot === proof.slot).afterSource = { name: source.name, kind: source.kind, version: source.version }
+  await writeFile(recordPath, JSON.stringify(record))
+  assert.deepEqual((await tx.status()).lastCommitted.receipt, receipt)
+})
+
+test('a genuine keep-local proof may omit source during a deferred install', async (t) => {
+  const fixture = await committedDeferredFixture(t, { otherProofFields: true, keepLocal: true })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  const action = record.requestSummary.actions.find((entry) => entry.name === 'dsh-old-bundle')
+  const proof = record.after.inventory.plugins.find((entry) => entry.slot === 'dsh-old-bundle')
+  const actual = record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-old-bundle')
+  assert.equal(action.action, 'keep-local')
+  assert.equal(proof.family, 'local')
+  assert.equal(proof.source, undefined)
+  assert.equal(actual.family, 'local')
+  assert.equal(record.effects.dependencies.some((entry) => entry.slot === 'dsh-old-bundle'), false)
+  const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+})
+
+test('equivalent raw Git request source normalizes to the committed source', async (t) => {
+  const fixture = await committedDeferredFixture(t, { gitSource: true })
+  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const recordPath = join(fixture.profileDir, '.dshsync', 'last-committed.json')
+  const record = JSON.parse(await readFile(recordPath, 'utf8'))
+  const receipt = (await tx.status()).lastCommitted.receipt
+  const target = verifiedInstalledProof(record)
+  const action = record.requestSummary.actions.find((entry) => entry.action === 'install')
+  action.source.url = `git+${target.source.url}`
+  action.source.commit = target.source.commit.toUpperCase()
+  await writeFile(recordPath, JSON.stringify(record))
+  assert.deepEqual((await tx.status()).lastCommitted.receipt, receipt)
+})
+
+test('a genuine deferred registry alias binds source to its installed slot', async (t) => {
+  const fixture = await committedDeferredFixture(t, { aliasInstall: true })
+  const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+  const action = record.requestSummary.actions.find((entry) => entry.slot === 'dsh-alias')
+  const proof = record.after.inventory.plugins.find((entry) => entry.slot === 'dsh-alias')
+  const effect = record.effects.dependencies.find((entry) => entry.slot === 'dsh-alias')
+  assert.equal(action.name, 'dsh-new-bundle')
+  assert.deepEqual(proof.source, { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'dsh-alias' })
+  assert.deepEqual(effect.afterSource, proof.source)
   const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
   assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
 })

@@ -59,10 +59,12 @@ persisted control-file after-image matching its recorded SHA-256 digest. The
 stored target proof must contain both bundle-order fields as `null` or arrays
 of strings and must retain its required package, row and order structures.
 `status()` rechecks the stored inventory projection against that target using
-loaded-Host verification. A source descriptor in the target is validated by
-M5's source normalizer. The projection retains the source kind but not the
-full source descriptor, so the original successful verification remains the
-proof that the full descriptor matched. The transaction ID, plan revision and
+loaded-Host verification. Each installed package must retain the exact source
+normalized from its recorded request, matching the recorded dependency effect,
+version and fingerprint. Keep and keep-local target proofs may omit their
+source. The projection retains the source kind but not the full source
+descriptor, so the original successful verification remains the proof that the
+full descriptor matched. The transaction ID, plan revision and
 DSH version must be non-empty strings, and
 all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
 Older, incomplete, unverified or malformed records omit `receipt`. The semantic

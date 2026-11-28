@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
@@ -943,6 +944,38 @@ function receiptTargetProof(proof, dshVersion) {
     && Array.isArray(proof.rowUnsets) && proof.rowUnsets.every((entry) => rowIdentity(entry) && typeof entry.field === 'string')
 }
 
+function receiptInstalledSources(record) {
+  const actions = record.requestSummary?.actions
+  const dependencies = record.effects?.dependencies
+  if (!Array.isArray(actions) || !actions.every(isPlainObject)
+    || !Array.isArray(dependencies) || !dependencies.every(isPlainObject)) return false
+  const installs = actions.filter((action) => action.action === 'install')
+  const installEffects = dependencies.filter((effect) => effect.afterVersion !== undefined
+    || effect.afterSource !== undefined || effect.afterFingerprint !== undefined
+    || effect.afterSpec !== undefined || effect.afterRecorded !== undefined)
+  if (installs.length === 0 || installEffects.length !== installs.length) return false
+  const seen = new Set()
+  for (const action of installs) {
+    const slot = typeof action.slot === 'string' && action.slot.length > 0 ? action.slot : action.name
+    const name = action.name ?? slot
+    if (typeof slot !== 'string' || slot.length === 0 || typeof name !== 'string' || seen.has(slot)) return false
+    seen.add(slot)
+    const targets = record.after.inventory.plugins.filter((entry) => entry.slot === slot)
+    const effects = installEffects.filter((entry) => entry.slot === slot)
+    if (targets.length !== 1 || effects.length !== 1) return false
+    const target = targets[0]
+    const effect = effects[0]
+    const source = normalizeSource(action.source, { ...action, slot, name })
+    if (source.ok !== true || target.name !== name || target.version !== action.version
+      || target.family !== source.family || target.fingerprint !== action.contentFingerprint
+      || !isDeepStrictEqual(target.source, source.source)
+      || effect.name !== name || effect.after !== target.version || effect.afterVersion !== target.version
+      || effect.afterFingerprint !== target.fingerprint || effect.afterSpec !== source.installSpec
+      || effect.afterRecorded !== source.recorded || !isDeepStrictEqual(effect.afterSource, source.source)) return false
+  }
+  return true
+}
+
 function receiptVerifiedInventory(inventory, dshVersion, proof) {
   if (!isPlainObject(inventory) || inventory.dshVersion !== dshVersion
     || !Array.isArray(inventory.plugins) || !inventory.plugins.every(isPlainObject)
@@ -976,6 +1009,7 @@ function committedReceipt(record) {
     || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
     || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
     || !isPlainObject(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
+    || !receiptInstalledSources(record)
     || !isPlainObject(record.after.files) || Object.keys(record.after.files).length === 0
     || !Object.entries(record.after.files).every(([name, text]) => PROFILE_FILES.includes(name) && typeof text === 'string')
     || !isPlainObject(record.verification) || record.verification.ok !== true
