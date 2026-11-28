@@ -3495,7 +3495,9 @@ export function createSyncEngine(ports = {}) {
       return { status: 'landed', revision: committed.revision, generation: committed.generation ?? null, evidence: 'committed-observation' };
     }
     const candidate = typeof op.target?.revisionId === 'string' ? op.target.revisionId : null;
-    if (candidate === null) return { status: 'unknown', reason: 'no-attempted-revision' };
+    // The target revision is persisted before the publish is attempted, so a
+    // missing target means no publish ever started: there is nothing to land.
+    if (candidate === null) return { status: 'not-landed', reason: 'publish-not-attempted' };
     if (!headRead || headRead.invalid) return { status: 'unknown', reason: 'head-unavailable' };
     const head = headRead.head ?? null;
     if (head === null) return { status: 'not-landed', reason: 'no-head' };
@@ -3545,7 +3547,8 @@ export function createSyncEngine(ports = {}) {
       // A head that never moved (or no head at all) means this publish was
       // simply not applied. A head that moved to an unrelated revision was
       // superseded by another device, so the user must preview again.
-      if (classified.reason === 'no-head' || classified.reason === 'head-unchanged') {
+      if (classified.reason === 'no-head' || classified.reason === 'head-unchanged'
+        || classified.reason === 'publish-not-attempted') {
         return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
       }
       return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'not-applied' };
