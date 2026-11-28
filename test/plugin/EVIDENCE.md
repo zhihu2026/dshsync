@@ -1042,3 +1042,52 @@ Deliverables at `5487b43`:
   available. The artifact hash is unchanged at `a8d8aa1`.
 - Exact suite **132/132**. M4/M5/M6 remain unmerged; M8 owns merged product
   acceptance and the M6 automaticTick preservation pin.
+
+## 23. Reviewer-e round: preview preservation, full-mirror signing, authoritative receipts
+
+Reviewed exact tip `3611b45`; fixes at `d940958` (docs after). RED came from
+reviewer-e's actual-M6-facade reproduction and synthetic owner/controller
+fixtures; GREEN is the service/controller suite plus mount/scheduler tests.
+
+1. **First scheduled mirror no longer silently discards an explicit owner
+   preview (P2).** A fresh mount still starts unreconciled, so a full mirror is
+   required before any enabled automatic effect. When an explicit
+   (non-silent) owner preview is actionable at the current epoch, the tick
+   returns `noop/foreground-preview-pending` without calling `updateSettings`
+   or `automaticTick`, preserving the preview; after the owner applies, the
+   next tick performs the full mirror then ticks. A silent (`silent:true`)
+   preview cannot be preserved through M6 `configure`, so after the mirror
+   invalidates it M7 clears the cached preview/epoch and an Apply is refused
+   with `DSHSYNC_RECONNECT_REQUIRED` (run Preview again) instead of silently
+   applying a stale observation. A successful full settings RPC signs the
+   mirror so the next tick does not repeat it; partial Follow still never signs
+   full reconciliation, and credential-outage ticks stay blocked.
+2. **Authoritative receipt reconciliation (P2).** `status` merges the active
+   binding: explicit `undoAvailable:false`/`undoRevision:null` clears the cached
+   ordinary receipt, explicit `restoreAvailable:false`/`restoreRevision:null`
+   clears the refresh-restore cache, while a degraded/omitted status leaves the
+   cache distinct. A changed connection binding (connect, changed WebDAV
+   binding, forget) clears both caches and the preview epoch. Optimistic first
+   Apply still shows its new receipt immediately, restore keeps the ordinary
+   receipt independent, and restore-undo/undo use the merged authoritative
+   values.
+3. **Trusted runningHost pid.** M5 R7 requires an alive Host pid; the mount
+   provider now sends `{pid: process.pid, bootId, inventory}` only on the
+   internal restart-pending recovery path, never through owner input or public
+   output. The service validates a positive pid before forwarding; a non-
+   restart recovery still calls `recover()` with no input. M6 `2fc6ce9` owns
+   inventory validation and the journal proof; renderer never supplies raw IDs.
+
+Deliverables at `d940958`:
+- Dependency-free M7 pack: **16 files, 46,303 bytes**, SHA-256
+  `7b038669f342112cfd488c5a99d39a4152e48210e5cb3bc98852d9f363d6d530`.
+- Full diagnostic assembly (M7 `d940958`, M4 `a8d8aa1`, M5 `2284bfc`, M6
+  `c0af466`, M10 `f727960`, plan `ff10882`): **77 files, 286,708 bytes**,
+  SHA-256 `df7310d916a711850ca557c47c5335647f780e015873d8ffbcdd8af2717f7f38`.
+  `anchor-read` unchanged: 0755, 69,448 bytes, sha `6d67bc32…a5`, source
+  `85b5285d…21`, both slices minos 12.0, arm64 signed/x86_64 unsigned.
+- The isolated rc.5 install/read/list proof at the identical helper artifact
+  (`6f64752`/`a8d8aa1`) carries over; M5 R7 and M7 changes are not in the
+  native artifact.
+- Exact suite **137/137**. M4/M5/M6 remain unmerged; M8 owns merged product
+  acceptance, the M6 `7672aa1` merged pin, and Intel runtime.
