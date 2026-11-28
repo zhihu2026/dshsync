@@ -233,6 +233,12 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - **效果范围**：交给 M5 的行效果按已批准的行与叶字段构造；只批准文件时显式传空行集合；范围外的投影拒绝不阻断本次效果。
 - **拒绝无写**：口令或版本门禁拒绝没有走到计划，因此不写状态文件；返回值仍带诊断信息。
 
+## R15 补充（reviewer-j）
+
+- **三类完成路径**：纯远端发布只凭已认证的原修订完成；普通桌面提交凭已提交事务身份与本机语义快照完成；绑定延迟事务仍必须由 M5 收据证明，raw after-image 门禁不变。指针变动不能跳过延迟事务的收据要求。
+- **插件行键**：行停用与叶字段按 M4 键契约解析，交给 M5 的行效果与 `rows.unset` 只包含已批准的键。
+- **发布观察**：普通成功发布从同一次完整 head 读取取得 revision、generation、validator 与 raw digest。
+
 ## 测试
 
 ```bash

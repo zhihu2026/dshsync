@@ -214,6 +214,16 @@ test('an unreadable desktop journal is unknown, not an absent journal', async (t
   const applied = await w.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
   assert.equal(applied.status, 'pending', JSON.stringify(applied));
 
+  // Another device publishes the next revision, so the head is superseded.
+  const remote = await w.readRemoteItems();
+  const body = Buffer.from('server instruction v2\n');
+  const digest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
+  const value = { root: 'agents-home', path: 'AGENTS.md', contentDigest: digest, mode: 0o644 };
+  const instruction = { key: 'file:instruction/agents-home/AGENTS.md', kind: 'file', category: 'instruction', value, fingerprint: itemFingerprint('file', value), ref: `blob:${digest}` };
+  const remoteBlobs = new Map(remote.snapshot?.blobs ?? []);
+  remoteBlobs.set(digest, body);
+  await w.publishDirect({ items: [...remote.items.filter((entry) => entry.key !== instruction.key), instruction], blobs: remoteBlobs });
+
   const unreadable = {
     ...port,
     status: async () => ({ transaction: null, invalidJournal: true }),

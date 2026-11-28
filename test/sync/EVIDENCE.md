@@ -472,3 +472,19 @@ RED 记录（精确父提交上的独立断言）：
 - P2：删除 `DSHSYNC_DEBUG_SNAPSHOT` 调试分支（此前会把本机 item 值与 blob 标识写入 `console.log`）；普通成功发布在同一次 head 读取中取得完整观察，因此 `committed.rawDigest` 不再是 null。
 - R13 证据更正：父提交 `64c4cf2` 上的 RED 合计 11 条中 9 条失败，「撤销不推进基线」在父提交上通过；「设备版本门禁拒绝保留状态文件」归入本轮 R14 证据。
 - 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，reviewer 标为可选优化，本轮未处理。
+
+
+## R15（reviewer-j 两项 P1）修复证据
+
+精确父提交 `c012a7f850af367c4e40c7cbd05ac79f2dfff329`。隔离 harness（pin M4 `33d717e`、M5 与已合并 M12 `9b9af955`、M10 `f727960`）145 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+RED 记录（精确父提交上的独立断言）：
+
+- `test/sync/m15-scope.harness.mjs`（真实 M4→M6→M5）：「真实 M4 行停用到达 M5 时带已批准的行效果」失败（父提交把 `rows.rows/changes/applied` 全部丢弃，行保持启用）；「真实 M4 行启用到达 M5 时带已批准的行效果」同样失败；「普通发布记录同一次 head 读取的原始摘要」失败（父提交的 `committed.rawDigest` 为 null）。「真实 M4 单叶更新只带已批准的叶」在父提交上已通过。
+- `test/sync/m16-recovery.harness.mjs`：「纯远端发布从已认证修订完成恢复」失败；「普通桌面提交从已提交事务身份完成恢复」失败。两条在父提交上分别停在 `recovery-head-changed` 与收据缺失分支，并保留 WAL 阻断后续同步。
+
+- P1.1 三类完成路径分开：`verifyLandedProof` 现在区分纯远端发布（只需已认证原修订，不需要本机收据）、普通桌面提交（需要已提交事务身份与本机语义快照一致，普通提交没有 M5 收据）、绑定延迟事务（仍然必须由 M5 收据证明，raw after-image 门禁保持不变）。延迟事务的信任边界在指针稳定与指针变动两种情形下不变：`settleNeverApplied` 仍把 `invalidJournal` 视为未知而不是没有日志。
+- P1.2 插件行键按 M4 契约解析：`plugin-row:<encoded-id>#<plugin>` 与 `plugin-config:<encoded-id>#<plugin>#<field>` 共用一份解析，行停用与叶字段分别筛选对应的行效果与拒绝理由；`rows.unset` 同样按解析后的完整键筛选。
+- P2 普通成功发布在同一次完整 `readHead` 观察中取得 revision、generation、validator 与 raw digest，`committed.rawDigest` 不再是 null；未知的回读分支仍保留原样。
+- 真实回归补齐：文件单项、真实行停用、真实行启用、真实单叶更新、纯远端发布恢复、普通桌面提交恢复、受信收据（指针稳定与指针变动）、原始状态不一致的受信收据、不可读日志加指针变动。
+- 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；本轮未改动 M5 任何行为，`src/desktop/**` 保持不变。

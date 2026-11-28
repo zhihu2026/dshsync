@@ -466,6 +466,17 @@ export function createSyncEngine(ports = {}) {
     let status;
     try { status = await desktop.status(); } catch { return; }
     const journal = status?.transaction;
+    const committed = status?.lastCommitted ?? null;
+    // A normal commit has no journal left; the committed record carries the
+    // identity of the transaction that wrote the target.
+    if ((!journal || typeof journal.id !== 'string')
+      && committed && typeof committed.transactionId === 'string') {
+      op.desktopTransactionId = committed.transactionId;
+      if (typeof status.lastCommitted?.receipt?.rawAfterDigest === 'string') {
+        op.desktopRawAfterDigest = status.lastCommitted.receipt.rawAfterDigest;
+      }
+      return;
+    }
     if (!journal || typeof journal.id !== 'string') return;
     if (typeof journal.planRevision === 'string' && journal.planRevision !== planRevision) return;
     op.desktopTransactionId = journal.id;
@@ -2103,6 +2114,11 @@ export function createSyncEngine(ports = {}) {
     if (status === 'applied' || status === 'committed') {
       if (typeof result.transactionId === 'string') op.desktopTransactionId = result.transactionId;
       await captureDesktopTransactionId(op, op.planRevision);
+      if (typeof op.desktopRawAfterDigest !== 'string' && typeof desktop.localDigest === 'function') {
+        // The normal commit has no M5 receipt, so the durable proof has to
+        // carry the control image this commit produced.
+        try { op.desktopRawAfterDigest = await desktop.localDigest(); } catch { /* unknown until recovery */ }
+      }
       if (op.desktopTransactionId) {
         state.operation = op;
         await writeState(state);
@@ -2230,10 +2246,12 @@ export function createSyncEngine(ports = {}) {
     if (status === 'applied' || status === 'unchanged') {
       let head = published.head ?? null;
       let validator = published.token ?? published.revisionToken ?? published.validator ?? published.etag ?? (published.head ? undefined : null);
+      let rawDigest = typeof head?.raw === 'string' ? sha256Hex(Buffer.from(head.raw)) : null;
       const needsObservation = !head || !head.raw;
       if (needsObservation) {
-        // One read supplies the whole observation, so a successful publish
-        // keeps the same-response raw digest instead of a null placeholder.
+        // One full read supplies the whole observation, so a successful
+        // publish keeps the same-response raw digest instead of a null
+        // placeholder.
         let current;
         try {
           current = await store.readHead({ allowMissingEtag: true });
@@ -2242,8 +2260,10 @@ export function createSyncEngine(ports = {}) {
         }
         if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
         if (current.head?.revision === revisionId) {
+          const observed = headObservation(current);
           head = current.head;
-          validator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
+          validator = observed.validator;
+          rawDigest = observed.rawDigest;
         } else if (!head) {
           return { status: 'unknown', reason: 'head-read-failed' };
         }
@@ -2253,7 +2273,7 @@ export function createSyncEngine(ports = {}) {
       } catch (error) {
         return { status: 'unknown', reason: 'revision-verification-failed' };
       }
-      return { status: 'committed', head, validator, rawDigest: head?.raw ? sha256Hex(Buffer.from(head.raw)) : null, revisionId, recovery: published.recovery ?? null };
+      return { status: 'committed', head, validator, rawDigest, revisionId, recovery: published.recovery ?? null };
     }
     if (status === 'conflict') {
       return { status: 'conflict-remote', head: published.head ?? null };
@@ -3367,11 +3387,14 @@ export function createSyncEngine(ports = {}) {
   /**
    * The shared proof for a local effect that already landed.
    *
-   * The semantic snapshot digest alone is not enough: the original revision
-   * must still be readable, and a Desktop that exposes a journal must present
-   * a trusted receipt (or a proven-absence proof) for this operation. The
-   * stable-head and the superseded path share this one check, so a moved
-   * pointer cannot let an operation skip the receipt.
+   * Three completion paths exist and each has its own authoritative proof:
+   *
+   * - a remote-only publish needs no local receipt, only the authenticated
+   *   original revision;
+   * - a normal Desktop commit is proven by the committed transaction identity
+   *   together with the semantic and raw values it recorded;
+   * - a bound deferred transaction needs the M5 receipt, because only M5 knows
+   *   the after-image of a deferred replay.
    */
   async function verifyLandedProof(state, op) {
     if (typeof op.expectedAfterSnapshotDigest !== 'string') {
@@ -3392,6 +3415,10 @@ export function createSyncEngine(ports = {}) {
       } catch {
         return { ok: false, code: 'recovery-snapshot-unverified', landed: true };
       }
+    }
+    // A remote-only publish has no local effect to prove.
+    if ((op.localActions ?? []).length === 0) {
+      return { ok: true, code: 'remote-only-recovered', landed: true };
     }
     if (typeof desktop.status !== 'function') {
       return { ok: true, code: 'local-verified-applied', landed: true };
@@ -3415,6 +3442,24 @@ export function createSyncEngine(ports = {}) {
       // matches: the after-state is not proven.
       return { ok: false, code: receiptProof.code, landed: true };
     }
+    if (isDeferredOperation(op)) {
+      // A deferred transaction is only proven by the M5 receipt.
+      return { ok: false, code: 'desktop-receipt-unavailable', landed: true };
+    }
+    const committed = desktopStatus.lastCommitted ?? null;
+    if (committed && bound && committed.transactionId === op.desktopTransactionId && committed.state === 'committed') {
+      // A normal Desktop commit: the committed transaction identity matches
+      // this operation, and the local after-image matches the approved
+      // semantic digest. The raw after-image the commit produced is recorded
+      // in the durable operation, so it can be compared as well.
+      const recorded = typeof op.desktopRawAfterDigest === 'string' ? op.desktopRawAfterDigest : null;
+      if (recorded !== null && typeof desktop.localDigest === 'function') {
+        let controlDigest;
+        try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
+        if (controlDigest !== recorded) return { ok: false, code: 'desktop-after-image-unverified', landed: true };
+      }
+      return { ok: true, code: 'desktop-commit-verified', landed: true };
+    }
     const journal = desktopStatus.transaction ?? null;
     if (journal) {
       if (journal.state === 'invalid-journal' || journal.state === 'needs-attention') {
@@ -3423,6 +3468,15 @@ export function createSyncEngine(ports = {}) {
       return { ok: false, code: 'desktop-transaction-unverified', landed: true };
     }
     return { ok: false, code: 'desktop-receipt-unavailable', landed: true };
+  }
+
+  /**
+   * A deferred transaction is one the Desktop parked for a later replay; only
+   * M5 can produce the receipt that proves its after-image.
+   */
+  function isDeferredOperation(op) {
+    return op.desktopJournalState === 'restart-pending'
+      || op.desktopTransactionReason === 'row-not-yet-addressable';
   }
 
   /**

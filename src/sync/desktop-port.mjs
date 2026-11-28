@@ -22,6 +22,38 @@ function projectionRefusal(projected) {
 }
 
 /**
+ * The M4 plugin key contract: `plugin-row:<encoded-id>#<plugin>` and
+ * `plugin-config:<encoded-id>#<plugin>#<field>`.
+ */
+function parsePluginKey(key) {
+  const decodeId = (value) => {
+    try { return decodeURIComponent(value); } catch { return null; }
+  };
+  if (typeof key !== 'string') return null;
+  if (key.startsWith('plugin-config:')) {
+    const rest = key.slice('plugin-config:'.length);
+    const first = rest.indexOf('#');
+    const second = rest.indexOf('#', first + 1);
+    if (first <= 0 || second <= first + 1 || second === rest.length - 1) return null;
+    const id = decodeId(rest.slice(0, first));
+    const plugin = rest.slice(first + 1, second);
+    const field = rest.slice(second + 1);
+    if (id === null || plugin.length === 0 || field.length === 0) return null;
+    return { kind: 'config', id, plugin, field };
+  }
+  if (key.startsWith('plugin-row:')) {
+    const rest = key.slice('plugin-row:'.length);
+    const separator = rest.indexOf('#');
+    if (separator <= 0 || separator === rest.length - 1) return null;
+    const id = decodeId(rest.slice(0, separator));
+    const plugin = rest.slice(separator + 1);
+    if (id === null || plugin.length === 0) return null;
+    return { kind: 'row', id, plugin };
+  }
+  return null;
+}
+
+/**
  * The refusals that fall inside the approved scope. A refusal about an object
  * the plan never touched cannot block the approved effect.
  */
@@ -36,19 +68,17 @@ function scopeRefusals(projected, scope) {
   }
   for (const refused of projected.configs?.refused ?? []) {
     const key = typeof refused.key === 'string' ? refused.key : null;
-    if (key !== null && key.startsWith('plugin-config:')) {
-      const [, id, plugin, ...rest] = key.split('#');
-      if (!scope.fields.has(key)) continue;
+    const parsed = key === null ? null : parsePluginKey(key);
+    if (parsed !== null) {
+      const inside = parsed.kind === 'row'
+        ? scope.enablement.some((entry) => entry.id === parsed.id && entry.plugin === parsed.plugin)
+        : scope.fields.some((entry) => entry.id === parsed.id && entry.plugin === parsed.plugin && entry.field === parsed.field);
+      if (!inside) continue;
       refusals.push({ area: 'config', key, reason: refused.reason });
       continue;
     }
-    if (key !== null && key.startsWith('plugin-row:')) {
-      const [, id] = key.split('#');
-      if (!scope.rows.has(id)) continue;
-      refusals.push({ area: 'config', key, reason: refused.reason });
-      continue;
-    }
-    if (typeof refused.rowId === 'string' && !scope.rows.has(refused.rowId)) continue;
+    if (typeof refused.rowId === 'string'
+      && ![...scope.enablement, ...scope.fields].some((entry) => entry.id === refused.rowId)) continue;
     refusals.push({ area: 'config', key, reason: refused.reason });
   }
   return refusals;
@@ -343,7 +373,11 @@ export function buildDesktopPort(options = {}) {
       .filter((entry) => {
         if (entry.unset === null) return false;
         if (scope.empty) return true;
-        return scope.fields.has(entry.item.key);
+        const parsed = parsePluginKey(entry.item.key);
+        if (parsed === null || parsed.kind !== 'config') return false;
+        return scope.fields.some((approved) => approved.id === parsed.id
+          && approved.plugin === parsed.plugin
+          && approved.field === parsed.field);
       })
       .map((entry) => entry.unset);
     const installedFacts = (effectiveTarget?.installed ?? []);
@@ -472,28 +506,29 @@ export function buildDesktopPort(options = {}) {
    *
    * Only the plugin rows and leaf fields the plan approved may be written, so
    * an unrelated row, a refusal outside the scope or a whole-profile
-   * projection cannot widen the effect.
+   * projection cannot widen the effect. The key format follows the M4
+   * contract: `plugin-row:<encoded-id>#<plugin>` and
+   * `plugin-config:<encoded-id>#<plugin>#<field>`.
    */
   function approvedScope(request) {
     const affected = Array.isArray(request.affected) ? request.affected : [];
-    const fields = new Set();
-    const rows = new Set();
+    const fields = [];
+    const enablement = [];
     const plugins = new Set();
     for (const entry of affected) {
       if (!entry || typeof entry.key !== 'string') continue;
-      if (entry.key.startsWith('plugin-config:')) {
-        fields.add(entry.key);
-        const [, id, plugin, ...rest] = entry.key.split('#');
-        if (id) rows.add(id);
-        if (plugin) plugins.add(plugin);
-      } else if (entry.key.startsWith('plugin-row:')) {
-        const [, id] = entry.key.split('#');
-        if (id) rows.add(id);
-      } else if (entry.key.startsWith('plugin:')) {
+      const parsed = parsePluginKey(entry.key);
+      if (parsed !== null) {
+        if (parsed.kind === 'config') fields.push({ id: parsed.id, plugin: parsed.plugin, field: parsed.field });
+        else enablement.push({ id: parsed.id, plugin: parsed.plugin });
+        plugins.add(parsed.plugin);
+        continue;
+      }
+      if (entry.key.startsWith('plugin:')) {
         plugins.add(entry.key.slice('plugin:'.length));
       }
     }
-    return { fields, rows, plugins, empty: affected.length === 0 };
+    return { fields, enablement, plugins, empty: affected.length === 0 };
   }
 
   function scopedRowEffects(effects, scope) {
@@ -504,14 +539,17 @@ export function buildDesktopPort(options = {}) {
     const approved = (entry) => {
       const id = entry.rowId ?? entry.id;
       if (typeof id !== 'string') return false;
-      if (entry.field === 'disabled') return scope.rows.has(id);
       const plugin = typeof entry.plugin === 'string' ? entry.plugin : null;
       if (plugin === null) return false;
-      return scope.fields.has(`plugin-config:${id}#${plugin}#${entry.field}`);
+      if (entry.field === 'disabled') {
+        return scope.enablement.some((entry2) => entry2.id === id && entry2.plugin === plugin);
+      }
+      return scope.fields.some((entry2) => entry2.id === id && entry2.plugin === plugin && entry2.field === entry.field);
     };
     const kept = applied.filter(approved);
     const keptIds = new Set(kept.map((entry) => entry.rowId ?? entry.id));
-    for (const id of scope.rows) keptIds.add(id);
+    for (const entry of scope.enablement) keptIds.add(entry.id);
+    for (const entry of scope.fields) keptIds.add(entry.id);
     return {
       applied: kept,
       rows: rows.filter((row) => keptIds.has(row.rowId ?? row.id)),
