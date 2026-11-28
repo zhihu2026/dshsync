@@ -685,3 +685,24 @@ RED 记录：同一套场景写成 `test/sync/m23-ownership-states.harness.mjs`�
 M13 依赖：M13（Desktop 侧 ordinary committed proof）实现已绿（focused 7/7、既有 receipt 196/196、Desktop 全套 426/426），但尚未合并；真实端口的集成用例需在 M13 精确提交合并后收齐。
 
 结果：隔离 harness 215 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 103 项通过、0 项失败、0 项跳过。
+
+## R24（M6 普通证明必须读回当前控制镜像）修复证据
+
+精确父提交 `7270daae8b3245354f5fe6571e0258f0cdceef1c`（M13 的 reviewer-a 就该 tip 报出 finding：普通证明在没有新鲜 raw 镜像时也能通过）。
+
+缺陷：`correlatedCommitProof` 把 `desktop.localDigest` 当作可选，读取抛错时映射为 `null`，而 `null` 会跳过比对分支，于是「缺失 localDigest」与「localDigest 抛错」两种情况下普通证明仍然通过，未读回当前控制镜像的操作被记为完成。
+
+修复：raw after 比对改为**强制** —— `desktop.localDigest` 必须存在、不得抛错、返回值必须是可用摘要，且必须等于 proof 的 `rawAfterDigest`；否则分别返回 `desktop-local-digest-unavailable` 或 `desktop-after-image-unverified`，操作保持待确认。proof 自身的 `rawAfterDigest` 也必须是可用摘要。deferred receipt 路径与已绑定的旧版路径未改动。
+
+RED 记录（精确父提交 `20748069`，目录 `/tmp/m6-r24-parent`，engine 校验和 `97e1007…` 与父提交一致）：`test/sync/m24-local-digest-proof.harness.mjs` 7 条中 **2 条失败**：
+
+- 「普通证明在缺少 localDigest 时保持待确认」→ 父提交返回 `applied`（缺陷本体）。
+- 「普通证明在 localDigest 抛错时保持待确认」→ 父提交返回 `applied`（缺陷本体）。
+
+父提交上已通过的 3 条（空摘要、无效摘要、陈旧摘要）在本轮被显式钉住返回码，与父提交的宽松判断行为一致。
+
+GREEN：同一文件 7/7，覆盖「缺失 / 抛错 / 空值 / 无效值 / 陈旧」五种否定输入、「当前值匹配」的正例，以及「有效证明在后续本机编辑后不再匹配」。
+
+结果：隔离 harness 222 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 103 项通过、0 项失败、0 项跳过；reviewer-p 独立用例 9/9、reviewer-n 独立用例 12/12。
+
+M13 依赖：M13 仍在返工，本轮只完成 M6 侧独立消费方检查；正式联调与送审等 M13 精确合并提交。

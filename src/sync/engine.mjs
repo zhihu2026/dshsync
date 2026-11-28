@@ -2232,6 +2232,16 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether a value is a usable raw image digest. The Desktop contract uses
+   * `sha256:<hex>`; a digest without the prefix is accepted as well so the
+   * shape stays the Desktop's business, not the coordinator's.
+   */
+  function isDigestValue(value) {
+    if (typeof value !== 'string' || value.length === 0) return false;
+    return /^(sha256:)?[0-9a-f]{64}$/.test(value);
+  }
+
+  /**
    * A proof that an ordinary commit belongs to this call.
    *
    * Two shapes are accepted:
@@ -2268,7 +2278,7 @@ export function createSyncEngine(ports = {}) {
         && proof.id === committed.transactionId
         && (bound === null || bound === proof.id)
         && semantic.every((field) => typeof proof[field] === 'string' && proof[field] === op[field])
-        && typeof proof.rawAfterDigest === 'string';
+        && isDigestValue(proof.rawAfterDigest);
       if (!matches) return { ok: false, code: 'desktop-commit-unproven' };
       // The proof's raw before-image comes from the verified persistent image
       // of this transaction; it must be the one this operation approved.
@@ -2276,12 +2286,20 @@ export function createSyncEngine(ports = {}) {
         && proof.rawBeforeDigest !== op.approvedTransactionDigest) {
         return { ok: false, code: 'desktop-before-image-unverified' };
       }
-      if (typeof desktop.localDigest === 'function') {
-        let controlDigest = null;
-        try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
-        if (controlDigest !== null && controlDigest !== proof.rawAfterDigest) {
-          return { ok: false, code: 'desktop-after-image-unverified' };
-        }
+      // The proof's raw after-image is the image the commit produced at that
+      // time. The consumer has to read the *current* control image back and
+      // compare it: a proof alone, a missing digest, an unreadable digest or
+      // a stale digest never completes the operation.
+      if (typeof desktop.localDigest !== 'function') {
+        return { ok: false, code: 'desktop-local-digest-unavailable' };
+      }
+      let controlDigest = null;
+      try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
+      if (!isDigestValue(controlDigest)) {
+        return { ok: false, code: 'desktop-local-digest-unavailable' };
+      }
+      if (controlDigest !== proof.rawAfterDigest) {
+        return { ok: false, code: 'desktop-after-image-unverified' };
       }
       return { ok: true, code: 'desktop-commit-proof-verified', transactionId: committed.transactionId };
     }

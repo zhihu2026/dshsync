@@ -256,6 +256,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - **原批准 raw before-image**：补绑定必须先用 WAL 的 `approvedTransactionDigest` 核对日志的 `rawBeforeDigest`；写的是另一份本机控制镜像的日志不属于本次调用，即使语义摘要相同。
 - **共享的归属状态**：所有恢复入口统一按四种 Desktop 状态判断 —— `matched-journal`（本次调用的挂起日志）、`unmatched-journal`（存在不属于本次调用的活动日志）、`absent`（没有挂起日志）、`unobservable`（状态读不到）。不匹配的活动日志与不可观测状态一律不产生完成、不推进共同基线、不暴露撤销。
 - **未知完成需要归属证据**：丢失回执后，普通提交不能只凭「`lastCommitted` 的事务 ID 变了」或「当前内容相等」结案 —— 那只说明有事务出现。可接受的证据是本次 writer 直接返回的事务 ID，或 M13 的 `status().lastCommitted.proof`（可关联的 wire plan 修订、已批准语义、raw before 与 raw after）。没有证据就保持待核对。
+- **普通证明必须读回当前控制镜像**：proof 里的 raw after 是那笔提交当时产生的镜像，消费方必须自己读回**当前**的控制镜像并与它相等才通过。`localDigest` 缺失、抛错、返回空或无效值、返回陈旧值，一律保持待确认。
 - **旧版未绑定记录**：没有调用标识的旧记录不能按裸 plan 修订回退绑定独立日志；已绑定的旧记录仍按原路径结案。
 - **带 WAL 的恢复只做有身份的 M5 恢复**：`desktop.recover` 只在存在经精确校验并持久化绑定的日志时才调用，且必带 `expectedTransaction`；读到空日志时不做无身份调用，改走只读验证或受 before-image 保护的重放。
 - **真实 M5 激活后的结案**：writer 回复丢失且 Desktop 状态读不到时，操作保持 pending 并保留已绑定身份。状态恢复后，普通 offline packaged 激活用该次提交身份、可靠 raw after-image 与预批准摘要正向证明；真正需要 M5 回执的 live deferred replay 仍严格要求回执与 raw mismatch 门禁。身份未知的 WAL 只从满足当次语义、审批、版本、方向、身份信息与计划的真实日志补绑定，先只读校验、持久化绑定，再交给 M5 的 guarded recover。
