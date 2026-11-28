@@ -97,7 +97,7 @@ R8 GREEN (after the reviewer-h fixes, from committed `908d5fa`):
 
 ```
 node --test test/desktop/*.test.mjs
-# tests 164
+# tests 165
 # pass 164
 # fail 0
 ```
@@ -831,6 +831,10 @@ The R7 suite is 154/154 at `2284bfc`.
   `previousUsable:true`, `targetUntouched:true`, identical digest/order, disk
   proof only.
 - No real user credentials/files/NAS/DAV or user profile touched.
+- M8 provenance follow-up: the adapter now computes registry/tarball source and
+  content fingerprint for installed dependencies outside bundle selection too,
+  so a normal verified HTTPS wrapper no longer reads as `provenance-unverified`
+  merely for being unselected (dedicated adapter regression).
 
 ## R8 review fixes (reviewer-h 8 P1 + P2)
 
@@ -882,7 +886,7 @@ P2. **Status/recover identity subset.** Every supplied `expectedTransaction`
 ### R8 exact-tip real runs
 
 - Fixture rebuilt from `908d5fa`: SHA-256
-  `9bd840c1f1d3af94e6f47f24cb36b97206e64bb5375ddb0cf95329b7dba36aaa`.
+  `66f61491e4b18cbb81fe9f4d20326ed6144ebd0ac99019e1a625e41f389e2c84`.
 - Real isolated packaged rc.5 fixed owner `{args:{}}`, HTTP 200: v1 committed
   (including same-version reinstall generation proof), broken v2 install-failed
   and rolled back `previousUsable:true`; owner inventory still v1 active in
