@@ -896,6 +896,76 @@ P2. **Status/recover identity subset.** Every supplied `expectedTransaction`
   `targetUntouched:true`, identical digest/order, disk-only proof.
 - No real user credentials/files/NAS/DAV or user profile touched.
 
+## R9 review fixes (reviewer-i 8 P1 + P2)
+
+The R9 suite is 178/178 at product commit `615399d`; `test/desktop/r9-regressions.test.mjs`
+holds 13 focused tests. Each fix was written as an ordinary exact-parent RED before
+the implementation.
+
+1. **No-Host rollback physical guard.** `recover({rollbackAfterQuit:true})` re-reads the
+   actual slot inside the writer lock before any package inverse. A slot matching
+   neither the recorded after nor before physical identity (version, fingerprint,
+   source, or recorded absence) returns `package-third-state` with the journal kept
+   and no mutation. Same-version local bytes and a different installed version are
+   both refused; an existing slot without a fingerprint is recorded as present, never
+   `beforeAbsent`. Tests: `R9-1`, `R9-1b`.
+2. **Manifest spec vs installed identity.** Offline install effects keep `after` as the
+   manifest spec (alias/Git/tarball) and record `afterVersion`/`beforeVersion` for the
+   physical slot. Offline undo prechecks and live rollback/recovery compare the
+   physical fields; only manifest affected-state checks compare `after`. Tests: `R9-2`,
+   plus alias/undo and rollback suites.
+3. **Restart proof inside the lock; disk rollback proof.** Restart-pending activation
+   re-reads the journal and takes/validates the `runningHostProvider` observation
+   inside `withProfileLock` (alive pid, matching realpath, pinned version, different
+   boot), then verifies with that observed inventory. A no-Host `rollbackAfterQuit`
+   verifies disk restoration with `requireLoadedOrigin:false`, so a loaded-origin
+   requirement cannot block it. Tests: `R9-3b`, `R8-9`.
+4. **Pinned YAML and consumed approvals.** A quoted or commented `allowBuilds` header
+   is found for insertion instead of duplicating the header; flow maps keep trailing
+   comments; scoped keys emit quoted YAML. Live undo restores the consumed approval
+   from the recorded prior policy image after the inventory proof passes. Tests:
+   `R9-4`, `R9-4b`, `R8-4`, `R7-4`.
+5. **Full deferred plan.** A not-yet-addressable created row journals the remaining
+   plan (all row changes, unsets, enablement, portable files, expected order, per-unit
+   progress) in `effects.deferredPlan`; recovery resumes units after restart and stays
+   `restart-pending` with `row-not-yet-addressable` while any row is missing rather
+   than rolling the install back. Tests: `R9-5`, `R9-5b`; status binding `R9-P2a`.
+6. **Failed undo keeps the whole committed order.** An implicit managed order is
+   journaled as the concrete planned after-order (never `null`), and a failed local
+   undo restores that committed subsequence instead of leaving all managed slots
+   deselected. Test: `R9-6`.
+7. **Staged lockfile rebase.** `absolutizeStagedLockfile` rewrites relative `file:`
+   tarball references against the stage directory before the lockfile moves to the
+   final profile. Test: `R9-7`; real M8-depth drivers below exercise the deployment
+   depth with the bundled pnpm.
+8. **Created-row absence proof.** Offline undo of a created row accepts only an
+   actually absent row plus absent expected leaves, and removes the originally absent
+   `cordis.patch.yml` instead of recreating `[]`. Test: `R9-8`.
+
+P2. **Status identity.** `status()`/`recover()` bind `mode` and `reason` with strict
+   equality alongside the digest fields. Verification now rejects an inactive
+   dependency the running Host reports active or enabled (`unexpected-active`,
+   `unexpected-enabled`). Tests: `R9-P2a`, `R9-P2b`.
+
+### R9 exact-tip real runs
+
+- Fixture rebuilt from `615399d`: tarball SHA-256
+  `f119b0660ac015dce1bb2bb566b65666f53ffab7cbec1cb25afdd2fdcfcb88f4`
+  (`/tmp/m5-host-r21/m5hostsmoke-1.0.0-rc.1.tgz`).
+- Real isolated packaged rc.5 fixed owner endpoint `{args:{}}`, HTTP 200: v1
+  committed, v1b same-version reinstall committed, broken v2 `install-failed` and
+  rolled back `previousUsable:true`; owner inventory remained v1 active in the
+  `base, web, v1` bundle order; no real user profile/credentials touched.
+- Bundled-pnpm offline driver at M8 ordinary depth
+  `home/state/acceptance-stage`, isolated fresh HOME and the app's bundled pnpm:
+  hoisted linker — v1 committed; v2 `verify-failed` rolled back
+  `previousUsable:true`, `targetUntouched:true`, identical profile digest
+  `sha256:8672725f…` and managed order `['m5host-fixture']`. Isolated linker —
+  same v1 commit and v2 rollback, `targetUntouched:true`, identical digest
+  `sha256:7c3ccb7c…`, order preserved.
+- The driver actions use absolute `file:` tarball URLs; the relative-path rebase is
+  proven by `R9-7` + `absolutizeStagedLockfile` rather than by that driver.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
