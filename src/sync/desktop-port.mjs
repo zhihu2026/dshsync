@@ -367,6 +367,15 @@ export function buildDesktopPort(options = {}) {
         ...(rowsPresent ? { rows: managedIds } : {}),
       }
       : null;
+    const expectedFileActions = (request.actions ?? []).filter((action) => action.kind === 'file');
+    if (expectedFileActions.length > 0 && writes.length === 0 && deletedFiles.length === 0) {
+      return {
+        status: 'rejected',
+        code: 'projection-incomplete',
+        reason: '本机文件动作存在，但投影没有产生任何文件写入或删除。',
+        refusals: [{ area: 'file', reason: 'no-file-effects' }],
+      };
+    }
     const m5Request = {
       planRevision: request.planRevision,
       expectedLocalDigest: request.expectedLocalDigest,
@@ -390,7 +399,17 @@ export function buildDesktopPort(options = {}) {
       target: effectiveTarget,
     };
     const result = await transaction.apply(m5Request);
-    return result;
+    return {
+      ...result,
+      requestSummary: {
+        writes: writes.length,
+        deletes: deletedFiles.length,
+        blobs: blobs instanceof Map ? blobs.size : 0,
+        roots: effectiveTarget?.roots && typeof effectiveTarget.roots === 'object' ? Object.keys(effectiveTarget.roots).sort() : [],
+        changedLocalItems: changedFiles.size,
+        expectedFileActions: expectedFileActions.length,
+      },
+    };
   }
 
   return {

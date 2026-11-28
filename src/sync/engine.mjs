@@ -1956,6 +1956,16 @@ export function createSyncEngine(ports = {}) {
         changed: result?.changed && typeof result.changed === 'object'
           ? { local: Number.isInteger(result.changed.local) ? result.changed.local : null, remote: Number.isInteger(result.changed.remote) ? result.changed.remote : null }
           : null,
+        request: result?.requestSummary && typeof result.requestSummary === 'object'
+          ? {
+            writes: Number.isInteger(result.requestSummary.writes) ? result.requestSummary.writes : null,
+            deletes: Number.isInteger(result.requestSummary.deletes) ? result.requestSummary.deletes : null,
+            blobs: Number.isInteger(result.requestSummary.blobs) ? result.requestSummary.blobs : null,
+            roots: Array.isArray(result.requestSummary.roots) ? result.requestSummary.roots.filter((entry) => typeof entry === 'string').slice(0, 4) : [],
+            changedLocalItems: Number.isInteger(result.requestSummary.changedLocalItems) ? result.requestSummary.changedLocalItems : null,
+            expectedFileActions: Number.isInteger(result.requestSummary.expectedFileActions) ? result.requestSummary.expectedFileActions : null,
+          }
+          : null,
       };
       return { status: 'unknown', code: 'local-apply-unknown', message: '本机应用结果与预期不一致，已保留待核对记录。', pending: sanitizePending(op), transaction: op.transaction, desktopOutcome, refusals: sanitizeRefusals(result?.refusals) };
     }
@@ -3214,6 +3224,16 @@ export function createSyncEngine(ports = {}) {
               lastPreview = null;
               await writeState(state);
               return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
+            }
+            if (!targetAttempt) {
+              let localNow;
+              try { localNow = await captureLocal(); } catch { localNow = null; }
+              if (localNow && fullSnapshotDigest(localNow) === op.approvedSnapshotDigest) {
+                state.operation = null;
+                lastPreview = null;
+                await writeState(state);
+                return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', message: '服务器指针已被其他设备改变，本机未应用；已清除待恢复记录，请重新预览。', reconciled: 'superseded' };
+              }
             }
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }

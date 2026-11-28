@@ -85,7 +85,7 @@ test('pull-only uncertain recovery rejects a newer head before invoking Desktop'
   const w=await setupWorld(t); await seed(w); await adopt(w); await push(w,'green'); await unknownPull(w);
   await push(w,'red');
   const r=await engine(w,B).recover();
-  assert.deepEqual({status:r.status, value:value(w)}, {status:'blocked',value:'blue'});
+  assert.deepEqual({status:r.status, code:r.code ?? null, value:value(w), operation:(await w.stateOf(B)).operation ?? null}, {status:'stale-preview',code:'remote-superseded',value:'blue',operation:null});
 });
 
 test('recovery checks the running version as well as the unchanged paired versions', async (t) => {

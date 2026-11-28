@@ -338,11 +338,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 
 - 根因：`unsafeOmission` 把无 `path` 的 plugin-scope provenance omission 当作覆盖所有 changed file（`key.includes('')`），导致 `projection-incomplete`；真实 global/private-boundary 拒绝仍保留。
 - 修复：只有 file category（instruction/skill）或 `global` omission 能阻断文件效果；blocked apply 返回 `refusals`（M7-safe `{area,reason,category?,name?}`，最多 20，无 path/值）。
-- 测试：plugin provenance omission 不再阻断文件效果；global private-boundary omission 仍拒绝且 DTO 无 path。pin 已交 M8 复跑 A/B isolated adoption。
+- 测试：plugin provenance omission 不再阻断文件效果；global private-boundary omission 仍拒绝且 DTO 无 path。
+- M5 R5 确认“零文件写入也可 committed”；M6 现在在 expected file actions 与 writes/deletes 均为空时返回 `projection-incomplete/no-file-effects`，并在 `desktopOutcome.request` 暴露 writes/deletes/blobs/roots/changedLocalItems 安全计数。pin 已交 M8 复跑 A/B isolated adoption。
 
 ### reviewer-f 覆盖
 
-- P1.1（部分）：`prepared` 阶段的 target superseded 也清 WAL；repair 恢复不执行 Desktop recover；但完整 M5 journal/plan identity 绑定与 committed target 全观察比较仍未实现。
+- P1.1（部分）：`prepared` 阶段的 target superseded 也清 WAL；纯拉取/恢复遇新 head 且本机未应用时清 WAL 并返回 `stale-preview/remote-superseded`；repair 恢复不执行 Desktop recover；但完整 M5 journal/plan identity 绑定与 committed target 全观察比较仍未实现。
 - P1.2（部分）：纯拉取恢复 base 选择未修（仍可能留旧共同基线）；followOnce/restore category scope 未修；本次仅保留既有行为。
 - P1.3：移除 prequalified store 的 ETag 例外（同 raw token 变化一律 stale）；`reconcilePublish` 从同一 read 返回 `rawDigest` 并持久化；新增 token-only stale probe 仍绿。
 - P1.4：repair 必须同时提供 `expectedHeadGeneration` 与 `confirmationTag`（缺失返回 `invalid-request`），prepared 两形式与 candidate WAL 保留；legacy 无精确 candidate 的恢复保持 unknown；repair recovery 不调用 Desktop recover；新增 damaged 原 head 完好 `repair-not-applied` probe。
