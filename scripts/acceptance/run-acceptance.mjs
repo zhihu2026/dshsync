@@ -239,10 +239,12 @@ async function readClientBundle({ contract }) {
   if (contract?.installed !== true) return { ok: false, reason: 'package not installed' }
   const path = join(contract.packageDir, 'src', 'client', 'client.js')
   try {
-    const text = process.getBuiltinModule('node:fs').readFileSync(path, 'utf8')
+    const bytes = process.getBuiltinModule('node:fs').readFileSync(path)
+    const text = bytes.toString('utf8')
     return {
       ok: text.includes('settings.plugins.tab') && text.includes('dshSync'),
-      bytes: text.length,
+      bytes: bytes.length,
+      digest: createHash('sha256').update(bytes).digest('hex'),
       tab: text.includes('settings.plugins.tab'),
       service: text.includes('dshSync'),
     }
@@ -344,6 +346,25 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       : 'src/snapshot/native/anchor-read absent from the installed package' }],
   })
   const clientBundle = await readClientBundle({ contract: contracts[0] })
+  const profileBundles = contracts.map((contract, index) => {
+    const path = join(contract.packageDir ?? '', 'src', 'client', 'client.js')
+    try {
+      const bytes = readFileSync(path)
+      return {
+        id: index === 0 ? 'A' : 'B',
+        nativeBundle: bytes.includes('settings.plugins.tab') && bytes.includes('dshSync'),
+        digest: createHash('sha256').update(bytes).digest('hex'),
+      }
+    } catch {
+      return { id: index === 0 ? 'A' : 'B', nativeBundle: false, digest: null }
+    }
+  })
+  report.packaging = {
+    nativeBundle: clientBundle.ok
+      ? { profile: 'desktop', bytes: clientBundle.bytes, digest: `sha256:${clientBundle.digest}` }
+      : null,
+    profiles: profileBundles,
+  }
   recordScenario(report, {
     id: 'S9',
     title: 'Installed package ships the native Plugins tab client bundle',

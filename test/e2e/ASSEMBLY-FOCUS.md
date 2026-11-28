@@ -528,3 +528,20 @@ planned for test cleanup.
   server write. Coverage now reads a structured `install` record (package
   SHA-256 plus per-profile installed evidence) instead of prose, so runs from
   fixture or pre-integration builds can never count as live coverage.
+- Managed fixture contract (`lib/managed-contract.mjs`): the synthetic HTTPS
+  managed wrapper now has an explicit owner-side contract (exact version, row
+  id and slot, field/value, byte fingerprint) and two verifiers —
+  `verifyManagedEvidence` (version, bundle membership, managed row present,
+  row slot unchanged across a transition, exact content fingerprint, portable
+  config value, and no `provenance-unverified` omission) and
+  `verifyRollbackEvidence` (v1 committed, broken v2 `install-failed`, rolled
+  back with `previousUsable`, prior version still active, unchanged order and
+  profile digest). These describe the measurements a live run must produce;
+  they never convert a blocked case into a pass by themselves.
+- External coverage (`aggregateExternalCoverage`) is now tied to real external
+  runner reports: a run contributes only when its install record matches the
+  expected package SHA for both profiles, its owned-collection cleanup (S12) is
+  confirmed, and native packaging evidence exists for both installed
+  profiles; otherwise the run is listed as unverified and contributes nothing,
+  while blocked/failed cases stay visible. The runner records
+  `report.install` and `report.packaging` (per-profile client bundle digest).
