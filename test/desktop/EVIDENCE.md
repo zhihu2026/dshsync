@@ -1361,7 +1361,8 @@ both cases: the linked-skill case changed the manifest before refusing, and
 `assert.doesNotReject` caught the deferred-set writer exception. The final
 `r15-driver.test.mjs` overlay also failed both relative-tarball cases, at the
 first layout each exercised. Each driver test uses an explicitly configured,
-initially absent pnpm store, and checks pnpm's reported configuration.
+initially absent pnpm store, enables pnpm offline mode, and checks pnpm's
+reported store and offline configuration.
 
 - Portable inverse preflight now checks the planned removal group, including
   the residual contents of each materialized linked ancestor and the link

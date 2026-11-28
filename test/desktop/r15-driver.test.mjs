@@ -46,9 +46,10 @@ for (const variant of ['profile', 'hash']) test(`full offline transaction preser
       await writeFile(join(profile, 'pnpm-workspace.yaml'), `packages:\n  - .\nnodeLinker: ${linker}\n`)
       await writeFile(join(profile, 'cordis.patch.yml'), '[]\n')
       const store = join(shared, 'pnpm-store')
-      const env = { ...process.env, HOME: home, CI: 'true', pnpm_config_store_dir: store }
+      const env = { ...process.env, HOME: home, CI: 'true', pnpm_config_store_dir: store, pnpm_config_offline: 'true' }
       const configuredStore = execFileSync(node, [pnpm, 'config', 'get', 'store-dir'], { cwd: profile, env, encoding: 'utf8' }).trim()
       assert.equal(configuredStore, store)
+      assert.equal(execFileSync(node, [pnpm, 'config', 'get', 'offline'], { cwd: profile, env, encoding: 'utf8' }).trim(), 'true')
       await assert.rejects(access(store))
       execFileSync(node, [pnpm, 'install', '--ignore-scripts'], { cwd: profile, env, encoding: 'utf8', timeout: 60000 })
       await access(store)
