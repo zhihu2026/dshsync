@@ -64,12 +64,19 @@ normalized from its recorded request, matching the recorded dependency effect,
 version and fingerprint. Keep and keep-local target proofs may omit their
 source. The projection retains the source kind but not the full source
 descriptor, so the original successful verification remains the proof that the
-full descriptor matched. A versioned, unkeyed consistency digest is written in
-the same verified committed record and binds its identity, target proof,
+full descriptor matched. At the initial deferral, a versioned, unkeyed local
+consistency digest binds the stable transaction identity, request summary and
+complete target proof. Receipt eligibility requires the same digest after
+replay; replay progress and the completed control-file after-image may change
+without changing this approval. A second consistency digest in the verified
+committed record binds that approval, the committed identity, target proof,
 verification, after digest and modes, request summary and effects. `status()`
-checks that binding before issuing a receipt. Older records without it retain
-their existing commit summary and undo behavior but omit `receipt`. The
-transaction ID, plan revision and DSH version must be non-empty strings, and
+checks both bindings before issuing a receipt. Recovery can still commit when
+the original approval is missing or differs, but the receipt is withheld. Older
+pending or committed records without these bindings retain their existing
+commit summary and undo behavior but omit `receipt`. A coordinator must keep
+such a recovery unverified and pending. The transaction ID, plan revision and
+DSH version must be non-empty strings, and
 all four digests must be `sha256:` followed by 64 lowercase hexadecimal digits.
 Incomplete, unverified or malformed records omit `receipt`. The semantic
 digests are the caller's persisted identity, not a semantic snapshot verified

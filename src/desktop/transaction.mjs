@@ -1005,7 +1005,11 @@ function receiptVerifiedInventory(inventory, dshVersion, proof) {
 }
 
 function receiptCandidate(record) {
-  if (!isPlainObject(record) || record.state !== 'committed' || record.direction !== 'apply'
+  if (!isPlainObject(record) || !isPlainObject(record.receiptApproval)
+    || record.receiptApproval.version !== 1 || typeof record.receiptApproval.digest !== 'string'
+    || !/^sha256:[0-9a-f]{64}$/.test(record.receiptApproval.digest)
+    || record.receiptApproval.digest !== receiptApprovalDigest(record)
+    || record.state !== 'committed' || record.direction !== 'apply'
     || record.mode !== 'live' || record.reason !== 'row-not-yet-addressable'
     || !isPlainObject(record.effects) || record.effects.deferredPlan !== undefined
     || !isPlainObject(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
@@ -1037,6 +1041,31 @@ function receiptCandidate(record) {
   }
 }
 
+function receiptDigest(material) {
+  return sha256(JSON.stringify(material, (_key, value) => isPlainObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+    : value))
+}
+
+function receiptApprovalDigest(record) {
+  return receiptDigest({
+    format: 'dshsync/desktop-receipt-approval@1',
+    schema: record.schema,
+    id: record.id,
+    direction: record.direction,
+    planRevision: record.planRevision,
+    dshVersion: record.dshVersion,
+    mode: record.mode,
+    reason: record.reason,
+    createdAt: record.createdAt,
+    bootId: record.bootId,
+    release: record.release,
+    beforeDigest: record.before?.digest,
+    requestSummary: record.requestSummary,
+    targetProof: record.after?.inventory,
+  })
+}
+
 function receiptBindingDigest(record) {
   const material = {
     format: 'dshsync/desktop-receipt-binding@1',
@@ -1048,13 +1077,12 @@ function receiptBindingDigest(record) {
     requestSummary: record.requestSummary,
     effects: record.effects,
     targetProof: record.after?.inventory,
+    receiptApproval: record.receiptApproval,
     afterDigest: record.after?.digest,
     afterModes: record.after?.modes,
     verification: record.verification,
   }
-  return sha256(JSON.stringify(material, (_key, value) => isPlainObject(value)
-    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
-    : value))
+  return receiptDigest(material)
 }
 
 function verifiedReceiptBinding(record) {
@@ -2119,6 +2147,7 @@ export function createDesktopTransaction(options = {}) {
               progress: { rowIndex: 0, unsetIndex: 0, fileIndex: 0, orderDone: false, enablementDone: false },
             }
             const pending = { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'row-not-yet-addressable' }
+            pending.receiptApproval = { version: 1, digest: receiptApprovalDigest(pending) }
             await writeJournal(profileDir, pending)
             return {
               ok: true, status: 'activation-deferred', transactionId,
