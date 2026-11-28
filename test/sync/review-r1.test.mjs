@@ -276,13 +276,15 @@ test('recovery binds the exact M5 journal identity and passes expectedTransactio
   pending.operation.desktopEnvelopeDigest = 'env-bound';
   pending.operation.desktopRawBeforeDigest = 'raw-before';
   pending.operation.desktopRawAfterDigest = 'raw-after';
+  pending.operation.desktopTransactionMode = 'offline';
+  pending.operation.desktopTransactionReason = 'test-reason';
   await stateStore.write(pending);
   const op = (await stateStore.read()).operation;
   let recoverOptions = null;
   const desktop = {
     ...world.desktops[DEVICE_B],
     async status() {
-      return { transaction: { state: 'applying', direction: 'apply', id: 'tx-bound', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: op.desktopTransactionMode, startedAt: op.desktopStartedAt, envelopeDigest: op.desktopEnvelopeDigest, rawBeforeDigest: op.desktopRawBeforeDigest, rawAfterDigest: op.desktopRawAfterDigest, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } };
+      return { transaction: { state: 'applying', direction: 'apply', id: 'tx-bound', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: op.desktopTransactionMode, reason: op.desktopTransactionReason, startedAt: op.desktopStartedAt, envelopeDigest: op.desktopEnvelopeDigest, rawBeforeDigest: op.desktopRawBeforeDigest, rawAfterDigest: op.desktopRawAfterDigest, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } };
     },
     async recover(options) { recoverOptions = options; return { status: 'committed', transactionId: 'tx-bound' }; },
   };
@@ -292,6 +294,46 @@ test('recovery binds the exact M5 journal identity and passes expectedTransactio
   assert.equal(recoverOptions.expectedTransaction.id, 'tx-bound');
   assert.equal(recoverOptions.expectedTransaction.planRevision, op.planRevision);
   assert.equal(recoverOptions.expectedTransaction.direction, 'apply');
+});
+
+test('a bound deferred live journal with no verified after image remains pending through recovery', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  await bootstrap(world);
+  const key = 'plugin-config:row-1#alpha#color';
+  world.desktops[DEVICE_A].setItem(settingItem(key, 'green'));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const preview = await world.engines[DEVICE_B].preview({});
+  world.desktops[DEVICE_B].failNextApply({ status: 'unknown', mutate: false });
+  assert.equal((await world.engines[DEVICE_B].apply({ revision: preview.observation.planRevision })).status, 'unknown');
+  const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const state = await stateStore.read();
+  Object.assign(state.operation, { desktopTransactionId: 'tx-deferred', localDshVersion: world.versions[DEVICE_B], desktopJournalState: 'restart-pending', desktopStartedAt: '2026-01-01T00:00:00.000Z', desktopEnvelopeDigest: 'sha256:sha256:bound', desktopRawBeforeDigest: 'sha256:before', desktopRawAfterDigest: null, desktopTransactionMode: 'live', desktopTransactionReason: 'row-not-yet-addressable' });
+  await stateStore.write(state);
+  const op = state.operation;
+  let expected;
+  const desktop = { ...world.desktops[DEVICE_B], async status() { return { transaction: { identityVersion: 1, id: op.desktopTransactionId, direction: 'apply', state: op.desktopJournalState, planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: 'live', reason: 'row-not-yet-addressable', startedAt: op.desktopStartedAt, envelopeDigest: 'sha256:bound', rawBeforeDigest: op.desktopRawBeforeDigest, rawAfterDigest: null, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } }; }, async recover(options) { expected = options.expectedTransaction; return { status: 'restart-pending', code: 'row-not-yet-addressable' }; } };
+  const result = await engineFor(world, DEVICE_B, { desktop, stateStore }).recover();
+  assert.equal(result.status, 'pending', JSON.stringify(result));
+  assert.equal(expected.rawAfterDigest, null);
+  assert.equal(expected.envelopeDigest, 'sha256:bound');
+  assert.ok((await stateStore.read()).operation);
+  assert.equal(world.desktops[DEVICE_B].listItems().find((item) => item.key === key).value, 'blue');
+  const noVerifiedImage = { ...desktop, async recover() { return { status: 'committed' }; } };
+  const unverified = await engineFor(world, DEVICE_B, { desktop: noVerifiedImage, stateStore }).recover();
+  assert.equal(unverified.code, 'desktop-after-image-unverified', JSON.stringify(unverified));
+  assert.ok((await stateStore.read()).operation);
+  let repeated = false;
+  const lostReply = { ...desktop, async status() { return { transaction: null, lastCommitted: { transactionId: op.desktopTransactionId } }; }, async recover() { repeated = true; return { status: 'nothing' }; }, async apply() { repeated = true; return { status: 'committed' }; } };
+  const lost = await engineFor(world, DEVICE_B, { desktop: lostReply, stateStore }).recover();
+  assert.equal(lost.code, 'desktop-after-image-unverified', JSON.stringify(lost));
+  assert.equal(repeated, false);
+  assert.ok((await stateStore.read()).operation);
+  expected = undefined;
+  const ordinary = { ...desktop, async status() { const status = await desktop.status(); status.transaction.reason = 'packaged-no-restart'; return status; } };
+  const refused = await engineFor(world, DEVICE_B, { desktop: ordinary, stateStore }).recover();
+  assert.equal(refused.code, 'desktop-transaction-unverified', JSON.stringify(refused));
+  assert.equal(expected, undefined);
+  assert.ok((await stateStore.read()).operation);
 });
 
 test('a replayed pure pull records the verified remote revision as its base', { skip: SKIP }, async (t) => {
@@ -467,11 +509,13 @@ test('the real facade preserves a preview across an unchanged settings mirror an
   pending.operation.desktopEnvelopeDigest = 'env-facade';
   pending.operation.desktopRawBeforeDigest = 'raw-before-facade';
   pending.operation.desktopRawAfterDigest = 'raw-after-facade';
+  pending.operation.desktopTransactionMode = 'offline';
+  pending.operation.desktopTransactionReason = 'facade-reason';
   pending.operation.localDshVersion = world.versions[DEVICE_B];
   await stateStore.write(pending);
   const op = (await stateStore.read()).operation;
   let recoverInput = null;
-  world.desktops[DEVICE_B].status = async () => ({ transaction: { state: 'applying', direction: 'apply', id: 'tx-facade', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: 'offline', startedAt: '2026-01-01T00:00:00.000Z', envelopeDigest: 'env-facade', rawBeforeDigest: 'raw-before-facade', rawAfterDigest: 'raw-after-facade', approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } });
+  world.desktops[DEVICE_B].status = async () => ({ transaction: { state: 'applying', direction: 'apply', id: 'tx-facade', planRevision: op.planRevision, dshVersion: op.localDshVersion, mode: 'offline', reason: 'facade-reason', startedAt: '2026-01-01T00:00:00.000Z', envelopeDigest: 'env-facade', rawBeforeDigest: 'raw-before-facade', rawAfterDigest: 'raw-after-facade', approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest } });
   world.desktops[DEVICE_B].recover = async (options) => { recoverInput = options; return { status: 'committed', transactionId: 'tx-facade' }; };
   const recovered = await coordinator.recover({ runningHost: { pid: 4242, bootId: 'boot-test', inventory: { dshVersion: world.versions[DEVICE_B] } } });
   assert.equal(recovered.status, 'applied', JSON.stringify(recovered));

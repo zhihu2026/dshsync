@@ -407,11 +407,13 @@ export function createSyncEngine(ports = {}) {
     op.desktopTransactionId = journal.id;
     if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
     if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
+    if (typeof journal.reason === 'string') op.desktopTransactionReason = journal.reason;
     if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
     if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
     if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
+    if (journal.identityVersion === 1) op.desktopIdentityVersion = 1;
     if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
-    if (typeof journal.rawAfterDigest === 'string') op.desktopRawAfterDigest = journal.rawAfterDigest;
+    if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
     if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
   }
 
@@ -3338,6 +3340,9 @@ export function createSyncEngine(ports = {}) {
           }
         }
         let recoveryExpectedTransaction = null;
+        if (options.runningHostProvider !== undefined && typeof options.runningHostProvider !== 'function') {
+          return { status: 'blocked', operation: 'recover', code: 'recovery-running-host-provider-invalid', message: 'runningHostProvider 必须是可信的内部函数。', pending: sanitizePending(op) };
+        }
         if (options.runningHost !== undefined) {
           const running = options.runningHost;
           if (!running || typeof running !== 'object' || !Number.isInteger(running.pid) || running.pid <= 0
@@ -3357,18 +3362,30 @@ export function createSyncEngine(ports = {}) {
           try { desktopStatus = await desktop.status(); } catch {
             return { status: 'unknown', operation: 'recover', code: 'desktop-status-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-status-failed', restartRequired: false } };
           }
+          if (!desktopStatus?.transaction && op.desktopRawAfterDigest === null
+            && op.desktopTransactionMode === 'live' && op.desktopJournalState === 'restart-pending'
+            && op.desktopTransactionReason === 'row-not-yet-addressable') {
+            return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 事务日志已结束，但缺少可验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+          }
           if (desktopStatus?.transaction) {
             if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
               return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
             }
             const journal = desktopStatus.transaction;
+            const deferredAfter = journal.direction === 'apply' && journal.mode === 'live'
+              && journal.state === 'restart-pending' && journal.reason === 'row-not-yet-addressable'
+              && journal.rawAfterDigest === null && op.desktopRawAfterDigest === null;
+            const envelopeMatches = journal.envelopeDigest === op.desktopEnvelopeDigest
+              || (journal.identityVersion === 1 && op.desktopIdentityVersion !== 1
+                && typeof journal.envelopeDigest === 'string'
+                && op.desktopEnvelopeDigest === `sha256:${journal.envelopeDigest}`);
             if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string'
               || typeof journal.state !== 'string' || typeof journal.startedAt !== 'string'
-              || typeof journal.envelopeDigest !== 'string'
-              || typeof journal.rawBeforeDigest !== 'string' || typeof journal.rawAfterDigest !== 'string'
+              || typeof journal.envelopeDigest !== 'string' || typeof journal.mode !== 'string' || typeof journal.reason !== 'string'
+              || typeof journal.rawBeforeDigest !== 'string' || (typeof journal.rawAfterDigest !== 'string' && !deferredAfter)
               || typeof op.desktopTransactionId !== 'string'
               || typeof op.desktopStartedAt !== 'string' || typeof op.desktopEnvelopeDigest !== 'string'
-              || typeof op.desktopRawBeforeDigest !== 'string' || typeof op.desktopRawAfterDigest !== 'string') {
+              || typeof op.desktopRawBeforeDigest !== 'string' || (typeof op.desktopRawAfterDigest !== 'string' && !deferredAfter)) {
               return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', message: '本机事务日志缺少可信身份，保持只读待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false } };
             }
             const identityMismatch = journal.id !== op.desktopTransactionId
@@ -3376,9 +3393,10 @@ export function createSyncEngine(ports = {}) {
               || journal.planRevision !== op.planRevision
               || (typeof journal.dshVersion === 'string' && typeof op.localDshVersion === 'string' && journal.dshVersion !== op.localDshVersion)
               || (typeof journal.mode === 'string' && typeof op.desktopTransactionMode === 'string' && journal.mode !== op.desktopTransactionMode)
+              || (typeof journal.reason === 'string' && typeof op.desktopTransactionReason === 'string' && journal.reason !== op.desktopTransactionReason)
               || (typeof journal.state === 'string' && typeof op.desktopJournalState === 'string' && journal.state !== op.desktopJournalState)
               || (typeof journal.startedAt === 'string' && typeof op.desktopStartedAt === 'string' && journal.startedAt !== op.desktopStartedAt)
-              || (typeof journal.envelopeDigest === 'string' && typeof op.desktopEnvelopeDigest === 'string' && journal.envelopeDigest !== op.desktopEnvelopeDigest)
+              || !envelopeMatches
               || (typeof journal.rawBeforeDigest === 'string' && typeof op.desktopRawBeforeDigest === 'string' && journal.rawBeforeDigest !== op.desktopRawBeforeDigest)
               || (typeof journal.rawAfterDigest === 'string' && typeof op.desktopRawAfterDigest === 'string' && journal.rawAfterDigest !== op.desktopRawAfterDigest);
             if (identityMismatch) {
@@ -3394,6 +3412,8 @@ export function createSyncEngine(ports = {}) {
               direction: 'apply',
               planRevision: journal.planRevision,
               dshVersion: journal.dshVersion,
+              mode: journal.mode,
+              reason: journal.reason,
               state: journal.state,
               startedAt: journal.startedAt,
               envelopeDigest: journal.envelopeDigest,
@@ -3412,12 +3432,17 @@ export function createSyncEngine(ports = {}) {
               ...(recoveryExpectedTransaction === null ? {} : { expectedTransaction: recoveryExpectedTransaction }),
               ...(options.runningHost === undefined ? {} : { runningHost: options.runningHost }),
               ...(options.rollbackAfterQuit === true ? { rollbackAfterQuit: true } : {}),
+              ...(typeof options.runningHostProvider === 'function' ? { runningHostProvider: options.runningHostProvider } : {}),
             };
             recovered = await desktop.recover(Object.keys(recoverInput).length === 0 ? undefined : recoverInput);
           } catch (error) {
             return { status: 'unknown', operation: 'recover', code: 'desktop-recovery-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-recovery-failed', restartRequired: false } };
           }
           const status = recovered?.status;
+          if ((status === 'committed' || status === 'applied')
+            && recoveryExpectedTransaction?.rawAfterDigest === null) {
+            return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 未提供已验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+          }
           if (status === 'restart-pending') {
             return { status: 'pending', operation: 'recover', code: 'desktop-restart-pending', pending: sanitizePending(op), transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } };
           }

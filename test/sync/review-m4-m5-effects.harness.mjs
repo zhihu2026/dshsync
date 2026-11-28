@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, realpath, rm } from 'node:fs/promises';
+import { readFile, realpath, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
 import * as snapshot from '../../src/snapshot/index.mjs';
@@ -310,6 +310,7 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   ].join('\n') });
   t.after(() => rm(fixture.root, { recursive: true, force: true }));
   const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  await writeFile(join(roots['agents-home'], 'AGENTS.md'), 'prior local\n', { mode: 0o644 });
   const tx = await createTransaction(fixture);
   const liveTarget = async () => {
     const full = await fixture.inventory();
@@ -335,7 +336,7 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   const fileValue = { root: 'agents-home', path: 'AGENTS.md', contentDigest: digest, mode: 0o644 };
   const file = { key: 'file:instruction/agents-home/AGENTS.md', kind: 'file', category: 'instruction', value: fileValue, fingerprint: snapshot.itemFingerprint('file', fileValue), ref: `blob:${digest}` };
   const blobs = new Map(current.blobs); blobs.set(digest, body);
-  await w.publishDirect({ items: [...current.items, file], blobs });
+  await w.publishDirect({ items: [...current.items.filter((entry) => entry.key !== file.key), file], blobs });
   const preview = await w.engines[B].preview();
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
   const applied = await w.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
@@ -376,22 +377,14 @@ test('real M4 → M6 → M5 file-only apply leaves a genuine pending journal wit
   const rollbackStore = createMemoryStateStore(baseState);
   const rollbackEngine = createSyncEngine({ plan: PLAN_PORT, snapshots: SNAPSHOT_PORT, documents: DOCUMENTS_PORT, store: w.stores[B], peers: w.peerRegistries[B], stateStore: rollbackStore, desktop: port, deviceId: B, vaultId: w.vaultId, dshVersion: w.versions[B], passphraseProvider: async () => w.passphrase, now: w.clock });
   const remoteHeadBefore = (await w.stores[A].readHead()).head;
+  const remoteWritesBefore = w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']);
   const rolled = await rollbackEngine.recover({ rollbackAfterQuit: true });
-  if (rolled.status === 'blocked' && rolled.code === 'desktop-rolled-back') {
-    assert.equal((await rollbackStore.read()).operation, null);
-    assert.equal((await tx.status()).transaction, null);
-    await assert.rejects(readFile(targetPath), { code: 'ENOENT' });
-    assert.equal((await w.stores[A].readHead()).head.revision, remoteHeadBefore.revision);
-  } else {
-    assert.equal(rolled.status, 'unknown', JSON.stringify(rolled));
-    assert.equal(['desktop-needs-attention', 'desktop-rollback-failed', 'desktop-failed', 'previous-state-mismatch'].includes(rolled.code), true, JSON.stringify(rolled));
-    assert.equal(rolled.transaction?.reason, 'rollback-failed', JSON.stringify(rolled));
-    const journalAfter = (await tx.status()).transaction;
-    assert.equal(journalAfter.state, 'rollback-failed');
-    for (const field of ['id', 'direction', 'planRevision', 'dshVersion', 'approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest', 'rawBeforeDigest', 'rawAfterDigest', 'startedAt', 'envelopeDigest']) {
-      assert.equal(journalAfter[field], journal[field], field);
-    }
-    assert.equal((await rollbackStore.read()).operation.desktopTransactionId, journal.id);
-    await assert.rejects(readFile(targetPath), { code: 'ENOENT' });
-  }
+  assert.equal(rolled.status, 'blocked', JSON.stringify(rolled));
+  assert.equal(rolled.code, 'desktop-rolled-back');
+  assert.equal((await rollbackStore.read()).operation, null);
+  assert.equal((await tx.status()).transaction, null);
+  assert.equal(await readFile(targetPath, 'utf8'), 'prior local\n');
+  assert.equal((await stat(targetPath)).mode & 0o777, 0o644);
+  assert.equal((await w.stores[A].readHead()).head.revision, remoteHeadBefore.revision);
+  assert.equal(w.requestCounts(['PUT', 'DELETE', 'MKCOL', 'MOVE']), remoteWritesBefore);
 });

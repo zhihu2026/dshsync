@@ -403,3 +403,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - R8 `recover({rollbackAfterQuit:true})` 实际结果（review-i 一致）：M5 把 portable 文件恢复到之前状态（本 fixture 为 absent），但 journal 变 `rollback-failed`（reason `packaged-no-restart`，code `previous-state-mismatch`/loaded-origin-unverified）且没有删除；M6 返回 `unknown`，code 保留 `previous-state-mismatch`，transaction.reason `rollback-failed`，coordinator operation 仍为原 pending、未被误清或误提交；identity 字段保持不变。pull 未产生远端写入（远 head 不变）。
 - reviewer-i/M5 依赖：rollbackAfterQuit 的 inverse 需要用独立的 disk-restoration proof，不能靠 loaded-origin；修好后同一测试的正向分支应变为 M5 `rolled-back` + journal 删除 + M6 `desktop-rolled-back`（operation 清空、文件 absent、无远端写）。测试分支已保留并会切换。
 - 未完成：M5 inverse proof/重启 trusted Host provider（R8 `runningHostProvider` 需内部返回 `{pid,bootId,profileDir,inventory}`；M7 不提供 renderer identity）；restart activation 不声称已通过。
+
+
+## 合并后的 M5 恢复契约验证
+
+- 使用 M4 `33d717e`、合并后的 M5 `a8c3a786e0ac3df8f175c86555299a3368d265ed`（已评审产品提交 `8e8f240`）和 M10 `f727960`。隔离 harness 覆盖真实 M4 快照投影、M6 协调器和 M5 离线事务，不使用用户目录或凭据。
+- 文件覆盖后执行 `rollbackAfterQuit`：M5 日志和 M6 待处理操作均清除，原文件内容及 `0644` 模式恢复；核对远端 head 未变化且恢复期间无 PUT、DELETE、MKCOL 或 MOVE。错误事务 ID 只证明前置拒绝且文件、日志未变，不声称执行了锁内第二次校验。
+- 有效的延迟事务必须同时满足 `direction=apply`、`mode=live`、`state=restart-pending`、`reason=row-not-yet-addressable`，且 M5 日志与 M6 持久化记录的 `rawAfterDigest` 均为 null，才允许在继续恢复时保留该 null。其他状态仍按缺少证明拒绝。
+- M5 返回 canonical identityVersion 1 时，旧记录仅接受与当前 canonical envelope 严格对应的双前缀形式。首次回归在修改前返回 `desktop-transaction-unverified`；修改后，延迟事务可返回 pending，错误 reason 仍被拒绝。若 M5 报告已完成但没有提供已验证的完成后控制映像，M6 保留待核对状态，不报告成功。
+- 当前 M7 安装路径由内部 Host adapter 构造已解析的 `runningHost`，包含进程、启动、profile 和 inventory；该结论来自源码检查，并非真实重启验证。M5 在写锁内验证观察。真实 Desktop 重启、已完成控制映像的身份绑定回读以及最终打包验收仍待验证。
