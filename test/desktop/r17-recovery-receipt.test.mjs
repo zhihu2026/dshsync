@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { captureSnapshot } from '../../src/snapshot/index.mjs'
@@ -130,6 +130,130 @@ async function committedDeferredFixture(t, { order = null, otherProofFields = fa
   if (portableFiles === undefined) assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
   return fixture
 }
+
+async function appliedModeCheckpoint(t, { absentPatch = false } = {}) {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const packagePath = join(fixture.profileDir, 'package.json')
+  await chmod(packagePath, 0o644)
+  if (absentPatch) await rm(join(fixture.profileDir, 'cordis.patch.yml'))
+  const first = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const data = '# applied checkpoint\n'
+  const applied = await first.apply({
+    ...requestWith({
+      packages: [installAction('dsh-new-bundle', '2.0.0', { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0' }, { contentFingerprint: await fixture.packageFingerprint('dsh-new-bundle', '2.0.0') })],
+      rows: [{ row: { id: 'receipt-row', name: 'dsh-new-bundle', config: { approved: 'yes' } }, change: { id: 'receipt-row', name: 'dsh-new-bundle', changed: true, patch: 'create' } }],
+      files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+    }),
+    semanticIdentity,
+  })
+  assert.equal(applied.status, 'activation-deferred', JSON.stringify(applied))
+  const pending = (await first.status()).transaction
+  assert.equal(pending.rawAfterDigest, null)
+  const journalPath = join(fixture.profileDir, '.dshsync', 'transaction.json')
+  const host = makeLiveHost(fixture)
+  host.bootId = 'boot-after-restart'
+  addCreatedRow(host)
+  const inventory = host.inventory.bind(host)
+  let interrupted = false
+  host.inventory = async () => {
+    const journal = JSON.parse(await readFile(journalPath, 'utf8'))
+    if (!interrupted && journal.state === 'applied') {
+      interrupted = true
+      throw new Error('fixture inventory interruption after applied checkpoint')
+    }
+    return inventory()
+  }
+  const restarted = await createTransaction(fixture, { host })
+  await assert.rejects(restarted.recover({ expectedTransaction: pending }), /fixture inventory interruption after applied checkpoint/)
+  assert.equal(interrupted, true)
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'))
+  assert.equal(journal.state, 'applied')
+  assert.equal(journal.receiptReplay.state, 'complete')
+  assert.equal(journal.after.modes['package.json'], 0o644)
+  assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  const checkpoint = (await restarted.status()).transaction
+  assert.equal(checkpoint.state, 'applied')
+  assert.equal(checkpoint.rawAfterDigest, journal.after.digest)
+  assert.deepEqual(host.entries.find((entry) => entry.options.id === 'receipt-row').options.config, { approved: 'yes' })
+  return { fixture, host, journal, journalPath, packagePath, checkpoint }
+}
+
+test('applied checkpoint requires complete control mode evidence for a receipt', async (t) => {
+  const cases = [
+    { name: 'intact modes', expected: 'receipt' },
+    { name: 'intact modes with later chmod', changeMode: true, expected: 'rollback' },
+    { name: 'mode map missing', missing: 'map', expected: 'no receipt' },
+    { name: 'mode map missing with later chmod', missing: 'map', changeMode: true, expected: 'no receipt' },
+    { name: 'individual mode missing', missing: 'entry', expected: 'rollback' },
+    { name: 'individual mode missing with later chmod', missing: 'entry', changeMode: true, expected: 'rollback' },
+    { name: 'unexpected control mode', missing: 'extra', expected: 'no receipt' },
+    { name: 'mode for an absent control', missing: 'absent', expected: 'no receipt' },
+  ]
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (subtest) => {
+      const { fixture, host, journal, journalPath, packagePath, checkpoint } = await appliedModeCheckpoint(subtest, { absentPatch: scenario.missing === 'absent' })
+      if (scenario.missing === 'map') delete journal.after.modes
+      if (scenario.missing === 'entry') delete journal.after.modes['package.json']
+      if (scenario.missing === 'extra') journal.after.modes['unknown.control'] = 0o644
+      if (scenario.missing === 'absent') {
+        assert.equal(journal.after.files['cordis.patch.yml'], undefined)
+        assert.equal(journal.after.modes['cordis.patch.yml'], undefined)
+        journal.after.modes['cordis.patch.yml'] = 0o644
+      }
+      if (scenario.missing !== undefined) await writeFile(journalPath, JSON.stringify(journal))
+      if (scenario.changeMode) await chmod(packagePath, 0o600)
+      const retryHost = makeLiveHost(fixture)
+      retryHost.bootId = 'boot-after-restart'
+      addCreatedRow(retryHost)
+      retryHost.entries.find((entry) => entry.options.id === 'receipt-row').options.config = structuredClone(host.entries.find((entry) => entry.options.id === 'receipt-row').options.config)
+      const retry = await createTransaction(fixture, { host: retryHost })
+      assert.deepEqual((await retry.status()).transaction, checkpoint)
+      assert.equal(await retry.localDigest(), checkpoint.rawAfterDigest)
+      const recovered = await retry.recover({ expectedTransaction: checkpoint })
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      const status = await fresh.status()
+      if (scenario.expected === 'rollback') {
+        assert.equal(recovered.status, 'rolled-back', JSON.stringify(recovered))
+        assert.equal(status.lastCommitted, null)
+      } else {
+        assert.equal(recovered.status, 'committed', JSON.stringify(recovered))
+        assert.equal(status.undoAvailable, true)
+        if (scenario.expected === 'receipt') {
+          assert.equal(status.lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+        } else {
+          assert.deepEqual(status.lastCommitted, {
+            state: 'committed', transactionId: 'tx-fixture-1', committedAt: '2026-11-28T02:00:00.000Z',
+          })
+          const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+          assert.equal(record.receiptBinding, undefined)
+        }
+      }
+    })
+  }
+})
+
+test('genuine after-images allow absent controls and empty text at recorded modes', async (t) => {
+  for (const mode of [0o400, 0o600, 0o640, 0o755]) {
+    await t.test(`mode ${mode.toString(8)}`, async (subtest) => {
+      const fixture = await committedDeferredFixture(subtest, {
+        prepare: async (created) => {
+          await rm(join(created.profileDir, 'cordis.patch.yml'))
+          await writeFile(join(created.profileDir, 'pnpm-workspace.yaml'), '')
+          await chmod(join(created.profileDir, 'pnpm-workspace.yaml'), mode)
+        },
+      })
+      const record = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8'))
+      assert.equal(Object.hasOwn(record.after.files, 'cordis.patch.yml'), false)
+      assert.equal(Object.hasOwn(record.after.modes, 'cordis.patch.yml'), false)
+      assert.equal(record.after.files['pnpm-workspace.yaml'], '')
+      assert.equal(record.after.modes['pnpm-workspace.yaml'], mode)
+      assert.equal((await stat(join(fixture.profileDir, 'pnpm-workspace.yaml'))).mode & 0o777, mode)
+      const fresh = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+      assert.equal((await fresh.status()).lastCommitted.receipt.rawAfterDigest, await fresh.localDigest())
+    })
+  }
+})
 
 test('pending target proof omissions withhold the receipt after successful replay', async (t) => {
   for (const omitted of ['row entry', 'config leaf']) {
@@ -394,6 +518,17 @@ test('missing, unverified, malformed and ineligible committed records do not exp
     ['recorded row effect loses its leaf', (record) => { verifiedRowProof(record); record.effects.rows.find((row) => row.rowId === 'receipt-row').leaves = [] }],
     ['recorded observed unrelated field omitted', (record) => { delete record.verification.actual.plugins.find((entry) => entry.slot === 'dsh-old-bundle').loadedVersion }],
     ['recorded after modes omitted', (record) => { delete record.after.modes }],
+    ['after modes null', (record) => { record.after.modes = null }],
+    ['after modes array', (record) => { record.after.modes = [] }],
+    ['after modes empty', (record) => { record.after.modes = {} }],
+    ['present control mode omitted', (record) => { delete record.after.modes['package.json'] }],
+    ['control mode null', (record) => { record.after.modes['package.json'] = null }],
+    ['control mode string', (record) => { record.after.modes['package.json'] = '644' }],
+    ['control mode negative', (record) => { record.after.modes['package.json'] = -1 }],
+    ['control mode fractional', (record) => { record.after.modes['package.json'] = 1.5 }],
+    ['control mode out of range', (record) => { record.after.modes['package.json'] = 0o1000 }],
+    ['unknown control mode', (record) => { record.after.modes['unknown.control'] = 0o644 }],
+    ['unknown control content', (record) => { record.after.files['unknown.control'] = '' }],
     ['missing verification', (record) => { delete record.verification }],
     ['failed verification', (record) => { record.verification.ok = false }],
     ['contradictory verification', (record) => { record.verification.mismatches.push({ code: 'not-verified' }) }],

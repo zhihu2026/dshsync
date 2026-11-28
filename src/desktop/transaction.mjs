@@ -1004,6 +1004,16 @@ function receiptVerifiedInventory(inventory, dshVersion, proof) {
   } catch { return false }
 }
 
+function receiptAfterImage(after) {
+  if (!isPlainObject(after) || !isPlainObject(after.files) || !isPlainObject(after.modes)) return false
+  const entries = Object.entries(after.files)
+  if (!entries.every(([name, text]) => PROFILE_FILES.includes(name) && (text === undefined || typeof text === 'string'))) return false
+  const present = entries.filter(([, text]) => text !== undefined)
+  if (present.length === 0 || Object.keys(after.modes).length !== present.length) return false
+  return present.every(([name]) => Object.hasOwn(after.modes, name)
+    && Number.isInteger(after.modes[name]) && after.modes[name] >= 0 && after.modes[name] <= 0o777)
+}
+
 function receiptCandidate(record) {
   if (!isPlainObject(record) || !isPlainObject(record.receiptApproval)
     || record.receiptApproval.version !== 2 || typeof record.receiptApproval.digest !== 'string'
@@ -1018,10 +1028,8 @@ function receiptCandidate(record) {
     || !Array.isArray(record.effects.files) || !record.effects.files.every((effect) => effect?.applied === true)
     || receiptFilesDigest(record.effects.files) !== record.receiptReplay.filesDigest
     || !receiptRowsCovered(record.receiptReplay.rows, record.effects.rows)
-    || !isPlainObject(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
+    || !receiptAfterImage(record.after) || !receiptTargetProof(record.after.inventory, record.dshVersion)
     || !receiptInstalledSources(record)
-    || !isPlainObject(record.after.files) || Object.keys(record.after.files).length === 0
-    || !Object.entries(record.after.files).every(([name, text]) => PROFILE_FILES.includes(name) && typeof text === 'string')
     || !isPlainObject(record.verification) || record.verification.ok !== true
     || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
     || !receiptVerifiedInventory(record.verification.actual, record.dshVersion, record.after.inventory)) return undefined

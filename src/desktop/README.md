@@ -56,8 +56,11 @@ receipt: {
 The receipt is available only after a `row-not-yet-addressable` replay commits
 with no remaining deferred plan, successful inventory verification and a
 persisted control-file after-image matching its recorded SHA-256 digest. The
-stored target proof must contain both bundle-order fields as `null` or arrays
-of strings and must retain its required package, row and order structures.
+after-image must include exactly one integer permission mode (0 through
+`0o777`) for each present profile control file, with no modes for absent or
+unknown files; an empty file remains present. The stored target proof must
+contain both bundle-order fields as `null` or arrays of strings and retain its
+required package, row and order structures.
 `status()` rechecks the stored inventory projection against that target using
 loaded-Host verification. Each installed package must retain the exact source
 normalized from its recorded request, matching the recorded dependency effect,
