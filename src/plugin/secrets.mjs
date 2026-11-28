@@ -142,7 +142,7 @@ export function createSecretStore({ credentials }) {
           throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
         }
         const vaultId = requestedVaultId ?? (typeof existing?.vaultId === 'string' && existing.vaultId.length > 0 ? existing.vaultId : DEFAULT_VAULT_ID)
-        resolved = { baseUrl, username, password: nextPassword, vaultId, namespace: `dshsync/v1/${vaultId}/` }
+        resolved = { baseUrl, username, password: nextPassword, vaultId, namespace: `dshsync/v1/${vaultId}/`, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
         return { kind: 'grant', payload: resolved }
       })
       return resolved
@@ -153,7 +153,14 @@ export function createSecretStore({ credentials }) {
       if (payload === undefined) return undefined
       if (typeof payload.baseUrl !== 'string' || typeof payload.username !== 'string' || typeof payload.password !== 'string') return undefined
       const vaultId = typeof payload.vaultId === 'string' && payload.vaultId.length > 0 ? payload.vaultId : DEFAULT_VAULT_ID
-      return { baseUrl: payload.baseUrl, username: payload.username, password: payload.password, vaultId, namespace: `dshsync/v1/${vaultId}/` }
+      return {
+        baseUrl: payload.baseUrl,
+        username: payload.username,
+        password: payload.password,
+        vaultId,
+        namespace: `dshsync/v1/${vaultId}/`,
+        ...(payload.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
+      }
     },
 
     async forgetWebDav() {
@@ -173,6 +180,7 @@ export function createSecretStore({ credentials }) {
             username: webdav.username,
             vaultId: typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID,
             namespace: `dshsync/v1/${typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID}/`,
+            ...(webdav.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
           },
       }
       return described

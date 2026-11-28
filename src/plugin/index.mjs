@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { hostBootId } from './boot.mjs'
 import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
 import { createLocalSettings, coordinatorSettingsOf, localSettingsPatchFromCoordinator } from './settings.mjs'
+import { plainHttpPolicy } from './insecure-http.mjs'
 import { createSecretStore } from './secrets.mjs'
 import { loadCoordinator } from './coordinator.mjs'
 import { loadDesktopPort } from './ports.mjs'
@@ -102,7 +103,16 @@ export async function apply(ctx, config = {}) {
     settings: createSettingsPort(settings),
     secrets: {
       passphrase: () => secrets.readPassphrase(),
-      webdav: () => secrets.readWebDav(),
+      webdav: async () => {
+        const stored = await secrets.readWebDav()
+        if (stored === undefined) return undefined
+        try {
+          const policy = plainHttpPolicy(stored.baseUrl, settings.get().allowPlainHttpEndpoints)
+          return { ...stored, allowInsecureHttp: policy.allowInsecureHttp }
+        } catch {
+          return { ...stored, allowInsecureHttp: false }
+        }
+      },
       describe: () => secrets.describe(),
     },
     logger: ctx.logger,

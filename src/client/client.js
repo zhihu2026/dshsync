@@ -48,6 +48,14 @@ window.__ModuleLoader__.load({
       username: '用户名',
       vaultId: '同步目录标识',
       vaultIdHint: '默认 default，共用同一 WebDAV 目录；多组同步可用不同的安全标识。',
+      namespaceHint: 'DSHSYNC 专用目录：服务器地址下 dshsync/v1/<标识>/；与 Magpie 的 magpie 文件夹分开，不会写入其目录。',
+      privateHttpHint: '私有局域网 HTTP 必须在本机逐端点显式允许；HTTPS 与 127.0.0.1 不需要。',
+      allowPrivateEndpoint: '允许此局域网明文地址',
+      allowedPrivateEndpoints: '已允许的明文局域网地址',
+      removeEndpoint: '移除允许',
+      endpointAllowed: '此明文局域网地址已在本机允许。',
+      passwordSaved: '已保存；留空表示沿用，输入新值替换。',
+      passphraseSaved: '已保存；留空表示沿用，输入新值替换。',
       namespace: '目录命名空间',
       copyNamespace: '复制命名空间',
       password: 'WebDAV 密码',
@@ -166,6 +174,14 @@ window.__ModuleLoader__.load({
       username: 'Username',
       vaultId: 'Vault identifier',
       vaultIdHint: 'Default `default` shares the WebDAV folder; use another safe identifier for a separate sync group.',
+      namespaceHint: 'Dedicated DSHSYNC directory: `dshsync/v1/<id>/` under the server address; separate from Magpie’s `magpie` folder and never written into it.',
+      privateHttpHint: 'Plain-HTTP private-LAN needs an explicit per-endpoint approval on this device; HTTPS and 127.0.0.1 do not.',
+      allowPrivateEndpoint: 'Allow this LAN plain-HTTP endpoint',
+      allowedPrivateEndpoints: 'Allowed plain-HTTP LAN endpoints',
+      removeEndpoint: 'Remove permission',
+      endpointAllowed: 'This plain-HTTP LAN endpoint is approved on this device.',
+      passwordSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
+      passphraseSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
       namespace: 'Namespace',
       copyNamespace: 'Copy namespace',
       password: 'WebDAV password',
@@ -289,6 +305,23 @@ window.__ModuleLoader__.load({
         for (const [name, value] of Object.entries(params)) text = String(text).split(`{${name}}`).join(String(value))
       }
       return text
+    }
+
+    function plainHttpEndpointOf(value) {
+      try {
+        const url = new URL(String(value ?? '').trim())
+        if (url.protocol !== 'http:') return null
+        if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return null
+        const parts = url.hostname.split('.').map(Number)
+        if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return null
+        const privateLan = parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] === 192 && parts[1] === 168)
+        if (!privateLan) return null
+        const path = url.pathname.replace(/\/+$/u, '')
+        if (path !== '' && path.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return null
+        return `${url.origin}${path === '/' ? '' : path}`
+      } catch {
+        return null
+      }
     }
 
     const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover'])
@@ -991,6 +1024,42 @@ window.__ModuleLoader__.load({
           })
         },
 
+        async approvePlainHttpEndpoint() {
+          await controller.run('approvePlainHttpEndpoint', async () => {
+            const endpoint = plainHttpEndpointOf(state.drafts.baseUrl)
+            if (endpoint === null) {
+              publish({ notice: { kind: 'error', message: 'Enter a private-LAN http:// IPv4 address before approving it' } })
+              return
+            }
+            const current = state.data?.settings?.allowPlainHttpEndpoints ?? []
+            if (current.includes(endpoint)) {
+              publish({ notice: { kind: 'ok', message: 'This endpoint is already allowed on this device' } })
+              return
+            }
+            const result = await call('updateSettings', { allowPlainHttpEndpoints: [...current, endpoint] })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings ?? { ...data.settings, allowPlainHttpEndpoints: [...current, endpoint] }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
+        async removePlainHttpEndpoint(endpoint) {
+          await controller.run('removePlainHttpEndpoint', async () => {
+            const current = state.data?.settings?.allowPlainHttpEndpoints ?? []
+            const next = current.filter(entry => entry !== endpoint)
+            const result = await call('updateSettings', { allowPlainHttpEndpoints: next })
+            const data = state.data
+            if (data !== null) {
+              const settings = result?.settings ?? { ...data.settings, allowPlainHttpEndpoints: next }
+              publish({ data: { ...data, settings, mode: settings.mode } })
+            }
+            await controller.preview({ silent: true })
+          })
+        },
+
         async pairDevice() {
           await controller.run('pairDevice', async () => {
             const own = state.data?.sync?.deviceId
@@ -1079,13 +1148,19 @@ window.__ModuleLoader__.load({
         const data = snapshot.data
         const webdav = data?.secrets?.webdav
         const passphrase = data?.secrets?.passphrase
+        const allowedPlain = data?.settings?.allowPlainHttpEndpoints ?? []
+        const draftPlain = plainHttpEndpointOf(snapshot.drafts.baseUrl)
+        const needsPlainApproval = draftPlain !== null && !allowedPlain.includes(draftPlain)
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('connHeading')),
           h('p', { className: 'dshsync-hint' }, t('connIntro')),
           webdav?.configured ? h('p', { className: 'dshsync-hint' }, tr(t, 'passwordBound', { baseUrl: webdav.baseUrl, username: webdav.username })) : null,
+          webdav?.allowInsecureHttp === true ? h('p', { className: 'dshsync-hint' }, t('endpointAllowed')) : null,
+          h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
           webdav?.configured ? h('div', { className: 'dshsync-row' },
             h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('namespace')}: ${webdav.namespace ?? `dshsync/v1/${webdav.vaultId ?? 'default'}/`}`),
             h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.copyNamespace() } }, t('copyNamespace'))) : null,
+          h('p', { className: 'dshsync-hint' }, t('namespaceHint')),
           h('div', { className: 'dshsync-row' },
             h(Field, { label: t('baseUrl') }, h(Input, {
               value: snapshot.drafts.baseUrl, 'aria-label': t('baseUrl'), autoComplete: 'url',
@@ -1100,11 +1175,31 @@ window.__ModuleLoader__.load({
               placeholder: webdav?.configured ? '••••••••' : '',
               onChange: event => controller.setDraft('password', event.target.value),
             })),
+            webdav?.configured === true && snapshot.drafts.password === '' ? h('p', { className: 'dshsync-hint' }, t('passwordSaved')) : null,
             h(Field, { label: t('vaultId') }, h(Input, {
               value: snapshot.drafts.vaultId, 'aria-label': t('vaultId'), placeholder: 'default',
               onChange: event => controller.setDraft('vaultId', event.target.value),
             }))),
           h('p', { className: 'dshsync-hint' }, t('vaultIdHint')),
+          h('div', { className: 'dshsync-section' },
+            h('h4', null, t('allowedPrivateEndpoints')),
+            allowedPlain.length === 0
+              ? h('p', { className: 'dshsync-hint' }, t('privateHttpHint'))
+              : h('ul', { className: 'dshsync-list' },
+                ...allowedPlain.map(entry => h('li', { key: entry },
+                  h('div', { className: 'dshsync-item' },
+                    h('span', { className: 'dshsync-mono' }, entry),
+                    h(Button, {
+                      size: 'sm',
+                      variant: 'outline',
+                      disabled: webdav?.configured === true && plainHttpEndpointOf(webdav.baseUrl) === entry,
+                      onClick: () => { void controller.removePlainHttpEndpoint(entry) },
+                    }, t('removeEndpoint')))))),
+            needsPlainApproval
+              ? h('div', { className: 'dshsync-row' },
+                h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
+                h(Button, { variant: 'outline', onClick: () => { void controller.approvePlainHttpEndpoint() } }, t('allowPrivateEndpoint')))
+              : null),
           h('div', { className: 'dshsync-row' },
             h(Button, { variant: 'primary', onClick: () => { void controller.saveConnection() } }, t('saveConnection')),
             h(Button, { variant: 'outline', onClick: () => { void controller.forgetConnection() } }, t('forgetConnection'))),
@@ -1115,6 +1210,7 @@ window.__ModuleLoader__.load({
               placeholder: passphrase?.configured ? '••••••••' : '',
               onChange: event => controller.setDraft('passphrase', event.target.value),
             })),
+            passphrase?.configured === true && snapshot.drafts.passphrase === '' ? h('p', { className: 'dshsync-hint' }, t('passphraseSaved')) : null,
             h(Button, { variant: 'primary', onClick: () => { void controller.savePassphrase() } }, t('savePassphrase')),
             h(Button, { variant: 'outline', onClick: () => { void controller.forgetPassphrase() } }, t('forgetPassphrase'))),
           h('p', { className: 'dshsync-hint' }, t('localNote')))

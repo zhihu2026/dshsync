@@ -414,3 +414,37 @@ test('the page renders DSH controls, password fields and restart guidance', asyn
   assert.equal(JSON.stringify(tree).includes(DAV_PASSWORD), false)
   assert.ok(JSON.stringify(tree).includes('restart'))
 })
+
+test('the connection page shows LAN HTTP approval, namespace help and saved-secret state without values', async () => {
+  const { plugin, controller, calls, table } = harness()
+  table.status.settings.allowPlainHttpEndpoints = ['http://192.168.1.200:8080']
+  table.status.secrets.webdav.allowInsecureHttp = true
+  table.status.secrets.webdav.baseUrl = 'http://192.168.1.200:8080/'
+  table.status.secrets.webdav.vaultId = 'default'
+  table.status.secrets.webdav.namespace = 'dshsync/v1/default/'
+  await controller.load()
+  const { Page } = plugin.__test
+  const tree = Page({ t: key => key, controller })
+  const nodes = []
+  const walk = node => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node === 'object' && node.props) { nodes.push(node); walk(node.props.children) }
+  }
+  walk(tree)
+  const text = JSON.stringify(tree)
+  assert.ok(text.includes('namespaceHint'), 'the dedicated DSHSYNC directory help is visible')
+  assert.ok(text.includes('passwordSaved'), 'the saved WebDAV password state is shown without the value')
+  assert.ok(text.includes('passphraseSaved'), 'the saved passphrase state is shown without the value')
+  assert.ok(text.includes('allowedPrivateEndpoints'))
+  const remove = nodes.find(node => node.type === 'Button' && node.props.children === 'removeEndpoint')
+  assert.equal(remove.props.disabled, true, 'the current connection endpoint cannot revoke itself in place')
+  assert.equal(text.includes('http://192.168.1.200:8080'), true)
+  assert.equal(text.includes(DAV_PASSWORD), false)
+  assert.equal(text.includes(PASS_DRAFT), false)
+
+  controller.setDraft('baseUrl', 'http://192.168.1.201:8080')
+  const needing = Page({ t: key => key, controller })
+  assert.ok(JSON.stringify(needing).includes('allowPrivateEndpoint'), 'an unapproved private-LAN endpoint offers explicit approval')
+  assert.equal(calls.some(([method]) => method === 'saveWebDav'), false)
+})

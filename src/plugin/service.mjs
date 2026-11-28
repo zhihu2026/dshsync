@@ -9,6 +9,7 @@
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
 import { firstSeedOf } from './first-seed.mjs'
+import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
 
@@ -699,6 +700,22 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
       const patch = { ...input }
+      if (input.allowPlainHttpEndpoints !== undefined) {
+        const next = Array.isArray(input.allowPlainHttpEndpoints) ? input.allowPlainHttpEndpoints : []
+        let webdav = null
+        try { webdav = (await this.secrets.describe()).webdav } catch { webdav = null }
+        if (webdav?.configured === true && webdav.allowInsecureHttp === true) {
+          let currentEndpoint = null
+          try { currentEndpoint = normalizePlainHttpEndpoint(webdav.baseUrl) } catch { currentEndpoint = null }
+          if (currentEndpoint !== null && !next.includes(currentEndpoint)) {
+            throw new RemoteError(
+              'DSHSYNC_INSECURE_HTTP_IN_USE',
+              'This endpoint is the saved plain-HTTP connection; remove the connection before revoking its permission',
+              { endpoint: currentEndpoint },
+            )
+          }
+        }
+      }
       if (input.approvedSourceRoots !== undefined) {
         patch.approvedSourceRoots = await normalizeApprovedSourceRoots(input.approvedSourceRoots, {
           home: this.roots?.['dsh-home'],
@@ -854,7 +871,11 @@ export class DshSyncService extends ServiceBase {
     return await this.run('saveWebDav', async () => {
       let before = null
       try { before = await this.secrets.describe() } catch { before = null }
-      const connection = await this.secrets.saveWebDav(input)
+      const policy = plainHttpPolicy(input?.baseUrl, this.settings.get().allowPlainHttpEndpoints)
+      if (policy.code !== undefined) {
+        throw new RemoteError(policy.code, policy.message ?? 'this plain-HTTP endpoint is not allowed', {})
+      }
+      const connection = await this.secrets.saveWebDav({ ...input, allowInsecureHttp: policy.allowInsecureHttp })
       const old = before?.webdav
       const changed = old?.configured === true
         && (old.baseUrl !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
@@ -862,7 +883,13 @@ export class DshSyncService extends ServiceBase {
       else this.settingsEpoch += 1
       this.stateEpoch += 1
       this.markObservationConsumed()
-      return { baseUrl: connection.baseUrl, username: connection.username, vaultId: connection.vaultId, namespace: connection.namespace }
+      return {
+        baseUrl: connection.baseUrl,
+        username: connection.username,
+        vaultId: connection.vaultId,
+        namespace: connection.namespace,
+        ...(connection.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
+      }
     }, [input?.password])
   }
 

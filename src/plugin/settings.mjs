@@ -10,6 +10,7 @@
 
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { normalizePlainHttpEndpoints } from './insecure-http.mjs'
 
 /** Polling intervals the UI offers. `0` means automatic polling is off. */
 export const AUTO_INTERVALS = Object.freeze([0, 3, 15, 30, 60])
@@ -62,6 +63,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   lastRestore: null,
   undoRevision: null,
   approvedSourceRoots: Object.freeze([]),
+  allowPlainHttpEndpoints: Object.freeze([]),
 })
 
 /** A refused device-local settings operation. */
@@ -78,7 +80,7 @@ export class SettingsError extends Error {
 }
 
 const SECRET_FIELD = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
-const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots'])
+const UPDATE_KEYS = new Set(['mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'allowPlainHttpEndpoints'])
 const RESULT_KEYS = new Set(['at', 'status', 'summary', 'replacement', 'undoRevision', 'revision', 'restartRequired', 'transaction', 'code', 'message'])
 const RESTORE_KEYS = new Set(['at', 'status', 'revision', 'undoRevision', 'restoreRevision'])
 
@@ -228,6 +230,9 @@ function normalizeLoaded(input) {
     approvedSourceRoots: Array.isArray(input.approvedSourceRoots)
       ? input.approvedSourceRoots.filter(path => typeof path === 'string' && path.length > 0)
       : [],
+    allowPlainHttpEndpoints: Array.isArray(input.allowPlainHttpEndpoints)
+      ? normalizePlainHttpEndpoints(input.allowPlainHttpEndpoints)
+      : [],
   }
 }
 
@@ -263,6 +268,13 @@ function applyPatch(base, patch) {
   }
   if (patch.categories !== undefined) candidate.categories = normalizeCategories(patch.categories, candidate.categories)
   if (patch.approvedSourceRoots !== undefined) candidate.approvedSourceRoots = normalizeSourceRoots(patch.approvedSourceRoots)
+  if (patch.allowPlainHttpEndpoints !== undefined) {
+    try {
+      candidate.allowPlainHttpEndpoints = normalizePlainHttpEndpoints(patch.allowPlainHttpEndpoints)
+    } catch (error) {
+      throw new SettingsError(error?.code ?? 'DSHSYNC_INVALID_PLAIN_HTTP_ENDPOINT', error?.message ?? 'invalid plain-HTTP endpoint')
+    }
+  }
   if (candidate.follow && candidate.autoIntervalMinutes === 0) {
     throw new SettingsError('DSHSYNC_INVALID_FOLLOW_INTERVAL', 'follow needs a non-zero interval')
   }

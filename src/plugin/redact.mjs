@@ -18,7 +18,7 @@ const ITEM_KEYS = ['key', 'kind', 'category', 'action', 'item', 'previousLocal',
 const CONFLICT_KEYS = ['key', 'kind', 'category', 'reason', 'base', 'local', 'remote', 'choices', 'fingerprint']
 const LOCAL_ONLY_KEYS = ['key', 'kind', 'category', 'label', 'reason', 'action']
 const RESULT_KEYS = ['status', 'schemaVersion', 'operation', 'enabled', 'intervalMinutes', 'nextPollAt', 'mode', 'vaultId', 'namespace', 'deviceId', 'paired', 'devices', 'lastResult', 'baseUrl', 'username', 'undoRevision', 'restoreRevision', 'changed', 'replacement', 'planRevision', 'headGeneration', 'revision', 'restartRequired', 'transaction', 'pending', 'code', 'confirmation', 'quarantineId', 'keys', 'released', 'localOverrides', 'writeStrategy', 'message', 'summary', 'structured', 'refusals']
-const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'lastResult', 'lastRestore', 'undoRevision']
+const SETTINGS_KEYS = ['version', 'mode', 'follow', 'autoIntervalMinutes', 'categories', 'approvedSourceRoots', 'allowPlainHttpEndpoints', 'lastResult', 'lastRestore', 'undoRevision']
 const DEVICE_KEYS = ['id', 'name', 'version', 'current', 'upgradeRequired', 'trusted']
 
 function isPlainObject(value) {
@@ -35,11 +35,13 @@ export function redactText(text, secrets = []) {
   if (/^https?:\/\//.test(value)) {
     try {
       const url = new URL(value)
-      url.username = ''
-      url.password = ''
-      url.search = ''
-      url.hash = ''
-      value = url.toString()
+      if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+        url.username = ''
+        url.password = ''
+        url.search = ''
+        url.hash = ''
+        value = url.toString()
+      }
     } catch {
       // Not a URL after replacement; leave the redacted text.
     }
@@ -208,7 +210,7 @@ export function projectStatus(status, secrets = []) {
   if (isPlainObject(status.desktop)) out.desktop = pickKeys(status.desktop, ['profile', 'platform', 'version', 'hostProtocolVersion', 'supported', 'hostAdapterAvailable', 'hostAdapterReason', 'hostAdapterError'], secrets, 2)
   if (isPlainObject(status.settings)) out.settings = projectSettings(status.settings, secrets)
   if (isPlainObject(status.secrets)) {
-    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy'], secrets, 2) : { configured: false } }
+    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp'], secrets, 2) : { configured: false } }
   }
   if (isPlainObject(status.coordinator)) out.coordinator = pickKeys(status.coordinator, ['available', 'reason', 'schemaVersion'], secrets, 2)
   if (isPlainObject(status.sync)) out.sync = projectSync(status.sync, secrets)
@@ -289,7 +291,7 @@ export function projectSecrets(value, secrets = []) {
   if (!isPlainObject(value)) return sanitizeValue(value, secrets)
   return {
     passphrase: { configured: value.passphrase?.configured === true },
-    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy'], secrets, 2) : { configured: false },
+    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp'], secrets, 2) : { configured: false },
   }
 }
 
@@ -311,6 +313,10 @@ export function projectForAction(action, value, secrets = []) {
     case 'savePassphrase':
     case 'forgetPassphrase':
     case 'forgetWebDav': return projectSecrets(value, secrets)
+    case 'saveWebDav': return {
+      configured: true,
+      ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'allowInsecureHttp'], secrets, 1),
+    }
     case 'updateSettings': return projectSettingsResponse(value, secrets)
     case 'clearLastResult': return projectAction(value, secrets)
     default: return projectAction(value, secrets)
