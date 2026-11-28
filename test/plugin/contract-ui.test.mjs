@@ -87,6 +87,7 @@ function makeCoordinator() {
     restore: { status: 'restored', revision: 'server-head-2', restoreRevision: 'local-restore-receipt', undoRevision: 'undo-restore', replacement: { local: 1, remote: 0 } },
     restoreUndo: { status: 'undone' },
     recover: { status: 'applied', code: 'local-verified-applied', undoRevision: 'undo-recovered' },
+    repairRemote: { status: 'repaired', quarantineId: 'q-1', headGeneration: 'hg-new' },
   }
   const coordinator = {
     state,
@@ -109,11 +110,16 @@ function makeCoordinator() {
     },
     async undo(input) { state.calls.push(['undo', input]); return { status: 'undone' } },
     async recover() { state.calls.push(['recover']); return state.recover },
+    async repairRemote(input) { state.calls.push(['repairRemote', input]); return state.repairRemote },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
     async automaticTick() { state.calls.push(['automaticTick']); return state.tick ?? { status: 'noop' } },
     async connect(input) {
       state.calls.push(['connect', input])
-      const result = { ...(state.connectResult ?? {}), paired: true, deviceId: 'device-local', vaultId: state.connectResult?.vaultId ?? 'vault-1' }
+      const result = { paired: true, ...(state.connectResult ?? {}), deviceId: 'device-local', vaultId: state.connectResult?.vaultId ?? 'vault-1' }
+      if (result.paired === false) {
+        state.status = { ...state.status, paired: false }
+        return result
+      }
       if (state.status.vaultId !== result.vaultId) {
         state.status = coordinatorStatus({ vaultId: result.vaultId, deviceId: result.deviceId, paired: true, undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null })
       } else {
@@ -602,6 +608,78 @@ test('a noop Restore consumes the observation and disarms the page; a thrown sta
   const lastPreview = coordinator.state.calls.filter(([method]) => method === 'preview').at(-1)
   assert.equal(Object.hasOwn(lastPreview[1], 'planRevision'), false)
   assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
+})
+
+test('a pending Apply disarms the preview but preserves the recovery transaction', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  controller.setSeed(true)
+  coordinator.state.apply = { status: 'pending', code: 'restart-pending', transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } }
+  coordinator.state.status = coordinatorStatus({ transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } })
+  await controller.apply()
+  await controller.refreshStatus()
+  assert.equal(controller.getSnapshot().preview, null)
+  assert.equal(controller.getSnapshot().data.transaction.state, 'pending')
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(buttons.find(node => node.props.children === 'apply').props.disabled, true)
+  assert.equal(buttons.find(node => node.props.children === 'recover').props.disabled, false)
+})
+
+test('a consuming Repair disarms the preview after quarantine', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ remote: { valid: false, headGeneration: 'hg-bad', confirmationTag: 'tag-bad', invalid: { reason: 'schema-invalid' } } })
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  controller.setRepairConfirmed(true)
+  coordinator.state.repairRemote = { status: 'repaired', quarantineId: 'q-1', headGeneration: 'hg-new' }
+  await controller.repair()
+  await controller.refreshStatus()
+  assert.equal(controller.getSnapshot().preview, null)
+  const { Page } = loadPlugin().__test
+  const restore = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'restore')
+  assert.equal(restore.props.disabled, true)
+})
+
+test('an unconfirmed Pair clears the page and keeps the failure notice', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.connectResult = { paired: false, code: 'peer-unregistered', vaultId: 'vault-1' }
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  controller.setDraft('pairWith', 'device-unknown')
+  await controller.pairDevice()
+  await controller.refreshStatus()
+  assert.equal(controller.getSnapshot().preview, null, 'an unconfirmed Pair can still discard the observation')
+  assert.equal(controller.getSnapshot().data.sync.paired, false)
+  assert.equal(controller.getSnapshot().notice.kind, 'error')
+  assert.match(controller.getSnapshot().notice.message, /peer-unregistered/)
+})
+
+test('saving or forgetting the passphrase immediately disarms the plan and consent', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  controller.setSeed(true)
+  controller.setDraft('passphrase', 'pass-draft-w8lq3m')
+  await controller.savePassphrase()
+  assert.equal(controller.getSnapshot().preview, null)
+  assert.equal(controller.getSnapshot().consentKey, null)
+
+  await controller.preview({ silent: false })
+  controller.setSeed(true)
+  await controller.forgetPassphrase()
+  assert.equal(controller.getSnapshot().preview, null)
+  assert.equal(controller.getSnapshot().consentKey, null)
+  assert.equal((await service.status()).preview.valid, false)
 })
 
 test('the page names the lower version peer instead of this device', async () => {

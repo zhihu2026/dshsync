@@ -452,7 +452,8 @@ export class DshSyncService extends ServiceBase {
         confirmFirstPull: input.confirmFirstPull === true,
       })
       await this.recordOutcome(result, { revision })
-      if (isPlainObject(result) && (result.status === 'applied' || result.status === 'noop')) {
+      if (isPlainObject(result)
+        && ['applied', 'noop', 'pending', 'unknown', 'stale-preview', 'failed'].includes(result.status)) {
         this.markObservationConsumed()
       }
       return result
@@ -531,7 +532,8 @@ export class DshSyncService extends ServiceBase {
       const coordinator = this.coordinatorOrThrow('restore')
       const binding = this.confirmation(input === undefined ? {} : input, 'restore')
       const result = await coordinator.restore(binding)
-      if (isPlainObject(result) && (result.status === 'restored' || result.status === 'noop')) {
+      if (isPlainObject(result)
+        && ['restored', 'noop', 'stale-preview', 'pending', 'unknown', 'failed', 'blocked'].includes(result.status)) {
         this.markObservationConsumed()
       }
       if (isPlainObject(result) && result.status === 'restored') {
@@ -591,7 +593,12 @@ export class DshSyncService extends ServiceBase {
     return await this.run('repairRemote', async () => {
       const coordinator = this.coordinatorOrThrow('repairRemote')
       const binding = this.confirmation(input === undefined ? {} : input, 'repairRemote')
-      return await coordinator.repairRemote(binding)
+      const result = await coordinator.repairRemote(binding)
+      if (isPlainObject(result)
+        && ['repaired', 'pending', 'unknown', 'stale-preview', 'blocked', 'failed'].includes(result.status)) {
+        this.markObservationConsumed()
+      }
+      return result
     })
   }
 
@@ -827,6 +834,7 @@ export class DshSyncService extends ServiceBase {
     return await this.run('savePassphrase', async () => {
       await this.secrets.savePassphrase(input)
       this.settingsEpoch += 1
+      this.markObservationConsumed()
       return await this.secrets.describe()
     }, [input?.passphrase])
   }
@@ -836,6 +844,7 @@ export class DshSyncService extends ServiceBase {
     return await this.run('forgetPassphrase', async () => {
       await this.secrets.forgetPassphrase()
       this.settingsEpoch += 1
+      this.markObservationConsumed()
       return await this.secrets.describe()
     })
   }

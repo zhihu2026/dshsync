@@ -608,6 +608,7 @@ window.__ModuleLoader__.load({
             if (data !== null) {
               publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: true } } } })
             }
+            clearPreviewConsent()
             publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase saved' } })
           })
         },
@@ -619,6 +620,7 @@ window.__ModuleLoader__.load({
             if (data !== null) {
               publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: false } } } })
             }
+            clearPreviewConsent()
             publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase removed' } })
           })
         },
@@ -724,6 +726,7 @@ window.__ModuleLoader__.load({
                 repairConfirmed: false,
               })
             } else {
+              if (['pending', 'unknown', 'stale-preview', 'failed'].includes(result?.status)) clearPreviewConsent()
               resetConsent()
               await controller.refreshStatus()
               const data = state.data
@@ -999,7 +1002,9 @@ window.__ModuleLoader__.load({
             const pairWith = [...new Set([own, ...others])]
             const result = await call('connect', { pairWith })
             if (result?.paired !== true) {
+              clearPreviewConsent()
               publish({ notice: { kind: 'error', message: result?.code ?? result?.status ?? 'Device pairing was not confirmed' } })
+              await controller.refreshStatus()
               return
             }
             const data = state.data
