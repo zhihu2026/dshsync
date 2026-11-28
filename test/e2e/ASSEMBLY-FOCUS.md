@@ -348,3 +348,52 @@ First blockers found:
 Not run in this round: P11/P17/P18/P19 (scheduled follow, category rejoin,
 follow preservation), P12/P13/P15/P8, and the final P1–P21 matrix on a final
 package. Keep prior `/tmp` environment failures separate from these results.
+
+
+## Eleventh resume: follow/rejoin and scheduler on `a3a9923a`
+
+Exact package `/tmp/dshsync-assembly-8334/dshsync-0.1.0-rc.1.tgz`,
+SHA-256 `a3a9923a2121f5db8b0f374a44c8320bd536a240458554e2161e516f5b0b3025`
+(M7 `ebe1ab8`, M4 `33d717e`, M5 `2284bfc`, M6 `83341ab`, M10 `f727960`,
+plan `ff10882`; native helper `6d67bc32…`, 0755). Run roots are canonical
+`/private/tmp/dshsync-acc-*`.
+
+- P19 PASS (`-7GdhIZ`): controlled instruction divergence while the category
+  was disabled, re-enable required confirmation, follower adopted the server
+  bytes with a replacement backup, remote fingerprint unchanged (zero push).
+- P11 PASS (`-7GdhIZ`): follower kept local plugin copies with plugins
+  disabled, real 3-minute follow produced no remote publication, stopping kept
+  the remote unchanged.
+- P7 PASS at the previous package (`2d8e1e33`, run `-46bJv5`): rc.4 follower
+  preview `blocked/peer-version-mismatch`; relaunch to rc.5 plus an explicit
+  `connect` re-registration converged without changing profile versions/order.
+- P17 PASS (`-yarw2t`): real 3-minute automatic follow with no forced tick
+  propagated A's `agents-home` edit to B and B's `dsh-home` edit to A while
+  each kept its own bytes. Two harness corrections were needed: the
+  original test edited the same logical instruction on both devices
+  (automatic ticks correctly conflicted), and a 2×interval window was too
+  short because the peer revision only lands on a device's next tick; the run
+  now waits three intervals.
+- P22 added (open owner preview): manual conflict preview on the follower,
+  enable real 3-minute follow, verify one tick does not publish or change local
+  bytes, then apply the original preview revision with explicit local choices.
+  This is owner-RPC semantics, not a native page pass.
+- Managed provenance: `readOwnerInventory` (real owner
+  `pluginInventory/list`) is now exposed to P20 and its failure message prints
+  a bounded audit of the managed row (`id/name/version/enabled/sourceKind/
+  fingerprint`). M5 R8 `bcac71b` says installed dependencies outside bundle
+  selection now carry computed `source` and `contentFingerprint`; a candidate
+  package `42908a4b…` (M7 `3bfdbb5`, M5 `bcac71b`, M6 `069775a`) is assembled
+  for that retest. Note M6 `069775a` is a branch diagnostic, not merged; final
+  packages still target merged pins.
+- Native page: the dedicated test instance's normally served UI opens (title
+  DeepSeek Harness) but lands on workspace selection; no direct sync/Plugins
+  route was found, so no native first-adoption pass is claimed. Token and
+  cookies stayed in the disposable test instance only.
+- M5 R8 also has an independently confirmed stage-directory installer issue
+  (local tarball path resolved relative to the stage directory at the current
+  acceptance-stage depth); Tower assigned it to M5 as a product issue. Not
+  worked around here.
+
+Still pending: P17/P18 final scheduler runs, P22, P20 on old/new provenance pins,
+P8/P12/P13/P15, and the final P1–P21 matrix on a final merged package.

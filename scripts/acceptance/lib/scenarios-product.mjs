@@ -187,7 +187,7 @@ export function createProductSession({
   lowerApp, restartInstance, upgradeInstance, request, preinitVault = false, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
   readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName = 'dshsync-fixture', followWaitMs = 200_000,
   transactionDriver, managedLeaf, managedSource, installManaged, snapshotModule, hostRollbackAction,
-  readEffectiveLeaf, writeRowOverride,
+  readEffectiveLeaf, writeRowOverride, readOwnerInventory,
 }) {
   const [a, b] = instances
   let current = [...rpcs]
@@ -223,7 +223,7 @@ export function createProductSession({
     lowerApp, restartInstance, upgradeInstance, request, preinitVault, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
     readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName, followWaitMs,
     transactionDriver, managedLeaf, managedSource, installManaged, snapshotModule, hostRollbackAction,
-    readEffectiveLeaf, writeRowOverride,
+    readEffectiveLeaf, writeRowOverride, readOwnerInventory,
     stateOf,
     remoteOf,
     remoteFingerprint,
@@ -1197,7 +1197,9 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       await session.rpcA.updateSettings({ mode: 'bidirectional' })
       await session.rpcB.updateSettings({ mode: 'bidirectional' })
       const fileA = join(session.a.agents, 'AGENTS.md')
-      const fileB = join(session.b.agents, 'AGENTS.md')
+      const fileB = join(session.b.home, 'AGENTS.md')
+      const aHome = join(session.a.home, 'AGENTS.md')
+      const bAgents = join(session.b.agents, 'AGENTS.md')
       const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
       const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
       const markerA = `periodic-A ${String(Date.now())}`
@@ -1207,16 +1209,20 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       try {
         await session.rpcA.follow({ enabled: true, intervalMinutes: 3 })
         await session.rpcB.follow({ enabled: true, intervalMinutes: 3 })
-        await new Promise(resolve => setTimeout(resolve, session.followWaitMs * 2))
+        // Three real intervals: each side may need the tick after the peer's
+        // publication has landed; none is forced.
+        await new Promise(resolve => setTimeout(resolve, session.followWaitMs * 3))
         const aText = readFileSync(fileA, 'utf8')
         const bText = readFileSync(fileB, 'utf8')
-        assert(aText.includes(markerB) || bText.includes(markerA), 'periodic ticks did not propagate a change')
+        // Disjoint logical items: A edits agents-home, B edits dsh-home.
+        assert(readFileSync(aHome, 'utf8').includes(markerB), 'A did not receive the periodic dsh-home edit')
+        assert(readFileSync(bAgents, 'utf8').includes(markerA), 'B did not receive the periodic agents-home edit')
         assert(aText.includes(markerA) && bText.includes(markerB), 'a device lost its own periodic edit')
         await session.rpcA.follow({ enabled: false, intervalMinutes: 3 })
         await session.rpcB.follow({ enabled: false, intervalMinutes: 3 })
         return {
           evidence: [
-            { source: 'observed', detail: `both devices propagated without a manual preview/apply within ${String(session.followWaitMs * 2)} ms` },
+            { source: 'observed', detail: `both devices propagated without a manual preview/apply within ${String(session.followWaitMs * 3)} ms` },
             { source: 'observed', detail: 'each device kept its own edit and received the other one' },
           ],
         }
@@ -1326,9 +1332,34 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       session.writeRowOverride(session.b, leaf.patchId, leaf.field, localValue)
       assert.equal(session.readEffectiveLeaf(session.a, leaf), serverValue)
       assert.equal(session.readEffectiveLeaf(session.b, leaf), localValue)
+      const inventoryAudit = async instance => {
+        if (typeof session.readOwnerInventory !== 'function') return { skipped: 'no-inventory-reader' }
+        try {
+          const inventory = await session.readOwnerInventory(instance)
+          const rows = Array.isArray(inventory?.rows) ? inventory.rows : []
+          const plugins = Array.isArray(inventory?.plugins) ? inventory.plugins : []
+          const managed = [...rows, ...plugins]
+            .filter(entry => String(entry?.id ?? entry?.name ?? '').includes('acceptance-managed-agent-instructions'))
+            .slice(0, 4)
+            .map(entry => ({
+              id: entry.id ?? null,
+              name: entry.name ?? null,
+              version: entry.version ?? null,
+              enabled: entry.enabled ?? null,
+              sourceKind: entry.source?.kind ?? null,
+              fingerprint: typeof entry.source?.contentFingerprint === 'string' || typeof entry.contentFingerprint === 'string',
+            }))
+          return { rows: rows.length, plugins: plugins.length, managed, keys: Object.keys(inventory ?? {}).slice(0, 10) }
+        } catch (error) {
+          return { error: typeof error?.code === 'string' ? error.code : String(error?.message ?? '').slice(0, 100) }
+        }
+      }
+      const auditA = await inventoryAudit(session.a)
+      const auditB = await inventoryAudit(session.b)
       await session.rpcA.updateSettings({ categories: { plugins: true } })
       const plan = await session.rpcA.preview({})
-      assert(plan?.plan?.revision !== undefined, 'no plan to publish the portable field')
+      assert(plan?.plan?.revision !== undefined,
+        `no plan to publish the portable field preview=${JSON.stringify(plan ?? null).slice(0, 900)} inventoryA=${JSON.stringify(auditA)} inventoryB=${JSON.stringify(auditB)}`)
       await session.rpcA.apply({ revision: plan.plan.revision })
       const pulled = await session.rpcB.preview({})
       const statusB = await session.rpcB.status().catch(() => null)
@@ -1501,6 +1532,58 @@ export const PRODUCT_SCENARIO_DRIVERS = [
           { source: 'observed', detail: `sealed archive inspected independently: skill marker + resource present, profile canary absent (${String(inspected.entryCount)} entries)` },
           { source: 'observed', detail: 'second device materialized normal files with preserved modes and no symlink' },
         ],
+      }
+    },
+  },
+  {
+    id: 'P22',
+    title: 'Open owner preview survives one scheduled blocked tick and stays applicable',
+    requires: ['status', 'preview', 'apply', 'updateSettings', 'follow'],
+    async run(session) {
+      await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      await session.rpcB.updateSettings({ mode: 'bidirectional' })
+      const fileA = join(session.a.agents, 'AGENTS.md')
+      const fileB = join(session.b.agents, 'AGENTS.md')
+      const baseA = existsSync(fileA) ? readFileSync(fileA, 'utf8') : ''
+      const baseB = existsSync(fileB) ? readFileSync(fileB, 'utf8') : ''
+      process.getBuiltinModule('node:fs').writeFileSync(fileA, `${baseA}\nA-open-preview\n`)
+      try {
+        const previewA = await session.rpcA.preview({})
+        assert(previewA?.plan?.status === 'ready', `open-preview publisher ${String(previewA?.plan?.status)}`)
+        const pushed = await session.rpcA.apply({ revision: previewA.plan.revision })
+        assert(['applied', 'pending'].includes(pushed?.status), `open-preview push ${String(pushed?.status)}`)
+        const vault = (await session.deviceIdOf(session.rpcB)).vaultId
+        const remoteBefore = session.remoteFingerprint(await session.remoteOf(vault))
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, `${baseB}\nB-open-preview\n`)
+        const previewB = await session.rpcB.preview({})
+        assert(previewB?.plan?.status === 'conflict', `open-preview follower ${String(previewB?.plan?.status)}`)
+        const conflicted = previewB.plan.conflicts ?? []
+        assert(conflicted.length > 0, 'open conflict preview has no conflict entries')
+        const beforeBytes = readFileSync(fileB, 'utf8')
+        await session.rpcB.follow({ enabled: true, intervalMinutes: 3 })
+        await new Promise(resolve => setTimeout(resolve, session.followWaitMs))
+        assert(session.remoteFingerprint(await session.remoteOf(vault)) === remoteBefore,
+          'a blocked scheduled tick published to the remote')
+        assert(readFileSync(fileB, 'utf8') === beforeBytes, 'a blocked scheduled tick changed local bytes')
+        const applied = await session.rpcB.apply({
+          revision: previewB.plan.revision,
+          choices: conflicted.map(conflict => ({ key: conflict.key, choice: 'local' })),
+        })
+        assert(['applied', 'pending'].includes(applied?.status),
+          `original preview after a tick ${String(applied?.status)} code=${String(applied?.code)}`)
+        assert(readFileSync(fileB, 'utf8').includes('B-open-preview'), 'resolved local choice did not win after the tick')
+        await session.rpcB.follow({ enabled: false, intervalMinutes: 3 })
+        return {
+          evidence: [
+            { source: 'observed', detail: `manual conflict preview kept one scheduled 3-minute tick; remote head fingerprint and local bytes unchanged during the tick` },
+            { source: 'observed', detail: `original preview revision then applied with explicit local choices (${String(applied.status)})` },
+          ],
+        }
+      } finally {
+        process.getBuiltinModule('node:fs').writeFileSync(fileA, baseA)
+        process.getBuiltinModule('node:fs').writeFileSync(fileB, baseB)
+        await session.rpcA.follow({ enabled: false, intervalMinutes: 3 }).catch(() => null)
+        await session.rpcB.follow({ enabled: false, intervalMinutes: 3 }).catch(() => null)
       }
     },
   },

@@ -511,8 +511,10 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     const passphrase = `acceptance-passphrase-${randomBytes(12).toString('hex')}`
     const wrongPassphrase = `acceptance-passphrase-wrong-${randomBytes(12).toString('hex')}`
     const passphraseMarker = `marker-${randomBytes(10).toString('hex')}`
+    const readOwnerInventory = async instance => readPluginInventory(createOwnerClient({ instance }))
     const session = createProductSession({
       instances, rpcs, rpcFactory: (instance, index) => createProductRpc({ client: createOwnerClient({ instance }), contract: contracts[index] }),
+      readOwnerInventory,
       dav: { ...target, mode: target.mode },
       passphrase, wrongPassphrase, passphraseMarker,
       connection: { baseUrl: vaultBaseUrl, username: target.username, password: target.password },
