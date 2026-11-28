@@ -554,3 +554,13 @@ planned for test cleanup.
   is reported as a concrete blocker; the user instance is never a candidate
   because the acceptance root is required. Nothing in this path launches,
   stops, signals or writes to a process.
+- Attach-only runner integration (`lib/attach-run.mjs`): an attachment is only
+  built from explicit descriptors (role, exact acceptance root, instance letter,
+  main pid, owner host pid, owner port); a descriptor that does not match the
+  observed process/host/port is refused with a role-specific problem, and shared
+  homes or ports are refused. The plan has no lifecycle action at all, ordinary
+  cases run as-is, and cases that intrinsically need a restart, a new package or
+  an interactive window (P7/P8/P15/P20/N0) are returned as blocked with a
+  concrete reason. `assertNoLifecycleActions` rejects launch/quit/kill/relaunch/
+  install/upgrade/profile-cleanup/forget actions, so the attach path cannot
+  stop, install into or clean an attached profile.
