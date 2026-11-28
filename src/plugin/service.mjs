@@ -298,13 +298,20 @@ export class DshSyncService extends ServiceBase {
       const request = input === undefined ? {} : input
       if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'preview input must be an object', {})
       const categories = categoriesFromSettings(validateCategories(request.categories, settings.categories))
-      const result = await coordinator.preview({
+      const payload = {
         silent: request.silent === true,
         mode: settings.mode,
         categories,
-        planRevision: typeof request.planRevision === 'string' ? request.planRevision : null,
-        expectedHeadGeneration: typeof request.expectedHeadGeneration === 'string' ? request.expectedHeadGeneration : null,
-      })
+      }
+      for (const field of ['planRevision', 'expectedHeadGeneration']) {
+        const supplied = request[field]
+        if (supplied === undefined || supplied === null) continue
+        if (typeof supplied !== 'string' || supplied.trim().length === 0) {
+          throw new RemoteError('DSHSYNC_INVALID_INPUT', `${field} must be a non-empty string when supplied; omit it for a plain preview`, { field })
+        }
+        payload[field] = supplied
+      }
+      const result = await coordinator.preview(payload)
       const withFirstSeed = typeof result === 'object' && result !== null
         ? { ...result, firstSeed: firstSeedOf(result, settings.mode) }
         : result

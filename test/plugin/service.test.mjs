@@ -36,11 +36,60 @@ test('preview is a silent read-only plan that never writes device settings', asy
     silent: true,
     mode: 'follow-server',
     categories: ['plugin', 'instruction', 'skill'],
-    planRevision: null,
-    expectedHeadGeneration: null,
   }])
   assert.deepEqual(result.localOnly, [{ key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' }])
   await assert.rejects(() => readFile(file, 'utf8'), { code: 'ENOENT' })
+})
+
+test('a plain preview omits the optional head precondition; a supplied generation is still asserted', async () => {
+  const seen = []
+  const coordinator = createFakeCoordinator({
+    async preview(input) {
+      seen.push(input)
+      if (Object.hasOwn(input, 'expectedHeadGeneration') && typeof input.expectedHeadGeneration !== 'string') {
+        return { status: 'blocked', operation: 'preview', code: 'invalid-request' }
+      }
+      if (input.expectedHeadGeneration !== undefined && input.expectedHeadGeneration !== 'hg-existing') {
+        return { status: 'stale-preview', operation: 'preview', code: 'head-generation-mismatch' }
+      }
+      return {
+        status: 'ready',
+        plan: { status: 'ready', mode: input.mode, revision: 'rev-1', firstJoin: true, items: [{ key: 'file:AGENTS.md', kind: 'instruction', action: 'pull' }], conflicts: [], summary: { total: 1 }, digests: { base: null, local: 'l', remote: 'r' } },
+        observation: { planRevision: 'rev-1', headGeneration: 'hg-existing', confirmationTag: 'tag-1' },
+        confirmation: { required: true, kind: 'first-join-server-authority', firstPullConfirmationRequired: true, headGeneration: 'hg-existing', tag: 'tag-1' },
+      }
+    },
+  })
+  const { service } = await harness(coordinator)
+
+  const plain = await service.preview({ silent: true })
+  assert.equal(Object.hasOwn(seen[0], 'expectedHeadGeneration'), false, 'plain preview must omit the precondition, not send null')
+  assert.equal(Object.hasOwn(seen[0], 'planRevision'), false)
+  assert.equal(seen[0].expectedHeadGeneration, undefined)
+  assert.equal(plain.status, 'ready')
+  assert.equal(plain.confirmation.kind, 'first-join-server-authority')
+
+  const legacy = await service.preview({ silent: true, expectedHeadGeneration: null })
+  assert.equal(Object.hasOwn(seen[1], 'expectedHeadGeneration'), false, 'legacy null is treated as a plain preview')
+  assert.equal(legacy.status, 'ready')
+
+  const asserted = await service.preview({ silent: true, expectedHeadGeneration: 'hg-existing', planRevision: 'rev-1' })
+  assert.equal(seen[2].expectedHeadGeneration, 'hg-existing', 'an intentional supplied generation is preserved')
+  assert.equal(seen[2].planRevision, 'rev-1')
+  assert.equal(asserted.status, 'ready')
+
+  const stale = await service.preview({ expectedHeadGeneration: 'hg-wrong' })
+  assert.equal(stale.status, 'stale-preview')
+  assert.equal(stale.code, 'head-generation-mismatch')
+
+  await assert.rejects(
+    () => service.preview({ expectedHeadGeneration: '' }),
+    (error) => error.code === 'DSHSYNC_INVALID_INPUT',
+  )
+  await assert.rejects(
+    () => service.preview({ planRevision: 7 }),
+    (error) => error.code === 'DSHSYNC_INVALID_INPUT',
+  )
 })
 
 test('apply forwards the preview revision, conflict choices and explicit seed, then records a summary', async () => {
@@ -118,8 +167,6 @@ test('follow preview carries the waiting fact; a new bidirectional preview allow
     silent: true,
     mode: 'bidirectional',
     categories: ['plugin', 'instruction', 'skill'],
-    planRevision: null,
-    expectedHeadGeneration: null,
   }])
   assert.equal(seeded.confirmation.seedRequired, true)
   assert.deepEqual(seeded.firstSeed, {

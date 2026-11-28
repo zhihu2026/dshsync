@@ -179,8 +179,6 @@ test('the wire wrapper sends one named input argument per Host method', async ()
       silent: true,
       categories: { plugins: true, instructions: true, skills: true },
       mode: 'follow-server',
-      planRevision: null,
-      expectedHeadGeneration: null,
     } },
   }])
   injectedController.selectConflict('plugin:beta', 'remote')
@@ -201,8 +199,6 @@ test('opening the page loads status and a silent read-only preview', async () =>
     silent: true,
     categories: { plugins: true, instructions: true, skills: true },
     mode: 'follow-server',
-    planRevision: null,
-    expectedHeadGeneration: null,
   })
   const snapshot = controller.getSnapshot()
   assert.equal(snapshot.phase, 'ready')

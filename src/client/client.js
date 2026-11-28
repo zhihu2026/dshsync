@@ -478,15 +478,14 @@ window.__ModuleLoader__.load({
 
         async preview({ silent = false } = {}) {
           const data = state.data
-          const planRevision = typeof state.preview?.observation?.planRevision === 'string' ? state.preview.observation.planRevision : null
-          const expectedHeadGeneration = typeof state.preview?.observation?.headGeneration === 'string' ? state.preview.observation.headGeneration : null
-          const result = await call('preview', {
+          const payload = {
             silent,
             categories: data?.settings?.categories ?? { plugins: true, instructions: true, skills: true },
             mode: data?.settings?.mode ?? 'follow-server',
-            planRevision,
-            expectedHeadGeneration,
-          })
+          }
+          if (typeof state.preview?.observation?.planRevision === 'string') payload.planRevision = state.preview.observation.planRevision
+          if (typeof state.preview?.observation?.headGeneration === 'string') payload.expectedHeadGeneration = state.preview.observation.headGeneration
+          const result = await call('preview', payload)
           publish({ preview: result })
           reconcileConsent()
           return result
