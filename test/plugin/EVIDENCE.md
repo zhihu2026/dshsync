@@ -1094,3 +1094,48 @@ Deliverables at final behavior tip `4fd5fa2`:
   native artifact.
 - Exact suite **141/141**. M4/M5/M6 remain unmerged; M8 owns merged product
   acceptance, the M6 `7672aa1` merged pin, and Intel runtime.
+
+## 24. Actual M6 facade proof: restart-fresh preview, mirror, ticks and incoming follow
+
+Pins: M7 `4fd5fa2` (docs `ebe1ab8`+), M6 `83341ab`, M4 merged `33d717e`,
+M5 `2284bfc`, M10 `f727960`, plan `ff10882`.
+
+A disposable ordinary fixture (no user data) built the real M6 facade with
+`test/sync/helpers/world.mjs`: loopback DAV, paired peer registries, fake
+Desktops, injected plan/store/peers/snapshots/documents/desktop/state ports, and
+M7's actual `createSettingsPort` with **nondefault interval 15** and canonical
+M7 category order `plugin,instruction,skill`. A restart-fresh `DshSyncService`
+(no reconciliation proof) then drove the native owner path:
+
+- Explicit owner preview: `ready`, `first-join-server-authority`,
+  `firstPullConfirmationRequired:true`.
+- First full mirror through M6 `updateSettings` (plan-relevant comparison,
+  category order irrelevant, interval scheduling-only) preserved the preview;
+  two `automaticTick` calls both returned `blocked/confirmation-required`.
+- The **original** preview Apply with `confirmFirstPull:true` succeeded
+  (`applied`); status returned the same authoritative `undoRevision` in the
+  top-level and `sync` receipt with `undoAvailable:true`.
+- Then device A published a new instruction value and synced (`applied`).
+  A fresh B explicit preview was `ready`; one `automaticTick` applied the
+  incoming follow revision. Independent checks: B's local setting became
+  `green` and the upstream head revision was unchanged by B's pull.
+- An Apply of the older explicit preview returned
+  `DSHSYNC_RECONNECT_REQUIRED`, proving the outdated manual plan cannot ride the
+  newer automatic result.
+
+This closes reviewer-e's configure→tick→owner-Apply gap on the actual facade
+(previous M6 `2ef768a` failed because its effective comparison saw category
+order; `83341ab` fixes it). M7's no-indefinite-pause scheduling remains: every
+tick runs and mirrors, nonmutating ticks keep the preview, writes/settings
+invalidate it.
+
+Deliverables at `4fd5fa2`:
+- Dependency-free M7 pack: **16 files, 46,447 bytes**, SHA-256
+  `7a67ec2be0f7a59a6c0aff648563a58e85394812f513a150c7e6021fdcf517ba`.
+- Full diagnostic assembly (M7 `4fd5fa2`, M4 `33d717e`, M5 `2284bfc`, M6
+  `83341ab`, M10 `f727960`, plan `ff10882`): **77 files, 289,138 bytes**,
+  SHA-256 `a3a9923a2121f5db8b0f374a44c8320bd536a240458554e2161e516f5b0b3025`.
+  `anchor-read` unchanged: 0755, 69,448 bytes, sha `6d67bc32…a5`, source
+  `85b5285d…21`, both slices minos 12.0, arm64 signed/x86_64 unsigned.
+- Exact suite **141/141**. M5 exact journal/restart-activation proof, final M8
+  merged package and Intel runtime remain open.
