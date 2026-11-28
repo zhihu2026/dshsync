@@ -12,9 +12,10 @@ export function validateVaultId(vaultId) {
 }
 
 /** The namespace layout M2 publishes, derived independently of product code paths. */
-export function vaultPaths(vaultId) {
+export function vaultPaths(vaultId, basePrefix = '') {
   const id = validateVaultId(vaultId)
-  const base = `/dshsync/v1/${id}`
+  const prefix = typeof basePrefix === 'string' ? basePrefix.replace(/\/+$/u, '') : ''
+  const base = `${prefix}/dshsync/v1/${id}`
   return {
     base,
     head: `${base}/snapshots/head.json`,
@@ -27,8 +28,8 @@ export function vaultPaths(vaultId) {
  * Read the remote head and the sealed revision bytes from a real DAV server with
  * Basic auth. Read-only: GET only, never a conditional write.
  */
-export async function readRemoteSnapshot({ dav, vaultId }) {
-  const paths = vaultPaths(vaultId)
+export async function readRemoteSnapshot({ dav, vaultId, basePrefix = '' }) {
+  const paths = vaultPaths(vaultId, basePrefix)
   const head = await dav.request({ method: 'GET', path: paths.head })
   if (head.status !== 200 || head.bytes === null) {
     return { status: head.status, paths, head: null, headBytes: head.bytes, revisionBytes: null }

@@ -149,3 +149,23 @@ F0 still passes; F1 preview/apply still `noop` with `plan.items=0` and
 `seed:true` apply `changed:{local:0,remote:0}`, while direct M4 capture on the
 same profile/roots yields 5 items. Same exact owner DTO as b9e7103; no
 mutations beyond the seed attempt.
+
+
+## Sixth focused run (explicit bidirectional seed, M6 ca1c596)
+
+Pins: M7 `b30cb99`, M4 `24d6842`, M5 `f6dc728`, M6 `ca1c596`, M10 main
+`f727960`, plan `ff10882`; tarball SHA-256
+`102c85b45f743c10827d0a4ba2130770d8ac9d1091c74a20851a8f4851489a89`.
+Fresh empty DAV, managed wrapper omitted from focused runs.
+
+- Default follow-server: preview `noop`, no confirmation/seed, guidance
+  `waiting-for-initial-snapshot`; `apply(seed:true)` noop/no remote head.
+- A explicitly `updateSettings({mode:'bidirectional'})` persisted; preview
+  `ready` with seedRequired and plan items; `apply(seed:true)` → `applied`,
+  remote revision created and independently unsealed with markers.
+- B stayed follow-server; its next preview returns
+  `stale-preview/head-generation-mismatch` because M7 sends
+  `expectedHeadGeneration:null` and M6 treats null as explicit. First adoption
+  blocked; F2/P2 aborted, no further mutations.
+
+`

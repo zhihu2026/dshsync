@@ -346,22 +346,6 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   }), fixtureDir)
   const snapshotModulePath = process.env.DSH_SYNC_ACCEPTANCE_SNAPSHOT_MODULE
     ?? '/Users/orion/Documents/AI项目/同步/.tower/worktrees/wt-4/src/snapshot/index.mjs'
-  let managedLeaf
-  let portableSourceVerified = false
-  try {
-    const snapshot = await loadSnapshotModule(snapshotModulePath)
-    const policy = snapshot.createPortablePolicy()
-    assertPortableLeaf({ snapshot, policy, pluginName: '@deepseek-ai/dsh-agent-instructions', field: 'maxBytes', expectedType: 'integer', value: 8_000_000 })
-    const row = findManagedRow({ appPath: instances[0].appPath, moduleName: '@deepseek-ai/dsh-agent-instructions' })
-    managedLeaf = {
-      pluginName: '@deepseek-ai/dsh-agent-instructions', field: 'maxBytes', patchId: row.patchId,
-      runtimeConfig: row.config, values: { server: 8_000_000, local: 2_000_000 },
-      policyVerified: true,
-    }
-    portableSourceVerified = process.env.DSH_SYNC_ACCEPTANCE_PORTABLE_ARTIFACT !== undefined
-  } catch (error) {
-    managedLeaf = { unavailable: error instanceof Error ? error.message : String(error) }
-  }
   const writeRowOverride = (instance, patchId, field, value) => {
     appendFileSync(join(instance.profilePath, 'cordis.patch.yml'),
       `\n- update:\n    - id: ${patchId}\n      config:\n        ${field}: ${String(value)}\n`, { mode: 0o600 })
@@ -373,15 +357,22 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     patchId: leaf.patchId,
     field: leaf.field,
   })
-  // Managed userspace wrapper around a real default-schema package, installed only
-  // through a test-only local HTTPS origin trusted by the temporary CLI process.
+  // Managed userspace wrapper is only needed for P20/P15; focused F0-F2/P2 runs
+  // skip it so its provenance omission cannot perturb capture diagnostics.
+  const needManaged = drivers === null || drivers.includes('P20') || drivers.includes('P15')
+  let managedLeaf
+  let portableSourceVerified = false
+  let managedOrigin
+  let managedSource
+  let installManaged
+  const managedEvidence = []
+  if (needManaged) {
   const wrapperV1 = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper-v1'), version: '0.1.0' })
   const wrapperV2 = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper-v2'), version: '0.2.0', value: 8_000_000 })
-  const managedOrigin = await startManagedHttpsOrigin({
+  managedOrigin = await startManagedHttpsOrigin({
     run,
     files: [{ path: '/acceptance-managed-v1.tgz', wrapper: wrapperV1 }, { path: '/acceptance-managed-v2.tgz', wrapper: wrapperV2 }],
   })
-  const managedEvidence = []
   for (const instance of instances) {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
@@ -421,7 +412,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   execFileSync('mkdir', ['-p', extractedV2])
   execFileSync('tar', ['-xzf', managedOrigin.tarballs.get('/acceptance-managed-v2.tgz'), '-C', extractedV2])
   const fingerprintV2 = await snapshotModule.stagedPackageFingerprint(join(extractedV2, 'package'))
-  const installManaged = async (instance, url) => {
+  installManaged = async (instance, url) => {
     await stopIsolatedDesktops([instance])
     clearSingletonResidue(instance)
     await installExactTarball({
@@ -432,7 +423,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     await waitReady(instance)
     return snapshotModule.stagedPackageFingerprint(join(instance.profilePath, 'node_modules', wrapperV1.name))
   }
-  const managedSource = {
+  managedSource = {
     name: wrapperV1.name,
     rowId: wrapperV1.rowId,
     realName: wrapperV1.realName,
@@ -440,6 +431,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     v1: { url: managedOrigin.urlFor('/acceptance-managed-v1.tgz'), version: wrapperV1.version, fingerprint: fingerprintV1 },
     v2: { url: managedOrigin.urlFor('/acceptance-managed-v2.tgz'), version: wrapperV2.version, fingerprint: fingerprintV2 },
     verified: portableSourceVerified,
+  }
   }
   const hostFixture = process.env.DSH_SYNC_ACCEPTANCE_HOST_FIXTURE
     ?? (existsSyncFs('/tmp/m5-host-r4/m5hostsmoke-1.0.0-rc.1.tgz')
@@ -559,7 +551,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
   for (const [id, reason] of Object.entries(PENDING_SCENARIOS)) {
     recordScenario(report, { id, title: PENDING_TITLES[id] ?? id, status: 'blocked', reason: `not executed: ${reason}` })
   }
-  await managedOrigin.stop().catch(() => {})
+  if (managedOrigin !== undefined) await managedOrigin.stop().catch(() => {})
   return { executed: true, contracts, rpcs }
 }
 

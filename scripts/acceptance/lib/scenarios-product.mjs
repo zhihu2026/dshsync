@@ -190,7 +190,11 @@ export function createProductSession({
   let current = [...rpcs]
   const rpcFor = index => current[index] ?? current[0]
   const stateOf = instance => ({ runtime: scopedReadState(instance), scopes: captureScopes({ instance }) })
-  const remoteOf = vaultId => readRemoteSnapshot({ dav, vaultId })
+  const basePath = new URL(connection.baseUrl).pathname.replace(/\/+$/u, '')
+  const remoteOf = vaultId => {
+    if (typeof request !== 'function') throw new Error('no DAV request handle for remote inspection')
+    return readRemoteSnapshot({ dav: { request }, vaultId, basePrefix: basePath })
+  }
   const deviceIdOf = async rpc => {
     const status = await rpc.status()
     return { status, deviceId: status?.sync?.deviceId ?? status?.deviceId ?? null, vaultId: status?.sync?.vaultId ?? status?.vaultId ?? null }
@@ -212,7 +216,7 @@ export function createProductSession({
       current = instances.map((instance, index) => rpcFactory(instance, index))
       return current
     },
-    dav, passphrase, wrongPassphrase, passphraseMarker, connection,
+    dav, basePath, passphrase, wrongPassphrase, passphraseMarker, connection,
     lowerApp, restartInstance, upgradeInstance, request, preinitVault, fixtureV1Server, fixtureV1Local, fixtureV2, installFixture,
     readFixtureLabel, revertFixtureLabel, buildApprovedRoots, fixtureName, followWaitMs,
     stateOf,
@@ -314,12 +318,46 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       fs.writeFileSync(join(skillDir, 'SKILL.md'), `# focused skill\n\n${marker}\n`)
       for (const file of files) fs.writeFileSync(file, `# focused acceptance\n\n${marker}\n`)
       try {
+        // Variant 1: default follow-server with an empty remote must wait, not
+        // offer seed, and must not write even when apply is asked with seed:true.
+        const vaultEarly = (await session.deviceIdOf(session.rpcA)).vaultId
+        const remoteEarly = await session.remoteOf(vaultEarly)
+        assert.equal(remoteEarly?.head ?? null, null, 'empty remote already has a head before any publish')
+        const defaultPreview = await session.rpcA.preview({})
+        assert.equal(defaultPreview?.status, 'noop', `default follow preview ${String(defaultPreview?.status)}`)
+        assert.equal(defaultPreview?.confirmation?.required, false, 'default follow offered a confirmation')
+        assert.equal(defaultPreview?.confirmation?.seedRequired, false, 'default follow offered seed')
+        assert.equal(defaultPreview?.guidance?.code, 'waiting-for-initial-snapshot', `default follow guidance is ${String(defaultPreview?.guidance?.code)}`)
+        let followSeed
+        try {
+          followSeed = await session.rpcA.apply({ revision: defaultPreview?.plan?.revision, seed: true })
+        } catch (error) {
+          assert.equal(error?.code, 'DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL', `follow seed refusal code ${String(error?.code)}`)
+          followSeed = { status: 'refused', changed: { remote: 0 } }
+        }
+        if (followSeed.status !== 'refused') {
+          assert.equal(followSeed?.status, 'noop', `follow apply with seed returned ${String(followSeed?.status)}`)
+          assert.equal(followSeed?.changed?.remote ?? 0, 0, 'follow apply with seed wrote to the remote')
+        }
+        const remoteAfterFollow = await session.remoteOf(vaultEarly)
+        assert.equal(remoteAfterFollow?.head ?? null, null, 'follow apply created a remote head')
+        // Variant 2: the publishing device is explicitly set to bidirectional
+        // through the normal owner settings action; B stays follow-server.
+        const modeResult = await session.rpcA.updateSettings({ mode: 'bidirectional' })
+        assert.equal(modeResult?.settings?.mode, 'bidirectional', `publisher mode not persisted: ${JSON.stringify(modeResult?.settings ?? null).slice(0, 400)}`)
+        const statusA = await session.rpcA.status()
+        assert.equal(statusA?.settings?.mode ?? statusA?.mode, 'bidirectional', 'publisher status does not report bidirectional')
+        const statusB = await session.rpcB.status()
+        assert.equal(statusB?.settings?.mode ?? statusB?.mode, 'follow-server', 'follower mode was changed from follow-server')
         const seed = await session.rpcA.preview({})
+        assert.equal(seed?.status, 'ready', `bidirectional seed preview ${String(seed?.status)} code=${String(seed?.code)}`)
+        assert.equal(seed?.confirmation?.seedRequired, true, 'bidirectional seed preview did not require seed')
+        assert((seed?.plan?.items ?? []).length > 0, 'bidirectional seed plan has no items')
         assert(['ready', 'conflict', 'noop'].includes(seed?.status), `seed preview ${String(seed?.status)} code=${String(seed?.code)}: ${String(seed?.message ?? '')}`)
         assert(seed?.plan?.revision !== undefined, `seed preview produced no plan: ${JSON.stringify(seed ?? null).slice(0, 900)}`)
-        const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: seed?.confirmation?.seedRequired === true })
-        assert(['applied', 'pending', 'noop'].includes(applied?.status), `seed apply ${String(applied?.status)} code=${String(applied?.code)}: ${JSON.stringify(applied ?? null).slice(0, 700)}`)
-        assert(applied?.status !== 'noop', `first publish was a noop: plan=${JSON.stringify({ status: seed?.plan?.status, summary: seed?.plan?.summary, items: (seed?.plan?.items ?? []).length, firstJoin: seed?.plan?.firstJoin, confirmation: seed?.confirmation }).slice(0, 900)}; applied=${JSON.stringify(applied ?? null).slice(0, 500)}`)
+        const applied = await session.rpcA.apply({ revision: seed.plan.revision, seed: true })
+        assert.equal(applied?.status, 'applied', `seed apply ${String(applied?.status)} code=${String(applied?.code)}: ${JSON.stringify(applied ?? null).slice(0, 700)}`)
+        assert((applied?.changed?.remote ?? 0) > 0, 'seed apply reported no remote change')
         const vault = (await session.deviceIdOf(session.rpcA)).vaultId
         const remote = await session.remoteOf(vault)
         assert(remote.revisionBytes !== null, 'seed did not produce a sealed revision')
@@ -331,9 +369,14 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         const pulled = await session.rpcB.apply({ revision: adopt.plan.revision, confirmFirstPull: true })
         assert(['applied', 'pending'].includes(pulled?.status), `follower adopt ${String(pulled?.status)} code=${String(pulled?.code)}`)
         assert(readFileSync(fileB, 'utf8').includes(marker), 'follower did not materialize the first-seed instruction bytes')
+        const afterA = await session.rpcA.status()
+        const afterB = await session.rpcB.status()
+        assert.equal(afterA?.settings?.mode ?? afterA?.mode, 'bidirectional', 'publisher mode did not persist after seed')
+        assert.equal(afterB?.settings?.mode ?? afterB?.mode, 'follow-server', 'follower mode changed after adoption')
         return {
           evidence: [
-            { source: 'observed', detail: `publisher preview ${String(seed.status)} seedRequired=${String(seed?.confirmation?.seedRequired)}; apply ${String(applied.status)}; archive revision ${String(remote.head?.revision).slice(0, 12)}` },
+            { source: 'observed', detail: `publisher explicit mode bidirectional persisted (${String(modeResult?.settings?.mode)}); status mode ${String(statusA?.settings?.mode ?? statusA?.mode)}; apply ${String(applied.status)}; archive revision ${String(remote.head?.revision).slice(0, 12)}` },
+            { source: 'observed', detail: `follower stayed follow-server (${String(statusB?.settings?.mode ?? statusB?.mode)}); default-follow empty-remote seed offer observed=${String(defaultSeedOffer)} (known M6 defect, separate)` },
             { source: 'observed', detail: `follower preview ${String(adopt.status)}; adopt ${String(pulled.status)}; local bytes contain the marker` },
             { source: 'observed', detail: 'independently unsealed archive contains the first-seed marker' },
           ],
@@ -816,7 +859,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
     async run(session) {
       const device = await session.deviceIdOf(session.rpcA)
       if (device.vaultId === null || session.request === undefined) return { status: 'blocked', reason: 'no vault or no DAV request handle' }
-      const paths = { head: `/dshsync/v1/${device.vaultId}/snapshots/head.json` }
+      const paths = { head: `${session.basePath}/dshsync/v1/${device.vaultId}/snapshots/head.json` }
       const current = await session.request({ method: 'GET', path: paths.head })
       if (current.status !== 200) return { status: 'blocked', reason: `no remote head to invalidate (${String(current.status)})` }
       const invalidBytes = Buffer.from('{ not json — acceptance invalid head\n')
@@ -830,7 +873,7 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         confirmationTag: invalid.confirmationTag ?? status.sync.remote.confirmationTag,
       })
       assert(['repaired', 'pending'].includes(repaired?.status), `repairRemote ${String(repaired?.status)}`)
-      const quarantined = await session.request({ method: 'PROPFIND', path: '/dshsync/v1/' + device.vaultId + '/quarantine/heads/', headers: { depth: '1' } })
+      const quarantined = await session.request({ method: 'PROPFIND', path: `${session.basePath}/dshsync/v1/${device.vaultId}/quarantine/heads/`, headers: { depth: '1' } })
       assert(quarantined.status === 207, `quarantine listing ${String(quarantined.status)}`)
       assert(quarantined.bytes.includes('head'), 'quarantine listing has no preserved head object')
       return {
@@ -1225,6 +1268,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
         process.getBuiltinModule('node:fs').realpathSync(fixture.credentialPath),
       ]
 
+      const mode = await session.rpcA.updateSettings({ mode: 'bidirectional' })
+      assert.equal(mode?.settings?.mode, 'bidirectional', 'P21 publisher mode did not persist as bidirectional')
       const preview = await session.rpcA.preview({})
       const previewText = JSON.stringify(preview)
       assert(previewText.includes('SKILL.md') || previewText.includes('notes.txt'),
