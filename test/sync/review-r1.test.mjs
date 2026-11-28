@@ -334,6 +334,31 @@ test('a bound deferred live journal with no verified after image remains pending
   assert.equal(refused.code, 'desktop-transaction-unverified', JSON.stringify(refused));
   assert.equal(expected, undefined);
   assert.ok((await stateStore.read()).operation);
+
+  const receipt = { identityVersion: 1, id: op.desktopTransactionId, direction: 'apply', planRevision: op.planRevision, dshVersion: op.localDshVersion, approvedSnapshotDigest: op.approvedSnapshotDigest, approvedLocalDigest: op.approvedLocalDigest, expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest, rawAfterDigest: `sha256:${'a'.repeat(64)}`, verificationState: 'verified' };
+  let controlDigest = receipt.rawAfterDigest;
+  let currentReceipt = receipt;
+  let mutatorCalled = false;
+  const completedDesktop = { ...world.desktops[DEVICE_B], async status() { return { transaction: null, lastCommitted: { state: 'committed', transactionId: op.desktopTransactionId, receipt: currentReceipt } }; }, async localDigest() { return controlDigest; }, async recover() { mutatorCalled = true; throw new Error('must not replay'); }, async apply() { mutatorCalled = true; throw new Error('must not reapply'); } };
+  const receiptStore = createMemoryStateStore(state);
+  let completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
+  assert.equal(completed.code, 'desktop-after-image-unverified', JSON.stringify(completed));
+  assert.equal(mutatorCalled, false);
+  assert.ok((await receiptStore.read()).operation);
+  world.desktops[DEVICE_B].setItem(settingItem(key, 'green'));
+  controlDigest = `sha256:${'b'.repeat(64)}`;
+  completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
+  assert.equal(completed.code, 'desktop-after-image-unverified', JSON.stringify(completed));
+  controlDigest = receipt.rawAfterDigest;
+  currentReceipt = { ...receipt, id: 'other-transaction' };
+  completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
+  assert.equal(completed.code, 'desktop-after-image-unverified', JSON.stringify(completed));
+  currentReceipt = receipt;
+  completed = await engineFor(world, DEVICE_B, { desktop: completedDesktop, stateStore: receiptStore }).recover();
+  assert.equal(completed.status, 'applied', JSON.stringify(completed));
+  assert.equal((await receiptStore.read()).operation, null);
+  assert.equal(mutatorCalled, false);
+  assert.equal(JSON.stringify(completed).includes(receipt.rawAfterDigest), false);
 });
 
 test('a replayed pure pull records the verified remote revision as its base', { skip: SKIP }, async (t) => {

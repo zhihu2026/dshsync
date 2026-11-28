@@ -3200,6 +3200,49 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
+  async function settleDeferredReceipt(state, op, desktopStatus) {
+    const last = desktopStatus?.lastCommitted;
+    const receipt = last?.receipt;
+    const digest = /^sha256:[a-f0-9]{64}$/;
+    const matches = desktopStatus?.invalidJournal !== true
+      && last?.state === 'committed' && receipt?.identityVersion === 1
+      && receipt.verificationState === 'verified' && receipt.direction === 'apply'
+      && typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
+      && typeof op.planRevision === 'string' && typeof op.localDshVersion === 'string'
+      && receipt.id === op.desktopTransactionId && last.transactionId === receipt.id
+      && receipt.planRevision === op.planRevision && receipt.dshVersion === op.localDshVersion
+      && typeof op.approvedSnapshotDigest === 'string' && digest.test(op.approvedSnapshotDigest)
+      && typeof op.approvedLocalDigest === 'string' && digest.test(op.approvedLocalDigest)
+      && typeof op.expectedAfterSnapshotDigest === 'string' && digest.test(op.expectedAfterSnapshotDigest)
+      && receipt.approvedSnapshotDigest === op.approvedSnapshotDigest
+      && receipt.approvedLocalDigest === op.approvedLocalDigest
+      && receipt.expectedAfterSnapshotDigest === op.expectedAfterSnapshotDigest
+      && typeof receipt.rawAfterDigest === 'string' && digest.test(receipt.rawAfterDigest)
+      && typeof desktop.localDigest === 'function';
+    if (matches) {
+      try {
+        const controlDigest = await desktop.localDigest();
+        const local = await captureLocal();
+        if (controlDigest === receipt.rawAfterDigest
+          && local.dshVersion === op.localDshVersion
+          && fullSnapshotDigest(local) === op.expectedAfterSnapshotDigest) {
+          const headForBase = fullCategoryScope(op.categories)
+            ? { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null }
+            : null;
+          await completeOperation(state, op, headForBase);
+          lastPreview = null;
+          const result = { status: 'applied', operation: 'recover', code: 'desktop-receipt-verified', recovered: true };
+          recordResult(state, result);
+          await writeState(state);
+          return result;
+        }
+      } catch {
+        return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: '无法读取完成后的本机证明，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+      }
+    }
+    return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 缺少可验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+  }
+
   async function recover(options = {}) {
     return exclusive(async () => {
       const state = await readState();
@@ -3365,7 +3408,7 @@ export function createSyncEngine(ports = {}) {
           if (!desktopStatus?.transaction && op.desktopRawAfterDigest === null
             && op.desktopTransactionMode === 'live' && op.desktopJournalState === 'restart-pending'
             && op.desktopTransactionReason === 'row-not-yet-addressable') {
-            return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 事务日志已结束，但缺少可验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+            return settleDeferredReceipt(state, op, desktopStatus);
           }
           if (desktopStatus?.transaction) {
             if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
@@ -3376,7 +3419,7 @@ export function createSyncEngine(ports = {}) {
               && journal.state === 'restart-pending' && journal.reason === 'row-not-yet-addressable'
               && journal.rawAfterDigest === null && op.desktopRawAfterDigest === null;
             const envelopeMatches = journal.envelopeDigest === op.desktopEnvelopeDigest
-              || (journal.identityVersion === 1 && op.desktopIdentityVersion !== 1
+              || (journal.identityVersion === 1 && (op.desktopIdentityVersion === 0 || op.desktopIdentityVersion === undefined)
                 && typeof journal.envelopeDigest === 'string'
                 && op.desktopEnvelopeDigest === `sha256:${journal.envelopeDigest}`);
             if (typeof journal.id !== 'string' || typeof journal.planRevision !== 'string'
@@ -3441,7 +3484,9 @@ export function createSyncEngine(ports = {}) {
           const status = recovered?.status;
           if ((status === 'committed' || status === 'applied')
             && recoveryExpectedTransaction?.rawAfterDigest === null) {
-            return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 未提供已验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
+            let completedStatus;
+            try { completedStatus = await desktop.status(); } catch { completedStatus = null; }
+            return settleDeferredReceipt(state, op, completedStatus);
           }
           if (status === 'restart-pending') {
             return { status: 'pending', operation: 'recover', code: 'desktop-restart-pending', pending: sanitizePending(op), transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } };

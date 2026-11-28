@@ -412,3 +412,12 @@ HARNESS_DIR=/tmp/m6-c3 test/sync/harness.sh
 - 有效的延迟事务必须同时满足 `direction=apply`、`mode=live`、`state=restart-pending`、`reason=row-not-yet-addressable`，且 M5 日志与 M6 持久化记录的 `rawAfterDigest` 均为 null，才允许在继续恢复时保留该 null。其他状态仍按缺少证明拒绝。
 - M5 返回 canonical identityVersion 1 时，旧记录仅接受与当前 canonical envelope 严格对应的双前缀形式。首次回归在修改前返回 `desktop-transaction-unverified`；修改后，延迟事务可返回 pending，错误 reason 仍被拒绝。若 M5 报告已完成但没有提供已验证的完成后控制映像，M6 保留待核对状态，不报告成功。
 - 当前 M7 安装路径由内部 Host adapter 构造已解析的 `runningHost`，包含进程、启动、profile 和 inventory；该结论来自源码检查，并非真实重启验证。M5 在写锁内验证观察。真实 Desktop 重启、已完成控制映像的身份绑定回读以及最终打包验收仍待验证。
+
+
+## M12 延迟恢复回执集成（候选）
+
+- 候选 M5/M12 `e8cb36ced72d1400f2447c4bc60e70779150ad43` 尚未合并；M4 `33d717e`，M10 `f727960`。候选隔离 harness 为 111 项通过、0 项失败、0 项跳过；当前已重基线工作树直接运行 `node --test test/sync/*.test.mjs` 为 82 项通过、0 项失败、0 项跳过。此节不代表合并后验收。
+- M6 仅在原操作已绑定 `apply/live/restart-pending/row-not-yet-addressable` 且原 `rawAfterDigest` 为 null 时消费回执。要求 `lastCommitted.state=committed`，回执版本、事务 ID、方向、计划、DSH 版本及三个语义摘要均匹配持久化操作；回执提供已验证的控制映像摘要。M6 再读取实际 `localDigest()` 和新本机快照，分别匹配控制摘要及预期语义快照。缺少回执、其他事务、控制文件变化、语义状态变化或读取失败均保持待核对，不重放 apply；公共结果不包含内部摘要。
+- RED：加入完整回执但尚无消费逻辑时，M6 返回 `desktop-after-image-unverified`，未完成操作。GREEN：相同回执与实际证明匹配后返回 `desktop-receipt-verified`。
+- `m12-receipt.harness.mjs` 使用 M12 候选的真实 M5 deferred writer 和 `status()/localDigest()` 产生已提交回执，恢复后由真实 M4 捕获可移植 `watch` 字段，再由新 M6 engine 消费真实 M5 回执；控制文件后来变化时保持待核对，恢复原值后完成，未再次调用 apply/recover，也未写远端。M5 使用 synthetic Host；M6 的待恢复 WAL 和语义快照来自单独 synthetic Desktop，测试不是同一次 M4→M6→M5 deferred apply。
+- 仍需在 M12 评审、合并后重跑精确兼容版本，并验证同一条真实 M4→M6→M5 deferred apply 到 receipt 的完整语义证明，以及打包 Desktop 的真实重启和 Host 观察。M7/M8 的最终验收另行进行。
