@@ -8,13 +8,16 @@ const PLANNED = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P
 function report({ id, status, packageSha256, installed }) {
   return {
     runId: `run-${id}`,
+    install: installed === true ? {
+      packageSha256,
+      installed: true,
+      profiles: [{ id: 'A', installed: true, packageSha256 }, { id: 'B', installed: true, packageSha256 }],
+    } : { packageSha256, installed: false, profiles: [] },
     scenarios: [{
       id,
       title: id,
       status,
-      evidence: status === 'pass'
-        ? [{ source: 'observed', detail: `observed ${id}` }, { source: 'observed', detail: `package ${packageSha256} installed=${String(installed)}` }]
-        : [],
+      evidence: status === 'pass' ? [{ source: 'observed', detail: `observed ${id}` }] : [],
       ...(status === 'pass' ? {} : { reason: `${id} ${status}` }),
     }],
     notes: [],

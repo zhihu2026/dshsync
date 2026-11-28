@@ -250,11 +250,14 @@ export async function provisionNamedCollection({ request, owner, baseUrl, userna
   if (before.status === 207) return { status: 'exists', path }
   if (before.status !== 404) throw new Error(`the named collection check returned ${String(before.status)}`)
   await owner.saveConnection({ baseUrl, username, password })
-  const provisioned = await owner.provisionWebDavCollection({ baseUrl })
-  if (!['provisioned', 'exists'].includes(provisioned?.status)) {
-    throw new Error(`owner collection provisioning returned ${String(provisioned?.status)}`)
+  const provisioned = await owner.provisionWebDavCollection({ expectedUrl: endpoint, collection: path.split('/').at(-1) })
+  if (!provisioned || typeof provisioned.collectionUrl !== 'string') {
+    throw new Error('the owner provisioning action did not report the collection URL')
+  }
+  if (provisioned.collectionUrl !== endpoint) {
+    throw new Error('the provisioned collection URL differs from the approved endpoint')
   }
   const after = await request({ method: 'PROPFIND', path, headers: { depth: '0' } })
   if (after.status !== 207) throw new Error('the provisioned collection does not answer 207')
-  return { status: 'provisioned', path, endpoint }
+  return { status: provisioned.alreadyExisted === true ? 'exists' : 'provisioned', path, endpoint }
 }

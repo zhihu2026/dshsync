@@ -516,3 +516,15 @@ planned for test cleanup.
   Named provisioning prepares the M7 `provisionWebDavCollection` owner action
   (404 check, save both bindings, provision once, confirm 207) and is only
   invoked when the run explicitly asks for it.
+- Runner/contract follow-up: `runProductLayer` receives `externalProvision` as an
+  explicit parameter (the previous `options.externalProvision` reference to a
+  main-local binding is gone), the owner provisioning action is exposed by the
+  product RPC only when the installed contract declares it, and provisioning
+  follows M7's final contract: approve the exact child endpoint, save the
+  binding, then `provisionWebDavCollection({expectedUrl, collection})` with the
+  M7-shaped response (`collection`, `collectionUrl`, `parentUrl`, `created`,
+  `alreadyExisted`). A missing folder, a missing owner capability or a
+  collection URL that differs from the approved endpoint is refused before any
+  server write. Coverage now reads a structured `install` record (package
+  SHA-256 plus per-profile installed evidence) instead of prose, so runs from
+  fixture or pre-integration builds can never count as live coverage.

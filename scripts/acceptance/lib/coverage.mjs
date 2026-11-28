@@ -18,13 +18,19 @@ export function aggregateCoverage({ planned, packageSha256, reports }) {
       const id = String(scenario.id ?? '').split('/')[0]
       if (!planned.includes(id)) continue
       const evidence = (scenario.evidence ?? []).map(row => String(row.detail ?? '')).join(' ')
-      const installed = /package [a-f0-9]{64} installed=true/u.test(evidence)
+      // The report carries a structured install record; prose is not accepted.
+      const install = report?.install ?? null
+      const installed = install !== null
+        && install.packageSha256 === packageSha256
+        && install.installed === true
+        && Array.isArray(install.profiles) && install.profiles.length === 2
+        && install.profiles.every(profile => profile?.installed === true && profile?.packageSha256 === packageSha256)
       if (scenario.status !== 'pass') {
         if (scenario.status === 'blocked') blocked.push(id)
         else if (scenario.status === 'fail') failed.push(id)
         continue
       }
-      if (!installed || !evidence.includes(packageSha256)) {
+      if (!installed) {
         foreign.push(id)
         continue
       }

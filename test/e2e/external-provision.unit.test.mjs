@@ -14,10 +14,15 @@ test('named provisioning checks 404, saves both bindings, provisions once and co
   }
   const owner = {
     saveConnection: async binding => { events.push({ action: 'save', binding }); return { baseUrl: binding.baseUrl } },
-    provisionWebDavCollection: async input => { events.push({ action: 'provision', input }); present = true; return { status: 'provisioned', baseUrl: input.baseUrl } },
+    provisionWebDavCollection: async input => {
+      events.push({ action: 'provision', input })
+      present = true
+      return { collection: 'dsh备份', collectionUrl: input.expectedUrl, parentUrl: 'http://dav.test/owned', created: true, alreadyExisted: false }
+    },
   }
   const baseUrl = 'http://dav.test/dshsync-acc-0123456789abcdef0123456789abcdef/dsh备份'
   const result = await provisionNamedCollection({ request, owner, baseUrl, username: 'fake', password: 'dummy', endpoint: 'http://dav.test/dshsync-acc-0123456789abcdef0123456789abcdef/dsh%E5%A4%87%E4%BB%BD' })
+  assert.equal(result.endpoint, 'http://dav.test/dshsync-acc-0123456789abcdef0123456789abcdef/dsh%E5%A4%87%E4%BB%BD')
   assert.equal(result.status, 'provisioned')
   assert.deepEqual(events.map(event => event.action), ['request', 'save', 'provision', 'request'])
   assert.equal(events[0].method, 'PROPFIND')
@@ -33,7 +38,7 @@ test('named provisioning refuses an existing collection instead of recreating it
   }
   const owner = {
     saveConnection: async binding => ({ baseUrl: binding.baseUrl }),
-    provisionWebDavCollection: async input => { events.push({ action: 'provision', input }); return { status: 'provisioned' } },
+    provisionWebDavCollection: async input => { events.push({ action: 'provision', input }); return { collection: 'dsh备份', collectionUrl: input.expectedUrl, created: false, alreadyExisted: true } },
   }
   const result = await provisionNamedCollection({
     request,

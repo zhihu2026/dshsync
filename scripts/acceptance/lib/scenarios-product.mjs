@@ -124,6 +124,9 @@ export function createProductRpc({ client, contract }) {
     },
     forgetConnection: () => (connectionForget === null ? null : call(connectionForget)),
     clearLastResult: () => call('clearLastResult'),
+    ...(contract.endpoints.includes('provisionWebDavCollection')
+      ? { provisionWebDavCollection: options => call('provisionWebDavCollection', options ?? {}) }
+      : {}),
   }
 }
 
@@ -970,7 +973,8 @@ export const PRODUCT_SCENARIO_DRIVERS = [
       const localBefore = session.stateOf(session.a)
       const remoteBefore = session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcA)).vaultId))
       const restored = await session.rpcA.restore({ expectedHeadGeneration: binding.headGeneration, confirmationTag: binding.confirmationTag })
-      assert(['restored', 'pending'].includes(restored?.status), `restore ${String(restored?.status)}`)
+      // Identical local/server contents are a supported consuming noop.
+      assert(['restored', 'pending', 'noop'].includes(restored?.status), `restore ${String(restored?.status)}`)
       assert(session.remoteFingerprint(await session.remoteOf((await session.deviceIdOf(session.rpcA)).vaultId)) === remoteBefore, 'restore wrote to the remote')
       if (restored?.undoRevision !== undefined) {
         const undone = await session.rpcA.restoreUndo({ restoreRevision: restored.undoRevision })

@@ -80,6 +80,9 @@ function parseArguments(argv) {
       if (options.drivers.includes(id) && options.drivers.indexOf('F0') !== 0) throw new Error(`external ${id} requires F0 as the first scenario`)
     }
     if (options.drivers.some(id => ['P12', 'P21'].includes(id)) && (options.drivers.indexOf('F0') !== 0 || options.drivers.indexOf('F1') !== 1)) throw new Error('external P12 and P21 require F0,F1 as the first scenarios')
+    if (options.externalProvision === true && (options.externalFolder === undefined || options.externalFolder === null)) {
+      throw new Error('external provisioning requires an explicit --external-folder')
+    }
     if (!process.env.DSH_ACCEPTANCE_DAV_ORIGIN || !process.env.DSH_ACCEPTANCE_DAV_USERNAME || !process.env.DSH_ACCEPTANCE_DAV_PASSWORD) {
       throw new Error('external DAV requires transient origin, username and password environment inputs')
     }
@@ -267,7 +270,7 @@ function davTargets({ run, dav, apache }) {
   return targets
 }
 
-async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null, externalFolder = null }) {
+async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null, externalFolder = null, externalProvision = false }) {
   if (tarball === null) {
     for (const scenario of [...PRODUCT_SCENARIO_DRIVERS, ...Object.entries(PENDING_SCENARIOS).map(([id, reason]) => ({ id, title: PENDING_TITLES[id] ?? id, reason }))]) {
       recordScenario(report, {
@@ -286,6 +289,19 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     await readInstalledContract({ profileDir: instances[0].profilePath, packageName: PRODUCT_PACKAGE }),
     await readInstalledContract({ profileDir: instances[1].profilePath, packageName: PRODUCT_PACKAGE }),
   ]
+  const packageSha256 = createHash('sha256').update(readFileSync(tarball)).digest('hex')
+  report.install = {
+    packageSha256,
+    installed: contracts[0].installed === true && contracts[1].installed === true,
+    profiles: contracts.map((contract, index) => ({
+      id: index === 0 ? 'A' : 'B',
+      installed: contract.installed === true,
+      packageSha256,
+      version: contract.version ?? null,
+      endpoints: contract.endpoints.length,
+      coordinatorPresent: contract.coordinatorPresent === true,
+    })),
+  }
   const completeness = contractComplete(contracts[0], REQUIRED_ENDPOINTS)
   if (completeness.complete) {
     const probe = createProductRpc({ client: createOwnerClient({ instance: instances[0] }), contract: contracts[0] })
@@ -301,6 +317,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     evidence: [
       { source: 'observed', detail: `installed ${PRODUCT_PACKAGE}@${String(contracts[0].version)} into A and ${String(contracts[1].version)} into B via the bundled CLI` },
       { source: 'observed', detail: `endpoints ${String(contracts[0].endpoints.length)}; coordinator module present=${String(contracts[0].coordinatorPresent)}; bundle platforms=${JSON.stringify(contracts[0].platformBundle)}` },
+      { source: 'observed', detail: `package ${packageSha256} installed=true` },
       { source: 'derived', detail: 'version and endpoint list are read from the installed package source, not a copied contract' },
     ],
   })
@@ -589,13 +606,16 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
       revertFixtureLabel: (instance, name, label) => writeFixtureLabelOverride(instance.profilePath, name, label),
     })
     if (target.mode === 'external') {
+      if (externalProvision === true && typeof session.rpcA.provisionWebDavCollection !== 'function') {
+        throw new Error('the installed package does not offer the owner collection provisioning action')
+      }
       await dav.acquire()
       if (folder !== null) {
         const empty = await assertEmptyNamedChild({ request, baseUrl: productBaseUrl })
         report.notes.push(`named child checked empty before the product connected (${empty.path})`)
       }
       await approveExternalHttp([session.rpcA, session.rpcB], externalPlan.endpoint)
-      if (options.externalProvision === true && typeof session.rpcA.provisionWebDavCollection === 'function') {
+      if (externalProvision === true) {
         const provisioned = await provisionNamedCollection({
           request,
           owner: session.rpcA,
@@ -674,7 +694,13 @@ async function main() {
       instances = await launchIsolatedDesktops({ run, appPaths: options.lowerApp === null ? [] : [undefined, options.lowerApp] })
       await assertDesktopLayer(report, instances, run, before)
       if (options.layers.includes('product')) {
-        await runProductLayer(report, run, instances, { ...options, dav, apache, externalFolder: options.externalFolder ?? null })
+        await runProductLayer(report, run, instances, {
+          ...options,
+          dav,
+          apache,
+          externalFolder: options.externalFolder ?? null,
+          externalProvision: options.externalProvision === true,
+        })
       }
     } else if (options.layers.includes('product')) {
       recordScenario(report, {
