@@ -928,28 +928,39 @@ suite plus an actual mount-settings port test.
    `confirmFirstPull:true`. Owner-action projection now keeps
    `plan`/`observation`/`localOnly` and `firstPullConfirmationRequired`/
    `requiredInput`.
-3. **Consecutive restore receipts (P1).** A successful restore refreshes
+3. **Recovery identity stays coordinator-owned.** M6 reads its durable WAL plus
+   M5's read-only journal status and passes the exact `expectedTransaction` to
+   M5 under the recovery lock; M7 exposes no raw journal IDs/digests and sends
+   no owner-supplied identity. The owner's explicit no-input recover preserves
+   M6's `unverified`/`mismatch` results unchanged and only clears receipts from
+   authoritative status. Optional `runningHost` forwarding is M6-owned and
+   remains pending its final input contract.
+
+4. **Consecutive restore receipts (P1).** A successful restore refreshes
    authoritative status and atomically updates `sync.restoreRevision` and
    `lastRestore`; two consecutive restores with different receipts send the
    newest local receipt to restore-undo, never the previous status or server
    revision.
-4. **Recovery receipts and outcomes (P2).** On verified recovery, authoritative
+5. **Recovery receipts and outcomes (P2).** On verified recovery, authoritative
    `null` `undoRevision`/`restoreRevision` clear the cached receipts
    (`Object.hasOwn` distinguishes them from degraded/omitted status), consumed
    fallbacks no longer enable undo/restore-undo, `changed:null` no longer
    discards the result summary, and pending/unknown repair refreshes status so
    recovery is immediately available.
-5. **Foreground preview vs timer (P2).** Reconciliation now runs only when the
+6. **Foreground preview vs timer (P2).** Reconciliation now runs only when the
    settings/binding signature changes (settings values plus a credential/
    connection epoch), so an unchanged healthy tick never calls M6
    `updateSettings` and cannot clear a foreground preview through that path.
-   M6 was asked to confirm whether its own `automaticTick` consumes the
-   observation when it pauses/noops; M7 does not auto-apply after a stale notice.
-6. **Device guidance (P2).** The page requires a trusted row matching
+   M6 confirmed that it snapshots the foreground observation before its internal
+   tick and restores it when the tick pauses/noops/conflicts or requires
+   confirmation; only an actual apply consumes it. M6's exact pin is pending
+   (c0af466 stays frozen for M8), so merged observation-lifecycle acceptance
+   remains open until that pin. M7 does not auto-apply after a stale notice.
+7. **Device guidance (P2).** The page requires a trusted row matching
    `version.remote` and positive `comparison` before naming a lower peer;
    equal-precedence identity differences, unknown ordering and untrusted peers
    show the identity-difference message, never a peer upgrade instruction.
-7. **Committed diagnostic (P2).** `desktopOutcome.status:'committed'` is
+8. **Committed diagnostic (P2).** `desktopOutcome.status:'committed'` is
    accepted; the fixture now uses M6's actual `applied|committed` branch shape
    with `changed`, nested `request` counts, safe `refusals`, and no
    roots/paths/values; nested counts still normalize into `requestSummary`.
