@@ -62,6 +62,13 @@ function fakeBackupModule({ directory, versions = [] } = {}) {
     module: {
       async validateBackupDirectory(path) { const real = path.replace(/\/+$/u, ''); if (!real.startsWith('/')) throw Object.assign(new Error('bad'), { code: 'INVALID_DIRECTORY' }); return real },
       async readBackupSettings() { return { ...state.settings } },
+      planBackupSchedule({ settings, now, lastBackupAt = null }) {
+        const intervalMs = settings.frequency === 'off' ? null : 3_600_000
+        if (settings.enabled !== true) return { enabled: false, frequency: settings.frequency, intervalMs, due: false, nextDueAt: null, lastBackupAt }
+        if (intervalMs === null) return { enabled: true, frequency: settings.frequency, intervalMs, due: false, nextDueAt: null, lastBackupAt }
+        if (lastBackupAt === null) return { enabled: true, frequency: settings.frequency, intervalMs, due: true, nextDueAt: now.getTime() + intervalMs, lastBackupAt }
+        return { enabled: true, frequency: settings.frequency, intervalMs, due: now.getTime() >= lastBackupAt.getTime() + intervalMs, nextDueAt: lastBackupAt.getTime() + intervalMs, lastBackupAt }
+      },
       createLocalBackupService: serviceFor,
     },
     state,
@@ -191,21 +198,100 @@ test('older rows beyond the first page remain selectable and verification return
 
 test('numeric M11 deadlines project to an exact ISO deadline and disabled ticks do not list', async () => {
   const backing = await tempDir()
-  const module = fakeBackupModule({ versions: [{ id: 'one', createdAtIso: '2025-01-01T00:00:00.000Z', sizeBytes: 1, status: 'ok' }] })
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: true, frequency: '1h', retain: 7 }
+  const createdAt = Date.parse('2026-01-01T00:00:00.000Z')
   module.module.createLocalBackupService = async () => ({
     get settings() { return { enabled: false, frequency: 'off', retain: 7 } },
     listCalls: 0,
     async listVersions() { this.listCalls += 1; return [] },
+    // The real M11 planner answers with epoch milliseconds, not an ISO string.
+    async cadenceStatus() { return { status: 'ok', createdAt, scanned: 1, total: 1, limit: 200, unresolved: 0 } },
     planSchedule() { return { enabled: false, frequency: '1h', intervalMs: 3_600_000, due: false, nextDueAt: 1_767_225_600_000 } },
     async updateSettings() { return { enabled: false, frequency: 'off', retain: 7 } },
   })
   const { service } = await harness({ module, directory: backing, passphrase: 'numeric-qqdx-fvzlw-4' })
   const status = await service.backupStatus()
-  assert.equal(status.schedule.nextDueAt, new Date(1_767_225_600_000).toISOString())
+  assert.equal(status.schedule.nextDueAt, new Date(createdAt + 3_600_000).toISOString())
+  assert.equal(typeof status.schedule.nextDueAt, 'string')
+  module.state.settings = { enabled: false, frequency: 'off', retain: 7 }
   const before = (service.backupService?.listCalls ?? 0)
   const tick = await service.backupTick()
   assert.deepEqual(tick, { ran: false, reason: 'disabled' })
   assert.equal((service.backupService?.listCalls ?? 0), before, 'a disabled tick does not list versions')
+})
+
+test('status deadline follows the cadence createdAt instead of the newest listed ok row', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: true, frequency: '1h', retain: 7 }
+  // The newest listed ok row is old, but the cadence probe reports a much
+  // newer verified version: the deadline must follow the cadence answer.
+  module.state.versions = [
+    { id: 'row-new', createdAtIso: '2026-01-01T00:00:00.000Z', sizeBytes: 1, status: 'ok' },
+  ]
+  const cadenceCreatedAt = Date.now() - 5 * 60_000
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { ...module.state.settings } },
+    async listVersions() { return module.state.versions.map(entry => ({ ...entry })) },
+    async cadenceStatus() { return { status: 'ok', createdAt: cadenceCreatedAt, scanned: 1, total: 1, limit: 200, unresolved: 0 } },
+    planSchedule() { return { enabled: true, frequency: '1h', intervalMs: 3_600_000, due: true, nextDueAt: null } },
+    async updateSettings(patch) { module.state.settings = { ...module.state.settings, ...patch }; return module.state.settings },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'ozytuj-nwmacbo-5' })
+  const status = await service.backupStatus()
+  assert.equal(status.schedule.verificationRequired, false)
+  assert.equal(status.schedule.due, false)
+  assert.equal(status.schedule.nextDueAt, new Date(cadenceCreatedAt + 3_600_000).toISOString())
+  assert.equal(status.schedule.cadence.status, 'ok')
+  assert.equal(status.schedule.cadence.unresolved, 0)
+})
+
+test('cadence unresolved count is projected so a deferred probe is visible', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: true, frequency: '1h', retain: 7 }
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { ...module.state.settings } },
+    async listVersions() { return [] },
+    async cadenceStatus() { return { status: 'inconclusive', createdAt: null, scanned: 200, total: 202, limit: 200, unresolved: 1 } },
+    planSchedule() { return { enabled: true, frequency: '1h', intervalMs: 3_600_000, due: true, nextDueAt: null } },
+    async updateSettings(patch) { module.state.settings = { ...module.state.settings, ...patch }; return module.state.settings },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'hzpquv-okmwlbn-6' })
+  const status = await service.backupStatus()
+  assert.equal(status.schedule.verificationRequired, true)
+  assert.equal(status.schedule.cadence.status, 'inconclusive')
+  assert.equal(status.schedule.cadence.unresolved, 1)
+  assert.equal(status.schedule.nextDueAt, null)
+})
+
+test('a tick reads the folder settings fresh so another service can enable backups', async () => {
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  module.state.settings = { enabled: false, frequency: 'off', retain: 7 }
+  const scheduled = []
+  // The service instance keeps its own cached copy of the settings, exactly
+  // like the real M11 service does.
+  let cachedSettings = { ...module.state.settings }
+  module.module.createLocalBackupService = async () => ({
+    get settings() { return { ...cachedSettings } },
+    async listVersions() { return [] },
+    async runScheduledBackup({ captureOptions, now }) {
+      scheduled.push({ captureOptions, now })
+      return { ran: false, reason: 'not-due', nextDueAt: Date.parse('2026-01-02T00:00:00.000Z'), plan: { enabled: true, frequency: '1h' } }
+    },
+    planSchedule() { return { enabled: true, frequency: '1h', intervalMs: 3_600_000, due: false, nextDueAt: null } },
+    async updateSettings(patch) { module.state.settings = { ...module.state.settings, ...patch }; return module.state.settings },
+  })
+  const { service } = await harness({ module, directory: backing, passphrase: 'qkdmsz-wbnrpjf-7' })
+  assert.deepEqual(await service.backupTick(), { ran: false, reason: 'disabled' })
+  // Another desktop process persists enabled:true/1h into the same folder.
+  module.state.settings = { enabled: true, frequency: '1h', retain: 7 }
+  const tick = await service.backupTick()
+  assert.notEqual(tick.reason, 'disabled', 'a tick must not stay disabled after another service enabled backups')
+  assert.equal(scheduled.length, 1, 'the tick must reach the scheduler')
+  assert.equal(cachedSettings.enabled, false, 'the service instance copy stays stale on purpose')
 })
 
 test('import preview rejects wrong extension, symlinks, directories and oversized files without writing', async () => {

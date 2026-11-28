@@ -277,7 +277,7 @@ export function projectBackupPayload(value, secrets = []) {
   }
   if (isPlainObject(value.schedule)) {
     out.schedule = pickKeys(value.schedule, ['enabled', 'frequency', 'nextDueAt', 'due', 'verificationRequired'], secrets, 2)
-    if (isPlainObject(value.schedule.cadence)) out.schedule.cadence = pickKeys(value.schedule.cadence, ['status', 'scanned', 'total', 'limit'], secrets, 3)
+    if (isPlainObject(value.schedule.cadence)) out.schedule.cadence = pickKeys(value.schedule.cadence, ['status', 'scanned', 'total', 'limit', 'unresolved'], secrets, 3)
   }
   if (isPlainObject(value.run)) {
     out.run = pickKeys(value.run, ['id', 'createdAtIso', 'durable'], secrets, 2)

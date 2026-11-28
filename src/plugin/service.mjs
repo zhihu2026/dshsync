@@ -798,6 +798,7 @@ export class DshSyncService extends ServiceBase {
         scanned: Number.isSafeInteger(cadence.scanned) ? cadence.scanned : null,
         total: Number.isSafeInteger(cadence.total) ? cadence.total : null,
         limit: Number.isSafeInteger(cadence.limit) ? cadence.limit : null,
+        ...(Number.isSafeInteger(cadence.unresolved) ? { unresolved: cadence.unresolved } : {}),
       }
       if (projectedCadence?.status === 'inconclusive' && backupSettings?.enabled === true) {
         return {
@@ -817,9 +818,22 @@ export class DshSyncService extends ServiceBase {
           },
         }
       }
-      const schedule = typeof service.planSchedule === 'function'
-        ? service.planSchedule({ now: new Date(), lastBackupAt: lastOk?.createdAtIso ? new Date(lastOk.createdAtIso) : null })
+      // The cadence probe is the authority on when the last usable version
+      // was written; the listed rows are presentation only.
+      const cadenceCreatedAt = projectedCadence?.status === 'ok'
+        && Number.isFinite(cadence?.createdAt)
+        ? new Date(cadence.createdAt)
         : null
+      const lastBackupAt = cadenceCreatedAt ?? (lastOk?.createdAtIso ? new Date(lastOk.createdAtIso) : null)
+      // Plan from the settings read out of the folder for this call: the
+      // service instance caches its own copy and would ignore a change made
+      // by another desktop process.
+      const plan = typeof module.planBackupSchedule === 'function' && backupSettings !== null
+        ? module.planBackupSchedule({ settings: backupSettings, now: new Date(), lastBackupAt })
+        : null
+      const schedule = plan ?? (typeof service.planSchedule === 'function'
+        ? service.planSchedule({ now: new Date(), lastBackupAt })
+        : null)
       return {
         ...base,
         versions: safeVersions,
@@ -1048,8 +1062,16 @@ export class DshSyncService extends ServiceBase {
     if (this.backupModule?.available !== true) return { ran: false, reason: 'backup-unavailable' }
     try {
       const service = await this.backupServiceOrThrow()
-      const settings = isPlainObject(service.settings) ? service.settings : null
-      if (settings?.enabled !== true) return { ran: false, reason: 'disabled' }
+      const directory = this.settings.get().backupDirectory
+      // Read the folder settings for this tick: the service instance caches
+      // its own copy, so another desktop process enabling or disabling
+      // backups would otherwise never be observed.
+      let settings = null
+      if (typeof directory === 'string' && directory.length > 0) {
+        try { settings = await this.backupModule.module.readBackupSettings(directory) } catch { settings = null }
+      }
+      const effective = isPlainObject(settings) ? settings : (isPlainObject(service.settings) ? service.settings : null)
+      if (effective?.enabled !== true) return { ran: false, reason: 'disabled' }
       if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
       const captureOptions = await this.backupCaptureOptions()
       const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
@@ -1063,7 +1085,7 @@ export class DshSyncService extends ServiceBase {
             limit: Number.isSafeInteger(result.cadence.limit) ? result.cadence.limit : null,
           }
           : null
-        return { ran: false, reason, ...(reason === 'classification-inconclusive' ? { verificationRequired: true, nextDueAt: null } : {}), cadence }
+        return { ran: false, reason, ...(reason === 'classification-inconclusive' ? { verificationRequired: true, nextDueAt: null } : {}), ...(cadence === null ? {} : { cadence }) }
       }
       return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: this.deadlineIso(result.nextDueAt) }
     } catch {
