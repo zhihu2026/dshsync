@@ -1,4 +1,4 @@
-# M4 evidence — portable snapshot and privacy boundary (review round 22)
+# M4 evidence — portable snapshot and privacy boundary (review round 23)
 
 Environment: Node v22.22.3 on macOS. No package manifest, no third-party
 dependencies. Sources: `src/snapshot/*.mjs`; tests: `test/snapshot/*.test.mjs`.
@@ -198,20 +198,31 @@ node --test 'test/snapshot/*.test.mjs'
    explicit-root controls were verified GREEN on the fix.
 22. After reviewer-u, `test/snapshot/review-u.test.mjs` added 4 tests and was run at the
    exact reviewed tip **5257d74** (`/tmp/m4-review-u-525-red.log`): **0 pass, 4 fail**.
-   The helper had no descriptor-relative listing operation, so the synthetic list frame
-   was refused as `unavailable` instead of returning the two ordinary entries; the
-   budget case expected `work-limit` with empty stdout but got the parser refusal; the
-   wrapper export was absent; and the ordinary overlapping-home fixture omitted the
-   agents `AGENTS.md` and the DSH skill marker. All fixtures are inert/synthetic; no
-   race, exploit or disclosure reproduction.
-23. Existing tests were updated only for intentional API/reason shifts; failures
+   The actual first failures were the parser refusals: the synthetic `list` frame was
+   rejected as `unavailable`, and the budget case got the same refusal rather than
+   `work-limit` with empty stdout. Test 3 stopped inside its fixture helper (`makeTemp`
+   received null), and test 4 stopped at its first false assertion. Separate checks,
+   not the recorded run, established that the unchanged wrapper import was absent on
+   the parent and that the parent already captured the DSH skill marker while omitting
+   only the agents `AGENTS.md`. All fixtures are inert/synthetic; no race, exploit or
+   disclosure reproduction.
+23. After reviewer-v, `test/snapshot/review-v.test.mjs` added 5 tests and was run at the
+   exact reviewed tip **c77029b** (`/tmp/m4-review-v-c77-red.log`): **1 pass, 4 fail**.
+   The zero-hop wrapper identity-disagreement control passed. The actual first failures
+   were: the narrower exact explicit binding lost to the broad scoped binding; the
+   name-byte fixture returned the old shared `work-limit` instead of a distinct
+   `name-bytes-limit`; the nested byte-limited capture stopped at its zeta sibling
+   assertion before the second AGENTS check; and default `localeCompare` selected
+   `älias` instead of the locale-independent `zeta`. Ordinary synthetic files and inert
+   maps only.
+24. Existing tests were updated only for intentional API/reason shifts; failures
    were reviewed as API-delta assertions.
 
 ## GREEN
 
-Final run: **144 tests, 144 pass, 0 fail** (`/tmp/m4-review-u-scoped.log`).
-Combined vault/plan/snapshot suite: **384 tests, 384 pass, 0 fail**
-(`/tmp/m4-review-u-combined.log`).
+Final run: **149 tests, 149 pass, 0 fail** (`/tmp/m4-review-v-scoped.log`).
+Combined vault/plan/snapshot suite: **389 tests, 389 pass, 0 fail**
+(`/tmp/m4-review-v-combined.log`).
 
 | File | Tests | Coverage |
 | --- | --- | --- |
@@ -233,6 +244,7 @@ Combined vault/plan/snapshot suite: **384 tests, 384 pass, 0 fail**
 | `review-s.test.mjs` | 1 | round-19 reviewer: one production admission selector keeps the explicit ancestor for linked homes, the own home for ordinary homes/skills, the explicit grant for linked skills, and rejects unapproved canonical targets; inert strings/maps only |
 | `review-t.test.mjs` | 3 | round-20 reviewer: ordinary-skill containment in admitted canonical home + anchor, trusted-alias-only home retains own binding under broad approval, exact explicit `skills` directory stays usable; inert selector values plus ordinary synthetic paths |
 | `review-u.test.mjs` | 4 | round-21 reviewer: native descriptor-relative bounded directory listing (successful entries, entry-budget failure with no names, anchor mismatch with no names), wrapper buffering after success, and ordinary overlapping home/skill logical scopes retained independently |
+| `review-v.test.mjs` | 5 | round-22 reviewer: narrower explicit grant priority, zero-hop anchor identity refusal with no names, per-directory `name-bytes-limit` distinct from shared `work-limit`, byte-limited nested directory leaves sibling skill and second AGENTS root, locale-independent alias order; ordinary synthetic files/inert maps |
 | `review-g.test.mjs` | 6 | round-7 reviewer: known Profile control backing files and private-before-approved precedence, ordered installed self aliases/conditional rows, absent-vs-explicit-empty order, single-segment Git + alias + WHATWG source parity, refused dependency order, structured row identity/enablement and duplicate direct order keys |
 | `review-f.test.mjs` | 6 | round-6 reviewer: private Profile/home-overlay boundary under broad approval, self-alias bundle exclusion, order payload/identity/duplicate validation and target-aware projected order, unlistable-directory omissions, M5 single-segment/whitespace source parity |
 | `review-e.test.mjs` | 10 | round-5 reviewer: exact home ancestor alias/approval, slot-fact conflict and separate slot/global exclusions, local/device target rows and built-in occupants, string/object/list conditions, rc.5/M5 source grammar and own-property source kinds, unreadable-marker omission, whole-item direct projection validation |
@@ -388,15 +400,23 @@ Evidence highlights:
   the earlier explicit `{anchor, identity}` is reused instead of creating a conflicting
   admission.
 - The admitted canonical root (not the original spelling) is enumerated and used to
-  resolve children. Top-level and nested listings now call the same native helper's
-  bounded `list` operation: the anchor is resolved through the no-follow canonical
-  component walk, every directory component identity is verified against the
-  admission observation, and the final directory descriptor is enumerated with
-  `fdopendir`. Entry count and name-byte budgets are enforced before any name leaves
-  the helper; a failed validation emits one root-scoped redacted omission
-  (`directory-unreadable`/`work-limit`) with no child names consumed, and successful
-  entries are buffered until `OK entries=… bytes=…` is parsed. The launcher caps
-  stdout and kills over-budget/timed-out children.
+  resolve children. Top-level and nested listings call the same native helper's
+  bounded `list` operation, and the directory `dev`/`ino` observed when the entry was
+  accepted is carried into the listing for both root and nested directories, including
+  the zero-hop case where the directory equals the anchor. The anchor is resolved
+  through the no-follow canonical component walk, intermediate directory components
+  are verified against the listing-time observation, and the final (admitted) identity
+  must match the descriptor enumerated with `fdopendir`. Entry count exhaustion
+  (`work-limit`) is the shared traversal budget and stops later work; a per-directory
+  name-byte overflow (`name-bytes-limit`) reports the scanned entry count, charges only
+  that bounded scan, and lets unrelated sibling skills and the second AGENTS root
+  continue. Both failures emit one root/prefix-scoped redacted omission with no child
+  names consumed; successful entries are buffered until `OK entries=… bytes=…` is
+  parsed. The launcher caps stdout and kills over-budget/timed-out children.
+- Entry ordering uses the locale-independent codepoint comparator, not `localeCompare`,
+  so alias ties select the same logical skill regardless of locale. When a narrower
+  exact explicit root exists inside a broader scoped anchor, its immutable binding is
+  chosen for admission and listing instead of being replaced by the broad grant.
 - Scoped home/skill admissions are keyed by their logical context
   (`instruction:<rootId>` / `skill:<rootId>`), not by canonical pathname, so ordinary
   overlapping directories (for example an agents home that is the same canonical

@@ -288,19 +288,31 @@ function validComponentName(name) {
 
 const MAX_LIST_BYTES = 65536;
 
-function resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath) {
+export function resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath) {
+  const exact = explicitBindings.get(rootReal);
+  if (exact !== undefined && isWithin(exact.anchor, realPath)) return exact;
   const scoped = typeof scopeKey === 'string' ? scopedBindings.get(scopeKey) : undefined;
   if (scoped !== undefined && isWithin(scoped.anchor, realPath) && isWithin(scoped.anchor, rootReal)) {
     return scoped;
   }
-  return explicitBindings.get(rootReal);
+  return exact;
 }
 
-async function observeAnchoredDirectory(roots, scopedBindings, explicitBindings, scopeKey, realPath) {
+async function observeAnchoredDirectory(
+  roots,
+  scopedBindings,
+  explicitBindings,
+  scopeKey,
+  realPath,
+  admittedIdentity,
+) {
   const rootReal = containingRoot(roots, realPath);
   if (rootReal === undefined) return { reason: 'approved-boundary-unavailable' };
   const binding = resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath);
   if (binding === undefined || !isWithin(binding.anchor, realPath)) {
+    return { reason: 'approved-boundary-unavailable' };
+  }
+  if (typeof admittedIdentity !== 'string' || admittedIdentity.length === 0) {
     return { reason: 'approved-boundary-unavailable' };
   }
   const relativePath = relative(binding.anchor, realPath);
@@ -311,10 +323,19 @@ async function observeAnchoredDirectory(roots, scopedBindings, explicitBindings,
   if (components.some((name) => !validComponentName(name))) {
     return { reason: 'approved-boundary-unavailable' };
   }
+  if (components.length === 0) {
+    return admittedIdentity === binding.identity
+      ? { anchor: binding.anchor, anchorIdentity: binding.identity, directories: [] }
+      : { reason: 'approved-directory-changed' };
+  }
   const directories = [];
   let current = binding.anchor;
-  for (const name of components) {
+  for (const [index, name] of components.entries()) {
     current = join(current, name);
+    if (index === components.length - 1) {
+      directories.push({ name, identity: admittedIdentity });
+      continue;
+    }
     let info;
     try {
       info = await stat(current, { bigint: true });
@@ -327,7 +348,7 @@ async function observeAnchoredDirectory(roots, scopedBindings, explicitBindings,
   return { anchor: binding.anchor, anchorIdentity: binding.identity, directories };
 }
 
-async function listDirectoryVerified(state, directoryReal, roots, scopeKey) {
+async function listDirectoryVerified(state, directoryReal, roots, scopeKey, admittedIdentity) {
   const remaining = state.limits.maxVisitedEntries - state.visitedEntries;
   if (remaining <= 0) {
     state.workExhausted = true;
@@ -339,6 +360,7 @@ async function listDirectoryVerified(state, directoryReal, roots, scopeKey) {
     state.explicitBindings,
     scopeKey,
     directoryReal,
+    admittedIdentity,
   );
   if (observed.reason !== undefined) return { reason: 'directory-unreadable' };
   const listed = await listAnchoredDirectory({
@@ -352,9 +374,18 @@ async function listDirectoryVerified(state, directoryReal, roots, scopeKey) {
     state.workExhausted = true;
     return { reason: 'work-limit' };
   }
+  if (listed.reason === 'name-bytes-limit') {
+    state.visitedEntries += listed.scannedEntries ?? 0;
+    if (state.visitedEntries >= state.limits.maxVisitedEntries) state.workExhausted = true;
+    return { reason: 'name-bytes-limit' };
+  }
   if (listed.reason !== undefined) return { reason: 'directory-unreadable' };
   state.visitedEntries += listed.count;
-  return { entries: listed.entries.map((name) => ({ name })).sort((left, right) => left.name.localeCompare(right.name)) };
+  return {
+    entries: listed.entries.map((name) => ({ name })).sort((left, right) => (
+      left.name < right.name ? -1 : left.name > right.name ? 1 : 0
+    )),
+  };
 }
 
 /**
@@ -491,7 +522,9 @@ async function captureFile(state, options) {
 }
 
 async function captureSkillTree(state, options) {
-  const { directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker, scopeKey } = options;
+  const {
+    directoryReal, rootReal, rootId, logicalPrefix, depth, skipMarker, scopeKey, admittedIdentity,
+  } = options;
   if (state.outputExhausted || state.workExhausted) return;
   if (depth > state.limits.maxDepth) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, 'too-deep');
@@ -507,7 +540,7 @@ async function captureSkillTree(state, options) {
   }
   state.activeDirectories.add(directoryReal);
   state.traversedDirectories.add(directoryReal);
-  const listing = await listDirectoryVerified(state, directoryReal, state.allowedRoots, scopeKey);
+  const listing = await listDirectoryVerified(state, directoryReal, state.allowedRoots, scopeKey, admittedIdentity);
   if (listing.reason !== undefined) {
     state.activeDirectories.delete(directoryReal);
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, logicalPrefix, listing.reason);
@@ -579,6 +612,7 @@ async function captureSkillTree(state, options) {
         logicalPrefix: logicalPath,
         depth: depth + 1,
         scopeKey,
+        admittedIdentity: identityKey(resolved.info),
       });
     } else {
       await captureFile(state, {
@@ -674,7 +708,7 @@ async function captureSkillRoot(state, options) {
   const scopedRoots = [rootReal, ...state.approvedRoots];
   const previousAllowed = state.allowedRoots;
   state.allowedRoots = scopedRoots;
-  const rootListing = await listDirectoryVerified(state, rootReal, scopedRoots, scopeKey);
+  const rootListing = await listDirectoryVerified(state, rootReal, scopedRoots, scopeKey, identityKey(info));
   if (rootListing.reason !== undefined) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', rootListing.reason);
     return;
@@ -795,6 +829,7 @@ async function captureSkillRoot(state, options) {
         depth: 0,
         skipMarker: true,
         scopeKey,
+        admittedIdentity: identityKey(resolved.info),
       });
     } else if (entry.name.endsWith('.md')) {
       if (!reserveLogicalPath(state, SNAPSHOT_CATEGORIES.SKILL, rootId, entry.name)) continue;

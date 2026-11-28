@@ -19,6 +19,12 @@ static void fail(const char *reason) {
   exit(2);
 }
 
+static void fail_counts(const char *reason, uint64_t entries, uint64_t bytes) {
+  fprintf(stderr, "ERR reason=%s entries=%llu bytes=%llu\n",
+          reason, (unsigned long long)entries, (unsigned long long)bytes);
+  exit(2);
+}
+
 static int parse_u64(const char *text, uint64_t *value) {
   if (text == NULL || text[0] == '\0') return 0;
   if (text[0] == '0' && text[1] != '\0') return 0;
@@ -250,7 +256,7 @@ static int run_list(const char *fields[], int count) {
     }
     if (bytes + name_length + 1 > max_bytes) {
       closedir(directory);
-      fail("work-limit");
+      fail_counts("name-bytes-limit", entries, bytes);
     }
     memcpy(buffer + bytes, entry->d_name, name_length);
     bytes += name_length;

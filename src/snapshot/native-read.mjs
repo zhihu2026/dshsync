@@ -18,6 +18,7 @@ const REASONS = new Set([
   'file-too-large',
   'total-too-large',
   'work-limit',
+  'name-bytes-limit',
   'read-failed',
 ]);
 
@@ -95,6 +96,10 @@ function encodeListRequest({ anchor, anchorIdentity, directories, maxEntries, ma
 
 function parseListOutcome(code, stdout, stderr, maxBytes) {
   if (code !== 0) {
+    const counted = /^\s*ERR reason=name-bytes-limit entries=([0-9]+) bytes=([0-9]+)\s*$/.exec(stderr);
+    if (counted !== null) {
+      return { reason: 'name-bytes-limit', scannedEntries: Number(counted[1]), scannedBytes: Number(counted[2]) };
+    }
     const match = /^\s*ERR reason=([a-z-]+)\s*$/.exec(stderr);
     if (match === null || !REASONS.has(match[1])) return { reason: 'anchored-read-unavailable' };
     return { reason: match[1] };

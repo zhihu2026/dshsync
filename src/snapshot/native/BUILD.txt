@@ -13,3 +13,5 @@ Request: NUL-separated fields on stdin, max 65536 bytes. File bytes on stdout; o
 List operation: request first field 'list', then anchor/id/dirCount/dirs/ids,
 maxEntries, maxBytes; stdout is NUL-terminated names, stderr OK entries/bytes.
 Read operation keeps the original frame (anchor first field).
+List failure reasons: entry-count overflow 'work-limit'; per-directory name-byte
+overflow 'name-bytes-limit entries=N bytes=M' (no names on stdout in either case).
