@@ -113,6 +113,49 @@ function projectRefusal(entry, secrets) {
   return out
 }
 
+const OUTCOME_STATUSES = new Set(['applied', 'confirmed', 'restart-pending', 'unknown', 'rolled-back', 'rejected', 'failed', 'needs-attention', 'invalid-journal', 'noop', 'pending'])
+const TRANSACTION_STATES = new Set(['confirmed', 'pending', 'unknown', 'restart-required'])
+const OUTCOME_CODE = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+const OUTCOME_REASON = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+
+/** Bounded M6 desktop outcome: known status/code/reason, transaction and counts only. */
+function projectDesktopOutcome(value, secrets) {
+  if (!isPlainObject(value)) return null
+  const out = {}
+  if (OUTCOME_STATUSES.has(value.status)) out.status = value.status
+  if (typeof value.code === 'string' && OUTCOME_CODE.test(value.code)) out.code = redactText(value.code, secrets)
+  if (typeof value.reason === 'string' && OUTCOME_REASON.test(value.reason)) out.reason = redactText(value.reason, secrets)
+  if (isPlainObject(value.transaction)) {
+    const transaction = {}
+    if (TRANSACTION_STATES.has(value.transaction.state)) transaction.state = value.transaction.state
+    if (typeof value.transaction.reason === 'string' && OUTCOME_REASON.test(value.transaction.reason)) transaction.reason = redactText(value.transaction.reason, secrets)
+    if (typeof value.transaction.restartRequired === 'boolean') transaction.restartRequired = value.transaction.restartRequired
+    if (Object.keys(transaction).length > 0) out.transaction = transaction
+  }
+  if (isPlainObject(value.changed)) {
+    const changed = {}
+    for (const side of ['local', 'remote']) {
+      const count = value.changed[side]
+      if (Number.isSafeInteger(count) && count >= 0) changed[side] = count
+    }
+    if (Object.keys(changed).length > 0) out.changed = changed
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+const REQUEST_SUMMARY_KEYS = ['writes', 'deletes', 'blobs', 'changedLocalItems', 'expectedFileActions']
+
+/** Bounded apply request counts only; no keys, paths, values or raw bytes. */
+function projectRequestSummary(value) {
+  if (!isPlainObject(value)) return null
+  const out = {}
+  for (const field of REQUEST_SUMMARY_KEYS) {
+    const count = value[field]
+    if (Number.isSafeInteger(count) && count >= 0) out[field] = count
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
 export function projectResult(result, secrets = []) {
   if (!isPlainObject(result)) return null
   const out = pickKeys(result, RESULT_KEYS, secrets)
@@ -121,6 +164,10 @@ export function projectResult(result, secrets = []) {
   if (isPlainObject(result.changed)) out.changed = pickKeys(result.changed, ['local', 'remote', 'applied', 'skipped', 'conflicts'], secrets)
   if (isPlainObject(result.replacement)) out.replacement = sanitizeValue(result.replacement, secrets, 2)
   if (Array.isArray(result.refusals)) out.refusals = result.refusals.slice(0, MAX_REFUSALS).map(entry => projectRefusal(entry, secrets)).filter(entry => entry !== null)
+  const desktopOutcome = projectDesktopOutcome(result.desktopOutcome, secrets)
+  if (desktopOutcome !== null) out.desktopOutcome = desktopOutcome
+  const requestSummary = projectRequestSummary(result.requestSummary)
+  if (requestSummary !== null) out.requestSummary = requestSummary
   if (Array.isArray(result.keys)) out.keys = result.keys.map(key => redactText(String(key), secrets))
   return out
 }
@@ -201,7 +248,7 @@ export function projectPreview(preview, secrets = []) {
   if (isPlainObject(preview.plan)) out.plan = projectPlan(preview.plan, secrets)
   if (isPlainObject(preview.guidance)) out.guidance = pickKeys(preview.guidance, ['code', 'device', 'message'], secrets, 2)
   if (isPlainObject(preview.observation)) out.observation = pickKeys(preview.observation, ['planRevision', 'headGeneration', 'confirmationTag', 'categories', 'mode', 'firstJoin', 'observedAt', 'schemaVersion'], secrets, 2)
-  if (isPlainObject(preview.confirmation)) out.confirmation = pickKeys(preview.confirmation, ['required', 'reasons', 'kind', 'firstJoin', 'needsInitialPublication', 'seedRequired', 'waitingForInitialSnapshot', 'requiredInput', 'headGeneration', 'tag', 'confirmationTag'], secrets, 2)
+  if (isPlainObject(preview.confirmation)) out.confirmation = pickKeys(preview.confirmation, ['required', 'reasons', 'kind', 'firstJoin', 'needsInitialPublication', 'seedRequired', 'firstPullConfirmationRequired', 'waitingForInitialSnapshot', 'requiredInput', 'headGeneration', 'tag', 'confirmationTag'], secrets, 2)
   if (isPlainObject(preview.firstSeed)) out.firstSeed = pickKeys(preview.firstSeed, ['code', 'serverEmpty', 'configuredMode', 'requiredMode', 'modeChangeRequired', 'seedAllowed'], secrets, 2)
   if (Array.isArray(preview.localOnly)) out.localOnly = preview.localOnly.map(entry => pickKeys(entry, LOCAL_ONLY_KEYS, secrets, 2))
   if (isPlainObject(preview.settings)) out.settings = projectSettings(preview.settings, secrets)

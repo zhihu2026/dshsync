@@ -71,6 +71,15 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
           { area: 'host', reason: 'unknown-area' },
         ],
         message: 'the projection omitted a changed protected file',
+        desktopOutcome: {
+          status: 'rejected',
+          code: 'projection-incomplete',
+          reason: 'unsafe-omission',
+          transaction: { state: 'confirmed', reason: null, restartRequired: false },
+          changed: { local: 2, remote: 0 },
+          raw: { path: '/Users/private/secret' },
+        },
+        requestSummary: { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5, keys: ['/Users/private/secret'] },
       }
     },
   })
@@ -88,6 +97,15 @@ test('a blocked apply keeps its safe refusal list for acceptance audit', async (
     { area: 'plugin', name: 'example-plugin', reason: 'not-installed' },
     { area: 'file', reason: 'hardlink-unverified' },
   ], 'safe codes/categories/identifiers only; malformed code/key/name and unknown area are dropped')
+  assert.deepEqual(value.desktopOutcome, {
+    status: 'rejected',
+    code: 'projection-incomplete',
+    reason: 'unsafe-omission',
+    transaction: { state: 'confirmed', restartRequired: false },
+    changed: { local: 2, remote: 0 },
+  }, 'only the bounded desktop outcome is exposed')
+  assert.deepEqual(value.requestSummary, { writes: 2, deletes: 1, blobs: 3, changedLocalItems: 4, expectedFileActions: 5 }, 'request summary is counts only')
+
   assert.equal(JSON.stringify(value).includes('/Users/private'), false)
   assert.deepEqual(coordinator.calls.at(-1), ['apply', { revision: 'rev-1', choices: [], seed: false, confirmFirstPull: false }])
 })
