@@ -21,6 +21,39 @@ function projectionRefusal(projected) {
   return refusals;
 }
 
+/**
+ * The refusals that fall inside the approved scope. A refusal about an object
+ * the plan never touched cannot block the approved effect.
+ */
+function scopeRefusals(projected, scope) {
+  const refusals = [];
+  if (scope.empty) return projectionRefusal(projected);
+  for (const plugin of projected.plugins?.actions ?? []) {
+    if (plugin.action !== 'blocked') continue;
+    const name = plugin.name ?? plugin.slot ?? null;
+    if (name !== null && !scope.plugins.has(name)) continue;
+    refusals.push({ area: 'plugin', name, reason: plugin.reason });
+  }
+  for (const refused of projected.configs?.refused ?? []) {
+    const key = typeof refused.key === 'string' ? refused.key : null;
+    if (key !== null && key.startsWith('plugin-config:')) {
+      const [, id, plugin, ...rest] = key.split('#');
+      if (!scope.fields.has(key)) continue;
+      refusals.push({ area: 'config', key, reason: refused.reason });
+      continue;
+    }
+    if (key !== null && key.startsWith('plugin-row:')) {
+      const [, id] = key.split('#');
+      if (!scope.rows.has(id)) continue;
+      refusals.push({ area: 'config', key, reason: refused.reason });
+      continue;
+    }
+    if (typeof refused.rowId === 'string' && !scope.rows.has(refused.rowId)) continue;
+    refusals.push({ area: 'config', key, reason: refused.reason });
+  }
+  return refusals;
+}
+
 function orderFromItems(items) {
   const bundles = items.find((item) => item.key === 'order:bundles');
   const rows = items.find((item) => item.key === 'order:rows');
@@ -229,11 +262,14 @@ export function buildDesktopPort(options = {}) {
     } catch (error) {
       return { status: 'rejected', code: 'projection-invalid', reason: error.message, details: { source: error.code ?? null } };
     }
-    if (projected.blocked) {
+    const scope = approvedScope(request);
+    const rowEffects = scopedRowEffects(projected.configs ?? {}, scope);
+    const scopedRefusals = scopeRefusals(projected, scope);
+    if (scopedRefusals.length > 0) {
       return {
         status: 'rejected',
         code: 'projection-blocked',
-        refusals: projectionRefusal(projected),
+        refusals: scopedRefusals,
       };
     }
     const currentOrder = orderFromItems(current.items);
@@ -303,8 +339,13 @@ export function buildDesktopPort(options = {}) {
       .map((write) => ({ ...write, contentDigest: write.contentDigest ?? write.value?.contentDigest }));
     const rowsUnset = current.items
       .filter((item) => item.kind === 'setting' && item.category === 'plugin' && !resultByKey.has(item.key))
-      .map((item) => rowUnsetForRemovedSetting(item))
-      .filter(Boolean);
+      .map((item) => ({ item, unset: rowUnsetForRemovedSetting(item) }))
+      .filter((entry) => {
+        if (entry.unset === null) return false;
+        if (scope.empty) return true;
+        return scope.fields.has(entry.item.key);
+      })
+      .map((entry) => entry.unset);
     const installedFacts = (effectiveTarget?.installed ?? []);
     const packageRemovals = current.items
       .filter((item) => item.kind === 'plugin' && !resultByKey.has(item.key))
@@ -384,11 +425,6 @@ export function buildDesktopPort(options = {}) {
         refusals: [{ area: 'file', reason: 'no-file-effects' }],
       };
     }
-    const scopedRowEffects = scopedRows({
-      applied: projected.configs?.applied ?? [],
-      rows: projected.configs?.rows ?? [],
-      changes: projected.configs?.changes ?? [],
-    }, request.affected);
     const m5Request = {
       planRevision: request.planRevision,
       ...(typeof request.approvedSnapshotDigest === 'string' && typeof request.approvedLocalDigest === 'string'
@@ -405,11 +441,11 @@ export function buildDesktopPort(options = {}) {
       dshVersion: request.dshVersion ?? dshVersion,
       packages,
       rows: {
-        rows: scopedRowEffects.rows,
-        changes: scopedRowEffects.changes,
-        applied: scopedRowEffects.applied,
+        rows: rowEffects.rows,
+        changes: rowEffects.changes,
+        applied: rowEffects.applied,
         unset: rowsUnset,
-        blocked: projected.configs?.blocked === true,
+        blocked: false,
       },
       order,
       files: {
@@ -432,36 +468,50 @@ export function buildDesktopPort(options = {}) {
   }
 
   /**
-   * Keeps only the row effects the approved plan covers, so a projection that
-   * spans the whole profile cannot widen the write beyond the approval.
+   * The approved scope of a request.
+   *
+   * Only the plugin rows and leaf fields the plan approved may be written, so
+   * an unrelated row, a refusal outside the scope or a whole-profile
+   * projection cannot widen the effect.
    */
-  function scopedRows(effects, affected) {
+  function approvedScope(request) {
+    const affected = Array.isArray(request.affected) ? request.affected : [];
+    const fields = new Set();
+    const rows = new Set();
+    const plugins = new Set();
+    for (const entry of affected) {
+      if (!entry || typeof entry.key !== 'string') continue;
+      if (entry.key.startsWith('plugin-config:')) {
+        fields.add(entry.key);
+        const [, id, plugin, ...rest] = entry.key.split('#');
+        if (id) rows.add(id);
+        if (plugin) plugins.add(plugin);
+      } else if (entry.key.startsWith('plugin-row:')) {
+        const [, id] = entry.key.split('#');
+        if (id) rows.add(id);
+      } else if (entry.key.startsWith('plugin:')) {
+        plugins.add(entry.key.slice('plugin:'.length));
+      }
+    }
+    return { fields, rows, plugins, empty: affected.length === 0 };
+  }
+
+  function scopedRowEffects(effects, scope) {
     const rows = effects.rows ?? [];
     const changes = effects.changes ?? [];
     const applied = effects.applied ?? [];
-    if (!Array.isArray(affected) || affected.length === 0) {
-      return { rows: [...rows], changes: [...changes], applied: [...applied] };
-    }
-    const approvedFields = new Set(affected
-      .filter((entry) => entry && typeof entry.key === 'string' && entry.key.startsWith('plugin-config:'))
-      .map((entry) => entry.key));
-    const approvedRows = new Set(affected
-      .filter((entry) => entry && typeof entry.key === 'string' && entry.key.startsWith('plugin-row:'))
-      .map((entry) => entry.key.slice('plugin-row:'.length).split('#')[0]));
-    if (approvedFields.size === 0 && approvedRows.size === 0) {
-      return { rows: [...rows], changes: [...changes], applied: [...applied] };
-    }
+    if (scope.empty) return { rows: [...rows], changes: [...changes], applied: [...applied] };
     const approved = (entry) => {
       const id = entry.rowId ?? entry.id;
       if (typeof id !== 'string') return false;
-      if (entry.field === 'disabled') return approvedRows.has(id);
+      if (entry.field === 'disabled') return scope.rows.has(id);
       const plugin = typeof entry.plugin === 'string' ? entry.plugin : null;
       if (plugin === null) return false;
-      return approvedFields.has(`plugin-config:${id}#${plugin}#${entry.field}`);
+      return scope.fields.has(`plugin-config:${id}#${plugin}#${entry.field}`);
     };
     const kept = applied.filter(approved);
     const keptIds = new Set(kept.map((entry) => entry.rowId ?? entry.id));
-    for (const id of approvedRows) keptIds.add(id);
+    for (const id of scope.rows) keptIds.add(id);
     return {
       applied: kept,
       rows: rows.filter((row) => keptIds.has(row.rowId ?? row.id)),

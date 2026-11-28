@@ -2119,9 +2119,6 @@ export function createSyncEngine(ports = {}) {
       }
       const afterSnapshotDigest = fullSnapshotDigest(post);
       const afterDigest = digestItems(plan, scopedItems(post.items, planObject));
-      if (process.env.DSHSYNC_DEBUG_SNAPSHOT) {
-        console.log('DEBUG after', afterSnapshotDigest, 'expected', op.expectedAfterSnapshotDigest, 'planCategories', JSON.stringify(planObject.categories), 'planItems', JSON.stringify((planObject.items ?? []).map((entry) => [entry.key, entry.action])), 'postItems', JSON.stringify(post.items.map((entry) => [entry.key, entry.value])), 'postBlobs', JSON.stringify([...(post.blobs ?? new Map()).keys()]));
-      }
       if (afterSnapshotDigest === op.expectedAfterSnapshotDigest && afterDigest === expectedAfterDigest) {
         await completeOperation(state, op, headForBase);
         return null;
@@ -2233,13 +2230,21 @@ export function createSyncEngine(ports = {}) {
     if (status === 'applied' || status === 'unchanged') {
       let head = published.head ?? null;
       let validator = published.token ?? published.revisionToken ?? published.validator ?? published.etag ?? (published.head ? undefined : null);
-      if (!head) {
+      const needsObservation = !head || !head.raw;
+      if (needsObservation) {
+        // One read supplies the whole observation, so a successful publish
+        // keeps the same-response raw digest instead of a null placeholder.
+        let current;
         try {
-          const current = await store.readHead({ allowMissingEtag: true });
-          if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
+          current = await store.readHead({ allowMissingEtag: true });
+        } catch (error) {
+          return { status: 'unknown', reason: 'head-read-failed' };
+        }
+        if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
+        if (current.head?.revision === revisionId) {
           head = current.head;
           validator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
-        } catch (error) {
+        } else if (!head) {
           return { status: 'unknown', reason: 'head-read-failed' };
         }
       }
@@ -2315,7 +2320,11 @@ export function createSyncEngine(ports = {}) {
       });
       if (!['ready', 'noop'].includes(previewed.status) || previewed.confirmation?.required) lastPreview = savedPreview;
       const note = (result) => exclusive(async () => {
-        if (['noop', 'blocked', 'conflict', 'stale-preview'].includes(result.status)) {
+        // A gate refusal (wrong passphrase, version mismatch) never reached a
+        // plan, so it must not rewrite the state file; the caller still gets
+        // the diagnostic in the return value.
+        const planned = Boolean(result.plan || result.observation || result.pending);
+        if (planned && ['noop', 'blocked', 'conflict', 'stale-preview'].includes(result.status)) {
           const current = await readState();
           recordResult(current, {
             operation: 'auto',
@@ -3356,14 +3365,73 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * Completes an operation whose local effect already landed, even when the
-   * remote pointer moved on: the local after-image is the proof.
+   * The shared proof for a local effect that already landed.
+   *
+   * The semantic snapshot digest alone is not enough: the original revision
+   * must still be readable, and a Desktop that exposes a journal must present
+   * a trusted receipt (or a proven-absence proof) for this operation. The
+   * stable-head and the superseded path share this one check, so a moved
+   * pointer cannot let an operation skip the receipt.
    */
-  async function completeWhenLocallyLanded(state, op) {
-    if (typeof op.expectedAfterSnapshotDigest !== 'string') return null;
+  async function verifyLandedProof(state, op) {
+    if (typeof op.expectedAfterSnapshotDigest !== 'string') {
+      return { ok: false, code: 'local-after-image-unverified', landed: false };
+    }
     let localNow;
     try { localNow = await captureLocal(); } catch { localNow = null; }
-    if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest) return null;
+    if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest) {
+      return { ok: false, code: 'local-after-image-unverified', landed: false };
+    }
+    const revisionId = op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null;
+    if (revisionId) {
+      try {
+        const revision = await store.readRevision(revisionId);
+        const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+        const document = await documents.decode(entries);
+        if (!Array.isArray(document.items)) return { ok: false, code: 'recovery-snapshot-unverified', landed: true };
+      } catch {
+        return { ok: false, code: 'recovery-snapshot-unverified', landed: true };
+      }
+    }
+    if (typeof desktop.status !== 'function') {
+      return { ok: true, code: 'local-verified-applied', landed: true };
+    }
+    let desktopStatus;
+    try { desktopStatus = await desktop.status(); } catch {
+      return { ok: false, code: 'desktop-status-failed', landed: true };
+    }
+    if (!desktopStatus || typeof desktopStatus !== 'object') {
+      return { ok: false, code: 'desktop-status-failed', landed: true };
+    }
+    if (desktopStatus.invalidJournal === true) {
+      return { ok: false, code: 'desktop-journal-unreadable', landed: true };
+    }
+    const receipt = desktopStatus.lastCommitted?.receipt ?? null;
+    const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
+    const receiptProof = await verifyReceiptProof(op, desktopStatus);
+    if (receiptProof.ok) return { ok: true, code: receiptProof.code, landed: true };
+    if (bound && receipt && receipt.id === op.desktopTransactionId) {
+      // A receipt exists for this operation but its control image no longer
+      // matches: the after-state is not proven.
+      return { ok: false, code: receiptProof.code, landed: true };
+    }
+    const journal = desktopStatus.transaction ?? null;
+    if (journal) {
+      if (journal.state === 'invalid-journal' || journal.state === 'needs-attention') {
+        return { ok: false, code: 'desktop-journal-needs-attention', landed: true };
+      }
+      return { ok: false, code: 'desktop-transaction-unverified', landed: true };
+    }
+    return { ok: false, code: 'desktop-receipt-unavailable', landed: true };
+  }
+
+  /**
+   * Completes an operation whose local effect already landed. The proof comes
+   * from the shared validation, so a moved pointer cannot skip the receipt.
+   */
+  async function completeWhenLocallyLanded(state, op) {
+    const proof = await verifyLandedProof(state, op);
+    if (!proof.ok) return null;
     const headForBase = {
       revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
       generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
@@ -3371,7 +3439,7 @@ export function createSyncEngine(ports = {}) {
     await completeOperation(state, op, headForBase);
     lastPreview = null;
     const result = {
-      status: 'applied', operation: 'recover', code: 'local-verified-applied', recovered: true,
+      status: 'applied', operation: 'recover', code: proof.code, recovered: true,
       headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
     };
     recordResult(state, result);
@@ -3388,6 +3456,7 @@ export function createSyncEngine(ports = {}) {
       let status;
       try { status = await desktop.status(); } catch { return null; }
       if (!status || typeof status !== 'object') return null;
+      if (status.invalidJournal === true) return null;
       const journal = status.transaction ?? null;
       if (journal) {
         const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
@@ -3404,7 +3473,11 @@ export function createSyncEngine(ports = {}) {
     return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', message: '服务器指针已被其他设备改变，本机未应用；已清除待恢复记录，请重新预览。', reconciled: 'superseded' };
   }
 
-  async function settleDeferredReceipt(state, op, desktopStatus) {
+  /**
+   * The shared receipt check: the Desktop must present a verified receipt for
+   * this operation, and the live control image must match its raw after-state.
+   */
+  async function verifyReceiptProof(op, desktopStatus) {
     const last = desktopStatus?.lastCommitted;
     const receipt = last?.receipt;
     const digest = /^sha256:[a-f0-9]{64}$/;
@@ -3423,12 +3496,21 @@ export function createSyncEngine(ports = {}) {
       && receipt.expectedAfterSnapshotDigest === op.expectedAfterSnapshotDigest
       && typeof receipt.rawAfterDigest === 'string' && digest.test(receipt.rawAfterDigest)
       && typeof desktop.localDigest === 'function';
-    if (matches) {
+    if (!matches) return { ok: false, code: 'desktop-receipt-unavailable' };
+    let controlDigest;
+    try { controlDigest = await desktop.localDigest(); } catch { controlDigest = null; }
+    if (controlDigest !== receipt.rawAfterDigest) {
+      return { ok: false, code: 'desktop-after-image-unverified' };
+    }
+    return { ok: true, code: 'desktop-receipt-verified' };
+  }
+
+  async function settleDeferredReceipt(state, op, desktopStatus) {
+    const proof = await verifyReceiptProof(op, desktopStatus);
+    if (proof.ok) {
       try {
-        const controlDigest = await desktop.localDigest();
         const local = await captureLocal();
-        if (controlDigest === receipt.rawAfterDigest
-          && local.dshVersion === op.localDshVersion
+        if (local.dshVersion === op.localDshVersion
           && fullSnapshotDigest(local) === op.expectedAfterSnapshotDigest) {
           const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null };
           await completeOperation(state, op, headForBase);
@@ -3555,6 +3637,22 @@ export function createSyncEngine(ports = {}) {
             if (landedLocally) return landedLocally;
             const settled = await settleNeverApplied(state, op);
             if (settled) return settled;
+            const proof = await verifyLandedProof(state, op);
+            if (proof.ok) {
+              const headForBase = {
+                revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
+                generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
+              };
+              await completeOperation(state, op, headForBase);
+              lastPreview = null;
+              const result = {
+                status: 'applied', operation: 'recover', code: proof.code, recovered: true,
+                headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
+              };
+              recordResult(state, result);
+              await writeState(state);
+              return result;
+            }
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }
           const recorded = op.committed?.revision === expectedRecoveryRevision
@@ -3842,16 +3940,12 @@ export function createSyncEngine(ports = {}) {
                 return { status: 'unknown', operation: 'recover', code: 'committed-snapshot-unreadable', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'committed-snapshot-unreadable', restartRequired: false } };
               }
             }
-            const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
-            await completeOperation(state, op, headForBase);
-            lastPreview = null;
-            const result = {
-              status: 'applied', operation: 'recover', code: 'local-verified-applied', recovered: true,
-              headGeneration: op.committed?.generation ?? null, changed: null, undoRevision: op.undo?.revision ?? null,
-            };
-            recordResult(state, result);
-            await writeState(state);
-            return result;
+            const landed = await completeWhenLocallyLanded(state, op);
+            if (landed) return { ...landed, operation: 'recover' };
+            const proof = await verifyLandedProof(state, op);
+            if (proof.landed === true) {
+              return { status: 'unknown', operation: 'recover', code: proof.code, message: '本机效果无法用可信凭据确认，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: proof.code, restartRequired: false } };
+            }
           }
           if (snapshotNow !== op.approvedSnapshotDigest && snapshotNow !== op.expectedAfterSnapshotDigest) {
             state.operation = null;

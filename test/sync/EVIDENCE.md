@@ -445,13 +445,30 @@ pin：M4 `33d717e`、M5 与已合并 M12 `9b9af955`（M12 评审 tip `084c5f6`�
 
 精确父提交 `64c4cf2dbf0a4772ff904be954f6463ed3ccaaf6`。隔离 harness（pin M4 `33d717e`、M5 与已合并 M12 `9b9af955`、M10 `f727960`）133 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 100 项通过、0 项失败、0 项跳过。
 
-RED 记录（在精确父提交上执行 `node --test test/sync/review-r2.test.mjs`）：10 条用例中 8 条失败，失败点与 reviewer-h 的六项发现一一对应。
+RED 记录（在精确父提交上执行 `node --test test/sync/review-r2.test.mjs`）：10 条用例中 8 条失败。另在父提交上追加真实迁移用例（`m13-preflight.harness.mjs`）也失败，合计 11 条中 9 条按预期失败。其中「撤销不推进基线」在父提交上实际通过，不属 RED；「设备版本门禁拒绝保留状态文件」由 `review-r3.test.mjs` 在父提交上失败，属 R14 的证据。
 
-- P1.1 完成范围：父提交上「恢复后的子集 follow 记入共同历史」「子集恢复记入共同历史」「撤销不推进基线」三条断言失败。现由 `categories` 与 `excludedKeys` 显式记录完成范围，`advanceBase` 只推进本次实际采用的分类，撤销与撤销恢复的完成范围为空。已验证同步、无变更、恢复与恢复重放共用同一个完成器。
+- P1.1 完成范围：父提交上「恢复后的子集 follow 记入共同历史」「子集恢复记入共同历史」两条断言失败（第三条「撤销不推进基线」在父提交上通过）。现由 `categories` 与 `excludedKeys` 显式记录完成范围，`advanceBase` 只推进本次实际采用的分类，撤销与撤销恢复的完成范围为空。已验证同步、无变更、恢复与恢复重放共用同一个完成器。
 - P1.2 写入证明与日志身份：父提交上「恢复重放缺少完成后证明」「挂起的撤销恢复未绑定日志身份」两条断言失败。现由 apply、restore、两种撤销及其恢复重放发送同一组证明字段，并在挂起前捕获 M5 日志身份。
 - P1.3 发布前检查：新增真实 M4→M6→M5 的 `m13-preflight.harness.mjs`，关闭 HMR 的 fixture Host 在迁移确认后返回 `live-hmr-required`；父提交上远端 head 已推进且结果为 `pending`。现由 Desktop 端口的只读预检调用 M5 自身的 `preflight`，被拒即 blocked，远端 head 不变。
 - P1.4 已发布混合操作：父提交上「本机未变化且无 Desktop 日志时仍永久阻断」一条断言失败。现要求本机快照摘要等于已批准快照，且只读 Desktop 状态明确没有对应日志，才能按 `stale-preview/remote-superseded` 结束操作；状态读取失败或日志身份未绑定时保持待处理。
-- P1.5 绑定时机：父提交上「口令错误的新设备仍写入 `connectionId`」「peer 版本不一致仍写入 `connectionId`」两条断言失败。现由引擎在口令与版本门禁通过后才提交绑定，门面在拒绝路径不写状态文件；旧记录的分类基线同样参与口令验证。
+- P1.5 绑定时机：父提交上「口令错误的新设备仍写入 `connectionId`」一条断言失败。现由引擎在口令与版本门禁通过后才提交绑定，门面在拒绝路径不写状态文件；旧记录的分类基线同样参与口令验证。
 - P1.6 重绑定：父提交上「连接到新 vault 后分类历史仍指向旧位置」一条断言失败。显式连接到不同 vault 时清空包括分类历史在内的连接所属状态；空分类范围保持为空，不写入只含 null 的分类映射。
 - P2：恢复落地候选持久化同一份完整 head 观察（revision、generation、validator、raw digest）；`state.mjs` 校验 `remote-committed` 的完整观察字段、操作的分类与排除项，并规范化 `categoryBases`；`src/sync/README.md` 新增 R13 段说明完成范围、写入证明、发布前检查、恢复观察、绑定时机与重绑定。
+- 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，reviewer 标为可选优化，本轮未处理。
+
+
+## R14（reviewer-i 三项 P1）修复证据
+
+精确父提交 `9f9688126bd9a1ef7181c3900e041e6d949cafb6`。隔离 harness（pin M4 `33d717e`、M5 与已合并 M12 `9b9af955`、M10 `f727960`）139 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+RED 记录（精确父提交上的独立断言）：
+
+- `test/sync/review-r3.test.mjs`：「自动同步遇 peer 版本不一致仍改写真实状态文件字节」失败（真实 `coordinator.json` 文件字节比较，非 memory store JSON）；「自动同步遇错口令」在父提交上已通过。
+- `test/sync/m14-recovery.harness.mjs`：「真实 M4 文件单项投影到达 M5 时不带任何行效果」失败（父提交把未批准的 `fs-check` 行 `watch`/`disabled` 交给 M5）；「指针变动后凭真实受信回执完成恢复」失败（父提交返回 `local-verified-applied`，未走回执凭据）。
+
+- P1.1 恢复凭据：稳定指针与指针变动两条路径共用同一份证明（`verifyLandedProof` / `verifyReceiptProof`）：本机完成后摘要必须匹配，原修订必须可读可解密可解码，Desktop 必须给出本次操作的可信回执且其原始状态与当前控制映像一致。`settleNeverApplied` 把 `invalidJournal` 视为未知而不是没有日志，因此不可读日志保留待恢复记录。
+- P1.2 效果范围：Desktop 端口按已批准的行与叶字段构造 `rows.rows`/`rows.changes`/`rows.applied` 与 `rows.unset`；只有文件获批时显式传空集合；范围外的投影拒绝不再阻断本次效果。真实 M4/M5 夹具确认文件单项事务到达 M5 时 `rows` 为空。
+- P1.3 自动入口的拒绝：门禁拒绝（错口令、peer 版本不一致）没有走到计划，因此不写 `lastResult`，真实 `coordinator.json` 字节保持不变；返回值仍带诊断信息。
+- P2：删除 `DSHSYNC_DEBUG_SNAPSHOT` 调试分支（此前会把本机 item 值与 blob 标识写入 `console.log`）；普通成功发布在同一次 head 读取中取得完整观察，因此 `committed.rawDigest` 不再是 null。
+- R13 证据更正：父提交 `64c4cf2` 上的 RED 合计 11 条中 9 条失败，「撤销不推进基线」在父提交上通过；「设备版本门禁拒绝保留状态文件」归入本轮 R14 证据。
 - 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，reviewer 标为可选优化，本轮未处理。
