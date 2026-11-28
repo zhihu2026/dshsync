@@ -93,6 +93,15 @@ node --test test/desktop/*.test.mjs
 # fail 0
 ```
 
+R8 GREEN (after the reviewer-h fixes, from committed `908d5fa`):
+
+```
+node --test test/desktop/*.test.mjs
+# tests 164
+# pass 164
+# fail 0
+```
+
 ## What the green tests prove (mission task mapping)
 
 1. **Exact reinstall and enable order**
@@ -821,6 +830,66 @@ The R7 suite is 154/154 at `2284bfc`.
   linker layout: v1 committed; v2 verify-failed rolled back
   `previousUsable:true`, `targetUntouched:true`, identical digest/order, disk
   proof only.
+- No real user credentials/files/NAS/DAV or user profile touched.
+
+## R8 review fixes (reviewer-h 8 P1 + P2)
+
+The R8 suite is 164/164 at `908d5fa`.
+
+1. **Clean-install physical identity and offline undo.** Every offline install
+   effect records its planned after fingerprint/source (and `beforeAbsent`), so
+   undo checks the installed slot's exact bytes before removing it; a local note
+   under a clean install now returns `package-third-state` with no mutation. Aliases,
+   Git and tarball effects keep the manifest spec separate from the installed
+   identity. Test: `R8-1`.
+2. **Typed offline undo and enablement.** Offline affected-state checks compare the
+   owned leaves and recorded enablement rather than the whole YAML row; undo
+   restores config leaves and the prior disabled state while preserving an
+   unrelated row's newer local edit. Tests: `R8-2`.
+3. **Trusted running Host observation.** Restart activation uses a
+   `runningHostProvider` observation (alive pid, matching profileDir, pinned
+   version, loaded inventory), not caller/disk labels. `rollbackAfterQuit` performs
+   a verified rollback without a running Host. Tests: `R8-3`, `R8-9`; M6 real
+   pending-journal test confirms binding/mismatch and needs the R8 pin for
+   rollbackAfterQuit.
+4. **Pinned YAML exact policy.** Quoted top-level headers are detected for additions,
+   flow maps with trailing comments parse pending values, scoped keys are quoted
+   (`"@scope/name"`), and undo restores the exact prior leaf (including quoting/
+   comment/presence). Tests: `R8-4`, `R7-4`, `R7-3c`.
+5. **Forward and inverse order across replacement + insertion.** Managed toggle set
+   includes the existing suffix plus newly installed slots, so replacing `old`
+   and installing `new` reaches `base,web,old,other,new` and undo restores the prior
+   order. Protected/built-in layers after the touched slot still refuse before
+   mutation. Tests: `R8-5`, `R7-5`.
+6. **Mode images.** Offline apply records observed after modes (including newly created
+   patch `0600`), recovery rechecks modes under the writer lock, and undo preserves
+   a newer user chmod instead of restoring old modes. Tests: `R8-6`, `R7-6`.
+7. **Absent-slot rollback and inactive dependencies.** Live rollback skips
+   `removeBundle` for a proven absent first-install slot even if the pinned Host
+   reports not-removable, and verification does not demand a loaded origin for a
+   dependency the target intentionally left unselected. Test: `R8-7`.
+8. **Package-introduced rows.** `patch:'create'` rows for an install are allowed
+   when the package can introduce them; after verified install they edit through
+   ConfigEditor without touching unrelated rows. If still not addressable, apply
+   returns `activation-deferred` with a durable pending journal and recovery
+   completes the approved row on a later boot. Tests: `R8-8`, `R8-8b`.
+P2. **Status/recover identity subset.** Every supplied `expectedTransaction`
+   field advertised by `status()` is compared strictly, including
+   `approvedLocalDigest`, `state`, `startedAt`, `rawBeforeDigest` and
+   `rawAfterDigest`; invalid values are rejected before/in-lock with
+   `desktop-transaction-mismatch`. Test: `R7-8` (raw field cases).
+
+### R8 exact-tip real runs
+
+- Fixture rebuilt from `908d5fa`: SHA-256
+  `9bd840c1f1d3af94e6f47f24cb36b97206e64bb5375ddb0cf95329b7dba36aaa`.
+- Real isolated packaged rc.5 fixed owner `{args:{}}`, HTTP 200: v1 committed
+  (including same-version reinstall generation proof), broken v2 install-failed
+  and rolled back `previousUsable:true`; owner inventory still v1 active in
+  base/web/v1 order.
+- Bundled-pnpm offline driver in hoisted and isolated linker layouts: v1
+  committed; v2 verify-failed rolled back `previousUsable:true`,
+  `targetUntouched:true`, identical digest/order, disk-only proof.
 - No real user credentials/files/NAS/DAV or user profile touched.
 
 ## Known limits

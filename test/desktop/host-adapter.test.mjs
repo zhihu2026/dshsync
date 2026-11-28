@@ -581,3 +581,15 @@ test('R5-1 a same-version reinstall needs an advanced module generation', async 
   assert.ok(result.verification.mismatches.some((mismatch) => mismatch.code === 'loaded-generation-unverified'))
   assert.equal(result.rollback.previousUsable, true)
 })
+
+test('R8-M8 an installed dependency outside bundle selection still carries trusted provenance', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-other-bundle': '1.0.0' } })
+  const live = makeLiveHost(fixture)
+  const adapter = makeAdapter(fixture, live)
+  const inventory = await adapter.readInventory()
+  const plugin = inventory.plugins.find((candidate) => candidate.slot === 'dsh-other-bundle')
+  assert.equal(plugin.source.kind, 'registry')
+  assert.equal(plugin.version, '1.0.0')
+  assert.equal(plugin.contentFingerprint, await hashPackageTree(join(fixture.profileDir, 'node_modules', 'dsh-other-bundle')))
+  assert.equal(plugin.active, false)
+})

@@ -343,10 +343,15 @@ export function createDesktopHostAdapter(options = {}) {
       if (excluded(slot) || plugins.some((plugin) => plugin.slot === slot) || builtInNames.has(slot)) continue
       let installed
       try { installed = JSON.parse(await readFile(join(profileContext.dir, 'node_modules', slot, 'package.json'), 'utf8')) } catch { installed = undefined }
+      let contentFingerprint
+      if (installed !== undefined) {
+        try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', slot))) } catch { contentFingerprint = undefined }
+      }
       plugins.push({
         slot, name: installed?.name ?? slot, version: installed?.version ?? null,
-        source: null, enabled: false, active: false, fiberPhase: null,
-        entryId: undefined, patchId: undefined, contentFingerprint: undefined,
+        source: installed === undefined ? null : sourceFromDependencySpec(spec, slot),
+        enabled: false, active: false, fiberPhase: null,
+        entryId: undefined, patchId: undefined, contentFingerprint,
       })
     }
     const rawDisabledByPatchId = new Map()
