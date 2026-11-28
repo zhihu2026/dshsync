@@ -608,3 +608,30 @@ Vault 契约：祖先关系由既有 `readHead()` 的 `head.parent` 与 `store.l
 关于 reviewer-m fixture 的说明：其第 3 条在成功时会因断言消息 `nextSync.code`（`nextSync` 为 `null`）抛 `TypeError`，所以该用例从未在成功路径上通过；这是 fixture 的急切求值缺陷，不是产品行为。仓库内 `m20` 用例用同样的顺序场景与等价断言覆盖了该行为。
 
 结果：隔离 harness 185 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。
+
+## R21（reviewer-n 两条 P1 与 P2）修复证据
+
+精确父提交 `d7d334f6e27cfcde17d2003106680cb55cd08b97`。先用 reviewer-n 的独立 ordinary fixture 复现：其 `independent-n.mjs` 在该父提交上 **7/12**，五条失败与报告逐条一致（`/tmp/m6-r21-parent`，`src/sync/engine.mjs` 校验和 `0c20caa…` 与父提交一致）。
+
+RED 记录：同一套顺序 fixture 写成 `test/sync/m21-ancestry-and-activation.harness.mjs`，在精确父提交上 **5 条失败 / 7 条通过**：
+
+- 「目标自身历史缺失」→ 父提交持续 `remote-commit-unverified`，后续 `apply` 被 `operation-pending` 阻断。
+- 「目标之前的旧基线历史缺失」→ 父提交同样持续阻断（已证明的前缀被无关后缀否决）。
+- 「兼容观察的多级祖先」→ 父提交在兼容记录处提前退出，绕过多级证据。
+- 「已绑定后第二次状态读取失败」→ 父提交持续 `desktop-receipt-unavailable`，不调用激活恢复。
+- 「两次状态读取均失败」→ 父提交持续 `desktop-transaction-unverified`，无补绑定路径。
+
+通过的 7 条（既有正路径未被破坏）：完整四字段、当前指针、兼容直接父链、正常多级、缺失中间保持待核对、中间 GET 临时故障恢复、认证对齐升级。
+
+修复：
+
+- **针对性祖先搜索** `committedAncestorOf`：以目标为参数，从本次读到的当前指针出发，只走中间已提交头的历史记录；某个中间头的 `parent` 命中目标即成功。目标自身的历史记录与更旧祖先不再需要，因此「目标历史缺失」与「旧基线历史缺失」都能结案。中间记录缺失、歧义、成环或越界 → inconclusive → 保留 pending。孤��修订体与链外记录不参与。
+- **兼容观察同路**：只带修订 ID 的兼容记录不再提前退出，走同一条祖先证据路径；它与指针证据冲突时保持 pending，不清操作。
+- **区分 offline 激活与 live deferred**：`isDeferredOperation` 收窄为 live deferred（`row-not-yet-addressable` 或 live 模式的 `restart-pending`）。普通 offline packaged 激活用该次提交身份、raw after-image 与预批准摘要正向证明，不要求这条路径本就不产生的回执；live deferred 的回执与 raw mismatch 门禁未动。
+- **无身份 WAL 的补绑定**：`journalMatchesOperation` 要求日志带当次 plan revision、方向 `apply`、本机 DSH 版本与三项预批准语义摘要，且身份字段完整；`bindJournalIdentity` 在只读校验后**持久化绑定**，再交给 M5 的 guarded recover。
+
+Vault 契约：仍只用既有 `readHead().head.parent` 与 `store.listHistory()`，`src/vault/**` 未改动，未发现契约缺口。
+
+P2 回归补齐：m21 覆盖「恢复状态可读后结案」「缺失历史保持待核对」「兼容观察走同一路径」「多级成功后的下一次真实 apply」「远端写请求计数不变」「本机捕获与写入均为零」。
+
+结果：隔离 harness 197 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 102 项通过、0 项失败、0 项跳过。

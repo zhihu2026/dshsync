@@ -3519,37 +3519,47 @@ export function createSyncEngine(ports = {}) {
     }
     const candidate = committed?.revision
       ?? (typeof op.target?.revisionId === 'string' ? op.target.revisionId : null);
+    // A committed record that lacks the full observation is compatible state:
+    // it may not clear the operation, but it also takes the same evidence path
+    // as any other candidate.
+    const notLanded = (reason) => (committed
+      ? { status: 'unknown', reason: 'commit-record-conflicts-with-head' }
+      : { status: 'not-landed', reason });
     // The target revision is persisted before the publish is attempted, so a
     // missing candidate means no publish ever started: there is nothing to land.
     if (candidate === null) return { status: 'not-landed', reason: 'publish-not-attempted' };
     if (!headRead || headRead.invalid) return { status: 'unknown', reason: 'head-unavailable' };
     const head = headRead.head ?? null;
-    if (head === null) return { status: 'not-landed', reason: 'no-head' };
+    if (head === null) return notLanded('no-head');
     if (head.revision === candidate) {
       return { status: 'landed', revision: candidate, generation: head.generation ?? null, evidence: 'current-head' };
     }
     if (typeof head.parent === 'string' && head.parent === candidate) {
       return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-descendant' };
     }
-    // A committed record that lacks the full observation is compatible state,
-    // not a licence to clear the operation: keep it unresolved.
-    if (committed) return { status: 'unknown', reason: 'commit-record-incomplete' };
     const before = op.remoteBefore ?? null;
-    if (before && sameHeadObservation(before, headObservation(headRead))) {
-      return { status: 'not-landed', reason: 'head-unchanged' };
+    const unchanged = Boolean(before) && sameHeadObservation(before, headObservation(headRead));
+    if (!unchanged) {
+      // The published revision may be an ancestor further up the committed
+      // chain. The search is targeted: it starts at the head this call read
+      // and stops as soon as an intermediate committed head's parent is the
+      // target, so the target's own record and every older ancestor stay
+      // irrelevant.
+      const ancestry = await committedAncestorOf(candidate, headRead);
+      if (ancestry.status === 'ancestor') {
+        return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-ancestor' };
+      }
+      if (ancestry.status === 'inconclusive') {
+        return { status: 'unknown', reason: ancestry.reason };
+      }
+      if (head.parent === null) return notLanded('root-head-created-from-no-head');
+      if (before && typeof before.revision === 'string' && before.revision !== candidate
+        && head.parent === before.revision) {
+        return notLanded('child-built-on-pre-attempt-head');
+      }
+      return notLanded('target-not-in-committed-ancestry');
     }
-    if (head.parent === null) return { status: 'not-landed', reason: 'root-head-created-from-no-head' };
-    if (before && typeof before.revision === 'string' && before.revision !== candidate
-      && head.parent === before.revision) {
-      return { status: 'not-landed', reason: 'child-built-on-pre-attempt-head' };
-    }
-    // The published revision may be an ancestor further up the committed
-    // chain. The chain starts at the head this call read and is bounded, so
-    // it can only prove commitment through heads that were actually committed.
-    const chain = await committedHeadChain(headRead);
-    if (chain !== null && chain.some((link) => link.revision === candidate)) {
-      return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-ancestor' };
-    }
+    return notLanded('head-unchanged');
     return { status: 'unknown', reason: 'ancestry-unverified' };
   }
 
@@ -3559,47 +3569,51 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * The committed head chain reachable from the current pointer.
+   * Whether the target revision is a committed ancestor of the current head.
    *
-   * The chain starts at the head this call just read — the committed pointer —
-   * and follows `parent` links backwards through the vault's committed history
-   * records. A history record is written only after its head write applied, so
-   * a record that sits on this chain is a previously committed head. The walk
-   * is bounded and requires a unique record per revision; anything missing or
-   * ambiguous yields `null`, which keeps the caller undecided rather than
-   * guessing. An isolated revision body or an off-chain history record never
-   * contributes.
+   * The search starts at the head this call just read and follows the
+   * committed history records of the *intermediate* heads only. It stops the
+   * moment an intermediate head's parent is the target: the target's own
+   * history record and every older ancestor are irrelevant, because that
+   * parent link already proves the target was a committed head.
+   *
+   * A missing, ambiguous, cyclic or out-of-bounds link is inconclusive and
+   * leaves the caller undecided. A chain that reaches its root without the
+   * target proves the target is not in the committed history.
    */
-  async function committedHeadChain(headRead, maxDepth = 32) {
+  async function committedAncestorOf(target, headRead, maxDepth = 32) {
     const current = headRead?.head ?? null;
-    if (!current || typeof current.revision !== 'string' || current.revision.length === 0) return null;
-    if (typeof store.listHistory !== 'function') return null;
+    if (!current || typeof current.revision !== 'string') return { status: 'inconclusive', reason: 'no-head' };
+    if (typeof store.listHistory !== 'function') return { status: 'inconclusive', reason: 'history-unavailable' };
     let history;
-    try { history = await store.listHistory(); } catch { return null; }
-    if (!Array.isArray(history)) return null;
+    try { history = await store.listHistory(); } catch { return { status: 'inconclusive', reason: 'history-unavailable' }; }
+    if (!Array.isArray(history)) return { status: 'inconclusive', reason: 'history-unavailable' };
     const byRevision = new Map();
     for (const record of history) {
-      if (!record || record.invalidReason !== null && record.invalidReason !== undefined) continue;
+      if (!record || (record.invalidReason !== null && record.invalidReason !== undefined)) continue;
       const head = record.head ?? null;
       if (!head || typeof head.revision !== 'string') continue;
       const list = byRevision.get(head.revision) ?? [];
       list.push(head);
       byRevision.set(head.revision, list);
     }
-    const chain = [{ revision: current.revision, parent: typeof current.parent === 'string' ? current.parent : null }];
-    let expected = typeof current.parent === 'string' ? current.parent : null;
-    let depth = 0;
-    while (typeof expected === 'string' && depth < maxDepth) {
-      const candidates = byRevision.get(expected) ?? [];
+    const seen = new Set([current.revision]);
+    let node = current;
+    for (let depth = 0; depth < maxDepth; depth += 1) {
+      const parent = typeof node.parent === 'string' ? node.parent : null;
+      if (parent === null) return { status: 'not-ancestor' };
+      if (parent === target) return { status: 'ancestor' };
+      if (seen.has(parent)) return { status: 'inconclusive', reason: 'ancestry-cycle' };
+      const candidates = byRevision.get(parent) ?? [];
+      if (candidates.length === 0) return { status: 'inconclusive', reason: 'intermediate-history-missing' };
       // The identity must be unique: two committed heads for one revision
       // would make the ancestry ambiguous.
-      if (candidates.length !== 1) return null;
+      if (candidates.length > 1) return { status: 'inconclusive', reason: 'intermediate-history-ambiguous' };
       const head = candidates[0];
-      chain.push({ revision: head.revision, parent: typeof head.parent === 'string' ? head.parent : null });
-      expected = typeof head.parent === 'string' ? head.parent : null;
-      depth += 1;
+      seen.add(head.revision);
+      node = head;
     }
-    return chain;
+    return { status: 'inconclusive', reason: 'ancestry-out-of-bounds' };
   }
 
   /**
@@ -3770,12 +3784,63 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * A deferred transaction is one the Desktop parked for a later replay; only
-   * M5 can produce the receipt that proves its after-image.
+   * A deferred transaction is one the Desktop parked for a later *live*
+   * replay; only M5 can produce the receipt that proves its after-image.
+   *
+   * An offline packaged activation is not deferred in that sense: it commits
+   * the very transaction identity the coordinator already bound, and M5 proves
+   * its after-image with the local control image. Requiring a receipt there
+   * would demand a proof that path never produces.
    */
   function isDeferredOperation(op) {
-    return op.desktopJournalState === 'restart-pending'
-      || op.desktopTransactionReason === 'row-not-yet-addressable';
+    if (op.desktopTransactionReason === 'row-not-yet-addressable') return true;
+    return op.desktopJournalState === 'restart-pending' && op.desktopTransactionMode === 'live';
+  }
+
+  /**
+   * Whether a Desktop journal belongs to this operation and may be bound to
+   * it.
+   *
+   * The journal must carry this operation's plan, direction, DSH version and
+   * the pre-approved semantic digests, and it must be a complete identity
+   * record. A journal that does not match is never adopted.
+   */
+  function journalMatchesOperation(op, journal) {
+    if (!journal || typeof journal !== 'object') return false;
+    if (typeof journal.id !== 'string' || journal.id.length === 0) return false;
+    if (journal.direction !== 'apply') return false;
+    if (typeof op.planRevision !== 'string' || journal.planRevision !== op.planRevision) return false;
+    if (typeof journal.dshVersion !== 'string' || typeof op.localDshVersion !== 'string') return false;
+    if (journal.dshVersion !== op.localDshVersion) return false;
+    const semantic = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest'];
+    if (!semantic.every((field) => typeof journal[field] === 'string' && journal[field] === op[field])) return false;
+    if (typeof journal.startedAt !== 'string' || typeof journal.envelopeDigest !== 'string') return false;
+    if (typeof journal.rawBeforeDigest !== 'string') return false;
+    if (journal.rawAfterDigest !== null && typeof journal.rawAfterDigest !== 'string') return false;
+    return true;
+  }
+
+  /**
+   * Binds a verified Desktop journal to an operation whose identity was not
+   * known yet, and persists the binding. This only happens after the journal
+   * has been checked against this operation's plan, approval, version,
+   * direction and semantic digests.
+   */
+  function bindJournalIdentity(op, journal) {
+    if (!journalMatchesOperation(op, journal)) return false;
+    if (typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0) return false;
+    op.desktopTransactionId = journal.id;
+    if (typeof journal.dshVersion === 'string') op.desktopDshVersion = journal.dshVersion;
+    if (typeof journal.mode === 'string') op.desktopTransactionMode = journal.mode;
+    if (typeof journal.reason === 'string') op.desktopTransactionReason = journal.reason;
+    if (typeof journal.state === 'string') op.desktopJournalState = journal.state;
+    if (typeof journal.startedAt === 'string') op.desktopStartedAt = journal.startedAt;
+    if (typeof journal.envelopeDigest === 'string') op.desktopEnvelopeDigest = journal.envelopeDigest;
+    if (journal.identityVersion === 1) op.desktopIdentityVersion = 1;
+    if (typeof journal.rawBeforeDigest === 'string') op.desktopRawBeforeDigest = journal.rawBeforeDigest;
+    if (typeof journal.rawAfterDigest === 'string' || journal.rawAfterDigest === null) op.desktopRawAfterDigest = journal.rawAfterDigest;
+    if (typeof journal.approvedLocalDigest === 'string') op.desktopApprovedLocalDigest = journal.approvedLocalDigest;
+    return true;
   }
 
   /**
@@ -4112,6 +4177,18 @@ export function createSyncEngine(ports = {}) {
               return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
             }
             const journal = desktopStatus.transaction;
+            // A WAL whose transaction identity was never bound — the writer
+            // reply was lost while the Desktop status could not be read — can
+            // still be tied to a real journal. The journal must carry this
+            // operation's plan, direction, version and pre-approved semantic
+            // digests. The binding is verified read-only first and persisted
+            // before M5 is asked to recover the transaction.
+            if (typeof op.desktopTransactionId !== 'string' || op.desktopTransactionId.length === 0) {
+              if (bindJournalIdentity(op, journal)) {
+                state.operation = op;
+                await writeState(state);
+              }
+            }
             const quiescentLocal = options.rollbackAfterQuit === true
               && ['restore', 'undo', 'restoreUndo'].includes(op.kind)
               && journal.state === 'restart-pending'
