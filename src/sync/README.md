@@ -191,8 +191,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 
 - **统一字节证明**：engine 与 adapter 都用 code-unit item 顺序；canonical proof 只覆盖最终 items 及其可达、已验证 digest/mode 的 blob + `approvedSourceRoots` 覆盖；真实 M4 mixed-case capture→M6→M5 通过。
 - **M4 顺序投影**：只消费 `orders.*.present/managedSlots/managedIds/effective`；未请求的 rows 维度不传给 M5；protected target facts（installed slot/canonical、protectedRowIds/protectedPackages/bundleOrder/rowOrder）传入。
-- **效果 scope**：文件 write/delete、rows.unset、package remove 和 managed order 通过 Desktop 投影转换为 M5 请求。混合计划发布远端前会执行只读投影预检，拒绝无法表达的本地效果；纯行顺序重排以 `unsupported-effect` 拒绝。
-- **WAL/recovery**：repair 在 `prepareHeadRepair` 前持久化 original/candidate bytes/generation/digest；recovery 比较运行中 DSH 版本、全部认证 peer、committed/observed head generation/revision/token/raw digest；pull-only 失败不会被后续新 head replay；undo/restoreUndo 仅需 local proof 时可离线完成。
+- **效果 scope**：文件 write/delete、rows.unset、package remove 和 managed order 通过 Desktop 投影转换为 M5 请求。混合计划发布远端前会执行只读投影预检，拒绝无法表达的本地效果；纯行顺序重排以 `unsupported-effect` 拒绝。- **WAL/recovery**：repair 在 `prepareHeadRepair` 前持久化 original/candidate bytes/generation/digest；recovery 比较运行中 DSH 版本、全部认证 peer、committed/observed head generation/revision/token/raw digest；pull-only 失败不会被后续新 head replay；undo/restoreUndo 仅需 local proof 时可离线完成。
 - **no-op**：所有 no-op（首次采用、established、分类重开）走同一 apply reducer；确认先于 base 变更；automatic noop 只采用已验证预览的 generation，head 变化即 stale。
 - **completion delta**：operation 记录本次实际完成 rejoin/release；completion 与 recovery 共用 reducer，保留其他义务；恢复同时更新 field ledger；显式 restore 忽略 override 采用服务器值。
 - **undo omissions**：affected-key 结构化 proof；无关 omission 不再阻断 undo。
@@ -218,6 +217,15 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 - 版本登记与 head 发布**不是**一个原子跨资源条件：本实现的保证是“效果前立即重验已配对设备身份/完整版本/记录摘要 + head 语义 generation/validator 的 CAS + 效果后仍可检测并发变化”。它不能声称 head ETag 本身验证了设备版本；并发升级在写入后仍可能被检测为需要重新预览，而不是被原子阻止。
 - 不确定写入不盲目重试：保留 pending（attempted revision、写入前 head 观察、计划摘要），`recover()` 只做核对/清理，下一次发布必须来自新的获批预览。
 - 状态与错误输出只含脱敏摘要：无原始配置值、无 blob、无 DAV URL、无 ETag/凭据；计划项值与引用以 `[redacted]`/`[blob-ref]` 表示。
+
+## R13 补充（reviewer-h）
+
+- **完成范围**：每个持久化操作记录自己的 `categories` 与 `excludedKeys`。已验证同步、无变更、恢复与恢复重放共用同一个完成器，只把本次实际采用的分类记为共同历史；撤销与撤销恢复不推进远端基线。
+- **写入证明**：apply、restore、两种撤销及其恢复重放发送同一组证明字段（`approvedSnapshotDigest`、`approvedLocalDigest`、`expectedAfterSnapshotDigest`），并在挂起前保存 M5 日志身份。
+- **发布前检查**：需要发布远端的计划先调用 Desktop 的只读预检；预检复用真实 M4 投影并调用 M5 自身的 `preflight`，被拒时远端不推进。
+- **恢复观察**：恢复前比较同一份完整 head 观察（revision、generation、validator、raw digest）；落地候选必须可读、可解密、可解码。
+- **绑定时机**：连接绑定随通过口令与版本门禁的操作一起提交；口令错误、版本不一致或 peer 不可信时状态文件保持字节不变。
+- **重绑定**：显式连接到新 vault 时清空包括分类历史在内的连接所属状态。
 
 ## 测试
 

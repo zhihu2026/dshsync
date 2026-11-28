@@ -439,3 +439,19 @@ pin：M4 `33d717e`、M5 与已合并 M12 `9b9af955`（M12 评审 tip `084c5f6`�
 - P1.7 旧未绑定连接：绑定前先用旧记录的共同基线验证口令；口令错误返回 `passphrase` 且不写 `connectionId`，状态字节保持不变。`connection-changed` 与 `passphrase` 由统一的写入口守卫返回，覆盖 apply、syncNow、followOnce、resumeFollow、automaticTick、undo、restore、restoreUndo、repairRemote、recover 和 follow。
 - P2：`state.mjs` 按阶段校验 `prepared` 的证明字段，并校验 `remote-committed` 的 committed 观察（含修复分支）；`src/sync/README.md` 按实际行为更新效果 scope、依赖状态与未完成项。
 - 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，该项属可选优化，未在本轮处理。
+
+
+## R13（reviewer-h 六项 P1）修复证据
+
+精确父提交 `64c4cf2dbf0a4772ff904be954f6463ed3ccaaf6`。隔离 harness（pin M4 `33d717e`、M5 与已合并 M12 `9b9af955`、M10 `f727960`）133 项通过、0 项失败、0 项跳过；工作树直接运行 `node --test test/sync/*.test.mjs` 100 项通过、0 项失败、0 项跳过。
+
+RED 记录（在精确父提交上执行 `node --test test/sync/review-r2.test.mjs`）：10 条用例中 8 条失败，失败点与 reviewer-h 的六项发现一一对应。
+
+- P1.1 完成范围：父提交上「恢复后的子集 follow 记入共同历史」「子集恢复记入共同历史」「撤销不推进基线」三条断言失败。现由 `categories` 与 `excludedKeys` 显式记录完成范围，`advanceBase` 只推进本次实际采用的分类，撤销与撤销恢复的完成范围为空。已验证同步、无变更、恢复与恢复重放共用同一个完成器。
+- P1.2 写入证明与日志身份：父提交上「恢复重放缺少完成后证明」「挂起的撤销恢复未绑定日志身份」两条断言失败。现由 apply、restore、两种撤销及其恢复重放发送同一组证明字段，并在挂起前捕获 M5 日志身份。
+- P1.3 发布前检查：新增真实 M4→M6→M5 的 `m13-preflight.harness.mjs`，关闭 HMR 的 fixture Host 在迁移确认后返回 `live-hmr-required`；父提交上远端 head 已推进且结果为 `pending`。现由 Desktop 端口的只读预检调用 M5 自身的 `preflight`，被拒即 blocked，远端 head 不变。
+- P1.4 已发布混合操作：父提交上「本机未变化且无 Desktop 日志时仍永久阻断」一条断言失败。现要求本机快照摘要等于已批准快照，且只读 Desktop 状态明确没有对应日志，才能按 `stale-preview/remote-superseded` 结束操作；状态读取失败或日志身份未绑定时保持待处理。
+- P1.5 绑定时机：父提交上「口令错误的新设备仍写入 `connectionId`」「peer 版本不一致仍写入 `connectionId`」两条断言失败。现由引擎在口令与版本门禁通过后才提交绑定，门面在拒绝路径不写状态文件；旧记录的分类基线同样参与口令验证。
+- P1.6 重绑定：父提交上「连接到新 vault 后分类历史仍指向旧位置」一条断言失败。显式连接到不同 vault 时清空包括分类历史在内的连接所属状态；空分类范围保持为空，不写入只含 null 的分类映射。
+- P2：恢复落地候选持久化同一份完整 head 观察（revision、generation、validator、raw digest）；`state.mjs` 校验 `remote-committed` 的完整观察字段、操作的分类与排除项，并规范化 `categoryBases`；`src/sync/README.md` 新增 R13 段说明完成范围、写入证明、发布前检查、恢复观察、绑定时机与重绑定。
+- 未验证：打包 Desktop 的真实重启、Apache 实时锁定、M7 与 M8 的 F1/F2 验收；`undo` 与 `restoreUndo` 仍各读取一次远端 head，reviewer 标为可选优化，本轮未处理。

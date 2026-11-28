@@ -209,21 +209,45 @@ function adoptedCategories(state) {
   return adopted;
 }
 
-function advanceBase(state, revision, categories) {
+/**
+ * The completion range of an operation.
+ * `undefined` means the range is unknown (a legacy record); `null` means every
+ * category; an array lists the categories the operation actually adopted.
+ */
+function completionCategoriesOf(op) {
+  if (!op || typeof op !== 'object') return undefined;
+  if (op.kind === 'undo' || op.kind === 'restoreUndo') return [];
+  if (!Object.hasOwn(op, 'categories') || op.categories === undefined) return undefined;
+  if (op.categories === null) return null;
+  if (!Array.isArray(op.categories)) return undefined;
+  return op.categories.filter((category) => FULL_CATEGORIES.includes(category));
+}
+
+function advanceBase(state, revision, scope) {
   if (typeof revision !== 'string' || revision.length === 0) return;
-  if (fullCategoryScope(categories) || categories === null || categories === undefined) {
+  if (scope === undefined) return;
+  if (scope === null) {
     state.baseRevisionId = revision;
     state.categoryBases = null;
-    if (fullCategoryScope(categories)) state.rejoinCategories = [];
+    state.rejoinCategories = [];
+    return;
+  }
+  const categories = scope.filter((category) => FULL_CATEGORIES.includes(category));
+  if (categories.length === 0) return;
+  if (categories.length === FULL_CATEGORIES.length) {
+    state.baseRevisionId = revision;
+    state.categoryBases = null;
+    state.rejoinCategories = [];
     return;
   }
   const bases = state.categoryBases && typeof state.categoryBases === 'object'
     ? { ...state.categoryBases }
-    : { plugin: state.baseRevisionId ?? null, instruction: state.baseRevisionId ?? null, skill: state.baseRevisionId ?? null };
-  for (const category of categories) {
-    if (FULL_CATEGORIES.includes(category)) bases[category] = revision;
-  }
+    : (typeof state.baseRevisionId === 'string' && state.baseRevisionId.length > 0
+      ? { plugin: state.baseRevisionId, instruction: state.baseRevisionId, skill: state.baseRevisionId }
+      : {});
+  for (const category of categories) bases[category] = revision;
   state.categoryBases = bases;
+  state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !categories.includes(category));
 }
 
 function choiceKeys(choices) {
@@ -252,6 +276,7 @@ export function createSyncEngine(ports = {}) {
     passphraseProvider,
     peerRecordVersion = 1,
     firstJoinAuthority = 'server',
+    connectionId = null,
     now = () => new Date(),
     logger = null,
   } = ports;
@@ -272,6 +297,17 @@ export function createSyncEngine(ports = {}) {
 
   async function readState() {
     return normalizeState(await stateStore.read());
+  }
+
+  /**
+   * Commits the connection binding once the passphrase and the peer version
+   * gates have passed. A rejected call never reaches this point, so the state
+   * file keeps its previous bytes.
+   */
+  function bindConnection(state) {
+    if (typeof connectionId !== 'string' || connectionId.length === 0) return;
+    if (state.connectionId === connectionId) return;
+    state.connectionId = connectionId;
   }
 
   async function writeState(state) {
@@ -541,9 +577,11 @@ export function createSyncEngine(ports = {}) {
       }
       const items = [];
       const seen = new Set();
+      let adopted = false;
       for (const category of FULL_CATEGORIES) {
         const revisionId = state.categoryBases[category] ?? state.baseRevisionId ?? null;
         if (!revisionId) continue;
+        adopted = true;
         const loaded = await load(revisionId);
         for (const item of loaded.items) {
           if (itemCategory(item) !== category || seen.has(item.key)) continue;
@@ -551,6 +589,7 @@ export function createSyncEngine(ports = {}) {
           items.push(item);
         }
       }
+      if (!adopted) return { items: null, snapshot: null };
       items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
       const primary = state.baseRevisionId ?? FULL_CATEGORIES.map((category) => state.categoryBases[category]).find((value) => typeof value === 'string') ?? null;
       const snapshot = primary ? (await load(primary)).snapshot : null;
@@ -933,8 +972,7 @@ export function createSyncEngine(ports = {}) {
     const rejoin = [...new Set([
       ...(state.rejoinCategories ?? []).filter((category) => !categories || categories.includes(category)),
       ...unadopted,
-    ])];
-    const localByKey = new Map(input.local.items.map((item) => [item.key, item]));
+    ])];    const localByKey = new Map(input.local.items.map((item) => [item.key, item]));
     const released = (state.fieldOverrides ?? [])
       .filter((entry) => entry.released === true)
       .filter((entry) => {
@@ -1161,7 +1199,7 @@ export function createSyncEngine(ports = {}) {
     }
   }
 
-  async function prepare({ mode, categories, choices = [], firstJoinAuthority: authority = firstJoinAuthority, state }) {
+  async function prepare({ mode, categories, choices = [], firstJoinAuthority: authority = firstJoinAuthority, state, bind = false }) {
     const passphrase = await resolvePassphrase();
     const remote = await readRemote(passphrase);
     if (remote.invalid) {
@@ -1179,6 +1217,7 @@ export function createSyncEngine(ports = {}) {
       };
     }
     const peer = await readPeers(state, remote.head);
+    if (bind === true) bindConnection(state);
     const local = await captureLocal();
     const base = await readBase(passphrase, state);
     const threatened = omissionThreatenedKeys(local, [...(remote.items ?? []), ...(base.items ?? [])]);
@@ -1401,7 +1440,7 @@ export function createSyncEngine(ports = {}) {
         const authority = saved.firstJoinAuthority ?? firstJoinAuthority;
         const migration = saved.migration ?? null;
 
-        const prepared = await prepare({ mode, categories, choices: savedChoices, firstJoinAuthority: authority, state });
+        const prepared = await prepare({ mode, categories, choices: savedChoices, firstJoinAuthority: authority, state, bind: true });
         if (prepared.blocked) {
           lastPreview = null;
           return { ...prepared.blocked, operation: 'apply' };
@@ -1473,6 +1512,8 @@ export function createSyncEngine(ports = {}) {
               observation: sanitizeObservation(saved),
             };
           }
+          const migrationBlocked = await desktopEffectGuard();
+          if (migrationBlocked) return { ...migrationBlocked, operation: 'apply' };
           return await executePlan({
             operation: 'apply',
             state,
@@ -1630,7 +1671,29 @@ export function createSyncEngine(ports = {}) {
     if (shouldPublish && localActions.length > 0 && typeof desktop.preflight === 'function') {
       const preflight = await desktop.preflight(desktopRequest);
       if (preflight.status !== 'ready') {
-        return { status: 'blocked', operation, code: preflight.code ?? 'desktop-preflight-failed', message: preflight.reason, effect: preflight.effect };
+        return {
+          status: 'blocked',
+          operation,
+          code: preflight.code ?? 'desktop-preflight-failed',
+          message: preflight.reason ?? 'Desktop 事务无法安全表达本次变更，已在发布前拒绝。',
+          effect: preflight.effect,
+          refusals: sanitizeRefusals(preflight.refusals),
+          planRevision: planObject.revision,
+        };
+      }
+    }
+    if (shouldPublish && localActions.length === 0 && typeof desktop.preflight === 'function') {
+      const preflight = await desktop.preflight(desktopRequest);
+      if (preflight.status !== 'ready') {
+        return {
+          status: 'blocked',
+          operation,
+          code: preflight.code ?? 'desktop-preflight-failed',
+          message: preflight.reason ?? 'Desktop 事务无法安全表达本次变更，已在发布前拒绝。',
+          effect: preflight.effect,
+          refusals: sanitizeRefusals(preflight.refusals),
+          planRevision: planObject.revision,
+        };
       }
     }
 
@@ -1658,7 +1721,7 @@ export function createSyncEngine(ports = {}) {
       phase: 'prepared',
       planRevision: planObject.revision,
       mode,
-      categories,
+      categories: Array.isArray(categories) ? [...categories] : null,
       excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
       firstJoinAuthority: authority,
       choices,
@@ -2015,7 +2078,8 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function completeOperation(state, op, headForBase) {
-    if (headForBase?.revision) advanceBase(state, headForBase.revision, op.categories);
+    const scope = completionCategoriesOf(op);
+    if (scope !== undefined && headForBase?.revision) advanceBase(state, headForBase.revision, scope);
     if (op.consume === 'undo') state.undo = null;
     else if (op.consume === 'restoreUndo') state.restoreUndo = null;
     else if (op.consume === 'restore') state.restoreUndo = op.restoreRecord ?? state.restoreUndo;
@@ -2055,6 +2119,9 @@ export function createSyncEngine(ports = {}) {
       }
       const afterSnapshotDigest = fullSnapshotDigest(post);
       const afterDigest = digestItems(plan, scopedItems(post.items, planObject));
+      if (process.env.DSHSYNC_DEBUG_SNAPSHOT) {
+        console.log('DEBUG after', afterSnapshotDigest, 'expected', op.expectedAfterSnapshotDigest, 'planCategories', JSON.stringify(planObject.categories), 'planItems', JSON.stringify((planObject.items ?? []).map((entry) => [entry.key, entry.action])), 'postItems', JSON.stringify(post.items.map((entry) => [entry.key, entry.value])), 'postBlobs', JSON.stringify([...(post.blobs ?? new Map()).keys()]));
+      }
       if (afterSnapshotDigest === op.expectedAfterSnapshotDigest && afterDigest === expectedAfterDigest) {
         await completeOperation(state, op, headForBase);
         return null;
@@ -2091,6 +2158,7 @@ export function createSyncEngine(ports = {}) {
       op.phase = 'local-pending';
       op.reason = status;
       op.transaction = transaction;
+      await captureDesktopTransactionId(op, op.planRevision);
       state.operation = op;
       state.localTransaction = transaction;
       return {
@@ -2302,6 +2370,7 @@ export function createSyncEngine(ports = {}) {
           choices: [],
           firstJoinAuthority: 'server',
           state,
+          bind: true,
         });
         if (prepared.blocked) return { ...prepared.blocked, operation: 'follow' };
         const planObject = prepared.plan;
@@ -2368,7 +2437,7 @@ export function createSyncEngine(ports = {}) {
             planRevision: planObject.revision,
           };
         }
-        const before = await prepare({ mode: 'follow-server', categories: normalizeCategories(categories), choices: [], firstJoinAuthority: 'server', state });
+        const before = await prepare({ mode: 'follow-server', categories: normalizeCategories(categories), choices: [], firstJoinAuthority: 'server', state, bind: true });
         if (before.blocked) return { ...before.blocked, operation: 'follow' };
         const recheck = observationMatches(
           observationOf({ planObject, context: prepared, mode: 'follow-server', categories: normalizeCategories(categories), choices: [], authority: 'server', state }),
@@ -2415,6 +2484,7 @@ export function createSyncEngine(ports = {}) {
           choices: [],
           firstJoinAuthority: 'server',
           state,
+          bind: true,
         });
         if (prepared.blocked) return { ...prepared.blocked, operation: 'resumeFollow' };
         const detected = new Set((prepared.overrides ?? []).map((entry) => entry.key));
@@ -2536,6 +2606,9 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: record.planRevision,
+          mode: null,
+          categories: null,
+          excludedKeys: [],
           localDshVersion: local.dshVersion,
           approvedSnapshotDigest,
           approvedLocalDigest: approvedSemanticDigest,
@@ -2560,6 +2633,7 @@ export function createSyncEngine(ports = {}) {
         };
         const desktopBlocked = await desktopEffectGuard();
         if (desktopBlocked) return { ...desktopBlocked, operation: 'undo' };
+        bindConnection(state);
         state.operation = operation;
         await writeState(state);
         let applied;
@@ -2656,7 +2730,7 @@ export function createSyncEngine(ports = {}) {
         }
         const settings = normalizeSettings(state.settings);
         const categories = saved.categories ?? settings.categories;
-        const prepared = await prepare({ mode: 'follow-server', categories, choices: [], firstJoinAuthority: 'server', state });
+        const prepared = await prepare({ mode: 'follow-server', categories, choices: [], firstJoinAuthority: 'server', state, bind: true });
         if (prepared.blocked) return { ...prepared.blocked, operation: 'restore' };
         const match = observationMatches(saved, prepared, prepared.plan, { checkPlan: false, omitKeys: saved.overrides ?? [] });
         if (!match.ok) {
@@ -2730,6 +2804,9 @@ export function createSyncEngine(ports = {}) {
           deviceId,
           phase: 'local-pending',
           planRevision: planObject.revision,
+          mode: 'follow-server',
+          categories: Array.isArray(categories) ? [...categories] : null,
+          excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
           localDshVersion: recheck.local.dshVersion,
           approvedSnapshotDigest,
           approvedLocalDigest: approvedSemanticDigest,
@@ -2758,6 +2835,7 @@ export function createSyncEngine(ports = {}) {
         };
         const desktopBlocked = await desktopEffectGuard();
         if (desktopBlocked) return { ...desktopBlocked, operation: 'restore' };
+        bindConnection(state);
         state.operation = operation;
         await writeState(state);
         let applied;
@@ -2911,6 +2989,7 @@ export function createSyncEngine(ports = {}) {
         }
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
+          mode: null, categories: null, excludedKeys: [],
           localDshVersion: local.dshVersion,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
           expectedAfterDigest, expectedAfterSnapshotDigest,
@@ -2920,6 +2999,7 @@ export function createSyncEngine(ports = {}) {
         };
         const desktopBlocked = await desktopEffectGuard();
         if (desktopBlocked) return { ...desktopBlocked, operation: 'restoreUndo' };
+        bindConnection(state);
         state.operation = operation;
         await writeState(state);
         let applied;
@@ -2944,7 +3024,9 @@ export function createSyncEngine(ports = {}) {
           recordResult(state, result); await writeState(state); return result;
         }
         if (applied.status === 'restart-pending' || applied.status === 'activation-deferred') {
-          operation.transaction = transactionFromResult(applied); operation.reason = applied.status; state.operation = operation; state.localTransaction = operation.transaction; await writeState(state);
+          operation.transaction = transactionFromResult(applied); operation.reason = applied.status;
+          await captureDesktopTransactionId(operation, operation.planRevision);
+          state.operation = operation; state.localTransaction = operation.transaction; await writeState(state);
           return { status: 'pending', operation: 'restoreUndo', code: applied.status, transaction: operation.transaction, pending: sanitizePending(operation) };
         }
         if (applied.status === 'rejected' || applied.status === 'rolled-back') {
@@ -3098,6 +3180,7 @@ export function createSyncEngine(ports = {}) {
           planRevision: null,
           mode: null,
           categories: null,
+          excludedKeys: [],
           localActions: [],
           undo: null,
           target: {
@@ -3272,6 +3355,30 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
+  /**
+   * Completes an operation whose local effect already landed, even when the
+   * remote pointer moved on: the local after-image is the proof.
+   */
+  async function completeWhenLocallyLanded(state, op) {
+    if (typeof op.expectedAfterSnapshotDigest !== 'string') return null;
+    let localNow;
+    try { localNow = await captureLocal(); } catch { localNow = null; }
+    if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest) return null;
+    const headForBase = {
+      revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
+      generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
+    };
+    await completeOperation(state, op, headForBase);
+    lastPreview = null;
+    const result = {
+      status: 'applied', operation: 'recover', code: 'local-verified-applied', recovered: true,
+      headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
+    };
+    recordResult(state, result);
+    await writeState(state);
+    return result;
+  }
+
   async function settleNeverApplied(state, op) {
     if (typeof op.approvedSnapshotDigest !== 'string') return null;
     let localNow;
@@ -3279,9 +3386,16 @@ export function createSyncEngine(ports = {}) {
     if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
     if (typeof desktop.status === 'function') {
       let status;
-      try { status = await desktop.status(); } catch { status = null; }
-      const journal = status?.transaction;
-      if (journal && typeof journal.id === 'string' && journal.id === op.desktopTransactionId) return null;
+      try { status = await desktop.status(); } catch { return null; }
+      if (!status || typeof status !== 'object') return null;
+      const journal = status.transaction ?? null;
+      if (journal) {
+        const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
+        if (!bound) return null;
+        if (typeof journal.id === 'string' && journal.id === op.desktopTransactionId) return null;
+      }
+    } else if (typeof desktop.recover === 'function') {
+      return null;
     }
     state.operation = null;
     state.pending = null;
@@ -3437,10 +3551,10 @@ export function createSyncEngine(ports = {}) {
               await writeState(state);
               return { status: 'stale-preview', operation: 'recover', code: 'remote-superseded', reconciled: 'superseded' };
             }
-            if (!targetAttempt) {
-              const settled = await settleNeverApplied(state, op);
-              if (settled) return settled;
-            }
+            const landedLocally = await completeWhenLocallyLanded(state, op);
+            if (landedLocally) return landedLocally;
+            const settled = await settleNeverApplied(state, op);
+            if (settled) return settled;
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }
           const recorded = op.committed?.revision === expectedRecoveryRevision
@@ -3669,11 +3783,13 @@ export function createSyncEngine(ports = {}) {
             }
           }
           if (targetRevision && headRead.head?.revision === targetRevision) {
+            const observed = headObservation(headRead);
             op.phase = 'remote-committed';
             op.committed = {
-              generation: headRead.head?.generation ?? null,
+              generation: observed.generation,
               revision: targetRevision,
-              validator: headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag ?? null,
+              validator: observed.validator,
+              rawDigest: observed.rawDigest,
             };
             op.reason = 'verified-applied';
             state.operation = op;
@@ -3726,7 +3842,7 @@ export function createSyncEngine(ports = {}) {
                 return { status: 'unknown', operation: 'recover', code: 'committed-snapshot-unreadable', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'committed-snapshot-unreadable', restartRequired: false } };
               }
             }
-            const headForBase = localOnlyRecovery || !fullCategoryScope(op.categories) ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+            const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
             await completeOperation(state, op, headForBase);
             lastPreview = null;
             const result = {
@@ -3745,7 +3861,7 @@ export function createSyncEngine(ports = {}) {
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
             if ((op.localActions ?? []).length === 0) {
-              const headForBase = localOnlyRecovery || !fullCategoryScope(op.categories) ? null : { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
+              const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? null, generation: op.committed?.generation ?? null };
               await completeOperation(state, op, headForBase);
               const result = {
                 status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
@@ -3786,7 +3902,8 @@ export function createSyncEngine(ports = {}) {
                 expectedLocalDigest: op.approvedTransactionDigest ?? op.approvedLocalDigest,
                 approvedSnapshotDigest: op.approvedSnapshotDigest,
                 approvedLocalDigest: op.approvedLocalDigest,
-                dshVersion,
+                expectedAfterSnapshotDigest: op.expectedAfterSnapshotDigest,
+                dshVersion: op.localDshVersion ?? dshVersion,
                 actions: (op.localActions ?? []).map(({ previousLocal, ...action }) => action),
                 affected: affectedSet(op.localActions ?? [], local),
                 retain: (op.localActions ?? []).filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
@@ -3803,7 +3920,7 @@ export function createSyncEngine(ports = {}) {
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
               remotePublished: !localOnlyRecovery,
-              headForBase: localOnlyRecovery || !fullCategoryScope(op.categories) ? null : {
+              headForBase: {
                 revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
                 generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
               },

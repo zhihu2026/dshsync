@@ -99,8 +99,22 @@ export function normalizeState(value) {
       && (!operation.committed || typeof operation.committed.revision !== 'string'
         || operation.committed.revision !== operation.target.revisionId
         || (operation.committed.generation !== null && operation.committed.generation !== undefined
-          && typeof operation.committed.generation !== 'string'))) {
+          && typeof operation.committed.generation !== 'string')
+        || (operation.committed.validator !== null && operation.committed.validator !== undefined
+          && typeof operation.committed.validator !== 'string')
+        || (operation.committed.rawDigest !== null && operation.committed.rawDigest !== undefined
+          && typeof operation.committed.rawDigest !== 'string'))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable committed operation lacks its observer');
+    }
+    if (operation.categories !== undefined && operation.categories !== null
+      && (!Array.isArray(operation.categories)
+        || operation.categories.some((category) => typeof category !== 'string' || category.length === 0))) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable operation categories are corrupted');
+    }
+    if (operation.excludedKeys !== undefined
+      && (!Array.isArray(operation.excludedKeys)
+        || operation.excludedKeys.some((key) => typeof key !== 'string' || key.length === 0))) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable operation excludedKeys are corrupted');
     }
   }
   const state = {
@@ -117,6 +131,9 @@ export function normalizeState(value) {
   state.rejoinCategories = Array.isArray(value.rejoinCategories)
     ? value.rejoinCategories.filter((category) => typeof category === 'string' && category.length > 0)
     : [];
+  state.categoryBases = value.categoryBases && typeof value.categoryBases === 'object' && !Array.isArray(value.categoryBases)
+    ? Object.fromEntries(Object.entries(value.categoryBases).filter(([, revision]) => typeof revision === 'string' && revision.length > 0))
+    : null;
   state.localQuarantine = Array.isArray(value.localQuarantine)
     ? value.localQuarantine.filter((entry) => entry && typeof entry === 'object'
       && typeof entry.digest === 'string' && typeof entry.bytes === 'string').slice(0, 8)

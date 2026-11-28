@@ -384,6 +384,11 @@ export function buildDesktopPort(options = {}) {
         refusals: [{ area: 'file', reason: 'no-file-effects' }],
       };
     }
+    const scopedRowEffects = scopedRows({
+      applied: projected.configs?.applied ?? [],
+      rows: projected.configs?.rows ?? [],
+      changes: projected.configs?.changes ?? [],
+    }, request.affected);
     const m5Request = {
       planRevision: request.planRevision,
       ...(typeof request.approvedSnapshotDigest === 'string' && typeof request.approvedLocalDigest === 'string'
@@ -400,9 +405,9 @@ export function buildDesktopPort(options = {}) {
       dshVersion: request.dshVersion ?? dshVersion,
       packages,
       rows: {
-        rows: projected.configs?.rows ?? [],
-        changes: projected.configs?.changes ?? [],
-        applied: projected.configs?.applied ?? [],
+        rows: scopedRowEffects.rows,
+        changes: scopedRowEffects.changes,
+        applied: scopedRowEffects.applied,
         unset: rowsUnset,
         blocked: projected.configs?.blocked === true,
       },
@@ -426,9 +431,67 @@ export function buildDesktopPort(options = {}) {
     } };
   }
 
+  /**
+   * Keeps only the row effects the approved plan covers, so a projection that
+   * spans the whole profile cannot widen the write beyond the approval.
+   */
+  function scopedRows(effects, affected) {
+    const rows = effects.rows ?? [];
+    const changes = effects.changes ?? [];
+    const applied = effects.applied ?? [];
+    if (!Array.isArray(affected) || affected.length === 0) {
+      return { rows: [...rows], changes: [...changes], applied: [...applied] };
+    }
+    const approvedFields = new Set(affected
+      .filter((entry) => entry && typeof entry.key === 'string' && entry.key.startsWith('plugin-config:'))
+      .map((entry) => entry.key));
+    const approvedRows = new Set(affected
+      .filter((entry) => entry && typeof entry.key === 'string' && entry.key.startsWith('plugin-row:'))
+      .map((entry) => entry.key.slice('plugin-row:'.length).split('#')[0]));
+    if (approvedFields.size === 0 && approvedRows.size === 0) {
+      return { rows: [...rows], changes: [...changes], applied: [...applied] };
+    }
+    const approved = (entry) => {
+      const id = entry.rowId ?? entry.id;
+      if (typeof id !== 'string') return false;
+      if (entry.field === 'disabled') return approvedRows.has(id);
+      const plugin = typeof entry.plugin === 'string' ? entry.plugin : null;
+      if (plugin === null) return false;
+      return approvedFields.has(`plugin-config:${id}#${plugin}#${entry.field}`);
+    };
+    const kept = applied.filter(approved);
+    const keptIds = new Set(kept.map((entry) => entry.rowId ?? entry.id));
+    for (const id of approvedRows) keptIds.add(id);
+    return {
+      applied: kept,
+      rows: rows.filter((row) => keptIds.has(row.rowId ?? row.id)),
+      changes: changes.filter((row) => keptIds.has(row.rowId ?? row.id)),
+    };
+  }
+
+  /**
+   * The read-only Desktop check: M5 itself refuses a request it cannot
+   * express, so the same request must be offered to it before any publish.
+   */
   async function preflight(request = {}) {
     const prepared = await prepareRequest(request);
-    return prepared.status === 'ready' ? { status: 'ready' } : prepared;
+    if (prepared.status !== 'ready') return prepared;
+    if (typeof transaction.preflight !== 'function') return { status: 'ready' };
+    let checked;
+    try {
+      checked = await transaction.preflight(prepared.m5Request);
+    } catch (error) {
+      return { status: 'rejected', code: 'desktop-preflight-failed', reason: error?.message ?? 'Desktop 只读检查失败。' };
+    }
+    if (checked?.ok === false) {
+      return {
+        status: 'rejected',
+        code: checked.code ?? 'unsupported-effect',
+        reason: 'Desktop 事务无法安全表达本次变更，已在发布前拒绝。',
+        refusals: checked.refusals ?? [],
+      };
+    }
+    return { status: 'ready' };
   }
 
   async function apply(request = {}) {

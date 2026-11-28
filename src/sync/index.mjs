@@ -225,7 +225,7 @@ export async function createSyncCoordinator(input = {}) {
     ...(typeof input.settings?.get === 'function' ? (await input.settings.get()) ?? {} : {}),
   });
   if (state.pairedDeviceIds.length === 0) state.pairedDeviceIds = [state.deviceId];
-  if (JSON.stringify(state.settings) === JSON.stringify(DEFAULT_SETTINGS)) {
+  if (JSON.stringify(normalizeSettings(state.settings)) === JSON.stringify(normalizeSettings(DEFAULT_SETTINGS))) {
     state.settings = initialSettings;
   }
   await stateStore.write(state);
@@ -247,6 +247,7 @@ export async function createSyncCoordinator(input = {}) {
   function resetForConnection(current, connectionId) {
     current.connectionId = connectionId;
     current.baseRevisionId = null;
+    current.categoryBases = null;
     current.lastPreview = null;
     current.undo = null;
     current.restoreUndo = null;
@@ -256,25 +257,54 @@ export async function createSyncCoordinator(input = {}) {
     current.operation = null;
   }
 
+  /**
+   * Verifies the passphrase against the revisions this device already trusts.
+   * Only a wrong passphrase is reported as such; an unreadable revision is a
+   * hard stop so a broken record is never treated as verified.
+   */
   async function verifyBoundPassphrase(current, ports) {
-    if (typeof current.baseRevisionId !== 'string' || current.baseRevisionId.length === 0) return;
+    const revisions = [];
+    if (typeof current.baseRevisionId === 'string' && current.baseRevisionId.length > 0) revisions.push(current.baseRevisionId);
+    const bases = current.categoryBases && typeof current.categoryBases === 'object' ? current.categoryBases : null;
+    if (bases) {
+      for (const value of Object.values(bases)) {
+        if (typeof value === 'string' && value.length > 0 && !revisions.includes(value)) revisions.push(value);
+      }
+    }
+    if (revisions.length === 0) return;
     if (typeof ports.store?.readRevision !== 'function' || typeof ports.snapshots?.unpack !== 'function') return;
     const passphrase = await ports.passphraseProvider();
     if (typeof passphrase !== 'string' || passphrase.length === 0) {
       throw new SyncError('passphrase', '口令缺失。');
     }
-    try {
-      const revision = await ports.store.readRevision(current.baseRevisionId);
-      await ports.snapshots.unpack(revision.bytes, passphrase);
-    } catch (error) {
-      const code = error?.code;
-      if (code === 'AUTH_FAILED' || code === 'BAD_PASSPHRASE') {
-        throw new SyncError('passphrase', '口令不正确，无法读取上次同步快照；本机未做任何修改。', { source: code });
+    for (const revisionId of revisions) {
+      let revision;
+      try {
+        revision = await ports.store.readRevision(revisionId);
+      } catch (error) {
+        const code = error?.code;
+        if (code === 'AUTH_FAILED' || code === 'BAD_PASSPHRASE') {
+          throw new SyncError('passphrase', '口令不正确，无法读取上次同步快照；本机未做任何修改。', { source: code });
+        }
+        throw new SyncError('base-revision-missing', '上次同步的服务器修订无法读取，已暂停以避免误删。', { source: code ?? null });
+      }
+      try {
+        await ports.snapshots.unpack(revision.bytes, passphrase);
+      } catch (error) {
+        const code = error?.code;
+        if (code === 'AUTH_FAILED' || code === 'BAD_PASSPHRASE') {
+          throw new SyncError('passphrase', '口令不正确，无法读取上次同步快照；本机未做任何修改。', { source: code });
+        }
+        throw new SyncError('base-revision-unreadable', '上次同步的服务器修订无法解密，已暂停。', { source: code ?? null });
       }
     }
   }
 
-  /** Mutating calls bind first: refused while a write is pending, reset when idle. */
+  /**
+   * Mutating calls bind first: refused while a write is pending, reset when idle.
+   * The binding itself is committed by the engine once the passphrase and the
+   * peer version gates pass, so a rejected call leaves the state file intact.
+   */
   async function bindConnection(current, ports) {
     const change = connectionChange(current, ports);
     if (change.kind === 'none' || change.kind === 'same') return current;
@@ -285,8 +315,6 @@ export async function createSyncCoordinator(input = {}) {
       throw new SyncError('connection-changed', '同步连接已改变；请先执行 connect 完成显式重新绑定。');
     }
     if (change.kind === 'unbound') await verifyBoundPassphrase(current, ports);
-    current.connectionId = ports.connectionId;
-    await stateStore.write(current);
     return current;
   }
 
@@ -427,6 +455,7 @@ export async function createSyncCoordinator(input = {}) {
         dshVersion: ports.dshVersion,
         passphraseProvider: ports.passphraseProvider,
         peerRecordVersion: ports.peerRecordVersion,
+        connectionId: ports.connectionId ?? null,
         firstJoinAuthority: input.firstJoinAuthority ?? 'server',
       });
       engineSignature = ports.signature;
@@ -474,7 +503,8 @@ export async function createSyncCoordinator(input = {}) {
     if (change.kind === 'pending' || change.kind === 'unbound-pending') {
       throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
     }
-    if (change.kind === 'changed') resetForConnection(nextState, ports.connectionId);
+    const vaultChanged = Boolean(current.vaultId) && current.vaultId !== vaultId;
+    if (change.kind === 'changed' || vaultChanged) resetForConnection(nextState, ports.connectionId);
     else if (change.kind !== 'none') nextState.connectionId = ports.connectionId;
     const store = ports.store;
     const registry = ports.peers;
