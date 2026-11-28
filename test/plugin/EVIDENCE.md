@@ -1430,3 +1430,19 @@ bounded approved capture options (no renderer snapshot), project only safe
 status/counts in the native list, and keep import as validation summary until an
 explicit M5 transaction path is approved. M11 rework is still RED; M7 does not
 bind the provisional pin.
+
+M11 answered the pending integration questions (planned final API, exact tip
+still under review-a): `createLocalBackupService({directory,passphrase,dshVersion,now})`
+is timer-free; `captureAndBackup(captureOptions)` is the only writer and
+`captureOptions` is the trusted M4 input set `{profileDir,dshHome,agentsHome,inventory,pluginConfigs,privatePaths,hostCwd,hostHome,limits,excludePackages,approvedSourceRoots}`;
+No caller snapshot/callback. Versions are `{id,createdAt,createdAtIso,sequence,sizeBytes,status}`
+with `ok|locked|foreign|corrupt|unclassified`; only `ok` open/exports; export
+returns sealed bytes up to 536,870,981 with RPC/stream owner-side and M7 owns the
+destination. `validateImport` preview keeps the snapshot for M5 and M7 renders
+only `source/schema/itemCount/fileCount/entries.length`. `validateBackupDirectory`
+is owner-picker only; settings live in `<folder>/backup-settings.json` and
+foreign/conflict content refuses. M7 owns one timer and calls
+`runScheduledBackup` with the real clock; retention is fsync/lock gated
+(`BACKUP_BUSY`, `SETTINGS_CONFLICT`, `LOCKED_ARCHIVE`, `FOREIGN_VERSION`,
+`INVALID_CAPTURE_OPTIONS`, `INVALID_SNAPSHOT_SOURCE`). M7 will not wire backup
+reads/writes until the final green pin; the plan is UI/contract complete.
