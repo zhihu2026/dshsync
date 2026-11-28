@@ -732,3 +732,28 @@ fixture 更正：stale-raw 用例原先误用不存在的 `port.profileDir`；�
 既有正例保持：真实 file-only 与 registry 行启停的丢回执结案、重建协调器的结案、恢复后的撤销与下一次真实同步、独立本机尝试不被认领、旧版已绑定记录仍按原路径结案。
 
 依赖：M13 仍在修持久化完成证据问题，`7b8ffec` 不是已合并依赖；等最终合并的精确 pin 到位后用同一套件复跑，再提交正式完成报告。
+
+## R26（默认 harness 显式要求普通证明 + 真实重建恢复）证据
+
+`test/sync/m25-m13-integration.harness.mjs` 的默认期望改为**显式**：pinned Desktop 必须产出 verified 的 ordinary proof，且协调器必须结案该普通提交。M13 一旦回归（不再发证明），套件会直接失败，而不是把每个普通场景悄悄变成 pending。
+
+旧 pin 的诊断期望保留在显式开关后：
+
+```bash
+MATRIX_EXPECT=legacy node --test test/sync/m25-m13-integration.harness.mjs
+```
+
+`test/sync/harness.sh` 的默认 Desktop pin 已指向 `7b8ffec68874176ce056360e96072ee9e42d4f03`（M13 冻结候选，`M5_WORKTREE`/`M5_SHA` 仍可覆盖）。
+
+「重建协调器」用例改为塔台要求的真实流程：真实 ordinary live 写入成功，但 reply 与 Desktop status 同时暂不可用 → 断言留下原 WAL、基线未推进、撤销未暴露、写入仅一次；随后 status 恢复，用新 coordinator 真正 `recover()`，断言：
+
+- `recovered.code` 为 `desktop-commit-proof-verified`（或 `desktop-commit-verified`）；
+- 原位比对真实 `proof.rawAfterDigest` 与恢复后的 `localDigest()` 相等；
+- 共同基线推进到已发布修订、撤销暴露、operation 清空；
+- **无二次 writer 调用**（`writeCalls === 1`）。
+
+实测（`7b8ffec` 精确归档）：`verificationState='verified'`、`rawAfterDigest` 与真实镜像一致、`recovered.code='desktop-commit-proof-verified'`。
+
+默认 harness 在 `7b8ffec` 上 **230/230**；在旧候选 `f9dbfca` 上默认期望 **3 条失败**（正是普通证明缺失的三例），而 `MATRIX_EXPECT=legacy` 下 **8/8** 通过。这说明默认套件确实能捕获 M13 回归。
+
+否定例仍独立保留：独立编辑的独立尝试不被认领、旧 pin 的 `desktop-commit-unproven`、陈旧 raw 的 `desktop-after-image-unverified`。

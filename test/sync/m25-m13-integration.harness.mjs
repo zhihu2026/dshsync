@@ -76,28 +76,23 @@ async function fixtureWithRow(t, options = {}) {
 /**
  * The real M4 → M6 → Desktop matrix.
  *
- * Every case pins one rule: an ordinary commit settles exactly when the
- * Desktop can correlate it with this call — through the writer's own
- * transaction id, or through a correlated ordinary proof — and stays pending
- * otherwise. Which of the two happens is decided by the pinned Desktop, and
- * the observed outcome is printed so the two pins can be compared.
+ * The default expectation is **explicit**: the pinned Desktop must produce a
+ * verified ordinary proof and the coordinator must settle the ordinary
+ * commit. A regression in M13 that stops issuing the proof therefore fails
+ * this suite instead of quietly turning every case into a pending one.
  *
- * Pinned Desktop and what it can currently prove:
+ * The legacy comparison is kept behind an explicit switch so it can still be
+ * run against an older pin for diagnosis:
  *
- * - M5 `9b9af955` (the shipped pin) reports no `lastCommitted.proof` at
- *   all, so no ordinary scenario can be correlated and every ordinary
- *   completion stays pending.
- * - M13 candidate `f9dbfca` reports `proof: { verificationState: 'unverified' }`
- *   for every ordinary scenario below — the file-only live commit, the
- *   registry row enablement and the removal-shaped commits. Under that
- *   candidate the ordinary scenarios therefore cannot be collected either;
- *   the pending outcome is a property of the pinned Desktop, never an
- *   accepted result.
+ * ```bash
+ * MATRIX_EXPECT=legacy node --test test/sync/m25-m13-integration.harness.mjs
+ * ```
  *
- * The scenarios that are expected to succeed regardless of the pin are kept
- * as such: the offline guarded activation settles through the journal
- * identity, and the independent-attempt and stale-raw cases must never be
- * claimed.
+ * Under `MATRIX_EXPECT=legacy` the ordinary cases accept either outcome and
+ * report which one happened. Under the default they require the proof.
+ *
+ * The scenarios that must hold regardless of the pin are the offline guarded
+ * activation, the independent-attempt refusal and the stale-raw refusal.
  */
 
 async function fixture(t, online = true) {
@@ -147,11 +142,44 @@ async function pull(coordinator) {
   return coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
 }
 
-/** Whether the pinned Desktop can correlate an ordinary commit with a call. */
+/**
+ * Whether the pinned Desktop can correlate an ordinary commit with a call,
+ * and whether this run requires it.
+ *
+ * The default requires a verified proof; `MATRIX_EXPECT=legacy` accepts
+ * either outcome for diagnosis against an older pin.
+ */
 async function correlatedProofAvailable(transaction) {
   const status = await transaction.status();
   const proof = status.lastCommitted?.proof ?? null;
   return Boolean(proof && proof.verificationState === 'verified');
+}
+
+function legacyExpectation() {
+  return process.env.MATRIX_EXPECT === 'legacy';
+}
+
+/** The outcome an ordinary scenario must reach under the current expectation. */
+function assertOrdinaryOutcome({ correlatable, result, state, head, label }) {
+  const evidence = { correlatableProof: correlatable, result: result.status, code: result.code ?? null };
+  if (legacyExpectation()) {
+    if (correlatable) {
+      assert.equal(result.status, 'applied', JSON.stringify(evidence));
+      assert.equal(state.operation, null);
+      assert.equal(state.baseRevisionId, head.revision);
+    } else {
+      assert.notEqual(result.status, 'applied', JSON.stringify(evidence));
+      assert.ok(state.operation, 'without a correlated proof the operation stays pending');
+      assert.equal(state.baseRevisionId, null);
+    }
+    return;
+  }
+  // The default expectation: the pinned Desktop must produce a verified
+  // proof and the coordinator must settle the ordinary commit.
+  assert.equal(correlatable, true, `${label}: the pinned Desktop must produce a verified ordinary proof`);
+  assert.equal(result.status, 'applied', JSON.stringify(evidence));
+  assert.equal(state.operation, null, JSON.stringify(evidence));
+  assert.equal(state.baseRevisionId, head.revision, JSON.stringify(evidence));
 }
 
 function report(label, value) {
@@ -181,19 +209,76 @@ test('a real ordinary live commit with a lost reply settles only through a corre
     base: state.baseRevisionId,
     pending: state.operation?.phase ?? null,
   });
-  if (correlatable) {
-    assert.equal(applied.status, 'applied', JSON.stringify(applied));
-    assert.equal(state.operation, null);
-    assert.equal(state.baseRevisionId, head.revision);
-  } else {
-    assert.notEqual(applied.status, 'applied', JSON.stringify(applied));
-    assert.ok(state.operation, 'without a correlated proof the operation stays pending');
-    assert.equal(state.baseRevisionId, null);
-  }
+  assertOrdinaryOutcome({ correlatable, result: applied, state, head, label: 'lost-reply-live' });
   assert.equal(await readFile(profileFile, 'utf8'), 'approved pull\n');
 });
 
+/**
+ * The write succeeds, but both the reply and the Desktop status are
+ * temporarily unavailable. The coordinator must keep its durable operation,
+ * and a rebuilt coordinator must settle it from the real proof once the
+ * status comes back — without a second writer call.
+ */
 test('a rebuilt coordinator settles the same lost commit from the proof alone', async (t) => {
+  const { port, profileFile, transaction } = await fixture(t);
+  const world = await setupWorld(t, { desktopB: port });
+  const head = await publishFile(world, 'approved pull\n');
+  let statusUnavailable = true;
+  let writeCalls = 0;
+  const lossy = {
+    ...port,
+    async apply(request) {
+      writeCalls += 1;
+      const result = await port.apply(request);
+      assert.equal(result.status, 'committed', JSON.stringify(result));
+      return { status: 'unknown', code: 'write-outcome-unknown' };
+    },
+    async status() {
+      if (statusUnavailable) throw new Error('temporary status failure');
+      return port.status();
+    },
+  };
+  const first = engine(world, lossy);
+  const applied = await pull(first);
+  // The reply and the status are both lost, so the operation stays pending
+  // with its durable record.
+  assert.notEqual(applied.status, 'applied', JSON.stringify(applied));
+  const pending = await world.stateOf(B);
+  assert.ok(pending.operation, 'the durable operation must survive the lost reply and status');
+  assert.equal(pending.baseRevisionId, null, 'an unproven commit must not advance the base');
+  assert.equal(pending.undo, null, 'an unproven commit must not expose an undo');
+  assert.equal(writeCalls, 1, 'the write happened exactly once');
+
+  // The status comes back and a rebuilt coordinator settles the operation.
+  statusUnavailable = false;
+  const proof = (await transaction.status()).lastCommitted?.proof ?? null;
+  report('rebuilt-coordinator-proof', {
+    verificationState: proof?.verificationState ?? null,
+    rawAfter: proof?.rawAfterDigest ?? null,
+  });
+  const rebuilt = engine(world, lossy);
+  const recovered = await rebuilt.recover();
+  report('rebuilt-coordinator', { result: recovered.status, code: recovered.code ?? null });
+  const correlatable = await correlatedProofAvailable(transaction);
+  if (legacyExpectation() && !correlatable) {
+    assert.notEqual(recovered.status, 'applied', JSON.stringify(recovered));
+    assert.ok((await world.stateOf(B)).operation, 'without a correlated proof the operation stays pending');
+    return;
+  }
+  assert.equal(correlatable, true, 'the pinned Desktop must produce a verified ordinary proof');
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.ok(['desktop-commit-proof-verified', 'desktop-commit-verified'].includes(recovered.code), JSON.stringify(recovered));
+  const after = await world.stateOf(B);
+  assert.equal(after.operation, null, 'the settled operation is cleared');
+  assert.equal(after.baseRevisionId, head.revision, 'the settled commit becomes the common base');
+  assert.ok(after.undo !== null, 'the settled commit exposes its undo');
+  assert.equal(writeCalls, 1, 'the recovery must not write a second time');
+  // The proof describes the current local image.
+  const live = await port.localDigest();
+  assert.equal(proof.rawAfterDigest, live, 'the proof must describe the current control image');
+});
+
+test('a rebuilt coordinator without a proof keeps the operation pending', async (t) => {
   const { port, profileFile, transaction } = await fixture(t);
   const world = await setupWorld(t, { desktopB: port });
   const head = await publishFile(world, 'approved pull\n');
@@ -417,7 +502,8 @@ test('a real registry row enablement with a lost reply keeps the enablement orde
     const value = { ...entry.value, disabled: false };
     return { ...entry, value, fingerprint: itemFingerprint('setting', value) };
   });
-  await world.publishDirect({ items, blobs: new Map(local.blobs ?? []) });
+  const published = await world.publishDirect({ items, blobs: new Map(local.blobs ?? []) });
+  const head = published.head;
 
   const lossy = {
     ...port,
@@ -437,13 +523,7 @@ test('a real registry row enablement with a lost reply keeps the enablement orde
     base: state.baseRevisionId,
     pending: state.operation?.phase ?? null,
   });
-  if (correlatable) {
-    assert.equal(applied.status, 'applied', JSON.stringify(applied));
-    assert.equal(state.operation, null);
-  } else {
-    assert.notEqual(applied.status, 'applied', JSON.stringify(applied));
-    assert.ok(state.operation, 'without a correlated proof the operation stays pending');
-  }
+  assertOrdinaryOutcome({ correlatable, result: applied, state, head: { revision: state.baseRevisionId ?? '' }, label: 'registry-row-enablement' });
   // The Host really holds the enabled row.
   const runtimeRow = (await host.inventory()).rows.find((entry) => entry.id === rowId);
   assert.equal(runtimeRow?.disabled, false, 'the runtime inventory must report the enabled row');
