@@ -1,12 +1,7 @@
-import { SnapshotError, snapshotFromEntries } from '../snapshot/index.mjs';
-import { SealError, unseal } from '../vault/seal.mjs';
-import { ZipError, readZip } from '../vault/zip.mjs';
+import { inspectBackupEnvelope } from './classify.mjs';
 import { BackupError } from './errors.mjs';
+import { assertDshVersion, SNAPSHOT_SCHEMA } from './shape.mjs';
 import { sha256Hex } from './versions.mjs';
-
-const SEAL_MAGIC = 'DSHSEAL1';
-const DSH_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const SNAPSHOT_SCHEMA = 'dshsync/snapshot@1';
 
 function failure(code, issues, details = {}) {
   return {
@@ -29,10 +24,9 @@ function entrySummary(entry) {
 }
 
 /**
- * Pure import preflight: it decrypts and validates an archive and returns a
- * preview for the Desktop preview/confirmation flow. It never writes a target
- * profile and never constructs an apply plan; failures return preview:null and
- * applyPlan:null so no execution path can consume them.
+ * Pure import preflight sharing the same bounded authenticated inspection as
+ * the backup store. It returns a preview for the Desktop preview/confirmation
+ * flow and never writes a target profile or constructs an apply plan.
  */
 export async function validateBackupImport(bytes, options = {}) {
   if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
@@ -42,66 +36,34 @@ export async function validateBackupImport(bytes, options = {}) {
   if (typeof passphrase !== 'string' || passphrase.length === 0) {
     throw new BackupError('INVALID_PASSPHRASE', 'an independent passphrase is required to validate an archive');
   }
-  const expected = options.dshVersion;
-  if (typeof expected !== 'string' || !DSH_VERSION_PATTERN.test(expected)) {
-    throw new BackupError('INVALID_OPTION', 'the exact current DSH version is required');
-  }
+  const expected = assertDshVersion(options.dshVersion, 'expected dshVersion');
 
-  const buffer = Buffer.from(bytes);
-  if (buffer.length < SEAL_MAGIC.length || buffer.subarray(0, SEAL_MAGIC.length).toString('ascii') !== SEAL_MAGIC) {
-    return failure('NOT_ENCRYPTED', [{
-      code: 'NOT_SEALED',
-      message: 'archive is not an encrypted DSHSEAL1 envelope',
-    }]);
-  }
-
-  let entries;
-  try {
-    const zipBytes = unseal(buffer, passphrase);
-    entries = readZip(zipBytes);
-  } catch (error) {
-    if (error instanceof SealError) {
-      if (error.code === 'AUTH_FAILED') {
-        return failure('WRONG_PASSPHRASE', [{
-          code: 'AUTH_FAILED',
-          message: 'archive could not be decrypted with the supplied passphrase',
-        }]);
-      }
-      return failure('MALFORMED_ARCHIVE', [{ code: error.code, message: error.message }]);
+  const inspected = await inspectBackupEnvelope(bytes, { passphrase });
+  if (!inspected.ok) {
+    if (inspected.reason === 'locked') {
+      return failure('WRONG_PASSPHRASE', [{
+        code: inspected.code,
+        message: inspected.message,
+      }]);
     }
-    if (error instanceof ZipError) {
-      return failure('MALFORMED_ARCHIVE', [{ code: error.code, message: error.message }]);
+    if (inspected.code === 'NOT_SEALED') {
+      return failure('NOT_ENCRYPTED', [{
+        code: inspected.code,
+        message: inspected.message,
+      }]);
     }
-    throw error;
+    return failure('MALFORMED_ARCHIVE', [{ code: inspected.code, message: inspected.message }]);
   }
-
-  let snapshot;
-  try {
-    snapshot = await snapshotFromEntries(entries);
-  } catch (error) {
-    if (error instanceof SnapshotError) {
-      return failure('MALFORMED_ARCHIVE', [{ code: error.code, message: error.message }]);
-    }
-    throw error;
-  }
-
-  if (snapshot.source?.kind !== 'dsh-desktop') {
-    return failure('MALFORMED_ARCHIVE', [{
-      code: 'INVALID_SOURCE',
-      message: 'archive source is not a DSH Desktop snapshot',
-    }]);
-  }
-
-  const actual = snapshot.source?.dshVersion;
-  if (actual !== expected) {
+  if (inspected.dshVersion !== expected) {
     return failure('DSH_VERSION_MISMATCH', [{
       code: 'DSH_VERSION_MISMATCH',
       message: 'archive was captured for a different DSH version',
       expected,
-      actual,
-    }], { expectedDshVersion: expected, actualDshVersion: actual });
+      actual: inspected.dshVersion,
+    }], { expectedDshVersion: expected, actualDshVersion: inspected.dshVersion });
   }
 
+  const snapshot = inspected.snapshot;
   return {
     ok: true,
     code: 'ok',
@@ -115,7 +77,7 @@ export async function validateBackupImport(bytes, options = {}) {
       fileCount: snapshot.items.filter((item) => item.kind === 'file').length,
       omissionCount: snapshot.omissions.length,
       totalFileBytes: snapshot.stats?.totalFileBytes ?? 0,
-      entries: entries.map(entrySummary),
+      entries: inspected.entries.map(entrySummary),
       snapshot,
     },
   };

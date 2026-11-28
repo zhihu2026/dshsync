@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { itemFingerprint, sha256Digest } from '../../src/snapshot/index.mjs';
+import { itemFingerprint, sha256Digest, snapshotEntries } from '../../src/snapshot/index.mjs';
+import { packSnapshot } from '../../src/vault/index.mjs';
+import { createLocalBackupService, versionFileName } from '../../src/backup/index.mjs';
 
 export const PASSPHRASE = 'm11 independent backup passphrase 7c1d';
 export const DSH_VERSION = '0.2.2-rc.5';
@@ -124,4 +127,68 @@ export async function snapshotTree(root, files) {
     await writeText(join(root, path), text);
   }
   return result;
+}
+
+export async function makeCaptureProfile(t, label = 'capture') {
+  const home = await makeTemp(t, label);
+  const dshHome = join(home, 'dsh');
+  const agentsHome = join(home, 'agents');
+  const profileDir = join(dshHome, 'profiles', 'desktop');
+  await mkdir(profileDir, { recursive: true });
+  await mkdir(agentsHome, { recursive: true });
+  await writeJson(join(profileDir, 'package.json'), {
+    name: 'dsh-profile-desktop',
+    private: true,
+    dependencies: {},
+    dsh: { profile: { bundles: [] } },
+  });
+  const setAgents = async (text) => {
+    await writeText(join(agentsHome, 'AGENTS.md'), text);
+  };
+  await setAgents('# Agents\n\nPortable test instructions.\n');
+  return {
+    home,
+    dshHome,
+    agentsHome,
+    profileDir,
+    setAgents,
+    captureOptions: {
+      profileDir,
+      dshHome,
+      agentsHome,
+      hostCwd: home,
+      hostHome: home,
+    },
+  };
+}
+
+export async function makeBackupService(t, options = {}) {
+  const root = await makeTemp(t, 'service');
+  const directory = join(root, 'dedicated backups');
+  await mkdir(directory);
+  const clock = { current: options.start ?? Date.parse('2026-11-28T06:00:00Z') };
+  const service = await createLocalBackupService({
+    directory,
+    passphrase: options.passphrase ?? PASSPHRASE,
+    dshVersion: options.dshVersion ?? DSH_VERSION,
+    settings: options.settings,
+    now: () => new Date(clock.current),
+    lockWaitMs: options.lockWaitMs,
+    syncDirectory: options.syncDirectory,
+  });
+  return { root, directory, clock, service };
+}
+
+export async function installArchive(directory, {
+  snapshot,
+  passphrase = PASSPHRASE,
+  createdAt = new Date('2026-11-28T05:00:00Z'),
+  sequence = 1,
+}) {
+  const bytes = packSnapshot(snapshotEntries(snapshot), passphrase);
+  const digest8 = createHash('sha256').update(bytes).digest('hex').slice(0, 8);
+  const id = versionFileName({ createdAt, sequence, digest8 });
+  const path = join(directory, id);
+  await writeBytes(path, bytes, 0o600);
+  return { id, path, bytes, digest8 };
 }

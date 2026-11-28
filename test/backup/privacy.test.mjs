@@ -19,6 +19,7 @@ import {
   CANARY,
   DSH_VERSION,
   PASSPHRASE,
+  makeCaptureProfile,
   makeSnapshot,
   makeTemp,
   scanEntries,
@@ -65,7 +66,11 @@ async function makeBackups(t, label = 'm11-backups') {
   const root = await makeTemp(t, label);
   const directory = join(root, 'selected backup folder');
   await mkdir(directory);
-  const service = await createLocalBackupService({ directory, passphrase: PASSPHRASE });
+  const service = await createLocalBackupService({
+    directory,
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
   return { root, directory, service };
 }
 
@@ -95,7 +100,6 @@ test('synthetic API key, login and private Profile markers never enter a backup 
     profileDir: fixture.profileDir,
     dshHome: fixture.dshHome,
     agentsHome: fixture.agentsHome,
-    dshVersion: DSH_VERSION,
     hostCwd: fixture.home,
     hostHome: fixture.home,
     privatePaths: [fixture.privateDir],
@@ -144,8 +148,9 @@ test('synthetic API key, login and private Profile markers never enter a backup 
 
 test('exported archive stays sealed, portable and independently reopenable', async (t) => {
   const { directory, service } = await makeBackups(t);
-  const snapshot = makeSnapshot({ agentsText: '# Export me\n' });
-  const version = await service.backupNow({ snapshot });
+  const profile = await makeCaptureProfile(t);
+  await profile.setAgents('# Export me\n');
+  const version = await service.captureAndBackup(profile.captureOptions);
 
   const exported = await service.exportVersion(version.id);
   assert.equal(exported.filename, version.id);
@@ -171,7 +176,8 @@ test('exported archive stays sealed, portable and independently reopenable', asy
     dshVersion: DSH_VERSION,
   });
   assert.equal(revalidated.ok, true);
-  assert.deepEqual(revalidated.preview.snapshot.items, snapshot.items);
+  const opened = await service.openVersion(version.id);
+  assert.deepEqual(revalidated.preview.snapshot.items, opened.snapshot.items);
 });
 
 test('wrong passphrase, DSH mismatch and malformed archives never yield an apply plan', async (t) => {
@@ -270,6 +276,10 @@ test('a valid import returns only a preview and never writes the target profile'
   assert.equal(result.code, 'ok');
   assert.deepEqual(result.issues, []);
   assert.equal(result.applyPlan, null);
+  const viaService = await service.validateImport(archive);
+  assert.equal(viaService.ok, true);
+  assert.equal(viaService.applyPlan, null);
+  assert.equal(viaService.preview.itemCount, snapshot.items.length);
   assert.equal(result.preview.format, 'dshsync/snapshot@1');
   assert.equal(result.preview.source.dshVersion, DSH_VERSION);
   assert.equal(result.preview.itemCount, snapshot.items.length);

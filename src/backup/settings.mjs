@@ -67,6 +67,12 @@ export function validateBackupSettings(value = undefined) {
   return Object.freeze({ enabled, frequency, retain });
 }
 
+export function settingsEqual(left, right) {
+  return left.enabled === right.enabled
+    && left.frequency === right.frequency
+    && left.retain === right.retain;
+}
+
 export function backupIntervalMs(frequency) {
   return INTERVALS[normalizeFrequency(frequency)];
 }
@@ -87,9 +93,9 @@ export function normalizeTime(value, name) {
 }
 
 /**
- * Pure cadence seam. The first run after enabling is due immediately; after
- * that a run is due only once the whole interval has elapsed since the newest
- * committed version. Nothing here reads a clock or schedules work.
+ * Pure cadence seam. With no prior valid version the next tick is due
+ * immediately; with a prior manual or automatic version it is due one whole
+ * interval after that version. Nothing here reads a clock or schedules work.
  */
 export function planBackupSchedule({ settings, now, lastBackupAt = null } = {}) {
   const current = validateBackupSettings(settings);
@@ -144,13 +150,17 @@ export function planBackupSchedule({ settings, now, lastBackupAt = null } = {}) 
   };
 }
 
-export async function readBackupSettings(directory) {
+/**
+ * Settings ownership is part of the folder contract: a foreign or malformed
+ * `backup-settings.json` is never adopted and never overwritten.
+ */
+export async function loadBackupSettings(directory) {
   const path = join(directory, BACKUP_SETTINGS_FILE);
   let text;
   try {
     text = await readFile(path, 'utf8');
   } catch (error) {
-    if (error?.code === 'ENOENT') return DEFAULT_BACKUP_SETTINGS;
+    if (error?.code === 'ENOENT') return { found: false, settings: DEFAULT_BACKUP_SETTINGS };
     throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings could not be read', {
       cause: error?.code,
     });
@@ -162,15 +172,19 @@ export async function readBackupSettings(directory) {
     throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings are not valid JSON');
   }
   if (!isPlainObject(raw) || raw.schema !== BACKUP_SETTINGS_SCHEMA) {
-    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings schema is not supported');
+    throw new BackupError('INVALID_SETTINGS_FILE', 'backup settings schema is not owned by this service');
   }
   try {
-    return validateBackupSettings(raw.settings);
+    return { found: true, settings: validateBackupSettings(raw.settings) };
   } catch (error) {
     throw new BackupError('INVALID_SETTINGS_FILE', `backup settings are invalid: ${error.message}`, {
       cause: error.code,
     });
   }
+}
+
+export async function readBackupSettings(directory) {
+  return (await loadBackupSettings(directory)).settings;
 }
 
 export async function writeBackupSettings(directory, settings) {
@@ -179,6 +193,7 @@ export async function writeBackupSettings(directory, settings) {
     `${JSON.stringify({ schema: BACKUP_SETTINGS_SCHEMA, settings: validated }, null, 2)}\n`,
     'utf8',
   );
+  await loadBackupSettings(directory);
   await replaceFileDurable(join(directory, BACKUP_SETTINGS_FILE), body, { mode: 0o600 });
   return validated;
 }

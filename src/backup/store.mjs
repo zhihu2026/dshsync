@@ -1,19 +1,23 @@
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { publishFileExclusive, syncDirectory } from './atomic.mjs';
+import { classifyBackupArchive, MAX_BACKUP_ARCHIVE_BYTES } from './classify.mjs';
 import { BackupError } from './errors.mjs';
-import {
-  digestPrefix,
-  formatVersionTimestamp,
-  parseVersionId,
-  sha256Hex,
-  versionFileName,
-} from './versions.mjs';
+import { digestPrefix, formatVersionTimestamp, parseVersionId, sha256Hex, versionFileName } from './versions.mjs';
 
-const SEAL_MAGIC = Buffer.from('DSHSEAL1', 'ascii');
+const LOCK_NAME = '.dshsync-backup.lock';
+const CLASSIFICATION_LIMIT = 200;
+const STALE_LOCK_MS = 120000;
+const DEFAULT_LOCK_WAIT_MS = 1000;
+const LOCK_POLL_MS = 25;
 const MAX_SEQUENCE_ATTEMPTS = 256;
+
+function delay(milliseconds) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
 
 async function lstatOrNull(path) {
   try {
@@ -24,58 +28,99 @@ async function lstatOrNull(path) {
   }
 }
 
-async function readsSealMagic(path) {
-  const handle = await open(path, 'r');
-  try {
-    const buffer = Buffer.alloc(SEAL_MAGIC.length);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return bytesRead === buffer.length && buffer.equals(SEAL_MAGIC);
-  } finally {
-    await handle.close();
-  }
-}
-
-function fileDigestPrefix(path) {
-  return new Promise((resolve, reject) => {
-    const hash = createHash('sha256');
-    const stream = createReadStream(path);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(hash.digest('hex').slice(0, 8)));
-  });
-}
-
 function validBytes(bytes) {
   return Buffer.isBuffer(bytes) || bytes instanceof Uint8Array;
 }
 
+function classificationFailure(status, details = {}) {
+  if (status === 'locked') {
+    return new BackupError('LOCKED_ARCHIVE', 'backup version requires a different passphrase', details);
+  }
+  if (status === 'foreign') {
+    return new BackupError('FOREIGN_VERSION', 'backup version belongs to a different DSH build', details);
+  }
+  return new BackupError('CORRUPT_ARCHIVE', 'backup version failed authenticated classification', details);
+}
+
 /**
- * Device-local archive directory. Versions are positively identified by their
- * exact file name, regular-file kind and the DSHSEAL1 envelope magic; anything
- * else in the folder is left alone.
+ * Device-local archive directory. Every own-named file is classified once
+ * through the shared bounded authenticated check before list/read/export/
+ * cadence/retention decisions. Publications and retention are serialized by a
+ * same-directory lock; retention additionally requires confirmed directory
+ * fsync durability.
  */
-export function createBackupArchiveStore({ directory }) {
+export function createBackupArchiveStore({
+  directory,
+  classify = classifyBackupArchive,
+  lockWaitMs = DEFAULT_LOCK_WAIT_MS,
+  syncDirectory: syncImpl = syncDirectory,
+} = {}) {
   if (typeof directory !== 'string' || directory.length === 0) {
     throw new BackupError('INVALID_DIRECTORY', 'backup directory is required');
+  }
+  if (typeof classify !== 'function') {
+    throw new BackupError('INVALID_CLASSIFIER', 'backup archive classifier is required');
+  }
+  if (!Number.isSafeInteger(lockWaitMs) || lockWaitMs < 0) {
+    throw new BackupError('INVALID_OPTION', 'lockWaitMs must be a non-negative integer');
+  }
+
+  const lockPath = join(directory, LOCK_NAME);
+
+  async function acquireCoordinator() {
+    const token = randomBytes(16).toString('hex');
+    const deadline = Date.now() + lockWaitMs;
+    let recovered = false;
+    while (true) {
+      let handle;
+      try {
+        handle = await open(lockPath, 'wx', 0o600);
+        try {
+          await handle.writeFile(`${token}\n`);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        return {
+          token,
+          recovered,
+          async release() {
+            try {
+              const text = await readFile(lockPath, 'utf8');
+              if (text.trim() === token) await unlink(lockPath);
+            } catch {
+              // A missing or replaced lock cannot be removed safely; a later
+              // stale-lock pass will recover it.
+            }
+          },
+        };
+      } catch (error) {
+        if (handle !== undefined) await handle.close().catch(() => {});
+        if (error?.code !== 'EEXIST') throw error;
+        const info = await lstatOrNull(lockPath);
+        if (info !== null && Date.now() - info.mtimeMs > STALE_LOCK_MS) {
+          await unlink(lockPath).catch(() => {});
+          recovered = true;
+          continue;
+        }
+        if (Date.now() >= deadline) return null;
+        await delay(LOCK_POLL_MS);
+      }
+    }
   }
 
   async function list() {
     const dirents = await readdir(directory, { withFileTypes: true });
-    const entries = [];
+    const candidates = [];
     for (const dirent of dirents) {
+      if (dirent.name === LOCK_NAME) continue;
       const parsed = parseVersionId(dirent.name);
       if (parsed === null) continue;
       if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
       const path = join(directory, dirent.name);
       const info = await lstatOrNull(path);
       if (info === null || !info.isFile()) continue;
-      let status = 'corrupt';
-      try {
-        status = (await readsSealMagic(path)) ? 'ok' : 'corrupt';
-      } catch {
-        status = 'corrupt';
-      }
-      entries.push({
+      candidates.push({
         id: dirent.name,
         path,
         createdAt: parsed.createdAt,
@@ -83,12 +128,39 @@ export function createBackupArchiveStore({ directory }) {
         sequence: parsed.sequence,
         digest8: parsed.digest8,
         sizeBytes: info.size,
-        status,
       });
     }
-    entries.sort((left, right) => (
+    candidates.sort((left, right) => (
       right.createdAt - left.createdAt || right.sequence - left.sequence
     ));
+
+    const entries = [];
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      if (index >= CLASSIFICATION_LIMIT) {
+        entries.push({ ...candidate, status: 'unclassified', reason: 'classification-limit' });
+        continue;
+      }
+      if (candidate.sizeBytes > MAX_BACKUP_ARCHIVE_BYTES) {
+        entries.push({ ...candidate, status: 'corrupt', reason: 'archive-too-large' });
+        continue;
+      }
+      let bytes;
+      try {
+        bytes = await readFile(candidate.path);
+      } catch {
+        entries.push({ ...candidate, status: 'corrupt', reason: 'unreadable' });
+        continue;
+      }
+      const classification = await classify({ bytes, name: candidate.id });
+      entries.push({
+        ...candidate,
+        sizeBytes: bytes.length,
+        status: classification.status,
+        reason: classification.reason,
+        ...classification.dshVersion === undefined ? {} : { dshVersion: classification.dshVersion },
+      });
+    }
     return entries;
   }
 
@@ -105,14 +177,11 @@ export function createBackupArchiveStore({ directory }) {
     return sequence;
   }
 
-  async function write(bytes, { createdAt } = {}) {
+  async function publish(bytes, { createdAt }) {
     if (!validBytes(bytes)) {
       throw new BackupError('INVALID_ARCHIVE', 'backup archive bytes must be a Buffer or Uint8Array');
     }
     const body = Buffer.from(bytes);
-    if (body.length < SEAL_MAGIC.length || !body.subarray(0, SEAL_MAGIC.length).equals(SEAL_MAGIC)) {
-      throw new BackupError('INVALID_ARCHIVE', 'backup archive must be a DSHSEAL1 sealed envelope');
-    }
     if (!(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())) {
       throw new BackupError('INVALID_TIME', 'backup creation time must be a valid Date');
     }
@@ -123,7 +192,10 @@ export function createBackupArchiveStore({ directory }) {
       const id = versionFileName({ createdAt, sequence, digest8 });
       const path = join(directory, id);
       try {
-        await publishFileExclusive(path, body, { mode: 0o600 });
+        const durability = await publishFileExclusive(path, body, {
+          mode: 0o600,
+          syncDirectory: syncImpl,
+        });
         return {
           id,
           path,
@@ -132,6 +204,7 @@ export function createBackupArchiveStore({ directory }) {
           digest8,
           envelopeSha256: digest,
           sizeBytes: body.length,
+          durability,
         };
       } catch (error) {
         if (error?.code !== 'EEXIST') throw error;
@@ -141,6 +214,62 @@ export function createBackupArchiveStore({ directory }) {
     throw new BackupError('BACKUP_NAME_EXHAUSTED', 'could not find a free backup version name');
   }
 
+  async function pruneOwned(retain) {
+    if (!Number.isSafeInteger(retain) || retain < 1) {
+      throw new BackupError('INVALID_RETENTION', 'backup retention must be a positive integer');
+    }
+    const entries = await list();
+    if (entries.some((entry) => entry.status === 'unclassified')) {
+      return { pruned: [], retained: 0, failures: [], skipped: 'classification-limit' };
+    }
+    const identified = entries.filter((entry) => entry.status === 'ok');
+    const kept = identified.slice(0, retain);
+    const removed = identified.slice(retain);
+    const pruned = [];
+    const failures = [];
+    for (const entry of removed) {
+      try {
+        await unlink(entry.path);
+        pruned.push(entry.id);
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        failures.push({ id: entry.id, code: error?.code ?? 'UNKNOWN' });
+      }
+    }
+    if (pruned.length > 0) {
+      try {
+        await syncImpl(directory);
+      } catch {
+        // The commit is already durable; a failed deletion fsync is reported
+        // as a bounded failure instead of rolling back the new version.
+      }
+    }
+    return { pruned, retained: kept.length, failures, skipped: null };
+  }
+
+  async function commit(bytes, { createdAt, retain }) {
+    const guard = await acquireCoordinator();
+    if (guard === null) {
+      throw new BackupError('BACKUP_BUSY', 'another backup writer holds the folder coordinator');
+    }
+    try {
+      const record = await publish(bytes, { createdAt });
+      let prune = { pruned: [], retained: 0, failures: [] };
+      let skipped = null;
+      if (!record.durability.durable) {
+        skipped = 'durability-unconfirmed';
+      } else if (guard.recovered) {
+        skipped = 'coordinator-recovered';
+      } else {
+        prune = await pruneOwned(retain);
+        skipped = prune.skipped;
+      }
+      return { record, durability: record.durability, prune, skipped };
+    } finally {
+      await guard.release();
+    }
+  }
+
   async function readEnvelope(id) {
     const parsed = parseVersionId(id);
     if (parsed === null) {
@@ -148,22 +277,32 @@ export function createBackupArchiveStore({ directory }) {
     }
     const path = join(directory, id);
     const info = await lstatOrNull(path);
-    if (info === null || !info.isFile()) {
+    if (info === null || !info.isFile() || info.isSymbolicLink()) {
       throw new BackupError('UNKNOWN_VERSION', 'backup version does not exist', { id });
     }
-    if (info.isSymbolicLink()) {
-      throw new BackupError('UNKNOWN_VERSION', 'backup version must be a regular file', { id });
+    if (info.size > MAX_BACKUP_ARCHIVE_BYTES) {
+      throw new BackupError('CORRUPT_ARCHIVE', 'backup version exceeds the sealed envelope bound', {
+        id,
+        reason: 'archive-too-large',
+      });
     }
     const bytes = await readFile(path);
-    if (bytes.length < SEAL_MAGIC.length || !bytes.subarray(0, SEAL_MAGIC.length).equals(SEAL_MAGIC)) {
-      throw new BackupError('CORRUPT_ARCHIVE', 'backup version is not a sealed DSHSEAL1 archive', { id });
+    const classification = await classify({ bytes, name: id });
+    if (classification.status !== 'ok') {
+      throw classificationFailure(classification.status, {
+        id,
+        reason: classification.reason,
+        ...classification.dshVersion === undefined ? {} : { actualDshVersion: classification.dshVersion },
+      });
     }
     return {
       ...parsed,
       path,
       bytes,
-      envelopeSha256: sha256Hex(bytes),
       sizeBytes: bytes.length,
+      envelopeSha256: classification.envelopeSha256,
+      snapshot: classification.snapshot,
+      entries: classification.entries,
     };
   }
 
@@ -179,40 +318,6 @@ export function createBackupArchiveStore({ directory }) {
     };
   }
 
-  async function prune(retain) {
-    if (!Number.isSafeInteger(retain) || retain < 1) {
-      throw new BackupError('INVALID_RETENTION', 'backup retention must be a positive integer');
-    }
-    const entries = await list();
-    const identified = [];
-    for (const entry of entries) {
-      if (entry.status !== 'ok') continue;
-      let actualDigest;
-      try {
-        actualDigest = await fileDigestPrefix(entry.path);
-      } catch {
-        continue;
-      }
-      if (actualDigest !== entry.digest8) continue;
-      identified.push(entry);
-    }
-    const kept = identified.slice(0, retain);
-    const removed = identified.slice(retain);
-    const pruned = [];
-    const failures = [];
-    for (const entry of removed) {
-      try {
-        await unlink(entry.path);
-        pruned.push(entry.id);
-      } catch (error) {
-        if (error?.code === 'ENOENT') continue;
-        failures.push({ id: entry.id, code: error?.code ?? 'UNKNOWN' });
-      }
-    }
-    if (pruned.length > 0) await syncDirectory(directory);
-    return { pruned, retained: kept.length, failures };
-  }
-
   async function latestCreatedAt() {
     const entries = await list();
     const valid = entries.find((entry) => entry.status === 'ok');
@@ -222,10 +327,9 @@ export function createBackupArchiveStore({ directory }) {
   return Object.freeze({
     directory,
     list,
-    write,
+    commit,
     readEnvelope,
     exportVersion,
-    prune,
     latestCreatedAt,
   });
 }

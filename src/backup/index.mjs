@@ -7,8 +7,10 @@ export {
   BACKUP_SETTINGS_SCHEMA,
   DEFAULT_BACKUP_SETTINGS,
   backupIntervalMs,
+  loadBackupSettings,
   planBackupSchedule,
   readBackupSettings,
+  settingsEqual,
   validateBackupSettings,
   writeBackupSettings,
 } from './settings.mjs';
@@ -23,4 +25,4 @@ export {
 
 export { createBackupArchiveStore } from './store.mjs';
 export { validateBackupImport } from './import.mjs';
-export { createLocalBackupService } from './service.mjs';
+export { createLocalBackupService, validateBackupDirectory } from './service.mjs';

@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -8,11 +7,10 @@ import {
   DEFAULT_BACKUP_SETTINGS,
   createLocalBackupService,
   readBackupSettings,
-  versionFileName,
+  validateBackupDirectory,
 } from '../../src/backup/index.mjs';
 import {
   inspectSealHeader,
-  packSnapshot,
   readZip,
   unseal,
 } from '../../src/vault/index.mjs';
@@ -20,9 +18,11 @@ import { snapshotEntries } from '../../src/snapshot/index.mjs';
 import {
   DSH_VERSION,
   PASSPHRASE,
+  installArchive,
+  makeBackupService,
+  makeCaptureProfile,
   makeSnapshot,
   makeTemp,
-  writeBytes,
   writeText,
 } from './helpers.mjs';
 
@@ -43,71 +43,58 @@ async function exists(path) {
   }
 }
 
-async function makeService(t, options = {}) {
-  const root = await makeTemp(t);
-  const directory = join(root, 'DSHSYNC backups');
-  await mkdir(directory);
-  const clock = { current: BASE_TIME };
-  const service = await createLocalBackupService({
-    directory,
-    passphrase: PASSPHRASE,
-    settings: options.settings,
-    now: () => new Date(clock.current),
-  });
-  return { root, directory, service, clock };
-}
-
 async function archiveNames(directory) {
   const names = await readdir(directory);
   return names.filter((name) => name.endsWith('.dshbackup')).sort();
 }
 
-test('backup now writes one sealed portable archive a fresh service can reopen', async (t) => {
-  const { directory, service } = await makeService(t);
-  const snapshot = makeSnapshot();
-  const version = await service.backupNow({ snapshot });
+test('capture and backup writes one sealed portable archive a fresh service can reopen', async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const { directory, service } = await makeBackupService(t);
+  const version = await service.captureAndBackup(profile.captureOptions);
 
   assert.equal(dirname(version.path), directory);
   assert.match(version.id, /^dshsync-backup-\d{8}T\d{6}Z-\d{4,}-[0-9a-f]{8}\.dshbackup$/);
   assert.equal(version.dshVersion, DSH_VERSION);
-  assert.equal(version.itemCount, snapshot.items.length);
-  assert.equal(version.fileCount, snapshot.stats.fileCount);
+  assert.equal(version.itemCount > 0, true);
+  assert.equal(version.durable, true);
+  assert.equal(version.retention.skipped, null);
 
   const raw = await readFile(version.path);
   assert.equal(raw.subarray(0, 8).toString('ascii'), 'DSHSEAL1');
   assert.equal(inspectSealHeader(raw).cipher, 'AES-256-GCM');
   const entries = readZip(unseal(raw, PASSPHRASE));
-  assert.deepEqual(entries.map((entry) => entry.path), [
-    'snapshot.json',
-    'files/instruction/agents-home/AGENTS.md',
-  ]);
+  assert.equal(entries[0].path, 'snapshot.json');
+  const agents = entries.find((entry) => entry.path === 'files/instruction/agents-home/AGENTS.md');
   assert.equal(
-    Buffer.from(entries[1].data).toString('utf8'),
-    '# Agents\n\nPortable instructions only.\n',
+    Buffer.from(agents.data).toString('utf8'),
+    '# Agents\n\nPortable test instructions.\n',
   );
   assert.deepEqual(await archiveNames(directory), [version.id]);
 
-  const recreated = await createLocalBackupService({ directory, passphrase: PASSPHRASE });
+  const recreated = await createLocalBackupService({
+    directory,
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
   const listed = await recreated.listVersions();
   assert.equal(listed.length, 1);
   assert.equal(listed[0].id, version.id);
   assert.equal(listed[0].status, 'ok');
   assert.equal(listed[0].sizeBytes, raw.length);
-  assert.equal(listed[0].createdAtIso, version.createdAtIso);
 
   const opened = await recreated.openVersion(version.id);
-  assert.deepEqual(opened.snapshot.items, snapshot.items);
   assert.equal(opened.snapshot.source.dshVersion, DSH_VERSION);
   assert.equal(opened.metadata.id, version.id);
-  assert.equal(opened.metadata.itemCount, snapshot.items.length);
+  assert.equal(opened.metadata.itemCount, version.itemCount);
   assert.equal(opened.metadata.schema, 'dshsync/snapshot@1');
 });
 
 test('identical content in the same second never overwrites an existing version', async (t) => {
-  const { directory, service } = await makeService(t);
-  const snapshot = makeSnapshot();
-  const first = await service.backupNow({ snapshot });
-  const second = await service.backupNow({ snapshot });
+  const profile = await makeCaptureProfile(t);
+  const { directory, service } = await makeBackupService(t);
+  const first = await service.captureAndBackup(profile.captureOptions);
+  const second = await service.captureAndBackup(profile.captureOptions);
 
   assert.notEqual(first.id, second.id);
   assert.equal(first.createdAtIso, second.createdAtIso);
@@ -117,8 +104,9 @@ test('identical content in the same second never overwrites an existing version'
 });
 
 test('list reports corrupt own-named files but never touches foreign files', async (t) => {
-  const { directory, service } = await makeService(t);
-  const version = await service.backupNow({ snapshot: makeSnapshot() });
+  const profile = await makeCaptureProfile(t);
+  const { directory, service } = await makeBackupService(t);
+  const version = await service.captureAndBackup(profile.captureOptions);
 
   await writeText(join(directory, 'notes.txt'), 'keep me\n');
   await writeText(join(directory, 'dshsync-backup-lookalike.txt'), 'keep me too\n');
@@ -135,7 +123,8 @@ test('list reports corrupt own-named files but never touches foreign files', asy
 });
 
 test('retention keeps the newest 3 identified versions and preserves everything else', async (t) => {
-  const { directory, service, clock } = await makeService(t, {
+  const profile = await makeCaptureProfile(t);
+  const { directory, service, clock } = await makeBackupService(t, {
     settings: { enabled: false, frequency: 'off', retain: 3 },
   });
   await writeText(join(directory, 'user-notes.md'), 'unrelated\n');
@@ -146,8 +135,9 @@ test('retention keeps the newest 3 identified versions and preserves everything 
 
   const versions = [];
   for (let index = 0; index < 5; index += 1) {
+    await profile.setAgents(`# Agents ${index}\n`);
     clock.current = BASE_TIME + index * HOUR;
-    versions.push(await service.backupNow({ snapshot: makeSnapshot({ agentsText: `# Agents ${index}\n` }) }));
+    versions.push(await service.captureAndBackup(profile.captureOptions));
   }
 
   const listed = await service.listVersions();
@@ -164,30 +154,28 @@ test('retention keeps the newest 3 identified versions and preserves everything 
 });
 
 test('disabled scheduling never captures, never prunes and leaves every old version intact', async (t) => {
-  const { service, clock } = await makeService(t, {
+  const profile = await makeCaptureProfile(t);
+  const { service, clock } = await makeBackupService(t, {
     settings: { enabled: false, frequency: '6h', retain: 30 },
   });
   const versions = [];
   for (let index = 0; index < 4; index += 1) {
+    await profile.setAgents(`# Agents ${index}\n`);
     clock.current = BASE_TIME + index * HOUR;
-    versions.push(await service.backupNow({ snapshot: makeSnapshot({ agentsText: `# Agents ${index}\n` }) }));
+    versions.push(await service.captureAndBackup(profile.captureOptions));
   }
-  let captureCalls = 0;
-  const capture = async () => {
-    captureCalls += 1;
-    return makeSnapshot({ agentsText: '# never\n' });
-  };
 
-  const disabled = await service.runScheduledBackup({ capture });
-  assert.equal(captureCalls, 0);
+  const disabled = await service.runScheduledBackup({ captureOptions: profile.captureOptions });
   assert.equal(disabled.ran, false);
   assert.equal(disabled.reason, 'disabled');
   assert.equal((await service.listVersions()).length, 4);
   for (const version of versions) assert.equal(await exists(version.path), true);
 
   await service.updateSettings({ enabled: true, frequency: '6h' });
-  const early = await service.runScheduledBackup({ capture, now: BASE_TIME + 3 * HOUR + 10 * 60 * 1000 });
-  assert.equal(captureCalls, 0);
+  const early = await service.runScheduledBackup({
+    captureOptions: profile.captureOptions,
+    now: BASE_TIME + 3 * HOUR + 10 * 60 * 1000,
+  });
   assert.equal(early.ran, false);
   assert.equal(early.reason, 'not-due');
   assert.equal((await service.listVersions()).length, 4);
@@ -195,16 +183,17 @@ test('disabled scheduling never captures, never prunes and leaves every old vers
 });
 
 test('a failed write keeps the previous archive and leaves no temporary file', async (t) => {
-  const { directory, service, clock } = await makeService(t, {
+  const profile = await makeCaptureProfile(t);
+  const { directory, service, clock } = await makeBackupService(t, {
     settings: { enabled: true, frequency: 'off', retain: 3 },
   });
   clock.current = BASE_TIME;
-  const first = await service.backupNow({ snapshot: makeSnapshot() });
+  const first = await service.captureAndBackup(profile.captureOptions);
 
   await chmod(directory, 0o500);
   try {
     clock.current = BASE_TIME + HOUR;
-    await assert.rejects(service.backupNow({ snapshot: makeSnapshot({ agentsText: '# second\n' }) }));
+    await assert.rejects(service.captureAndBackup(profile.captureOptions));
   } finally {
     await chmod(directory, 0o700);
   }
@@ -213,18 +202,16 @@ test('a failed write keeps the previous archive and leaves no temporary file', a
   const leftovers = (await readdir(directory)).filter((name) => name.startsWith('.'));
   assert.deepEqual(leftovers, []);
 
-  await assert.rejects(service.backupNow({
-    snapshot: {
-      ...makeSnapshot(),
-      items: [{ key: 'mystery:item', kind: 'mystery', category: 'mystery', value: 1, fingerprint: 'x' }],
-    },
-  }));
+  await assert.rejects(
+    service.captureAndBackup({ ...profile.captureOptions, policy: 'widened' }),
+    isBackupError('INVALID_CAPTURE_OPTIONS'),
+  );
   assert.equal((await service.listVersions()).length, 1);
   assert.equal(await exists(first.path), true);
 });
 
 test('settings persist in the backup folder without passphrase or WebDAV state', async (t) => {
-  const { root, directory, service } = await makeService(t);
+  const { root, directory, service } = await makeBackupService(t);
   assert.deepEqual(service.settings, DEFAULT_BACKUP_SETTINGS);
 
   const updated = await service.updateSettings({ enabled: true, frequency: '1d', retain: 14 });
@@ -239,7 +226,11 @@ test('settings persist in the backup folder without passphrase or WebDAV state',
   assert.deepEqual(raw.settings, { enabled: true, frequency: '1d', retain: 14 });
   assert.equal((await stat(settingsPath)).mode & 0o077, 0);
 
-  const recreated = await createLocalBackupService({ directory, passphrase: PASSPHRASE });
+  const recreated = await createLocalBackupService({
+    directory,
+    passphrase: PASSPHRASE,
+    dshVersion: DSH_VERSION,
+  });
   assert.deepEqual(recreated.settings, { enabled: true, frequency: '1d', retain: 14 });
 
   const emptyDirectory = join(root, 'empty');
@@ -248,74 +239,74 @@ test('settings persist in the backup folder without passphrase or WebDAV state',
 
   await writeText(settingsPath, '{not json');
   await assert.rejects(
-    createLocalBackupService({ directory, passphrase: PASSPHRASE }),
+    createLocalBackupService({ directory, passphrase: PASSPHRASE, dshVersion: DSH_VERSION }),
     isBackupError('INVALID_SETTINGS_FILE'),
   );
 });
 
-test('refuses a non-dedicated folder, missing folder and missing passphrase', async (t) => {
+test('refuses a non-dedicated folder, missing folder and missing identity inputs', async (t) => {
   const root = await makeTemp(t);
   const existing = join(root, 'existing');
   await mkdir(existing);
 
+  await assert.rejects(validateBackupDirectory('relative/backups'), isBackupError('INVALID_DIRECTORY'));
+  await assert.rejects(validateBackupDirectory('/'), isBackupError('INVALID_DIRECTORY'));
+  await assert.rejects(validateBackupDirectory(join(root, 'missing')), isBackupError('INVALID_DIRECTORY'));
+  assert.equal(await validateBackupDirectory(existing), existing);
+
   await assert.rejects(
-    createLocalBackupService({ directory: 'relative/backups', passphrase: PASSPHRASE }),
+    createLocalBackupService({ directory: 'relative/backups', passphrase: PASSPHRASE, dshVersion: DSH_VERSION }),
     isBackupError('INVALID_DIRECTORY'),
   );
   await assert.rejects(
-    createLocalBackupService({ directory: '/', passphrase: PASSPHRASE }),
+    createLocalBackupService({ directory: join(root, 'missing'), passphrase: PASSPHRASE, dshVersion: DSH_VERSION }),
     isBackupError('INVALID_DIRECTORY'),
   );
   await assert.rejects(
-    createLocalBackupService({ directory: join(root, 'missing'), passphrase: PASSPHRASE }),
-    isBackupError('INVALID_DIRECTORY'),
-  );
-  await assert.rejects(
-    createLocalBackupService({ directory: existing, passphrase: '' }),
+    createLocalBackupService({ directory: existing, passphrase: '', dshVersion: DSH_VERSION }),
     isBackupError('INVALID_PASSPHRASE'),
+  );
+  await assert.rejects(
+    createLocalBackupService({ directory: existing, passphrase: PASSPHRASE }),
+    isBackupError('INVALID_DSH_VERSION'),
   );
 });
 
 test('a due scheduled run captures once, commits and waits for the next interval', async (t) => {
-  const { directory, service, clock } = await makeService(t, {
+  const profile = await makeCaptureProfile(t);
+  const { directory, service, clock } = await makeBackupService(t, {
     settings: { enabled: true, frequency: '1h', retain: 7 },
   });
-  let captureCalls = 0;
-  const capture = async () => {
-    captureCalls += 1;
-    return makeSnapshot({ agentsText: `# scheduled ${captureCalls}\n` });
-  };
-
-  const first = await service.runScheduledBackup({ capture, now: BASE_TIME });
-  assert.equal(captureCalls, 1);
+  const first = await service.runScheduledBackup({ captureOptions: profile.captureOptions, now: BASE_TIME });
   assert.equal(first.ran, true);
-  assert.equal(first.reason, 'due');
+  assert.equal(first.version.createdAtIso, new Date(BASE_TIME).toISOString());
   assert.equal(first.nextDueAt, BASE_TIME + HOUR);
   assert.equal((await service.listVersions()).length, 1);
 
   clock.current = BASE_TIME + 30 * 60 * 1000;
-  const early = await service.runScheduledBackup({ capture, now: clock.current });
-  assert.equal(captureCalls, 1);
+  const early = await service.runScheduledBackup({ captureOptions: profile.captureOptions, now: clock.current });
   assert.equal(early.ran, false);
   assert.equal(early.reason, 'not-due');
 
   clock.current = BASE_TIME + 90 * 60 * 1000;
-  const due = await service.runScheduledBackup({ capture, now: clock.current });
-  assert.equal(captureCalls, 2);
+  const due = await service.runScheduledBackup({ captureOptions: profile.captureOptions, now: clock.current });
   assert.equal(due.ran, true);
+  assert.equal(due.nextDueAt, clock.current + HOUR);
   const names = await archiveNames(directory);
   assert.equal(names.length, 2);
   assert.ok(due.version.id.length > 0);
 });
 
-test('open refuses a wrong passphrase and unknown or traversal version ids', async (t) => {
-  const { directory, service } = await makeService(t);
-  const version = await service.backupNow({ snapshot: makeSnapshot() });
+test('open refuses another passphrase and unknown or traversal version ids', async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const { directory, service } = await makeBackupService(t);
+  const version = await service.captureAndBackup(profile.captureOptions);
   const other = await createLocalBackupService({
     directory,
     passphrase: 'another independent passphrase 9b2e',
+    dshVersion: DSH_VERSION,
   });
-  await assert.rejects(other.openVersion(version.id), isBackupError('WRONG_PASSPHRASE'));
+  await assert.rejects(other.openVersion(version.id), isBackupError('LOCKED_ARCHIVE'));
   assert.equal(await exists(version.path), true);
 
   for (const id of ['../outside.dshbackup', 'notes.txt', 'dshsync-backup-20200101T000000Z-1-deadbeef.dshbackup', '']) {
@@ -328,17 +319,18 @@ test('open refuses a wrong passphrase and unknown or traversal version ids', asy
 });
 
 test('reopens an archive produced by the shared M2/M4 format, not only own writes', async (t) => {
-  const { directory, service } = await makeService(t);
+  const { directory, service } = await makeBackupService(t);
   const legacySnapshot = makeSnapshot({ agentsText: '# legacy portable archive\n' });
-  const bytes = packSnapshot(snapshotEntries(legacySnapshot), PASSPHRASE);
-  const digest8 = createHash('sha256').update(bytes).digest('hex').slice(0, 8);
-  const id = versionFileName({ createdAt: new Date('2026-01-02T03:04:05Z'), sequence: 1, digest8 });
-  await writeBytes(join(directory, id), bytes, 0o600);
+  const archive = await installArchive(directory, {
+    snapshot: legacySnapshot,
+    createdAt: new Date('2026-01-02T03:04:05Z'),
+    sequence: 1,
+  });
 
   const listed = await service.listVersions();
   assert.equal(listed.length, 1);
   assert.equal(listed[0].status, 'ok');
-  const opened = await service.openVersion(id);
+  const opened = await service.openVersion(archive.id);
   assert.deepEqual(opened.snapshot.items, legacySnapshot.items);
   assert.equal(opened.metadata.dshVersion, DSH_VERSION);
 });

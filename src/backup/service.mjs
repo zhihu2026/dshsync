@@ -1,28 +1,47 @@
 import { stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import {
-  SnapshotError,
-  captureSnapshot,
-  snapshotEntries,
-  snapshotFromEntries,
-} from '../snapshot/index.mjs';
-import { packSnapshot, unpackSnapshot } from '../vault/snapshot.mjs';
-import { SealError } from '../vault/seal.mjs';
-import { ZipError } from '../vault/zip.mjs';
+import { captureSnapshot, createPortablePolicy, snapshotEntries } from '../snapshot/index.mjs';
+import { packSnapshot } from '../vault/snapshot.mjs';
+import { classifyBackupArchive } from './classify.mjs';
 import { BackupError } from './errors.mjs';
 import { validateBackupImport } from './import.mjs';
 import {
+  DEFAULT_BACKUP_SETTINGS,
+  loadBackupSettings,
   normalizeTime,
   planBackupSchedule,
-  readBackupSettings,
+  settingsEqual,
   validateBackupSettings,
   writeBackupSettings,
 } from './settings.mjs';
+import {
+  assertCapturedSnapshotShape,
+  assertDshVersion,
+  DESKTOP_PROFILE,
+  SOURCE_OS,
+} from './shape.mjs';
 import { createBackupArchiveStore } from './store.mjs';
 
 const MAX_PASSPHRASE_BYTES = 1024;
+const CAPTURE_OPTION_KEYS = Object.freeze([
+  'profileDir',
+  'dshHome',
+  'agentsHome',
+  'inventory',
+  'pluginConfigs',
+  'approvedSourceRoots',
+  'privatePaths',
+  'hostCwd',
+  'hostHome',
+  'limits',
+  'excludePackages',
+]);
 
-async function resolveBackupDirectory(value) {
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export async function validateBackupDirectory(value) {
   if (typeof value !== 'string' || value.length === 0 || value.includes('\u0000')) {
     throw new BackupError('INVALID_DIRECTORY', 'a dedicated backup directory is required');
   }
@@ -56,53 +75,91 @@ function validatePassphrase(passphrase) {
   }
 }
 
-function toDate(value, name) {
-  const milliseconds = normalizeTime(value, name);
-  return new Date(milliseconds);
+function platformOs() {
+  if (!SOURCE_OS.includes(process.platform)) {
+    throw new BackupError('INVALID_CAPTURE_OPTIONS', `unsupported platform: ${process.platform}`);
+  }
+  return process.platform;
 }
 
-function mapOpenError(error) {
-  if (error instanceof SealError) {
-    if (error.code === 'AUTH_FAILED') {
-      return new BackupError('WRONG_PASSPHRASE', 'backup could not be opened with the configured passphrase', {
-        cause: error.code,
-      });
+function sanitizeCaptureOptions(value, dshVersion) {
+  if (value === undefined) value = {};
+  if (!isPlainObject(value)) {
+    throw new BackupError('INVALID_CAPTURE_OPTIONS', 'capture options must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!CAPTURE_OPTION_KEYS.includes(key)) {
+      throw new BackupError('INVALID_CAPTURE_OPTIONS', `capture option is not allowed: ${key}`, { key });
     }
-    return new BackupError('MALFORMED_ARCHIVE', error.message, { cause: error.code });
   }
-  if (error instanceof ZipError || error instanceof SnapshotError) {
-    return new BackupError('MALFORMED_ARCHIVE', error.message, { cause: error.code });
-  }
-  return error;
+  return {
+    ...value,
+    dshVersion,
+    policy: createPortablePolicy(),
+    os: platformOs(),
+    profile: DESKTOP_PROFILE,
+  };
 }
 
 /**
- * Device-local encrypted backup service. It stores only M4 portable snapshot
- * archives sealed with the independent passphrase; remote vault state and the
- * DSH data root are never touched. Scheduling is a purity seam: callers supply
- * the clock and invoke `runScheduledBackup`; this module never starts timers.
+ * Device-local encrypted backup service. The only writer is M11's internal
+ * trusted M4 capture; callers never supply snapshot objects, renderer profile
+ * values or policy overrides. Scheduling is a purity seam driven by the caller.
  */
 export async function createLocalBackupService(options = {}) {
-  const directory = await resolveBackupDirectory(options.directory);
+  const directory = await validateBackupDirectory(options.directory);
   validatePassphrase(options.passphrase);
   const passphrase = options.passphrase;
-  const settings = options.settings === undefined
-    ? await readBackupSettings(directory)
-    : validateBackupSettings(options.settings);
-  let currentSettings = settings;
-  const clock = typeof options.now === 'function' ? options.now : () => new Date();
-  const store = createBackupArchiveStore({ directory });
+  const dshVersion = assertDshVersion(options.dshVersion);
 
-  function currentDate() {
-    return toDate(clock(), 'now');
+  const loaded = await loadBackupSettings(directory);
+  let currentSettings;
+  if (loaded.found) {
+    currentSettings = loaded.settings;
+    if (options.settings !== undefined) {
+      const explicit = validateBackupSettings(options.settings);
+      if (!settingsEqual(explicit, currentSettings)) {
+        throw new BackupError('SETTINGS_CONFLICT', 'settings conflict with the folder-owned settings file');
+      }
+    }
+  } else {
+    currentSettings = options.settings === undefined
+      ? DEFAULT_BACKUP_SETTINGS
+      : validateBackupSettings(options.settings);
   }
 
-  async function backupNow({ snapshot } = {}) {
+  const clock = typeof options.now === 'function' ? options.now : () => new Date();
+  const store = createBackupArchiveStore({
+    directory,
+    lockWaitMs: options.lockWaitMs,
+    syncDirectory: options.syncDirectory,
+    classify: ({ bytes, name }) => classifyBackupArchive({
+      bytes,
+      name,
+      passphrase,
+      expectedDshVersion: dshVersion,
+    }),
+  });
+
+  function currentDate() {
+    return new Date(normalizeTime(clock(), 'now'));
+  }
+
+  async function capturePortable(captureOptions) {
+    const sanitized = sanitizeCaptureOptions(captureOptions, dshVersion);
+    const snapshot = await captureSnapshot(sanitized);
+    assertCapturedSnapshotShape(snapshot, { dshVersion });
     const entries = snapshotEntries(snapshot);
-    const createdAt = currentDate();
+    return { snapshot, entries };
+  }
+
+  async function writeCaptured({ snapshot, entries, createdAt }) {
     const envelope = packSnapshot(entries, passphrase);
-    const record = await store.write(envelope, { createdAt });
-    const pruned = await store.prune(currentSettings.retain);
+    const commit = await store.commit(envelope, {
+      createdAt,
+      retain: currentSettings.retain,
+    });
+    const record = commit.record;
     return Object.freeze({
       id: record.id,
       path: record.path,
@@ -110,20 +167,43 @@ export async function createLocalBackupService(options = {}) {
       createdAtIso: record.createdAtIso,
       sizeBytes: record.sizeBytes,
       envelopeSha256: record.envelopeSha256,
-      schema: snapshot.schema ?? 'dshsync/snapshot@1',
-      dshVersion: snapshot.source.dshVersion,
+      schema: snapshot.schema,
+      dshVersion,
       itemCount: snapshot.items.length,
       fileCount: snapshot.items.filter((item) => item.kind === 'file').length,
       totalFileBytes: snapshot.stats?.totalFileBytes ?? 0,
-      pruned: pruned.pruned,
-      retained: pruned.retained,
-      pruneFailures: pruned.failures,
+      durable: commit.durability.durable,
+      durability: commit.durability,
+      retention: {
+        skipped: commit.skipped,
+        pruned: commit.prune.pruned,
+        retained: commit.prune.retained,
+        failures: commit.prune.failures,
+      },
     });
   }
 
-  async function captureAndBackup(captureOptions = {}) {
-    const snapshot = await captureSnapshot(captureOptions);
-    return backupNow({ snapshot });
+  async function captureAndBackup(captureOptions) {
+    const { snapshot, entries } = await capturePortable(captureOptions);
+    return writeCaptured({ snapshot, entries, createdAt: currentDate() });
+  }
+
+  async function runScheduledBackup({ captureOptions, now, lastBackupAt } = {}) {
+    const nowMs = normalizeTime(now ?? currentDate(), 'now');
+    const last = lastBackupAt === undefined ? await store.latestCreatedAt() : lastBackupAt;
+    const plan = planBackupSchedule({ settings: currentSettings, now: nowMs, lastBackupAt: last });
+    if (!plan.due) {
+      return { ran: false, reason: plan.reason, nextDueAt: plan.nextDueAt, plan };
+    }
+    const { snapshot, entries } = await capturePortable(captureOptions);
+    const version = await writeCaptured({ snapshot, entries, createdAt: new Date(nowMs) });
+    return {
+      ran: true,
+      reason: 'due',
+      version,
+      nextDueAt: nowMs + plan.intervalMs,
+      plan,
+    };
   }
 
   async function listVersions() {
@@ -135,18 +215,14 @@ export async function createLocalBackupService(options = {}) {
       sequence: entry.sequence,
       sizeBytes: entry.sizeBytes,
       status: entry.status,
+      ...entry.reason === undefined ? {} : { reason: entry.reason },
+      ...entry.dshVersion === undefined ? {} : { dshVersion: entry.dshVersion },
     }));
   }
 
   async function openVersion(id) {
     const record = await store.readEnvelope(id);
-    let snapshot;
-    try {
-      const entries = unpackSnapshot(record.bytes, passphrase);
-      snapshot = await snapshotFromEntries(entries);
-    } catch (error) {
-      throw mapOpenError(error);
-    }
+    const snapshot = record.snapshot;
     return {
       snapshot,
       metadata: {
@@ -176,47 +252,35 @@ export async function createLocalBackupService(options = {}) {
     });
   }
 
-  async function runScheduledBackup({ capture, now, lastBackupAt } = {}) {
-    if (typeof capture !== 'function') {
-      throw new BackupError('INVALID_CAPTURE', 'scheduled backups require a capture function');
-    }
-    const nowValue = now ?? currentDate();
-    const last = lastBackupAt === undefined ? await store.latestCreatedAt() : lastBackupAt;
-    const plan = planBackupSchedule({ settings: currentSettings, now: nowValue, lastBackupAt: last });
-    if (!plan.due) {
-      return { ran: false, reason: plan.reason, nextDueAt: plan.nextDueAt, plan };
-    }
-    const snapshot = await capture();
-    const version = await backupNow({ snapshot });
-    return { ran: true, reason: 'due', version, nextDueAt: plan.nextDueAt, plan };
-  }
-
   async function updateSettings(patch) {
-    if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    if (!isPlainObject(patch)) {
       throw new BackupError('INVALID_SETTINGS', 'backup settings patch must be an object');
     }
     const next = validateBackupSettings({ ...currentSettings, ...patch });
-    await writeBackupSettings(directory, next);
-    currentSettings = next;
-    return next;
+    currentSettings = await writeBackupSettings(directory, next);
+    return currentSettings;
   }
 
-  async function validateImport(bytes, { dshVersion } = {}) {
-    return validateBackupImport(bytes, { passphrase, dshVersion });
+  async function validateImport(bytes, { dshVersion: requested } = {}) {
+    const expected = requested === undefined ? dshVersion : assertDshVersion(requested);
+    if (expected !== dshVersion) {
+      throw new BackupError('INVALID_DSH_VERSION', 'import validation must target the trusted DSH version');
+    }
+    return validateBackupImport(bytes, { passphrase, dshVersion: expected });
   }
 
   return Object.freeze({
     directory,
+    dshVersion,
     get settings() {
       return currentSettings;
     },
-    backupNow,
     captureAndBackup,
+    runScheduledBackup,
     listVersions,
     openVersion,
     exportVersion,
     planSchedule,
-    runScheduledBackup,
     updateSettings,
     validateImport,
   });

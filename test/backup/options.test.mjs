@@ -121,3 +121,24 @@ test('schedule refuses an unusable clock instead of guessing', () => {
     isBackupError('INVALID_TIME'),
   );
 });
+
+test('a recent manual version defers the first automatic run by one interval', () => {
+  const now = new Date('2026-11-28T06:00:00Z');
+  const manual = now.getTime() - 10 * 60 * 1000;
+  const afterManual = planBackupSchedule({
+    settings: { enabled: true, frequency: '1h', retain: 7 },
+    now,
+    lastBackupAt: manual,
+  });
+  assert.equal(afterManual.due, false);
+  assert.equal(afterManual.reason, 'not-due');
+  assert.equal(afterManual.nextDueAt, manual + HOUR);
+
+  const noVersion = planBackupSchedule({
+    settings: { enabled: true, frequency: '1h', retain: 7 },
+    now,
+    lastBackupAt: null,
+  });
+  assert.equal(noVersion.due, true);
+  assert.equal(noVersion.reason, 'due');
+});
