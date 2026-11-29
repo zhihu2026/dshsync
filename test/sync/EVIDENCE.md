@@ -1328,5 +1328,5 @@ stage 父目录已存在但无法容纳一次性副本（属主 mode `0500`）�
 
 ### 最终结果
 
-- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（含 r33 新增 2 条）。
+- `node --test test/desktop/*.test.mjs`：**505/505，0 失败**（含 r33 新增 2 条）。
 - 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到本次修复提交）：**331/331，0 跳过**（m36 新增 1 条）。
