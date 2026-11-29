@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { applyBuildApprovals } from './yaml.mjs'
 import { verifyStagedPackage } from './provenance.mjs'
-import { optionalText, withStageDirectory } from './util.mjs'
+import { optionalLstat, optionalText, withStageDirectory } from './util.mjs'
 
 function cleanEnvironment() {
   const environment = { ...process.env }
@@ -61,6 +61,25 @@ function lockScalarValue(raw) {
  * scalars; flow values with commas are single-quoted exactly like pnpm's
  * own emission.
  */
+/**
+ * A pnpm reference can be compound: `file:bundle.tgz(peer@file:provider.tgz)`.
+ * Every archive inside it is its own path, so each one is resolved on its own
+ * and the peer association stays exactly as pnpm wrote it.
+ */
+function resolveArchive(path, baseDir) {
+  const decoded = decodeURIComponent(path)
+  return decoded.startsWith('/') ? decoded : resolve(baseDir, decoded)
+}
+
+function resolveReference(reference, baseDir) {
+  const open = reference.indexOf('(')
+  const head = open === -1 ? reference : reference.slice(0, open)
+  const tail = open === -1 ? '' : reference.slice(open)
+  const resolvedHead = resolveArchive(head, baseDir)
+  const resolvedTail = tail.replace(/file:([^()'\"\[\]{},]+)/g, (match, path) => `file:${resolveArchive(path, baseDir)}`)
+  return resolvedHead + resolvedTail
+}
+
 export function absolutizeStagedLockfile(text, baseDir, targetDir = baseDir) {
   if (typeof text !== 'string' || typeof baseDir !== 'string' || typeof targetDir !== 'string') return text
   const rewrite = (reference, quoted) => {
@@ -68,7 +87,7 @@ export function absolutizeStagedLockfile(text, baseDir, targetDir = baseDir) {
       const resolved = reference.startsWith("'") && reference.endsWith("'")
         ? reference.slice(1, -1)
         : reference
-      const absolute = resolved.startsWith('/') ? resolved : resolve(baseDir, decodeURIComponent(resolved))
+      const absolute = resolveReference(resolved, baseDir)
       return serializeFileReference(absolute, { quoted })
     } catch { return `file:${reference}` }
   }
@@ -80,7 +99,7 @@ export function absolutizeStagedLockfile(text, baseDir, targetDir = baseDir) {
       const resolved = reference.startsWith("'") && reference.endsWith("'")
         ? reference.slice(1, -1)
         : reference
-      const absolute = resolved.startsWith('/') ? resolved : resolve(baseDir, decodeURIComponent(resolved))
+      const absolute = resolveReference(resolved, baseDir)
       return `${indent}${prefix}file:${absolute}${colon}`
     } catch { return match }
   }
@@ -130,13 +149,19 @@ function serializeFileReference(reference, { quoted }) {
 export async function stageInstall({
   profileDir, stageRoot, pnpmPath, runner, fingerprintPackage, timeoutMs,
   installPlans, removePlans = [], manifestText, requestedApprovals = [],
+  baseLockfileText, baseLockfileProvided = false, baseWorkspaceText, baseWorkspaceProvided = false,
+  refreshInstall = false,
 }) {
-  if (installPlans.length === 0 && removePlans.length === 0) {
+  if (installPlans.length === 0 && removePlans.length === 0 && !refreshInstall) {
     return { ok: true, installPlans, evidence: [], approvals: [], textChanged: false }
   }
   const currentManifest = await optionalText(join(profileDir, 'package.json'))
-  const currentLockfile = await optionalText(join(profileDir, 'pnpm-lock.yaml'))
-  const currentWorkspace = await optionalText(join(profileDir, 'pnpm-workspace.yaml'))
+  // An intermediate state is staged from the approved before-image, not from
+  // the lockfile the profile already carries.
+  // The stage inputs are the approved before-image. An absent file is an
+  // explicit absence, never a re-read of what the profile carries now.
+  const currentLockfile = baseLockfileProvided ? baseLockfileText : await optionalText(join(profileDir, 'pnpm-lock.yaml'))
+  const currentWorkspace = baseWorkspaceProvided ? baseWorkspaceText : await optionalText(join(profileDir, 'pnpm-workspace.yaml'))
   if (currentManifest === undefined) {
     return { ok: false, code: 'profile-missing', message: 'the Desktop profile has no package.json; open DeepSeek Harness once to initialize it' }
   }
@@ -213,11 +238,12 @@ export async function stageInstall({
       const value = lockScalarValue(match[2])
       return value === stagedManifest.dependencies[importerDependency] ? `${match[1]}${JSON.stringify(relativeSpecs.get(importerDependency))}` : line
     }).join('\n')
+    const lockfileMode = await optionalLstat(join(stageDir, 'pnpm-lock.yaml')).then((info) => info?.mode & 0o777)
     return {
       ok: true, installPlans, evidence,
       approvals: requestedApprovals,
       rootManifestText: manifestText,
-      lockfileText,
+      lockfileText, lockfileMode,
       workspaceText: applyBuildApprovals(baseWorkspace, requestedApprovals, { allowAdd: true }).text,
       textChanged: lockfileText !== currentLockfile,
     }

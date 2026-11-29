@@ -637,11 +637,16 @@ test('missing, unverified, malformed and ineligible committed records do not exp
       modify(record)
       await writeFile(recordPath, JSON.stringify(record))
       const status = await tx.status()
-      assert.deepEqual(status.lastCommitted, {
+      const expected = {
         state: record.state,
         transactionId: record.id,
         committedAt: record.committedAt ?? null,
-      })
+      }
+      if (name === 'wrong pending reason'
+        || (record.ordinaryProofProtocol !== undefined && record.reason !== 'row-not-yet-addressable')) {
+        expected.proof = { verificationState: 'unverified' }
+      }
+      assert.deepEqual(status.lastCommitted, expected)
     })
   }
   await writeFile(recordPath, '{invalid json')

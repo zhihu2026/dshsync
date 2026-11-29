@@ -2,7 +2,7 @@
 // component may be a symlink except the final file, whose link is backed up
 // inside the controlled root before a regular file replaces it.
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, open, readFile, readdir, readlink, rename, rm, rmdir } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, readFile, readdir, readlink, rename, rm, rmdir } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { CREDENTIAL_PATH_NAMES } from './constants.mjs'
 import { optionalLstat, sha256, within, writeFileAtomic, writeFileAtomicBytes } from './util.mjs'
@@ -346,7 +346,7 @@ export async function applyPortableWrites(effects) {
       await rename(effect.abs, effect.prior.backupPath)
     }
     const temporary = join(dirname(effect.abs), `.${basename(effect.abs)}.dshsync-${String(process.pid)}`)
-    const handle = await open(temporary, 'wx', effect.mode)
+    const handle = await open(temporary, 'wx', 0o600)
     try {
       await handle.writeFile(effect.bytes)
       await handle.sync()
@@ -354,6 +354,7 @@ export async function applyPortableWrites(effects) {
       await handle.close()
     }
     try {
+      await chmod(temporary, effect.mode)
       await rename(temporary, effect.abs)
     } catch (error) {
       await rm(temporary, { force: true })
