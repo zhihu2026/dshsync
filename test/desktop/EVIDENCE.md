@@ -1424,6 +1424,124 @@ section is carried from reviewer-q's independent verification of product
 `39dbf29`; a new real Host smoke was not run for this offline-undo change.
 M6's pending recovery gate remains separate.
 
+## M14 — the dedicated stage parent of an exact registry install
+
+An exact registry install stages into a dedicated stage parent: a throwaway
+copy of the profile is resolved there first, and the live profile is only
+touched once the staged tree, the bundle declaration and the full content
+fingerprint all verify. The caller may hand over a path whose own directory
+does not exist yet — production supplies `join(stateDir, 'stage')` under the
+plugin state directory — and `mkdtemp` then failed with ENOENT.
+
+The throw happened inside `stageInstall`, before the transaction journal was
+written, so it escaped `apply` and reached the sync layer as a persistent
+`unexpected` outcome instead of a typed failure.
+
+### RED
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 6
+# pass 0
+# fail 6
+```
+
+The stack names the boundary exactly:
+
+```
+error: "ENOENT: no such file or directory, mkdtemp '.../home/state/stage/dshsync-stage-NOP40L'"
+stack:
+  async withStageDirectory (src/desktop/util.mjs:79:21)
+  async stageInstall (src/desktop/stage.mjs:168:10)
+  async liveApply (src/desktop/transaction.mjs:2620:21)
+```
+
+### The fix
+
+`ensureStageRoot()` creates the stage parent privately (0700) before the
+first throwaway copy; an existing parent keeps its own mode and owner. A
+parent that cannot become a directory is reported as a typed `install-failed`
+result with `targetUntouched`, so no filesystem error escapes the
+transaction and the profile stays untouched.
+
+### GREEN
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 6
+# pass 6
+# fail 0
+
+node --test test/desktop/*.test.mjs
+# tests 503
+# pass 503
+# fail 0
+```
+
+The six cases cover: the exact registry install through a stage parent that
+does not exist yet; the private (0700) parent and the cleanup of every
+throwaway copy; the preserved order of the unrelated bundles; a failed
+install that writes nothing; an unusable stage parent that fails without
+touching the profile; and the real registry package `@tt-a1i/archify-dsh`
+at `1.1.0` installed exactly through the bundled pnpm.
+
+The fixture's lockfile serializer now quotes a scoped package name the way
+pnpm does (`'@tt-a1i/archify-dsh':`); a plain YAML scalar cannot start with
+`@`, so the unquoted form made the lockfile evidence unparseable.
+
+### An existing stage parent that cannot hold the copy
+
+Preparing the root and allocating the throwaway copy are one boundary. A
+stage parent that exists but cannot hold a child (mode `0500` for its owner)
+made `mkdir({recursive:true})` succeed and `mkdtemp` fail with `EACCES`,
+which escaped `apply` as an untyped error. The preparation boundary now
+covers the child allocation as well, so the refusal is typed and the
+existing parent keeps its own mode.
+
+RED against the base implementation:
+
+```
+error: "EACCES: permission denied, mkdtemp '.../home/state/stage/dshsync-stage-4lV2Hx'"
+# tests 8
+# pass 7
+# fail 1
+```
+
+A parent that exists and is usable keeps its own mode: preparing it never
+widens or narrows a directory the caller owns, and the throwaway copy
+inside it is created privately by `mkdtemp`.
+
+### The online case runs against an isolated package manager
+
+The online case builds its own environment instead of inheriting the host's:
+the public registry is pinned, the home, the store, the cache and every
+config directory live inside the fixture, and no credential is passed on.
+The effective configuration is probed with the bundled pnpm itself.
+
+The old environment (`{...process.env, HOME: root, CI: 'true'}`) followed
+the host's registry and store:
+
+```
+OLD env registry : http://127.0.0.1:9/loopback-registry/
+OLD env store    : <fixture>/outside/host-store/v11
+NEW env registry : https://registry.npmjs.org/
+NEW env store    : <fixture>/pnpm/store/v11
+```
+
+A reference install that fails for any reason other than an unreachable
+registry is an acceptance failure, not a skip; only a connectivity failure
+may skip the online case, and it reports itself when it does.
+
+### Final result
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 9
+# pass 9
+# fail 0
+# skipped 0
+```
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is

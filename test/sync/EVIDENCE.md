@@ -1287,3 +1287,46 @@ reviewer-z 针对 tip `58835bc` 报告一个 P1：第一次未知混合发布建
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 41 条）：**329/329，0 跳过**。
 - 真实 M7 定向：reviewer-z `independent-z.mjs` **2/2**、`independent-z-m10.mjs` **2/2**、reviewer-y **4/4**、reviewer-x **12/12**。
 - `git diff --check` 干净。
+
+## M14（跟随端精确 registry 安装：stage 父目录缺失）证据
+
+精确 registry 安装先在专用 stage 父目录里解析一份一次性 profile 副本，验证通过后才动实盘 profile。调用方给的路径其自身目录可能尚不存在（生产环境是插件状态目录下的 `join(stateDir, 'stage')`），`mkdtemp` 因此抛 ENOENT。
+
+抛出点在 `stageInstall` 内部，发生在事务 journal 落盘**之前**，异常逃出 `apply`，在同步层表现为持久 `unexpected`，而不是类型化失败。
+
+### 精确 RED（跟随端）
+
+`test/sync/m36-follower-stage-root.harness.mjs`：leader 发布 `@tt-a1i/archify-dsh@1.1.0` 的精确 registry 项，follower 用真实 M5 事务 + 真实 M4 投影，在尚不存在的 stage 父目录下跟随安装。
+
+回退修复（`b983e02^` 的 `src/desktop/util.mjs` + `src/desktop/stage.mjs`）后：
+
+```
+{"status":"unknown","code":"local-apply-unknown","operation":"follow",
+ "pending":{"reason":"unexpected","transaction":{"state":"unknown","reason":"unexpected"}}}
+```
+
+与线上观察到的持久 `unexpected` 完全一致，且失败点正落在 follow 这一步。
+
+### 修复
+
+`ensureStageRoot()` 在第一份一次性副本之前以 0700 私有创建 stage 父目录；已存在的父目录保持自身权限与 owner。无法创建的父目录转为类型化 `install-failed` + `targetUntouched`，不再有文件系统异常逃出事务。
+
+### 最终结果
+
+- `node --test test/desktop/*.test.mjs`：**503/503，0 失败**（含新增 6 条）。
+- 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到 `b983e02`）：**330/330，0 跳过**（新增 m36 跟随端 1 条）。
+- 跟随端 GREEN：`followOnce()` 返回 `applied`，profile 内 `@tt-a1i/archify-dsh` 为 `1.1.0`，stage 父目录以 0700 私有创建且为空。
+
+### 跟随端的类型化拒绝（stage 父目录不可写）
+
+stage 父目录已存在但无法容纳一次性副本（属主 mode `0500`）时，`mkdir({recursive:true})` 成功而 `mkdtemp` 抛 `EACCES`；旧实现里该异常逃出 `apply`，跟随端只能看到 `unexpected`。
+
+准备 stage 父目录与分配一次性副本现在同属一个错误边界，拒绝因此是类型化的：
+
+- 修复前（基线实现）：`"reason":"unexpected"`，`pending.transaction.reason` 同为 `unexpected`。
+- 修复后：`"reason":"install-failed"`，`pending.transaction.reason` 同为 `install-failed`；profile 未被写入（`node_modules/@tt-a1i/archify-dsh` 不存在）；既有 stage 父目录保持 `0500` 且没有残留副本。
+
+### 最终结果
+
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（含 r33 新增 3 条）。
+- 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到本次修复提交）：**331/331，0 跳过**（m36 新增 1 条）。

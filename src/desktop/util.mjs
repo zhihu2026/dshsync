@@ -75,12 +75,41 @@ export async function removeFile(path) {
   await rm(path, { force: true })
 }
 
+/**
+ * The staging root is a dedicated parent for the throwaway profile copies.
+ * A caller may hand over a path whose own directory does not exist yet, so
+ * the root is created privately before the first copy. An existing root
+ * keeps its own mode and owner.
+ */
+export async function ensureStageRoot(stageRoot) {
+  await ensurePrivateDirectory(stageRoot, 0o700)
+  return stageRoot
+}
+
+/**
+ * Prepare one throwaway staging directory.
+ *
+ * Preparing the root and allocating the child belong to the same boundary:
+ * a root that cannot hold a child fails here, before any staging work
+ * starts. The caller owns the returned directory and removes it with
+ * `removeStageDirectory`.
+ */
+export async function prepareStageDirectory(stageRoot, prefix = 'dshsync-stage-') {
+  await ensureStageRoot(stageRoot)
+  return await mkdtemp(join(stageRoot, prefix))
+}
+
+/** Remove a prepared staging directory; the root itself stays in place. */
+export async function removeStageDirectory(directory) {
+  await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+}
+
 export async function withStageDirectory(stageRoot, operation, prefix = 'dshsync-stage-') {
-  const directory = await mkdtemp(join(stageRoot, prefix))
+  const directory = await prepareStageDirectory(stageRoot, prefix)
   try {
     return await operation(directory)
   } finally {
-    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    await removeStageDirectory(directory)
   }
 }
 
