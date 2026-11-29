@@ -1,0 +1,123 @@
+// A follower installs the exact registry version of a third-party bundle
+// that the leader added. The install stages into the dedicated stage parent
+// the sync layer hands the Desktop transaction; in production that parent's
+// own directory does not exist yet, and the follower must still complete the
+// install instead of failing with an untyped filesystem error.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import * as snapshot from '../../src/snapshot/index.mjs';
+import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
+import { createTransaction, makeFixture, makeLiveHost } from '../desktop/helpers.mjs';
+import { fileItem, orderItem } from './helpers/items.mjs';
+import { DEVICE_A as A, DEVICE_B as B, setupWorld } from './helpers/world.mjs';
+
+const version = '0.2.2-rc.5';
+const ARCHIFY = '@tt-a1i/archify-dsh';
+const ARCHIFY_VERSION = '1.1.0';
+
+/**
+ * The follower runs against the real Desktop transaction and the real M4
+ * projection, with a dedicated stage parent that does not exist yet.
+ */
+async function followerFixture(t) {
+  const fixture = await makeFixture({
+    packages: { [ARCHIFY]: { name: ARCHIFY, version: ARCHIFY_VERSION, bundle: true } },
+  });
+  t.after(() => rm(fixture.root, { recursive: true, force: true }));
+  const host = makeLiveHost(fixture);
+  // The follower's profile starts empty, so the join that precedes the
+  // follow carries no package effect of its own.
+  const manifest = JSON.parse(await fixture.file('package.json'));
+  manifest.dependencies = {};
+  manifest.dsh.profile.bundles = [...fixture.builtins];
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`);
+  await fixture.runner.materialize(fixture.profileDir, []);
+  await fixture.runner.writeLockfile(fixture.profileDir, []);
+  const roots = { 'dsh-home': await realpath(fixture.dshHome), 'agents-home': await realpath(fixture.agentsHome) };
+  const stateDir = join(fixture.root, 'home', 'state');
+  await mkdir(stateDir, { recursive: true });
+  fixture.stageRoot = join(stateDir, 'stage');
+  const captureSnapshot = snapshot.captureSnapshot;
+  const captureFor = async () => {
+    const inventory = await host.inventory();
+    return captureSnapshot({
+      profileDir: fixture.profileDir,
+      dshHome: roots['dsh-home'],
+      agentsHome: roots['agents-home'],
+      dshVersion: version,
+      inventory: { ...inventory, bundleOrder: [], rowOrder: [] },
+      pluginConfigs: [],
+    });
+  };
+  const transaction = await createTransaction(fixture, { host });
+  const port = buildDesktopPort({
+    profileDir: fixture.profileDir,
+    dshVersion: version,
+    captureSnapshot: captureFor,
+    projectSnapshot: snapshot.projectSnapshot,
+    transaction,
+    target: async () => ({
+      roots,
+      installed: (await host.inventory()).plugins,
+      rows: [],
+      localMappings: [],
+      bundleOrder: [],
+    }),
+  });
+  return { fixture, host, port, transaction, roots };
+}
+
+/** The leader publishes a harmless seed and the follower joins it. */
+async function joinAsFollower(world) {
+  const seed = fileItem('instruction', 'agents-home', 'AGENTS.md', 'seed\n');
+  world.desktops[A].setItem(seed.item, seed.blob);
+  world.desktops[A].setItem(orderItem('order:bundles', []));
+  world.desktops[A].setItem(orderItem('order:rows', []));
+  await world.engines[A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const preview = await world.engines[B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const joined = await world.engines[B].apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(joined.status, 'applied', JSON.stringify(joined));
+}
+
+test('a follower installs the exact registry package into a stage parent that does not exist yet', async (t) => {
+  const { fixture, port } = await followerFixture(t);
+  const world = await setupWorld(t, { desktopB: port });
+  await joinAsFollower(world);
+  // The leader adds the exact registry package and publishes it.
+  const fingerprint = await fixture.packageFingerprint(ARCHIFY, ARCHIFY_VERSION);
+  // The published image carries exactly the value the local capture
+  // produces for the installed package, so the follower's post-apply image
+  // is comparable with the approved one.
+  const value = {
+    name: ARCHIFY,
+    slot: ARCHIFY,
+    version: ARCHIFY_VERSION,
+    source: { kind: 'registry', name: ARCHIFY, version: ARCHIFY_VERSION },
+    contentFingerprint: fingerprint,
+  };
+  world.desktops[A].setItem({
+    key: `plugin:${ARCHIFY}`,
+    kind: 'plugin',
+    category: 'plugin',
+    value,
+    fingerprint: snapshot.itemFingerprint('plugin', value),
+  });
+  const published = await world.engines[A].syncNow();
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+  // The follower applies the server's image: the exact registry install.
+  const followed = await world.engines[B].followOnce();
+  assert.notEqual(followed.code, 'unexpected', JSON.stringify(followed));
+  assert.equal(followed.status, 'applied', JSON.stringify(followed));
+  const installed = JSON.parse(await readFile(join(fixture.profileDir, 'node_modules', ARCHIFY, 'package.json'), 'utf8'));
+  assert.equal(installed.name, ARCHIFY);
+  assert.equal(installed.version, ARCHIFY_VERSION);
+  // The dedicated stage parent was created privately and left empty.
+  const info = await stat(fixture.stageRoot);
+  assert.equal(info.mode & 0o777, 0o700);
+  assert.deepEqual(await readdir(fixture.stageRoot), []);
+});

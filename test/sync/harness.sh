@@ -11,16 +11,21 @@ mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$ROOT}"
 M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
-# The Desktop pin that issues the ordinary committed proof. The matrix in
+# The pin that issues the ordinary committed proof. The matrix in
 # test/sync/m25-m13-integration.harness.mjs requires that proof, so a
 # regression in the Desktop side fails the suite instead of silently turning
 # every ordinary scenario into a pending one.
+#
+# The pin also carries the Desktop side of the follower's exact registry
+# install: the dedicated stage parent is created before the first staging
+# copy, so test/sync/m36-follower-stage-root.harness.mjs exercises the fixed
+# transaction rather than the older one.
 #
 # The pin is M13 as merged into main, taken from this repository: the merged
 # commit carries src/desktop and test/desktop/helpers.mjs, so the harness no
 # longer depends on a disposable M13 worktree being present. M5_WORKTREE and
 # M5_SHA still override it for diagnosis against another candidate.
-M5_SHA_EXPECTED="${M5_SHA:-5c240a448aa38faf7875ebe215086426f143f5b9}"
+M5_SHA_EXPECTED="${M5_SHA:-b983e023155f65f0fbacd47134d8e0c59087b052}"
 M10_SHA_EXPECTED="${M10_SHA:-f727960}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
@@ -43,4 +48,4 @@ git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mj
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
-node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs test/sync/m33-publish-identity.harness.mjs test/sync/m34-publish-evidence.harness.mjs test/sync/m35-unknown-outcome.harness.mjs
+node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs test/sync/m33-publish-identity.harness.mjs test/sync/m34-publish-evidence.harness.mjs test/sync/m35-unknown-outcome.harness.mjs test/sync/m36-follower-stage-root.harness.mjs
