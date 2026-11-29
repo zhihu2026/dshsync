@@ -81,7 +81,7 @@ createSyncEngine({
 
 Desktop 端口（M6 导出 `createDesktopPort({hostAdapter, captureSnapshot, projectSnapshot, roots, stageRoot, ...})`：使用 M5 `hostAdapter.transactionOptions()`/`readInventory()`/`pluginConfigs()` 与 M4 capture/projection；M7 只负责从真实 ctx 取得 Host 事实并注入，不重复实现映射。底层 `buildDesktopPort` 仍可单独使用）：
 - M5 `pluginConfigs()` 按 async 调用；`readInventory().rows` 包含可解析的 disabled 行，`rowOrder` 仅启用行。
-- `rowOmissions` 合并进 capture omissions；出现 `row-id-unresolved`/`row-name-mismatch` 时整次同步 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
+- `rowOmissions` 在 capture 边界转成行级 omission（`scopeKind:'row'`），与 capture 自身产生的同一条行覆盖只保留一份；Host 的原始行记录不再原样进入引擎。行级不确定只覆盖该插件的 `plugin-row:`/`plugin-config:` 键，已被 capture 完整观察的 package 项不在其范围内。`row-id-unresolved`/`row-name-mismatch` 命中的既有键仍然 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
 
 ```js
 capture({ categories }) -> { items, dshVersion, omissions, absentKeys?, blobs?, source }
@@ -166,6 +166,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 ### 捕获 omissions 与安全删除
 
 - 任何 capture omission 若可能覆盖 base/remote 中已有键（按 category/scope/path），整次同步 `blocked local-capture-incomplete`，绝不把未观察项当作缺席删除；undo 仅对确认缺席的受影响键生成 `absentKeys`，覆盖到 omission 的键拒绝撤销。
+- 行级 omission（`scopeKind:'row'` 或行级 reason）只覆盖该插件的 `plugin-row:`/`plugin-config:` 键：package 项由 capture 独立观察（名称/槽位/版本/来源/内容指纹），不因行 id 未解析而被当作未观察；global、截断、work-limit 以及任何未知形状的 omission 仍然覆盖全部键。
 - 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 5ae7e07 已提供 `planPortableDeletes`。
 
 ### M5 / M10 契约

@@ -8,6 +8,7 @@ import {
   DEFAULT_SETTINGS,
 } from './settings.mjs';
 import { createInitialState, normalizeState } from './state.mjs';
+import { isRowScopedOmission, rowOmissionScope, rowPluginName } from './omissions.mjs';
 import {
   confirmationTagOf,
   headGenerationOf,
@@ -1129,12 +1130,26 @@ export function createSyncEngine(ports = {}) {
     return plan.sameItem(current, expected) && plan.itemCategory(current) === plan.itemCategory(expected);
   }
 
+  /**
+   * A row uncertainty can only hide that plugin's rows and configurations. The
+   * package item is observed on its own — name, slot, version, source and
+   * content fingerprint — so a fully observed package stays out of its scope.
+   */
+  function rowOmissionCoversItem(omission, item) {
+    const name = rowPluginName(item?.key);
+    if (name === null) return false;
+    const scope = rowOmissionScope(omission);
+    if (scope === null || scope === '$') return true;
+    return name.includes(scope);
+  }
+
   function omissionCoversItem(omission, item) {
     if (!omission || typeof omission !== 'object') return true;
     if (omission.category === 'global' || omission.reason === 'omissions-truncated' || omission.reason === 'work-limit') return true;
     if (typeof plan.itemCategory === 'function' && omission.category !== undefined
       && plan.itemCategory(item) !== omission.category) return false;
     if (['device-local-field', 'secret-field', 'protected-field', 'device-local-row', 'row-excluded', 'built-in-not-portable', 'self-package'].includes(omission.reason)) return false;
+    if (isRowScopedOmission(omission)) return rowOmissionCoversItem(omission, item);
     if (item?.kind === 'file') {
       const root = item.value?.root;
       const path = item.value?.path;

@@ -1330,3 +1330,71 @@ stage 父目录已存在但无法容纳一次性副本（属主 mode `0500`）�
 
 - `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（含 r33 新增 3 条）。
 - 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到本次修复提交）：**331/331，0 跳过**（m36 新增 1 条）。
+
+## M15 行级覆盖范围（ROWCOVER）
+
+### 问题
+
+一条贡献行（contribution row）的 id 无法解析时，Host 会报一条原始行记录，capture 又会把它转成一条行级 omission。这条行不确定被重复带过 capture 边界三次（capture 自身一次、`inventory.rowOmissions` 转换一次、Desktop 端口原样再带一次）。两种形状都会过度覆盖：
+
+- 原始记录没有 `category`/`scope`/`path`，`omissionCoversItem` 落到 `return !omission.scope && !omission.path` → **覆盖全部键**，连无关的 instruction 文件一起挡住；
+- 转换后的 omission `scope` 是行的名字，对非文件项用 `item.key.includes(scope)` → **把完全观察到的 package 项也判为未观察**（`plugin:@tt-a1i/archify-dsh` 含有行名）。
+
+结果是跟随端无法对自己的 head 出预览。
+
+### 修复
+
+行级不确定只描述一个插件的行与配置，描述不了 package：capture 独立观察 package（名称/槽位/版本/来源/内容指纹）。因此：
+
+1. `src/sync/omissions.mjs`（新增）：判定行级 omission（`scopeKind:'row'` 或行级 reason），给出 `plugin-row:`/`plugin-config:` 键所属的插件名，并提供 `mergeOmissions()`——同一条行覆盖只保留一份。
+2. `src/sync/engine.mjs`：`omissionCoversItem` 对行级 omission 走新分支，只覆盖该插件的 `plugin-row:`/`plugin-config:` 键；package 项、无关文件、其它插件的行都不在其范围内。其余 omission（global、截断、work-limit、未知形状）保持原有的全量覆盖，仍然 fail closed。
+3. `src/sync/desktop-port.mjs`：Host 的原始行记录在边界转成 `scopeKind:'row'` 的 omission，不再原样进入引擎；capture 自身产生的同一条行覆盖与之合并为一份。
+
+`src/snapshot/capture.mjs` 未改：固定 pin 的 M4 capture 与当前分支逐字节相同，改它会让分支与 pin 出现差异，而固定 pin 套件覆盖不到。
+
+### RED / GREEN（`test/sync/row-coverage.test.mjs`，6 条）
+
+旧引擎 + 旧端口跑新用例：**4 失败 / 2 通过**。
+
+```text
+not ok 1 - a fully observed package with a duplicate row uncertainty does not fence the preview
+not ok 2 - a row that cannot be verified still fails closed on the row it hides
+not ok 3 - a config field the row uncertainty hides still fails closed
+ok 4 - a package the capture could not observe still fails closed
+ok 5 - an unknown global omission still fences every key
+not ok 6 - the desktop port carries the row coverage once and never the raw host record
+# tests 6
+# pass 2
+# fail 4
+```
+
+RED 症状与 M14 报告一致：
+
+```text
+{"status":"blocked","code":"local-capture-incomplete",
+ "keys":["file:instruction/agents-home/AGENTS.md","plugin:@tt-a1i/archify-dsh"],
+ "omissions":[{"category":null,"scope":null,"path":null,"reason":"row-id-unresolved"},
+              {"category":"plugin","scope":"@tt-a1i/archify-dsh","path":"entry:archify","reason":"row-id-unresolved"}]}
+```
+
+端口 capture 里同一条行覆盖出现 3 次（capture 2 次 + 原始 Host 记录 1 次）。修复后 6/6 通过：跟随端预览 `ready`；被挡住的键只剩真正看不见的那一行（或那个配置字段）。
+
+### 保留的护栏
+
+- 真正无法核实的托管行：远端 `plugin-row:` 键仍然 `blocked local-capture-incomplete`，键列表精确到该行；
+- 行级不确定遮住的配置字段：远端 `plugin-config:` 键仍然被挡；
+- package 本身没被观察（package 级 omission）：package 项仍然被挡；
+- 明确的 unknown/global omission：仍然覆盖全部键。
+
+### 最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**6/6**。
+- `node --test test/sync/*.test.mjs`：**109/109，0 跳过**。
+- `node --test test/snapshot/*.test.mjs`：**162/162**。
+- 隔离套件 `test/sync/harness.sh`（默认 pin：M4 `33d717e`、M5 `03c6fb5`、M10 `f727960`）：**337/337，0 跳过**（含 M14 合入后的 m36 跟随端用例）。
+- 全量 `node --test test/*/*.test.mjs`：**1213 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（M14 合入后不变）。
+
+### 与 M14 的整合
+
+本节在 M14 合入 `main`（`cd13c717`）之后由 worker 在 `wt-15` 内 `git rebase main` 自行完成：唯一的冲突是 `test/sync/EVIDENCE.md` 两处尾部追加，解析结果保留 M14 与 M15 两节（顺序为 M14 在前、M15 在后），未改动任何其它文件；`harness.sh` 与 stage 相关用例保持 M14 合入后的原样。
