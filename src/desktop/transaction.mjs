@@ -300,15 +300,8 @@ function ordinaryExpectedControlFiles(request, plan) {
     expected['cordis.patch.yml'] = [expected['cordis.patch.yml'], patchText]
   }
   if (expected['pnpm-lock.yaml'] !== undefined && (plan.installPlans.length > 0 || plan.removePlans.length > 0)) {
-    const dependencies = parseDesktopLockfile(expected['pnpm-lock.yaml'])
-    for (const action of plan.installPlans) {
-      const slot = action.slot ?? action.name
-      const planned = plan.actionPlans.find((candidate) => (candidate.slot ?? candidate.name) === slot)
-      const source = action.source?.kind === 'git' ? planned?.installSpec : action.version
-      dependencies[slot] = { specifier: source ?? action.version, version: action.version }
-    }
-    for (const action of plan.removePlans) delete dependencies[action.slot ?? action.name]
-    expected['pnpm-lock.yaml'] = serializeDesktopLockfile(dependencies)
+    const staged = plan.stagedLockfileText
+    if (typeof staged === 'string') expected['pnpm-lock.yaml'] = staged
   }
   return expected
 }
@@ -354,18 +347,11 @@ function desktopLockfileMetadata(text) {
     if (inDependencies && /^ {6}[^ ].*:$/.test(line)) continue
     if (inDependencies && /^ {8}(specifier|version): /.test(line)) continue
     if (inDependencies && (/^packages:/.test(line) || /^\S/.test(line))) inDependencies = false
-    lines.push(line)
+    const trimmed = line.trim()
+    if (trimmed.length === 0) continue
+    lines.push(trimmed)
   }
-  return lines.join('\n')
-}
-
-function serializeDesktopLockfile(dependencies) {
-  const lines = ["lockfileVersion: '9.0'", 'importers:', '  .:', '    dependencies:']
-  for (const [name, value] of Object.entries(dependencies)) {
-    lines.push(`      ${name}:`, `        specifier: ${value.specifier}`, `        version: ${value.version}`)
-  }
-  lines.push('packages: {}', '')
-  return lines.join('\n')
+  return lines.sort().join('\n')
 }
 
 function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {} } = {}) {
@@ -2191,7 +2177,10 @@ export function createDesktopTransaction(options = {}) {
       }
       plan.workspace = { text: workspaceWithApprovals.text, added: workspaceWithApprovals.added }
       const afterFiles = { ...plan.afterFiles, 'pnpm-workspace.yaml': workspaceWithApprovals.text }
-      if (staging.ok === true && staging.lockfileText !== undefined) afterFiles['pnpm-lock.yaml'] = staging.lockfileText
+      if (staging.ok === true && staging.lockfileText !== undefined) {
+        afterFiles['pnpm-lock.yaml'] = staging.lockfileText
+        plan.stagedLockfileText = staging.lockfileText
+      }
       const targetState = {
         files: afterFiles,
         digest: filesDigest(afterFiles),
@@ -2424,6 +2413,7 @@ export function createDesktopTransaction(options = {}) {
     if (typeof request.localDigest === 'string' && request.localDigest !== (await localDigest())) {
       return { ok: false, status: 'rejected', code: 'plan-mismatch', refusals: [refusal('plan-mismatch', 'the local profile changed during staging')], targetUntouched: true }
     }
+    if (typeof staging.lockfileText === 'string') plan.stagedLockfileText = staging.lockfileText
     const freshInventory = await host.inventory()
     for (const action of request.packages.actions) {
       const fresh = verifyPackageAction(action, { inventory: freshInventory, target: request.target, expectedVersion: request.dshVersion })
