@@ -327,7 +327,11 @@ function normalizeLockfileFileReferences(text, baseDir) {
 }
 
 function lockfileIndent(line) {
-  return line.length - line.trimStart().length
+  const leading = line.slice(0, line.length - line.trimStart().length)
+  // YAML forbids a tab in the indentation; a tab that counts as one column
+  // would let a malformed document pass as a well-formed one.
+  if (leading.includes('\t')) return undefined
+  return leading.length
 }
 
 function skipLockfileBlank(lines, cursor) {
@@ -347,7 +351,11 @@ function parseLockfileEntry(trimmed) {
   if (separator === -1) return undefined
   const key = trimmed.slice(0, separator).trim()
   const value = trimmed.slice(separator + 2).trim()
-  return key === '' ? undefined : { key, value }
+  if (key === '') return undefined
+  // An empty flow collection is a mapping or a sequence, not a scalar.
+  if (value === '{}') return { key, flow: 'map' }
+  if (value === '[]') return { key, flow: 'seq' }
+  return { key, value }
 }
 
 /**
@@ -362,6 +370,7 @@ function parseLockfileMapping(lines, cursor, indent, baseDir) {
     if (cursor.index >= lines.length) break
     const line = lines[cursor.index]
     const lineIndent = lockfileIndent(line)
+    if (lineIndent === undefined) return undefined
     if (lineIndent < indent) break
     if (lineIndent > indent) return undefined
     const trimmed = line.trim()
@@ -371,6 +380,8 @@ function parseLockfileMapping(lines, cursor, indent, baseDir) {
     const key = normalizeLockfileFileReferences(entry.key, baseDir)
     if (children.has(key)) return undefined
     cursor.index += 1
+    if (entry.flow === 'map') { children.set(key, { kind: 'map', children: new Map() }); continue }
+    if (entry.flow === 'seq') { children.set(key, { kind: 'seq', items: [] }); continue }
     if (entry.value !== undefined) {
       children.set(key, { kind: 'scalar', value: normalizeLockfileFileReferences(entry.value, baseDir) })
       continue
@@ -387,17 +398,20 @@ function parseLockfileChild(lines, cursor, parentIndent, baseDir) {
   if (cursor.index >= lines.length) return { kind: 'map', children: new Map() }
   const line = lines[cursor.index]
   const lineIndent = lockfileIndent(line)
+  if (lineIndent === undefined) return undefined
   const trimmed = line.trim()
-  if (trimmed.startsWith('-')) {
+  // A sequence entry needs the YAML indicator "- "; "-name" is a plain scalar.
+  if (trimmed.startsWith('- ')) {
     const items = []
     while (true) {
       skipLockfileBlank(lines, cursor)
       if (cursor.index >= lines.length) break
       const itemLine = lines[cursor.index]
       const itemIndent = lockfileIndent(itemLine)
+      if (itemIndent === undefined) return undefined
       const itemText = itemLine.trim()
-      if (itemIndent !== lineIndent || !itemText.startsWith('-')) break
-      const item = itemText.slice(1).trim()
+      if (itemIndent !== lineIndent || !itemText.startsWith('- ')) break
+      const item = itemText.slice(2).trim()
       // A nested structure inside a sequence is not a shape pnpm writes.
       if (item === '' || item.includes(': ')) return undefined
       items.push(normalizeLockfileFileReferences(item, baseDir))
@@ -3081,106 +3095,105 @@ export function createDesktopTransaction(options = {}) {
     }
   }
 
-  async function lockfileWasEditedAfterSnapshot(journal) {
-    try {
-      const current = await readStateFiles(profileDir)
-      return current.files['pnpm-lock.yaml'] !== journal.after?.files?.['pnpm-lock.yaml']
-        || current.modes['pnpm-lock.yaml'] !== journal.after?.modes?.['pnpm-lock.yaml']
-    } catch { return true }
-  }
-
-  function lockfileNodesEqual(left, right) {
-    if (left === undefined || right === undefined) return left === right
-    if (left.kind !== right.kind) return false
-    if (left.kind === 'scalar') return left.value === right.value
-    if (left.kind === 'seq') {
-      if (left.items.length !== right.items.length) return false
-      const items = [...left.items].sort()
-      const others = [...right.items].sort()
-      return items.every((item, index) => item === others[index])
-    }
-    if (left.children.size !== right.children.size) return false
-    for (const [key, node] of left.children) {
-      if (!lockfileNodesEqual(node, right.children.get(key))) return false
-    }
-    return true
+  /**
+   * The lockfile states the approved transaction can have written. The inverse
+   * runs the package manager again and pnpm rewrites the whole lockfile, so
+   * the bytes on disk must still be one of those states.
+   */
+  function approvedLockfileStates(journal, plan) {
+    const states = [journal.before?.files?.['pnpm-lock.yaml']]
+    if (typeof plan?.stagedLockfileText === 'string') states.push(plan.stagedLockfileText)
+    const afterLock = journal.after?.files?.['pnpm-lock.yaml']
+    if (typeof afterLock === 'string') states.push(afterLock)
+    return states
   }
 
   /**
-   * True when the current lockfile only differs from the before image where
-   * the approved transition itself differs, or inside the entries of a package
-   * the transaction owns. A region nobody approved has to carry the before
-   * image, so an independent edit stays visible.
+   * The approved plan may have written only a prefix of its steps before it
+   * failed. Every intermediate lockfile comes from the same isolated package
+   * manager, staged the way the full plan is staged.
    */
-  function lockfileWithinApprovedChanges(current, before, expected, approvedSlots, free = false) {
-    if (free) return true
-    if (before === undefined && expected === undefined) return current === undefined
-    if (before === undefined || expected === undefined) return true
-    if (before.kind !== expected.kind) return true
-    if (before.kind === 'scalar') {
-      if (before.value !== expected.value) return true
-      return current !== undefined && current.kind === 'scalar' && current.value === before.value
-    }
-    if (before.kind === 'seq') {
-      if (!lockfileNodesEqual(before, expected)) return true
-      return current !== undefined && current.kind === 'seq' && lockfileNodesEqual(current, before)
-    }
-    const keys = new Set([...before.children.keys(), ...expected.children.keys(), ...(current?.children.keys() ?? [])])
-    for (const key of keys) {
-      const owned = approvedSlots.some((slot) => key.includes(slot))
-      const beforeChild = before.children.get(key)
-      const expectedChild = expected.children.get(key)
-      const currentChild = current?.children?.get(key)
-      if (beforeChild === undefined && expectedChild === undefined) {
-        if (currentChild !== undefined && !owned) return false
+  async function stagedIntermediateLockfiles(journal) {
+    const effects = journal.effects?.dependencies ?? []
+    if (effects.length === 0) return []
+    const beforeLock = journal.before?.files?.['pnpm-lock.yaml']
+    const beforeManifest = journal.before?.files?.['package.json'] ?? ''
+    const steps = []
+    let installs = []
+    let removals = []
+    let approvals = []
+    for (const effect of effects) {
+      if (effect.afterVersion !== undefined) {
+        if (effect.beforeVersion !== undefined) {
+          removals = [...removals, { slot: effect.slot, name: effect.name }]
+          steps.push({ installs: [...installs], removals: [...removals], approvals: [...approvals] })
+        }
+        installs = [...installs, {
+          spec: effect.afterSpec, slot: effect.slot, name: effect.name,
+          version: effect.afterVersion, recorded: effect.afterRecorded, family: effect.family,
+          fingerprint: effect.afterFingerprint, source: effect.afterSource,
+        }]
+        approvals = [...new Set([...approvals, ...(effect.approvedBuilds ?? [])])]
+        steps.push({ installs: [...installs], removals: [...removals], approvals: [...approvals] })
         continue
       }
-      if (!lockfileWithinApprovedChanges(currentChild, beforeChild, expectedChild, approvedSlots, owned)) return false
+      removals = [...removals, { slot: effect.slot, name: effect.name }]
+      steps.push({ installs: [...installs], removals: [...removals], approvals: [...approvals] })
     }
-    return true
+    const states = []
+    for (const step of steps) {
+      const manifest = applyManifestText(beforeManifest, {
+        installPlans: step.installs, removePlans: step.removals, managedNames: [], requestedOrder: null,
+      })
+      if (manifest.ok === false) continue
+      const staged = await stageInstall({
+        profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
+        installPlans: step.installs, removePlans: step.removals, manifestText: manifest.text,
+        requestedApprovals: step.approvals, baseLockfileText: beforeLock,
+      })
+      if (staged.ok === false || typeof staged.lockfileText !== 'string') continue
+      states.push(staged.lockfileText)
+    }
+    return states
+  }
+
+  function lockfileBytesMatch(actual, expected, baseDir) {
+    if (typeof actual !== 'string' || typeof expected !== 'string') return false
+    return normalizeLockfileFileReferences(actual, baseDir) === normalizeLockfileFileReferences(expected, baseDir)
   }
 
   /**
-   * The inverse runs the package manager again, and pnpm rewrites the whole
-   * lockfile. Before any inverse call the current lockfile must still be the
-   * one the approved transition produced, or the one the profile had before
-   * it. A lockfile that carries an independent edit is left untouched.
+   * True when the lockfile on disk still carries the bytes the approved
+   * transaction wrote. An independent edit, a missing lockfile the
+   * transaction created, or a changed mode all block the destructive inverse.
    */
-  async function independentLockfileEdit(journal, expectedLock) {
-    if (typeof expectedLock !== 'string') return undefined
-    const beforeLock = journal.before?.files?.['pnpm-lock.yaml']
-    if (typeof beforeLock !== 'string') return undefined
+  async function independentLockfileEdit(journal, plan) {
     let current
     try { current = await readStateFiles(profileDir) } catch { return undefined }
     const currentLock = current.files['pnpm-lock.yaml']
-    if (typeof currentLock !== 'string') return undefined
-    if (currentLock === beforeLock || currentLock === expectedLock) return undefined
-    const currentTree = parseLockfileTree(currentLock, profileDir)
-    const beforeTree = parseLockfileTree(beforeLock, profileDir)
-    const expectedTree = parseLockfileTree(expectedLock, profileDir)
-    if (beforeTree === undefined || expectedTree === undefined) return undefined
-    if (currentTree === undefined) {
-      return 'the lockfile is not a readable lockfile document; the inverse was not invoked'
+    const beforeMode = journal.before?.modes?.['pnpm-lock.yaml']
+    if (beforeMode !== undefined && current.modes?.['pnpm-lock.yaml'] !== undefined
+      && current.modes['pnpm-lock.yaml'] !== beforeMode) {
+      return 'the lockfile mode changed outside the approved transaction; the inverse was not invoked'
     }
-    const approvedSlots = (journal.effects?.dependencies ?? [])
-      .map((effect) => effect.slot ?? effect.name)
-      .filter((slot) => typeof slot === 'string' && slot.length > 0)
-    if (lockfileWithinApprovedChanges(currentTree, beforeTree, expectedTree, approvedSlots)) return undefined
+    for (const state of approvedLockfileStates(journal, plan)) {
+      // An absent lockfile is a recorded state too.
+      if (state === undefined) { if (currentLock === undefined) return undefined; continue }
+      if (lockfileBytesMatch(currentLock, state, profileDir)) return undefined
+    }
+    for (const state of await stagedIntermediateLockfiles(journal)) {
+      if (lockfileBytesMatch(currentLock, state, profileDir)) return undefined
+    }
     return 'the lockfile carries an edit the approved transaction did not write; the inverse was not invoked'
   }
 
   async function liveRollback({ journal, plan, beforeInventory, evidence, reason }) {
-    const approvedLock = typeof plan?.stagedLockfileText === 'string'
-      ? plan.stagedLockfileText
-      : journal.after?.files?.['pnpm-lock.yaml']
-    if (approvedLock !== undefined) {
-      const conflict = await independentLockfileEdit(journal, approvedLock)
-      if (conflict !== undefined) {
-        await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: conflict })
-        return {
-          ok: false, status: 'rollback-failed', code: 'control-file-independent-edit', message: conflict,
-          previousUsable: false, preserved: true,
-        }
+    const conflict = await independentLockfileEdit(journal, plan)
+    if (conflict !== undefined) {
+      await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: conflict })
+      return {
+        ok: false, status: 'rollback-failed', code: 'control-file-independent-edit', message: conflict,
+        previousUsable: false, preserved: true,
       }
     }
     const rollbackJournal = { ...journal, state: 'rolling-back', rollbackReason: reason }
@@ -3297,6 +3310,19 @@ export function createDesktopTransaction(options = {}) {
             await writeFileAtomic(workspacePath, restoredApprovals.text, { mode: journal.before.modes?.['pnpm-workspace.yaml'] ?? 0o600 })
           }
         })
+      }
+      // pnpm rewrites the whole lockfile while it undoes the install. The
+      // approved before-image is the exact state to return to, comments and
+      // line endings included.
+      const beforeLockfile = journal.before?.files?.['pnpm-lock.yaml']
+      const lockfilePath = join(profileDir, 'pnpm-lock.yaml')
+      if (typeof beforeLockfile === 'string') {
+        const currentLockfile = await optionalText(lockfilePath)
+        if (currentLockfile !== beforeLockfile) {
+          await writeFileAtomic(lockfilePath, beforeLockfile, { mode: journal.before?.modes?.['pnpm-lock.yaml'] ?? 0o600 })
+        }
+      } else {
+        await rm(lockfilePath, { force: true })
       }
       if ((journal.effects.files ?? []).length > 0) await restorePortableWrites(hydrateFileEffects(journal.effects.files))
       if ((journal.effects.files ?? []).length > 0

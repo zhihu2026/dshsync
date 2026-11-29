@@ -129,13 +129,15 @@ function serializeFileReference(reference, { quoted }) {
  */
 export async function stageInstall({
   profileDir, stageRoot, pnpmPath, runner, fingerprintPackage, timeoutMs,
-  installPlans, removePlans = [], manifestText, requestedApprovals = [],
+  installPlans, removePlans = [], manifestText, requestedApprovals = [], baseLockfileText,
 }) {
   if (installPlans.length === 0 && removePlans.length === 0) {
     return { ok: true, installPlans, evidence: [], approvals: [], textChanged: false }
   }
   const currentManifest = await optionalText(join(profileDir, 'package.json'))
-  const currentLockfile = await optionalText(join(profileDir, 'pnpm-lock.yaml'))
+  // An intermediate state is staged from the approved before-image, not from
+  // the lockfile the profile already carries.
+  const currentLockfile = baseLockfileText ?? await optionalText(join(profileDir, 'pnpm-lock.yaml'))
   const currentWorkspace = await optionalText(join(profileDir, 'pnpm-workspace.yaml'))
   if (currentManifest === undefined) {
     return { ok: false, code: 'profile-missing', message: 'the Desktop profile has no package.json; open DeepSeek Harness once to initialize it' }
