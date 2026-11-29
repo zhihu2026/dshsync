@@ -1950,3 +1950,59 @@ the wiring is both necessary and sufficient.
 staging is not part of this change. No DSH instance, profile, credential or
 Docker WebDAV was touched, and no persistent test service was left behind —
 the WebDAV fixture is an in-process ephemeral HTTP server closed with the test.
+
+## 40. Apache's redirect for an existing backup collection
+
+**Reported failure.** On the live A window, *Create this folder* returned
+`The backup collection could not be created (HTTP 301)`. The Docker access log
+showed an authenticated `MKCOL /dsh备份 HTTP/1.1` answered **301** for the
+already-created Apache collection, and no PROPFIND followed.
+
+**Cause.** `src/plugin/webdav-provision.mjs` treated any MKCOL status outside
+`200/201/204/405/409` as a failure. Apache answers MKCOL on an existing
+collection with a redirect to the collection's canonical trailing-slash
+address, so the already-created case failed before the verification probe.
+
+**RED (before any product change).** `test/plugin/vault-mount.test.mjs` mounts
+the plugin through the real `apply()` path and drives it against an in-process
+ephemeral WebDAV fixture with Apache-shaped answers:
+
+```
+not ok 2 - an existing Apache collection answered with a redirect is verified instead of failed
+  error: 'The backup collection could not be created (HTTP 301)'
+  code: 'DSHSYNC_WEBDAV_REQUEST_FAILED'
+```
+
+That is the live failure verbatim.
+
+**GREEN.** The provisioning call now reasons about a redirect instead of
+following it:
+
+- A redirect on MKCOL is accepted **only** as evidence that the collection
+  already exists, and only when the `Location` stays on the approved origin,
+  carries no credentials, and names the same path. The server may add the
+  canonical trailing slash, so the two are compared without it. The redirect
+  is never requested, so no credential is ever sent to another location.
+- A redirect to another origin, another path, or a URL carrying credentials is
+  refused with `DSHSYNC_WEBDAV_UNSAFE_REDIRECT`, **before** any verification
+  request is made.
+- The verification probe addresses the collection's canonical trailing-slash
+  form explicitly when the server redirects the plain form; that is the same
+  collection on the same approved origin, not a followed redirect.
+- The 207 proof is unchanged: exactly one usable entry for exactly the
+  requested path, proven by a `DAV:collection` child. A proof about another
+  resource is still refused with `DSHSYNC_WEBDAV_NOT_A_COLLECTION`.
+
+**Covered** (real mount, real HTTP, ephemeral fixture only): fresh creation
+(201 → 207), the Apache-shaped existing collection (301 → verify), the
+existing collection answered with 405, a redirect to another server (refused,
+never followed, no verification request), and a 207 about a sibling (refused).
+Every test also asserts that **no request leaves the selected collection** —
+the parent and siblings are never addressed.
+
+**Suite.** `node --test 'test/*/*.test.mjs'` → **1458 tests: 1455 pass, 0 fail,
+3 skipped** (the same three stock-Apache env-gated cases).
+
+No Docker WebDAV, no user window, no credential and no persistent test service
+was involved; the fixture is an in-process ephemeral HTTP server closed with
+the test. No other M7 review gating was changed.

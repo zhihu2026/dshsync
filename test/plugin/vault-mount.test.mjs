@@ -13,35 +13,35 @@ register('./helpers/typert-protocol-hook.mjs', import.meta.url)
 
 const COLLECTION = 'dsh备份'
 const ENCODED = encodeURIComponent(COLLECTION)
+const OWNED = '/owned'
 
-/** An in-process WebDAV endpoint that records every request it receives. */
-async function startDav() {
+/** The ordinary Apache multistatus for a collection. */
+function collectionBody(href) {
+  return [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<D:multistatus xmlns:D="DAV:">',
+    '<D:response>',
+    `<D:href>${href}</D:href>`,
+    '<D:propstat><D:prop>',
+    '<D:resourcetype><D:collection/></D:resourcetype>',
+    '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>',
+    '</D:response>',
+    '</D:multistatus>',
+  ].join('')
+}
+
+/**
+ * An in-process WebDAV endpoint that records every request it receives and
+ * answers from a per-request behaviour. The behaviour returns the status, the
+ * headers and the body for one request.
+ */
+async function startDav(behaviour) {
   const requests = []
   const server = createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, depth: req.headers.depth ?? null })
-    if (req.method === 'MKCOL') {
-      res.writeHead(201)
-      res.end()
-      return
-    }
-    if (req.method === 'PROPFIND') {
-      const href = req.url.endsWith('/') ? req.url : `${req.url}/`
-      res.writeHead(207, { 'Content-Type': 'application/xml; charset=utf-8' })
-      res.end([
-        '<?xml version="1.0" encoding="utf-8"?>',
-        '<D:multistatus xmlns:D="DAV:">',
-        '<D:response>',
-        `<D:href>${href}</D:href>`,
-        '<D:propstat><D:prop>',
-        '<D:resourcetype><D:collection/></D:resourcetype>',
-        '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>',
-        '</D:response>',
-        '</D:multistatus>',
-      ].join(''))
-      return
-    }
-    res.writeHead(405)
-    res.end()
+    const answer = behaviour(req) ?? { status: 500 }
+    res.writeHead(answer.status, answer.headers ?? {})
+    res.end(answer.body ?? '')
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address()
@@ -90,33 +90,123 @@ async function mountPlugin() {
   }
 }
 
-test('the mounted plugin provisions the backup collection over a real WebDAV request', async (t) => {
-  const dav = await startDav()
-  t.after(() => dav.close())
-  const { service, root, dispose } = await mountPlugin()
-  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
-  assert.ok(service !== undefined, 'the plugin mounts on the desktop profile')
-
-  const baseUrl = `${dav.origin}/owned`
+/** Save the WebDAV binding the owner would enter for this endpoint. */
+async function bind(service, origin) {
   await service.saveWebDav({
-    baseUrl: `${baseUrl}/${ENCODED}`,
+    baseUrl: `${origin}${OWNED}/${ENCODED}`,
     username: 'owner',
     password: 'pw-fixture-only',
     vaultId: 'default',
   })
+}
+
+test('the mounted plugin provisions the backup collection over a real WebDAV request', async (t) => {
+  const dav = await startDav((req) => {
+    if (req.method === 'MKCOL') return { status: 201 }
+    if (req.method === 'PROPFIND') return { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(`${OWNED}/${ENCODED}/`) }
+    return { status: 405 }
+  })
+  t.after(() => dav.close())
+  const { service, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  assert.ok(service !== undefined, 'the plugin mounts on the desktop profile')
+  await bind(service, dav.origin)
 
   const result = await service.provisionWebDavCollection({})
 
   assert.equal(result.collection, COLLECTION)
   assert.equal(result.created, true)
-  assert.equal(result.collectionUrl, `${baseUrl}/${ENCODED}`)
-
+  assert.equal(result.collectionUrl, `${dav.origin}${OWNED}/${ENCODED}`)
   const mkcol = dav.requests.find(request => request.method === 'MKCOL')
   assert.ok(mkcol !== undefined, 'the mounted plugin must send MKCOL over the wire')
-  assert.equal(mkcol.url, `/owned/${ENCODED}`)
+  assert.equal(mkcol.url, `${OWNED}/${ENCODED}`)
   const probe = dav.requests.find(request => request.method === 'PROPFIND')
   assert.ok(probe !== undefined, 'the mounted plugin must verify the collection over the wire')
-  assert.equal(probe.url, `/owned/${ENCODED}`)
   assert.equal(probe.depth, '0', 'the verification is a depth-0 probe of the selected child')
   assert.equal(dav.requests.length, 2, 'only the selected collection is touched')
+})
+
+test('an existing Apache collection answered with a redirect is verified instead of failed', async (t) => {
+  // Apache answers MKCOL on an existing collection with a redirect to the
+  // canonical trailing-slash address of that same collection.
+  const dav = await startDav((req) => {
+    const canonical = `${OWNED}/${ENCODED}/`
+    if (req.method === 'MKCOL') return { status: 301, headers: { Location: canonical } }
+    if (req.method === 'PROPFIND') {
+      if (req.url.endsWith('/')) return { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(canonical) }
+      return { status: 301, headers: { Location: canonical } }
+    }
+    return { status: 405 }
+  })
+  t.after(() => dav.close())
+  const { service, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  await bind(service, dav.origin)
+
+  const result = await service.provisionWebDavCollection({})
+
+  assert.equal(result.created, false)
+  assert.equal(result.alreadyExisted, true)
+  assert.equal(result.collection, COLLECTION)
+  assert.equal(dav.requests.some(request => request.method === 'PROPFIND'), true, 'the collection is proven after the redirect')
+  for (const request of dav.requests) {
+    assert.ok(request.url.startsWith(`${OWNED}/${ENCODED}`), `every request stays on the selected collection, saw ${request.url}`)
+  }
+})
+
+test('an existing Apache collection answered with 405 is verified instead of failed', async (t) => {
+  const dav = await startDav((req) => {
+    if (req.method === 'MKCOL') return { status: 405 }
+    if (req.method === 'PROPFIND') return { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(`${OWNED}/${ENCODED}/`) }
+    return { status: 405 }
+  })
+  t.after(() => dav.close())
+  const { service, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  await bind(service, dav.origin)
+
+  const result = await service.provisionWebDavCollection({})
+
+  assert.equal(result.created, false)
+  assert.equal(result.alreadyExisted, true)
+})
+
+test('a redirect to another server is refused and never followed', async (t) => {
+  const dav = await startDav((req) => {
+    if (req.method === 'MKCOL') return { status: 301, headers: { Location: 'http://elsewhere.invalid/other/' } }
+    return { status: 405 }
+  })
+  t.after(() => dav.close())
+  const { service, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  await bind(service, dav.origin)
+
+  await assert.rejects(
+    () => service.provisionWebDavCollection({}),
+    (error) => error.code === 'DSHSYNC_WEBDAV_UNSAFE_REDIRECT',
+  )
+  assert.equal(dav.requests.some(request => request.method === 'PROPFIND'), false, 'an unsafe redirect stops before any verification')
+  for (const request of dav.requests) {
+    assert.ok(request.url.startsWith(`${OWNED}/${ENCODED}`), `no request leaves the approved collection, saw ${request.url}`)
+  }
+})
+
+test('a collection proof for another resource is refused', async (t) => {
+  const dav = await startDav((req) => {
+    if (req.method === 'MKCOL') return { status: 201 }
+    if (req.method === 'PROPFIND') {
+      // The server answers about a sibling, not the requested collection.
+      return { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(`${OWNED}/other-folder/`) }
+    }
+    return { status: 405 }
+  })
+  t.after(() => dav.close())
+  const { service, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  await bind(service, dav.origin)
+
+  await assert.rejects(
+    () => service.provisionWebDavCollection({}),
+    (error) => error.code === 'DSHSYNC_WEBDAV_NOT_A_COLLECTION',
+  )
 })

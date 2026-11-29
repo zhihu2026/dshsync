@@ -41,6 +41,54 @@ const MULTI_STATUS = 207
 const METHOD_NOT_ALLOWED = 405
 const CONFLICT = 409
 
+/** Whether a status is a redirect this call must reason about, never follow. */
+function isRedirectStatus(status) {
+  return status >= 300 && status < 400
+}
+
+/** The Location header of one response, or null. */
+function locationOf(response) {
+  const headers = response?.headers
+  if (headers === null || headers === undefined) return null
+  if (typeof headers.get === 'function') return headers.get('location')
+  return null
+}
+
+/** One path without its trailing slash, so `/a` and `/a/` compare equal. */
+function withoutTrailingSlash(path) {
+  if (typeof path !== 'string') return path
+  const trimmed = path.replace(/\/+$/u, '')
+  return trimmed === '' ? '/' : trimmed
+}
+
+/**
+ * Whether a redirect addresses the very same collection.
+ *
+ * The redirect is never followed. It is accepted only as evidence that the
+ * collection already exists at its canonical address: the target must stay on
+ * the approved origin, carry no credentials, and name the same path. A server
+ * may add the canonical trailing slash, so the two are compared without it.
+ *
+ * @param {string|null} location - the Location header of the response.
+ * @param {string} origin - the approved server origin.
+ * @param {string} path - the canonical path of the selected collection.
+ * @returns {boolean} true when the redirect stays on the selected collection.
+ */
+function redirectStaysOnCollection(location, origin, path) {
+  if (typeof location !== 'string' || location.length === 0) return false
+  if (typeof origin !== 'string' || origin.length === 0) return false
+  let target
+  try {
+    target = new URL(location, `${origin}${path}`)
+  } catch {
+    return false
+  }
+  if (target.username !== '' || target.password !== '') return false
+  if (target.origin !== origin) return false
+  if (target.search !== '' || target.hash !== '') return false
+  return withoutTrailingSlash(target.pathname) === withoutTrailingSlash(path)
+}
+
 /**
  * Whether a depth-0 PROPFIND body proves that the requested resource is a
  * collection.
@@ -97,9 +145,19 @@ export async function provisionCollection({ transport, collection }) {
   // The transport percent-encodes the path itself, so it receives the decoded
   // name and encodes it exactly once on the wire.
   const targetPath = `/${name}`
+  // A collection is canonically addressed with a trailing slash; some servers
+  // redirect the address without it. The trailing-slash form is the same
+  // collection on the same approved origin, never another resource.
+  const targetPathSlash = `/${name}/`
   // The vault compares the requested path in its canonical encoded form, so
   // the name is encoded here exactly as the transport will encode it.
   const requestedPath = `/${encodeURIComponent(name)}`
+  const requestedPathSlash = `/${encodeURIComponent(name)}/`
+  const basePath = typeof transport.basePath === 'string' && transport.basePath.length > 0 ? transport.basePath : '/'
+  const basePrefix = basePath.endsWith('/') ? basePath : `${basePath}/`
+  const origin = typeof transport.origin === 'string' ? transport.origin : null
+  // The canonical path of the selected collection on the approved origin.
+  const canonicalPath = `${basePrefix}${encodeURIComponent(name)}`
 
   let created = false
   let mkcol
@@ -118,6 +176,15 @@ export async function provisionCollection({ transport, collection }) {
     // The collection already exists, or the server refuses MKCOL here; the
     // PROPFIND below decides whether the target is usable.
     created = false
+  } else if (isRedirectStatus(mkcolStatus)) {
+    // A server that already has the collection answers MKCOL with a redirect
+    // to the collection's canonical address. The redirect is not followed; it
+    // is only accepted when it names this same collection on this same
+    // approved origin.
+    if (!redirectStaysOnCollection(locationOf(mkcol), origin, canonicalPath)) {
+      throw new ProvisionError('DSHSYNC_WEBDAV_UNSAFE_REDIRECT', 'The server redirected the backup collection to another location', { status: mkcolStatus })
+    }
+    created = false
   } else {
     throw new ProvisionError('DSHSYNC_WEBDAV_REQUEST_FAILED', `The backup collection could not be created (HTTP ${mkcolStatus})`, { status: mkcolStatus })
   }
@@ -132,11 +199,33 @@ export async function provisionCollection({ transport, collection }) {
       { status: typeof error?.status === 'number' ? error.status : null },
     )
   }
-  const probeStatus = typeof probe?.status === 'number' ? probe.status : 0
+  let probeStatus = typeof probe?.status === 'number' ? probe.status : 0
+  let probePath = requestedPath
+  if (isRedirectStatus(probeStatus)) {
+    // The collection is canonically addressed with a trailing slash; address
+    // that same collection explicitly rather than following the redirect.
+    if (!redirectStaysOnCollection(locationOf(probe), origin, canonicalPath)) {
+      throw new ProvisionError('DSHSYNC_WEBDAV_UNSAFE_REDIRECT', 'The server redirected the backup collection to another location', { status: probeStatus })
+    }
+    try {
+      probe = await transport.propfind(targetPathSlash, '0')
+    } catch (error) {
+      throw new ProvisionError(
+        typeof error?.code === 'string' ? error.code : 'DSHSYNC_WEBDAV_REQUEST_FAILED',
+        error instanceof Error ? error.message : 'The backup collection could not be verified',
+        { status: typeof error?.status === 'number' ? error.status : null },
+      )
+    }
+    probeStatus = typeof probe?.status === 'number' ? probe.status : 0
+    probePath = requestedPathSlash
+    if (isRedirectStatus(probeStatus)) {
+      throw new ProvisionError('DSHSYNC_WEBDAV_UNSAFE_REDIRECT', 'The server redirected the backup collection to another location', { status: probeStatus })
+    }
+  }
   if (probeStatus !== OK && probeStatus !== MULTI_STATUS) {
     throw new ProvisionError('DSHSYNC_WEBDAV_REQUEST_FAILED', `The backup collection could not be verified (HTTP ${probeStatus})`, { status: probeStatus })
   }
-  if (!describesCollection(probe?.bytes, requestedPath, transport.basePath ?? null, transport.origin ?? null)) {
+  if (!describesCollection(probe?.bytes, probePath, transport.basePath ?? null, transport.origin ?? null)) {
     throw new ProvisionError('DSHSYNC_WEBDAV_NOT_A_COLLECTION', 'The backup path exists but is not a collection')
   }
   return { created, alreadyExisted: created === false, collection: true }
