@@ -3197,12 +3197,17 @@ export function createDesktopTransaction(options = {}) {
         ...await stagedIntermediateLockfiles(journal),
       ]
     } catch { return await holdInverse(journal, 'the lockfile evidence could not be read before the inverse') }
+    // The evidence the inverse is allowed to use: the approved states plus the
+    // bytes this inverse produced itself. A live snapshot is never a new
+    // authorization, so an edit between two inverse steps is refused.
+    const ownStates = []
     const stillApproved = async () => {
       try {
         const current = await readStateFiles(profileDir)
         const currentLock = current.files['pnpm-lock.yaml']
         const currentMode = current.modes?.['pnpm-lock.yaml']
-        return approvedStates.some((state) => {
+        const states = [...approvedStates, ...ownStates]
+        return states.some((state) => {
           if (state.bytes === undefined) return currentLock === undefined
           if (currentLock === undefined) return false
           if (!lockfileBytesMatch(currentLock, state.bytes, profileDir)) return false
@@ -3210,19 +3215,21 @@ export function createDesktopTransaction(options = {}) {
         })
       } catch { return false }
     }
+    const recordOwnState = async () => {
+      try {
+        const current = await readStateFiles(profileDir)
+        ownStates.push({ bytes: current.files['pnpm-lock.yaml'], mode: current.modes?.['pnpm-lock.yaml'] })
+      } catch { /* the next check will refuse */ }
+    }
     const hold = async () => await holdInverse(journal, 'the lockfile changed before the inverse was invoked')
     const rollbackJournal = { ...journal, state: 'rolling-back', rollbackReason: reason }
     await writeJournal(profileDir, rollbackJournal)
     try {
-      let verifiedBeforeFirstInverse = false
       for (const effect of [...(journal.effects.dependencies ?? [])].reverse()) {
         const slot = effect.slot ?? effect.name
-        if (!verifiedBeforeFirstInverse) {
-          // Re-read after staging and observation, before the first destructive
-          // Host call. Later steps move toward the same approved before-image.
-          if (!(await stillApproved())) return await hold()
-          verifiedBeforeFirstInverse = true
-        }
+        // Before every destructive Host call the lockfile must still carry the
+        // approved bytes or the bytes this inverse wrote itself.
+        if (!(await stillApproved())) return await hold()
         let rollbackInventory
         try { rollbackInventory = await host.inventory() } catch { rollbackInventory = undefined }
         const currentIdentity = await diskSlotIdentity(slot, rollbackInventory)
@@ -3247,6 +3254,7 @@ export function createDesktopTransaction(options = {}) {
             } catch { stillPresent = true }
             if (stillPresent) throw new Error(`the previous ${slot} could not be removed`)
           }
+          await recordOwnState()
           continue
         }
         if (effect.beforeSpec === undefined) throw new Error(`no exact restoration spec for ${slot}`)
@@ -3260,6 +3268,7 @@ export function createDesktopTransaction(options = {}) {
         } catch { present = true }
         if (present) {
           const removal = await host.pluginManager.removeBundle(slot)
+          await recordOwnState()
           if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
             let stillPresent = true
             try {
@@ -3275,6 +3284,7 @@ export function createDesktopTransaction(options = {}) {
             saveExact: true, expected: { name: slot, version: effect.beforeVersion },
           })
           if (restored?.application === 'failed' || restored?.application === 'cancelled') reinstalled = false
+          await recordOwnState()
         } catch {
           reinstalled = false
         }
