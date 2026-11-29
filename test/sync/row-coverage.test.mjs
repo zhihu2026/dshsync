@@ -5,14 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeDesktop } from './helpers/fake-desktop.mjs';
 import { loadUpstream, upstreamSkipReason } from './helpers/availability.mjs';
-import { createDesktopPort } from '../../src/sync/desktop-port.mjs';
+import { buildDesktopPort, createDesktopPort } from '../../src/sync/desktop-port.mjs';
+import { itemFingerprint, sha256Digest } from '../../src/snapshot/index.mjs';
 
 const upstream = await loadUpstream();
 const SKIP = upstream ? false : upstreamSkipReason;
 const worldHelpers = upstream?.world ?? {};
 const itemHelpers = upstream?.items ?? {};
 const { DEVICE_A, DEVICE_B, setupWorld } = worldHelpers;
-const { fileItem, pluginItem, settingItem } = itemHelpers;
+const { fileItem, orderItem, pluginItem, settingItem } = itemHelpers;
 
 const snapshotApi = await import('../../src/snapshot/index.mjs').catch(() => null);
 
@@ -32,6 +33,39 @@ function duplicateRowUncertainty() {
 
 function archifyPackage() {
   return pluginItem(ARCHIFY, '1.1.0');
+}
+
+/** A package installed under an alias slot: the key carries the slot, the value the canonical name. */
+function aliasPluginItem(slot, name, version) {
+  const value = {
+    name,
+    slot,
+    version,
+    source: { kind: 'registry', name, version, alias: slot },
+    contentFingerprint: sha256Digest(`${name}@${version}`),
+  };
+  return {
+    key: `plugin:${slot}`,
+    kind: 'plugin',
+    category: 'plugin',
+    value,
+    fingerprint: itemFingerprint('plugin', value),
+  };
+}
+
+/** Leader seeds, follower joins: both devices then share the same base revision. */
+async function joinAsFollower(world) {
+  world.desktops[DEVICE_A].setItem(archifyPackage());
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const joined = await world.engines[DEVICE_B].apply({
+    revision: preview.observation.planRevision,
+    confirmFirstPull: true,
+  });
+  assert.equal(joined.status, 'applied', JSON.stringify(joined));
 }
 
 async function makeWorld(t, options = {}) {
@@ -202,4 +236,218 @@ test('the desktop port carries the row coverage once and never the raw host reco
     false,
     JSON.stringify(captured.omissions),
   );
+});
+
+/* ------------------------------------------------------------------ *
+ * Reviewer round 1: stable row conflicts, package observation loss and
+ * the boundary contract for the diagnostics the preview exposes.
+ * ------------------------------------------------------------------ */
+
+const ROW_ID = 'row#shared';
+const ROW_KEY = `plugin-row:${encodeURIComponent(ROW_ID)}#${ARCHIFY}`;
+const CONFIG_KEY = `plugin-config:${encodeURIComponent(ROW_ID)}#${ARCHIFY}#color`;
+
+function portWithOmissions(omissions) {
+  return buildDesktopPort({
+    profileDir: '/tmp/profile',
+    dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => ({
+      items: [],
+      omissions: structuredClone(omissions),
+      blobs: new Map(),
+      source: { kind: 'dsh-desktop', dshVersion: '0.2.2-rc.5', os: 'test', profile: 'test' },
+    }),
+    projectSnapshot: () => ({
+      files: { writes: [] },
+      plugins: { actions: [] },
+      configs: { rows: [], changes: [], applied: [], blocked: false },
+      blocked: false,
+    }),
+    transaction: { apply: async () => ({ status: 'committed', transactionId: 'tx-omissions' }) },
+  });
+}
+
+test('a stable row conflict fences the row, its configuration and the enabled order', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(settingItem(ROW_KEY, { name: ARCHIFY, disabled: false }));
+  world.desktops[DEVICE_A].setItem(settingItem(CONFIG_KEY, 'blue'));
+  world.desktops[DEVICE_A].setItem(orderItem('order:rows', [ROW_ID]));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_B].setItem(orderItem('order:rows', []));
+  world.desktops[DEVICE_B].setOmissions([
+    { category: 'plugin', scope: '@fixture/conflicting-name', path: ROW_ID, reason: 'slot-conflict' },
+  ]);
+
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.deepEqual(preview.keys, ['order:rows', CONFIG_KEY, ROW_KEY].sort());
+});
+
+test('a stable row conflict leaves the published row, configuration and order untouched', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(settingItem(ROW_KEY, { name: ARCHIFY, disabled: false }));
+  world.desktops[DEVICE_A].setItem(settingItem(CONFIG_KEY, 'blue'));
+  world.desktops[DEVICE_A].setItem(orderItem('order:rows', [ROW_ID]));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_B].setItem(orderItem('order:rows', []));
+  world.desktops[DEVICE_B].setOmissions([
+    { category: 'plugin', scope: '@fixture/conflicting-name', path: ROW_ID, reason: 'slot-conflict' },
+  ]);
+  const headBefore = await world.stores[DEVICE_A].readHead();
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation?.planRevision ?? 'no-plan' });
+  assert.notEqual(applied.status, 'applied', JSON.stringify(applied));
+  assert.deepEqual((await world.stores[DEVICE_A].readHead()).head, headBefore.head);
+  const remote = await world.readRemoteItems(DEVICE_A);
+  assert.equal(remote.items.some((item) => item.key === ROW_KEY), true);
+  assert.equal(remote.items.some((item) => item.key === CONFIG_KEY), true);
+  assert.deepEqual(remote.items.find((item) => item.key === 'order:rows').value, [ROW_ID]);
+});
+
+test('a package observation failure fences the alias package and its bundle order', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(aliasPluginItem('archify-registry-alias', ARCHIFY, '1.1.0'));
+  world.desktops[DEVICE_A].setItem(orderItem('order:bundles', ['archify-registry-alias']));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
+  world.desktops[DEVICE_B].setOmissions([
+    { category: 'plugin', scope: ARCHIFY, reason: 'content-fingerprint-mismatch' },
+  ]);
+
+  const headBefore = await world.stores[DEVICE_A].readHead();
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.deepEqual(preview.keys, ['order:bundles', `plugin:${ARCHIFY}`, 'plugin:archify-registry-alias'].sort());
+
+  const applied = await world.engines[DEVICE_B].apply({ revision: preview.observation?.planRevision ?? 'no-plan' });
+  assert.notEqual(applied.status, 'applied', JSON.stringify(applied));
+  assert.deepEqual((await world.stores[DEVICE_A].readHead()).head, headBefore.head);
+  const remote = await world.readRemoteItems(DEVICE_A);
+  assert.equal(remote.items.some((item) => item.key === 'plugin:archify-registry-alias'), true);
+  assert.deepEqual(remote.items.find((item) => item.key === 'order:bundles').value, ['archify-registry-alias']);
+});
+
+test('a fully observed alias package is not fenced by a row uncertainty', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(aliasPluginItem('archify-registry-alias', ARCHIFY, '1.1.0'));
+  world.desktops[DEVICE_A].setItem(orderItem('order:bundles', ['archify-registry-alias']));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  const follower = world.desktops[DEVICE_B];
+  follower.setItem(aliasPluginItem('archify-registry-alias', ARCHIFY, '1.1.0'));
+  follower.setOmissions(duplicateRowUncertainty());
+
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+});
+
+test('an unresolved package identity does not fence a different package name', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(settingItem('plugin-row:row-2#@tt-a1i/archify-dsh-extra', {
+    name: '@tt-a1i/archify-dsh-extra',
+    disabled: false,
+  }));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  const follower = world.desktops[DEVICE_B];
+  follower.setItem(archifyPackage());
+  follower.setOmissions(duplicateRowUncertainty());
+
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+});
+
+test('a configuration field uncertainty does not fence the enablement row', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await joinAsFollower(world);
+  world.desktops[DEVICE_A].setItem(settingItem(ROW_KEY, { name: ARCHIFY, disabled: false }));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+
+  const follower = world.desktops[DEVICE_B];
+  follower.setItem(archifyPackage());
+  follower.setOmissions([{ category: 'plugin', scope: ARCHIFY, path: 'color', reason: 'invalid-value' }]);
+
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+});
+
+test('the desktop port keeps distinct field identities and the global sentinel', { skip: SKIP }, async () => {
+  const port = portWithOmissions([
+    { category: 'plugin', scope: ARCHIFY, path: 'color', reason: 'invalid-value' },
+    { category: 'plugin', scope: ARCHIFY, path: 'size', reason: 'invalid-value' },
+    { category: 'plugin', scope: ARCHIFY, reason: 'row-id-unresolved' },
+    { category: 'global', scope: ARCHIFY, reason: 'row-id-unresolved' },
+  ]);
+  const captured = await port.capture();
+  const fields = captured.omissions.filter((entry) => entry.reason === 'invalid-value');
+  assert.equal(fields.length, 2, JSON.stringify(captured.omissions));
+  assert.deepEqual(fields.map((entry) => entry.field).sort(), ['color', 'size']);
+  assert.equal(captured.omissions.some((entry) => entry.category === 'global'), true);
+  assert.equal(captured.omissions.filter((entry) => entry.reason === 'row-id-unresolved').length, 2);
+});
+
+test('the desktop port prefers the explicit row classification over a legacy duplicate', { skip: SKIP }, async () => {
+  const port = portWithOmissions([
+    { category: 'plugin', scope: ARCHIFY, path: 'entry:archify', reason: 'row-id-unresolved' },
+    { category: 'plugin', scope: ARCHIFY, path: 'entry:archify', reason: 'row-id-unresolved', scopeKind: 'row' },
+  ]);
+  const captured = await port.capture();
+  assert.equal(captured.omissions.length, 1, JSON.stringify(captured.omissions));
+  assert.equal(captured.omissions[0].subject, 'row');
+  assert.equal(JSON.stringify(captured.omissions).includes('entry:archify'), false, JSON.stringify(captured.omissions));
+});
+
+test('the desktop port normalizes raw Host records supplied directly', { skip: SKIP }, async () => {
+  const port = portWithOmissions([
+    { entryId: 'entry:archify', slot: ARCHIFY, name: ARCHIFY, reason: 'row-id-unresolved' },
+  ]);
+  const captured = await port.capture();
+  assert.equal(captured.omissions.length, 1, JSON.stringify(captured.omissions));
+  const omission = captured.omissions[0];
+  assert.equal(omission.subject, 'row');
+  assert.equal(omission.scope, ARCHIFY);
+  assert.equal(omission.entryId, undefined);
+  assert.equal(omission.slot, undefined);
+  assert.equal(omission.name, undefined);
+});
+
+test('the public preview diagnostics keep raw Host identifiers out', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  await seedLeader(world);
+  world.desktops[DEVICE_A].setItem(settingItem(ROW_KEY, { name: ARCHIFY, disabled: false }));
+  const published = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(published.status, 'applied', JSON.stringify(published));
+  world.desktops[DEVICE_B].setItem(archifyPackage());
+  world.desktops[DEVICE_B].setOmissions([
+    {
+      category: 'plugin',
+      scope: ARCHIFY,
+      path: 'file:///synthetic-home/private/profile/contribution.mjs',
+      reason: 'row-id-unresolved',
+    },
+  ]);
+
+  const preview = await world.engines[DEVICE_B].preview({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(JSON.stringify(preview).includes('synthetic-home'), false, JSON.stringify(preview));
 });

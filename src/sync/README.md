@@ -81,7 +81,7 @@ createSyncEngine({
 
 Desktop 端口（M6 导出 `createDesktopPort({hostAdapter, captureSnapshot, projectSnapshot, roots, stageRoot, ...})`：使用 M5 `hostAdapter.transactionOptions()`/`readInventory()`/`pluginConfigs()` 与 M4 capture/projection；M7 只负责从真实 ctx 取得 Host 事实并注入，不重复实现映射。底层 `buildDesktopPort` 仍可单独使用）：
 - M5 `pluginConfigs()` 按 async 调用；`readInventory().rows` 包含可解析的 disabled 行，`rowOrder` 仅启用行。
-- `rowOmissions` 在 capture 边界转成行级 omission（`scopeKind:'row'`），与 capture 自身产生的同一条行覆盖只保留一份；Host 的原始行记录不再原样进入引擎。行级不确定只覆盖该插件的 `plugin-row:`/`plugin-config:` 键，已被 capture 完整观察的 package 项不在其范围内。`row-id-unresolved`/`row-name-mismatch` 命中的既有键仍然 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
+- `rowOmissions` 在 capture 边界转成行级 omission（`scopeKind:'row'`），Host 的原始记录（`entryId`/`slot`/`name`/`path`）不进入引擎、不进入诊断、不进入快照。capture 自身产生的同一条行覆盖与它合并为一份。行级不确定按**稳定行 id**（键里解码出来的 id）匹配，Host 不知道 id 时才按**精确插件名**匹配；它覆盖该行的 `plugin-row:`/`plugin-config:` 键与它在 `order:rows` 里的成员资格，不覆盖已被 capture 完整观察的 package 项。`row-id-unresolved`/`row-name-mismatch`/`slot-conflict` 命中的既有键仍然 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
 
 ```js
 capture({ categories }) -> { items, dshVersion, omissions, absentKeys?, blobs?, source }
@@ -166,7 +166,9 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 ### 捕获 omissions 与安全删除
 
 - 任何 capture omission 若可能覆盖 base/remote 中已有键（按 category/scope/path），整次同步 `blocked local-capture-incomplete`，绝不把未观察项当作缺席删除；undo 仅对确认缺席的受影响键生成 `absentKeys`，覆盖到 omission 的键拒绝撤销。
-- 行级 omission（`scopeKind:'row'` 或行级 reason）只覆盖该插件的 `plugin-row:`/`plugin-config:` 键：package 项由 capture 独立观察（名称/槽位/版本/来源/内容指纹），不因行 id 未解析而被当作未观察；global、截断、work-limit 以及任何未知形状的 omission 仍然覆盖全部键。
+- capture omission 在同步层归一化成带**主题**的记录，主题决定它能遮住什么：`global`（截断、work-limit、私有边界不可用）遮住全部；`none`（device-local/secret/protected/row-excluded/self-package）什么都不遮；`file` 只遮该 root 下的文件；`package` 遮住该 package（按**精确规范名或精确槽位**匹配）、该插件的行与配置、以及它在 `order:bundles` 里的成员资格；`row` 遮住该行（按**解码后的稳定行 id** 匹配，Host 不知道 id 时才按精确插件名）、该行的配置、以及它在 `order:rows` 里的成员资格；`config` 只遮该插件的配置，绝不遮启用行。任何不认识的主题都按 `global` 处理（fail closed）。
+- 归一化同时去掉重复：同一条覆盖只保留一份（显式分类的记录优先于旧形状的记录），`global` 哨兵不会被行级记录吞掉，不同的行 id 与不同的配置字段各自保留；边界直接收到的旧记录也会被归一化。
+- 预览的公开诊断只暴露 `category`/`scope`/`reason`/`subject`，不暴露 Host 的原始标识（路径、entry id、槽位）。
 - 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 5ae7e07 已提供 `planPortableDeletes`。
 
 ### M5 / M10 契约

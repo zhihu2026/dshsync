@@ -1398,3 +1398,69 @@ RED 症状与 M14 报告一致：
 ### 与 M14 的整合
 
 本节在 M14 合入 `main`（`cd13c717`）之后由 worker 在 `wt-15` 内 `git rebase main` 自行完成：唯一的冲突是 `test/sync/EVIDENCE.md` 两处尾部追加，解析结果保留 M14 与 M15 两节（顺序为 M14 在前、M15 在后），未改动任何其它文件；`harness.sh` 与 stage 相关用例保持 M14 合入后的原样。
+
+### 第二轮：reviewer-a round 1 的 P1/P2
+
+reviewer-a 在 `290373c` 上给出 2 个 P1 与 3 个 P2，结论是"两条合成的双向场景成功发布了真实未观察数据的删除"。本轮把 capture omission 从"一个松散形状"改成**带主题的归一化记录**，主题决定它能遮住什么。
+
+#### 归一化后的主题与覆盖范围（`src/sync/omissions.mjs`）
+
+| 主题 | 触发 | 覆盖范围 | 匹配方式 |
+| --- | --- | --- | --- |
+| `global` | `category:'global'`、截断、work-limit、私有边界不可用、不认识的主题 | 全部键 | — |
+| `none` | device-local / secret / protected / row-excluded / built-in-not-portable / self-package | 不覆盖任何键 | — |
+| `file` | `category:'skill'/'instruction'` | 该 root 下的文件 | root + 路径前缀 |
+| `package` | plugin 级观测失败（版本/指纹/provenance 等） | 该 package、该插件的行与配置、`order:bundles` 里的成员资格 | **精确规范名或精确槽位** |
+| `row` | `row-id-unresolved`、`row-name-mismatch`、`slot-conflict`、`row-not-managed`、`conditional-enablement` | 该行的 `plugin-row:`/`plugin-config:` 键、`order:rows` 里的成员资格 | **解码后的稳定行 id**；Host 不知道 id 时才用精确插件名 |
+| `config` | `invalid-value`/`invalid-config`/`dynamic-value`/`unknown-field`/`nonportable-field`/`unrepresentable-field` | 该插件的配置 | 精确插件名；**不遮启用行** |
+
+#### P1-1：稳定行冲突会删掉已发布的行、配置与启用顺序
+
+M4 的 `slot-conflict`/`row-name-mismatch` 把**稳定行 id**放在 `path` 里、冲突的名字放在 `scope` 里。旧实现只比对插件名，名字不一致时整条行、它的配置与它在 `order:rows` 里的成员资格都没被遮住，双向基线下的 plan 因此变成 `delete-remote`（行与配置）加 `push`（空顺序），apply 成功且解密后的 head 里数据已被删掉。
+
+现在按解码后的行 id 精确匹配，`order:rows` 的成员资格也参与覆盖判断（空顺序与无关成员仍然不在范围内）。
+
+#### P1-2：alias 的真实 package 观测失败会发布删除
+
+M4 的 `content-fingerprint-mismatch` 用**规范名**做 scope，而 package 键用的是**槽位**。旧实现用子串比对，alias（`archify-registry-alias` → `@tt-a1i/archify-dsh`）既没被 package 项遮住，`order:bundles` 里的成员资格也没被遮住，于是 plan 删掉了远端 alias package 并推了空 bundle order。
+
+现在 package 主题同时按精确规范名与精确槽位匹配，`order:bundles` 的成员资格通过已发布的 package 项解析别名后一并遮住。
+
+#### P2
+
+- **精确名字**：行级不再用子串，`@tt-a1i/archify-dsh` 不再遮住 `@tt-a1i/archify-dsh-extra` 的行。
+- **配置字段 vs 启用行**：`config` 主题只遮配置，不再遮同一包的启用行。
+- **去重**：覆盖身份改为（主题，scope，行 id / 配置字段 / 文件路径）；`color` 与 `size` 两个 `invalid-value` 不再被合并；`category:'global'` 哨兵不会被行级记录吞掉；显式分类的记录优先于旧形状的记录；边界直接收到的旧记录也会被归一化。
+- **原始 Host 标识**：`entryId`/`slot`/`name`/`path` 不再进入归一化记录，预览的公开诊断只暴露 `category`/`scope`/`reason`/`subject`。
+
+#### 精确 RED（reviewer tip `290373c` 的旧实现跑新用例）
+
+**9 失败 / 7 通过**：
+
+```text
+not ok 7 - a stable row conflict fences the row, its configuration and the enabled order
+not ok 8 - a stable row conflict leaves the published row, configuration and order untouched
+not ok 9 - a package observation failure fences the alias package and its bundle order
+not ok 11 - an unresolved package identity does not fence a different package name
+not ok 12 - a configuration field uncertainty does not fence the enablement row
+not ok 13 - the desktop port keeps distinct field identities and the global sentinel
+not ok 14 - the desktop port prefers the explicit row classification over a legacy duplicate
+not ok 15 - the desktop port normalizes raw Host records supplied directly
+not ok 16 - the public preview diagnostics keep raw Host identifiers out
+# tests 16 / # pass 7 / # fail 9
+```
+
+RED 症状与 reviewer 的复现一致：稳定行冲突的预览返回 `ready`，plan 里是 `order:rows`、config、row 三条 `pull`（在双向基线下即 `delete-remote` + 空顺序 push）；alias 场景被遮住的是 `plugin:@tt-a1i/archify-dsh`（子串命中），而不是 `plugin:archify-registry-alias` 与 `order:bundles`。
+
+修复后 **16/16**。
+
+#### 第二轮最终结果（提交 `dfcd117`）
+
+- `node --test test/sync/row-coverage.test.mjs`：**16/16**（第一轮 6 条 + reviewer 复现 10 条）。
+- `node --test test/sync/*.test.mjs`：**119/119，0 跳过**。
+- `node --test test/snapshot/*.test.mjs`：**162/162**。
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（M14 合入后不变）。
+- 隔离套件 `test/sync/harness.sh`（默认 pin：M4 `33d717e`、M5 `03c6fb5`、M10 `f727960`）：**347/347，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1223 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+第二轮没有改动 `src/snapshot/capture.mjs`，因此固定 pin 的 M4 仍然逐字节覆盖 capture 行为，无需改动 pin 接线；所有新行为都在 `src/sync/**` 内，隔离套件直接覆盖。

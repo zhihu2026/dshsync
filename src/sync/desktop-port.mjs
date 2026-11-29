@@ -1,22 +1,20 @@
 import { createHash } from 'node:crypto';
 import { SyncError } from './errors.mjs';
-import { mergeOmissions } from './omissions.mjs';
+import { normalizeOmissions } from './omissions.mjs';
 
 /**
  * The Host reports a contribution row whose id it could not resolve as a raw
  * record. The engine only understands scoped omissions, so the record is
- * converted here, at the boundary, and never crosses as a raw Host shape.
+ * converted here, at the boundary. The Host identifiers it carries are not
+ * copied: they never reach the engine, the diagnostics or the vault.
  */
 function rowCoverageOmissions(records) {
-  return (Array.isArray(records) ? records : [])
-    .filter((record) => record !== null && typeof record === 'object')
-    .map((record) => ({
-      category: 'plugin',
-      scope: typeof record.name === 'string' && record.name.length > 0 ? record.name : '$',
-      ...(typeof record.entryId === 'string' && record.entryId.length > 0 ? { path: record.entryId } : {}),
-      reason: typeof record.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
-      scopeKind: 'row',
-    }));
+  return normalizeOmissions((Array.isArray(records) ? records : []).map((record) => ({
+    category: 'plugin',
+    scope: typeof record?.name === 'string' && record.name.length > 0 ? record.name : null,
+    reason: typeof record?.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
+    scopeKind: 'row',
+  })));
 }
 
 function clone(value) {
@@ -233,10 +231,10 @@ export function buildDesktopPort(options = {}) {
     return {
       items: snapshot.items,
       dshVersion: snapshot.source?.dshVersion ?? dshVersion,
-      omissions: mergeOmissions(
-        Array.isArray(snapshot.omissions) ? snapshot.omissions : [],
-        Array.isArray(extraOmissions) ? extraOmissions : [],
-      ),
+      omissions: normalizeOmissions([
+        ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
+        ...(Array.isArray(extraOmissions) ? extraOmissions : []),
+      ]),
       absentKeys: null,
       source: snapshot.source,
       snapshot,

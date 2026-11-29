@@ -8,7 +8,7 @@ import {
   DEFAULT_SETTINGS,
 } from './settings.mjs';
 import { createInitialState, normalizeState } from './state.mjs';
-import { isRowScopedOmission, rowOmissionScope, rowPluginName } from './omissions.mjs';
+import { OMISSION_SUBJECT, normalizeOmissions, omissionCovers } from './omissions.mjs';
 import {
   confirmationTagOf,
   headGenerationOf,
@@ -572,7 +572,7 @@ export function createSyncEngine(ports = {}) {
     return {
       items: capture.items,
       dshVersion: localVersion,
-      omissions: Array.isArray(capture.omissions) ? capture.omissions : [],
+      omissions: normalizeOmissions(Array.isArray(capture.omissions) ? capture.omissions : []),
       absentKeys: Array.isArray(capture.absentKeys) ? capture.absentKeys : null,
       source: capture.source ?? capture.snapshot?.source ?? null,
       snapshot: capture.snapshot ?? null,
@@ -1131,39 +1131,21 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * A row uncertainty can only hide that plugin's rows and configurations. The
-   * package item is observed on its own — name, slot, version, source and
-   * content fingerprint — so a fully observed package stays out of its scope.
+   * What a capture omission can hide. The subject decides the scope: a row
+   * uncertainty hides that row, its configurations and its enabled order
+   * membership; a package observation failure hides that package, its rows and
+   * its bundle order membership; a configuration field hides configurations
+   * only. Anything unknown hides everything.
    */
-  function rowOmissionCoversItem(omission, item) {
-    const name = rowPluginName(item?.key);
-    if (name === null) return false;
-    const scope = rowOmissionScope(omission);
-    if (scope === null || scope === '$') return true;
-    return name.includes(scope);
-  }
-
-  function omissionCoversItem(omission, item) {
+  function omissionCoversItem(omission, item, items = []) {
     if (!omission || typeof omission !== 'object') return true;
-    if (omission.category === 'global' || omission.reason === 'omissions-truncated' || omission.reason === 'work-limit') return true;
-    if (typeof plan.itemCategory === 'function' && omission.category !== undefined
+    const subject = omission.subject ?? OMISSION_SUBJECT.GLOBAL;
+    if (subject === OMISSION_SUBJECT.GLOBAL) return true;
+    if (subject === OMISSION_SUBJECT.NONE) return false;
+    if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
+      && omission.category.length > 0
       && plan.itemCategory(item) !== omission.category) return false;
-    if (['device-local-field', 'secret-field', 'protected-field', 'device-local-row', 'row-excluded', 'built-in-not-portable', 'self-package'].includes(omission.reason)) return false;
-    if (isRowScopedOmission(omission)) return rowOmissionCoversItem(omission, item);
-    if (item?.kind === 'file') {
-      const root = item.value?.root;
-      const path = item.value?.path;
-      if (typeof omission.scope === 'string' && omission.scope !== '$' && omission.scope !== root) return false;
-      if (typeof omission.path === 'string' && omission.path.length > 0) {
-        return path === omission.path || (typeof path === 'string' && path.startsWith(`${omission.path}/`));
-      }
-      return omission.scope === root || omission.scope === '$' || omission.scope === undefined;
-    }
-    if (typeof omission.scope === 'string' && omission.scope.length > 0 && omission.scope !== '$') {
-      return item.key.includes(omission.scope);
-    }
-    if (typeof omission.path === 'string' && omission.path.length > 0) return item.key.includes(omission.path);
-    return !omission.scope && !omission.path;
+    return omissionCovers(omission, item, items);
   }
 
   function omissionThreatenedKeys(capture, items) {
@@ -1171,30 +1153,35 @@ export function createSyncEngine(ports = {}) {
     const threatened = [];
     for (const item of items ?? []) {
       for (const omission of capture.omissions) {
-        if (omissionCoversItem(omission, item)) {
+        if (omissionCoversItem(omission, item, items)) {
           threatened.push(item.key);
           break;
         }
       }
     }
-    return threatened.sort();
+    return [...new Set(threatened)].sort();
   }
 
   function omittedAffectedKeys(capture, record) {
     const present = new Set(capture.items.map((item) => item.key));
     const covered = [];
+    const items = [
+      ...capture.items,
+      ...record.affected.map((entry) => entry.after ?? entry.before).filter((entry) => entry !== null && entry !== undefined),
+    ];
     for (const affected of record.affected) {
       if (present.has(affected.key)) continue;
       for (const omission of capture.omissions) {
-        if (omission.category === 'global' || ['omissions-truncated', 'work-limit', 'private-boundary-unavailable'].includes(omission.reason)) {
+        if (omission.subject === OMISSION_SUBJECT.GLOBAL) {
           covered.push(affected.key);
           break;
         }
-        if (typeof plan.itemCategory === 'function' && omission.category !== undefined
+        if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
+          && omission.category.length > 0
           && plan.itemCategory(affected) !== omission.category
           && (affected.after ?? affected.before)?.category !== omission.category) continue;
         const item = affected.after ?? affected.before;
-        if (item && omissionCoversItem(omission, item)) {
+        if (item && omissionCoversItem(omission, item, items)) {
           covered.push(affected.key);
           break;
         }
@@ -1325,8 +1312,8 @@ export function createSyncEngine(ports = {}) {
           omissions: local.omissions.map((entry) => ({
             category: entry.category ?? null,
             scope: entry.scope ?? null,
-            path: entry.path ?? null,
             reason: entry.reason ?? null,
+            subject: entry.subject ?? null,
           })),
         },
       };
