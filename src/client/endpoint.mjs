@@ -35,9 +35,10 @@ export function createEndpointTools() {
       || /[\\\u0000-\u001f\u007f?#]/u.test(value)) {
       throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must be a complete URL without whitespace, credentials, query or fragment')
     }
-    const match = /^(https?):\/\/[^/?#\\]+(\/[^?#]*)?$/iu.exec(value)
+    const match = /^(https?):\/\/([^/?#\\]+)(\/[^?#]*)?$/iu.exec(value)
     if (match === null) throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must use http or https')
-    const rawPath = match[2] ?? ''
+    if (match[2].includes('@')) throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must not embed credentials')
+    const rawPath = match[3] ?? ''
     const segments = rawPath === '' || rawPath === '/' ? [] : rawPath.slice(1).split('/')
     if (segments.at(-1) === '') segments.pop()
     for (const segment of segments) {

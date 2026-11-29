@@ -54,10 +54,13 @@ function locationOf(response) {
   return null
 }
 
-/** Normalize only trailing slashes and the hex case of percent-encoded bytes. */
+/** Compare equivalent unreserved bytes without decoding path separators. */
 function canonicalRedirectPath(path) {
   if (typeof path !== 'string') return path
-  const trimmed = path.replace(/\/+$/u, '').replace(/%[0-9a-f]{2}/giu, triplet => triplet.toUpperCase())
+  const trimmed = path.replace(/\/+$/u, '').replace(/%[0-9a-f]{2}/giu, triplet => {
+    const character = String.fromCharCode(Number.parseInt(triplet.slice(1), 16))
+    return /^[A-Za-z0-9._~-]$/u.test(character) ? character : triplet.toUpperCase()
+  })
   return trimmed === '' ? '/' : trimmed
 }
 

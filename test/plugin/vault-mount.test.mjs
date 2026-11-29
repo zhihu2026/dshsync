@@ -251,6 +251,27 @@ test('Apache redirects with lowercase percent escapes still name the selected Un
   }
 })
 
+test('Apache may unescape an unreserved byte in the parent redirect without changing the write target', async (t) => {
+  for (const firstStatus of [201, 301]) {
+    await t.test(`MKCOL ${firstStatus}`, async (subtest) => {
+      const dav = await startDav(req => {
+        if (req.method === 'MKCOL') return firstStatus === 201 ? { status: 201 } : { status: 301, headers: { Location: '/OwnedA/Team/' } }
+        if (req.method === 'PROPFIND' && !req.url.endsWith('/')) return { status: 301, headers: { Location: '/OwnedA/Team/' } }
+        return { status: 207, headers: { 'Content-Type': 'application/xml' }, body: collectionBody('/OwnedA/Team/') }
+      })
+      subtest.after(() => dav.close())
+      const { service, root, dispose } = await mountPlugin()
+      subtest.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+      const target = `${dav.origin}/Owned%41/Team`
+      await service.saveWebDav({ baseUrl: `${dav.origin}/Owned%41`, collection: 'Team', username: USERNAME, password: PASSWORD })
+      const result = await service.provisionWebDavCollection({ expectedUrl: target })
+      assert.equal(result.collectionUrl, target)
+      assert.equal(result.created, firstStatus === 201)
+      assert.deepEqual(dav.requests.map(request => request.url), ['/Owned%41/Team', '/Owned%41/Team', '/Owned%41/Team/'])
+    })
+  }
+})
+
 test('an existing Apache collection answered with 405 is verified instead of failed', async (t) => {
   const dav = await startDav((req) => {
     if (req.method === 'MKCOL') return { status: 405 }
@@ -294,6 +315,7 @@ test('redirects never send saved WebDAV credentials to another target', async (t
   const cases = [
     { name: 'different origin', method: 'MKCOL', location: () => `${canary.origin}/stolen/` },
     { name: 'different path', method: 'MKCOL', location: () => `${OWNED}/sibling/` },
+    { name: 'encoded separator is not a boundary', method: 'MKCOL', location: () => `/owned%2F${ENCODED}/` },
     { name: 'path letters differ in case', method: 'MKCOL', location: () => `${OWNED}/Dsh${ENCODED.slice(3)}/` },
     { name: 'credentials in location', method: 'MKCOL', location: origin => `${origin.replace('http://', 'http://other@')}${OWNED}/${ENCODED}/` },
     { name: 'query in location', method: 'MKCOL', location: () => `${OWNED}/${ENCODED}/?other=1` },
@@ -382,6 +404,8 @@ test('two mounted owners create the folder before A–B–A pairing', async (t) 
   await assert.rejects(() => first.service.connect({ pairWith: [idA, idB] }), error => error.code === 'dshsync/connection')
   const folder = await first.service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: `${origin}/${ENCODED}` })
   assert.equal(folder.created, true)
+  const existingFolder = await second.service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: `${origin}/${ENCODED}` })
+  assert.equal(existingFolder.alreadyExisted, true)
   const aFirst = await first.service.connect({ pairWith: [idA, idB] })
   const b = await second.service.connect({ pairWith: [idA, idB] })
   const aAgain = await first.service.connect({ pairWith: [idA, idB] })

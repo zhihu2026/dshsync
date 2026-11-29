@@ -43,7 +43,7 @@ test('an explicit full base URL keeps its collection and is never rewritten', ()
 })
 
 test('collection URLs refuse unsafe or unusable input', () => {
-  for (const bad of ['', 'not a url', 'ftp://host/x', `http://user:${'user'}@host/x`, 'http://host/x?a=1', 'http://host/x#f']) {
+  for (const bad of ['', 'not a url', 'ftp://host/x', `http://user:${'user'}@host/x`, 'http://@host/x', 'http://host/x?a=1', 'http://host/x#f']) {
     assert.throws(() => splitCollectionUrl(bad), (error) => error.code === 'DSHSYNC_INVALID_WEBDAV_URL', `rejects ${bad}`)
   }
   assert.throws(() => splitCollectionUrl('http://host/'), (error) => error.code === 'DSHSYNC_INVALID_COLLECTION')

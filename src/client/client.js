@@ -57,9 +57,10 @@ window.__ModuleLoader__.load({
           || /[\\\u0000-\u001f\u007f?#]/u.test(value)) {
           throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must be a complete URL without whitespace, credentials, query or fragment')
         }
-        const match = /^(https?):\/\/[^/?#\\]+(\/[^?#]*)?$/iu.exec(value)
+        const match = /^(https?):\/\/([^/?#\\]+)(\/[^?#]*)?$/iu.exec(value)
         if (match === null) throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must use http or https')
-        const rawPath = match[2] ?? ''
+        if (match[2].includes('@')) throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must not embed credentials')
+        const rawPath = match[3] ?? ''
         const segments = rawPath === '' || rawPath === '/' ? [] : rawPath.slice(1).split('/')
         if (segments.at(-1) === '') segments.pop()
         for (const segment of segments) {
@@ -153,7 +154,7 @@ window.__ModuleLoader__.load({
       username: '用户名',
       vaultId: '同步目录标识',
       vaultIdHint: '默认 default，共用同一 WebDAV 目录；多组同步可用不同的安全标识。',
-      namespaceHint: 'DSHSYNC 专用目录：服务器地址下 dshsync/v1/<标识>/；与 Magpie 的 magpie 文件夹分开，不会写入其目录。',
+      namespaceHint: 'DSHSYNC 专用目录：实际写入位置下的 dshsync/v1/<标识>/；与 Magpie 的 magpie 文件夹分开，不会写入其目录。',
       privateHttpHint: '私有局域网 HTTP 必须在本机逐端点显式允许；HTTPS 与 127.0.0.1 不需要。',
       allowPrivateEndpoint: '允许此局域网明文地址',
       allowedPrivateEndpoints: '已允许的明文局域网地址',
@@ -323,7 +324,7 @@ window.__ModuleLoader__.load({
       username: 'Username',
       vaultId: 'Vault identifier',
       vaultIdHint: 'Default `default` shares the WebDAV folder; use another safe identifier for a separate sync group.',
-      namespaceHint: 'Dedicated DSHSYNC directory: `dshsync/v1/<id>/` under the server address; separate from Magpie’s `magpie` folder and never written into it.',
+      namespaceHint: 'Dedicated DSHSYNC directory: `dshsync/v1/<id>/` under the actual destination; separate from Magpie’s `magpie` folder and never written into it.',
       privateHttpHint: 'Plain-HTTP private-LAN needs an explicit per-endpoint approval on this device; HTTPS and 127.0.0.1 do not.',
       allowPrivateEndpoint: 'Allow this LAN plain-HTTP endpoint',
       allowedPrivateEndpoints: 'Allowed plain-HTTP LAN endpoints',
@@ -663,7 +664,10 @@ window.__ModuleLoader__.load({
         return {
           ...data,
           undoRevision: null,
+          undoAvailable: false,
           lastRestore: null,
+          restoreAvailable: false,
+          settings: data.settings == null ? data.settings : { ...data.settings, undoRevision: null, lastRestore: null },
           sync: data.sync === null || data.sync === undefined ? data.sync : {
             ...data.sync,
             undoAvailable: false,

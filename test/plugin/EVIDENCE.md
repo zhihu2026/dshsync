@@ -2083,3 +2083,82 @@ The real packaged rc.5 Desktop mount from earlier evidence is historical. This
 run did not start another actual Desktop application, exercise the final merged
 main tarball in an existing window, or verify Intel execution; those checks
 remain separate from this isolated packaged owner/transport proof.
+
+
+## 42. Review-c: one WebDAV destination and two-owner bootstrap
+
+Review-c examined `52556ba` and found four issues: provisioning could rewrite a
+saved destination, a failed folder operation left the page showing the old
+connection, LAN approval could disagree with a lowercase-escaped URL, and the
+two-device guide omitted the first folder creation. The implementation was
+rebased from `0e3df79` onto merged main `33b8030` without conflicts; the
+resulting integrated implementation began at `b93c068`.
+
+**RED.** Mounted service tests on the reviewed code observed MKCOL
+`/owned/Team` after a saved and asserted `/owned/Team%20`, and the same wrong
+path for an explicit ` Team ` child. Replaying the new native-page integration
+against `52556ba` also produced `/owned/Team%20/Team` when the full URL already
+named the spaced child. Separate assertions exposed acceptance of empty path
+segments and encoded separators, the stale page after a committed save and
+403, and disagreement over lowercase percent escapes. An additional test
+showed that treating an empty user-info authority (`http://@host`) as a normal
+URL silently discards the supplied authority form.
+
+**Destination and credential handling.** `src/client/endpoint.mjs` supplies
+one segment-aware endpoint implementation to the Host and to the checked,
+generated copy embedded in the native page. `npm run build:client` regenerates
+the embedded copy; the plugin suite checks for drift. Meaningful spaces in
+folder names are preserved. Percent triplet hex case is canonicalized without
+folding ordinary path letters or erasing encoded parent segments. Empty
+interior segments, traversal, encoded slash/backslash, malformed escapes,
+userinfo, and child encodings the transport cannot reproduce are refused
+before a request. The owner service verifies the transport's concrete `urlFor`
+against the saved and asserted child before MKCOL. A stale or malformed
+explicit assertion is refused before transport construction. Existing LAN
+approvals with lowercase escapes remain usable. Equivalent legacy credential
+URLs are presented canonically while the stored spelling remains available to
+the coordinator, preserving its established connection identity. A two-owner
+regression first failed with `connection-changed` when that spelling was
+rewritten and now retains the paired connection.
+
+**Page and setup.** After `saveWebDav` succeeds, the controller immediately
+reconciles the saved binding, clears the submitted password and preview, and
+clears receipts and their top-level/settings availability fields when the
+binding changed, before attempting folder creation. A later 403 produces a distinct saved-connection/folder-failed
+notice without a separate Refresh. An invalid page draft cannot fall back to
+provisioning the previously saved URL. README and page hints now distinguish
+saving a connection from creating or verifying the server folder, show the
+actual effective URL, and describe A–B–A pairing.
+
+**Actual owners and WebDAV.** Two independent isolated owner mounts used the
+real coordinator, local in-memory credentials and authenticated loopback DAV.
+Pairing failed while the default folder was absent; after A created it and B
+verified it, A–B–A pairing completed. An equivalent lowercase-escape save kept
+A paired. No existing app, profile, Docker server, or real credential was used.
+
+The extracted npm package also ran against disposable stock Apache 2.4.67.
+Authenticated Unicode create/repeat, a full URL with a trailing space, an
+explicit child with surrounding spaces, and an encoded parent path all
+completed. Apache redirects an encoded unreserved parent byte to its literal
+form; two further mounted tests were RED until redirect comparison normalized
+only RFC-unreserved bytes for comparison. The actual MKCOL path retains the
+saved encoding, separators and ordinary letter case, and no redirect is
+followed. Foreign origin/path, encoded separator, ordinary case changes,
+userinfo, query, fragment and missing Location remain rejected. The three
+stock-Apache DAV lock/repair/validator tests passed separately: 3/3, no skips.
+
+The final normal npm package and `npm run pack:check` report **176 entries**,
+**478970 bytes**, SHA-256
+`4d8d6a545b7667835cab331d3da35ad56c1031cb508c6f7a384cdc59b76c0f17`.
+Every extracted file matched the source bytes; tests, archives and credentials
+were excluded. The packaged helper remained 0755 and its source/binary hashes
+passed. A fresh real Desktop GUI or merged-main installed tarball was not run;
+the rc.5-shaped mount used an isolated stub Host. Intel execution remains
+unverified.
+
+Final integrated checks after the redirect and receipt fixes: `npm test` passed
+**272/272**; `node --test 'test/*/*.test.mjs'` ran **1570 tests: 1567 passed,
+0 failed, 3 skipped**. Those three environment-gated Apache tests passed in
+the separate disposable Apache run above. The integrated base `33b8030` does
+not include M17's deterministic fixture change; the previously reported
+80 ms concurrency test was included without exclusion and passed in this run.
