@@ -723,3 +723,58 @@ for (const transport of ['etag', 'lock']) {
     assert.equal((await f.state.read()).freshApproval, null);
   });
 }
+
+for (const transport of ['etag', 'lock']) {
+  test(`${transport}: a partial explicit noop cannot consume the gate for the original scope`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const baseline = await f.state.read();
+    assert.deepEqual(baseline.freshApproval.categories, ['instruction']);
+    const engine = await reopen(f);
+    const partial = await engine.preview({ categories: ['skill'] });
+    assert.equal(partial.status, 'noop', JSON.stringify(partial));
+    assert.deepEqual(partial.observation.categories, ['skill']);
+    const applied = await engine.apply({ revision: partial.observation.planRevision, choices: [], confirmFirstPull: true });
+    assert.equal(applied.status, 'noop', JSON.stringify(applied));
+    const held = await f.state.read();
+    assert.equal(held.freshApproval?.id, baseline.freshApproval.id, 'a partial approval leaves the gate in place');
+    assert.deepEqual(held.freshApproval.categories, ['instruction']);
+    assert.equal(f.calls(), 0);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    // Repeated scheduler and follower calls still wait, including after a
+    // rebuilt coordinator with no in-memory authorization.
+    assert.equal((await (await reopen(f)).automaticTick()).code, 'fresh-approval-required');
+    assert.equal((await (await reopen(f)).followOnce()).code, 'fresh-approval-required');
+    assert.equal(f.calls(), 0);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    // One explicit full-cover approval releases the gate.
+    const full = await f.applyPull(await reopen(f));
+    assert.match(full.status, /^(applied|noop)$/, JSON.stringify(full));
+    assert.equal((await f.state.read()).freshApproval, null);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+  });
+
+  test(`${transport}: a historical gate without category evidence requires full cover`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const statePath = join(f.directory, 'coordinator.json');
+    const raw = JSON.parse(await readFile(statePath, 'utf8'));
+    raw.freshApproval = {
+      id: raw.freshApproval.id,
+      scope: 'apply',
+      reason: raw.freshApproval.reason,
+    };
+    await writeFile(statePath, `${JSON.stringify(raw, null, 2)}\n`);
+    const engine = await reopen(f);
+    const partial = await engine.preview({ categories: ['skill'] });
+    assert.equal(partial.status, 'noop', JSON.stringify(partial));
+    assert.equal((await engine.apply({ revision: partial.observation.planRevision, choices: [], confirmFirstPull: true })).status, 'noop');
+    assert.ok((await f.state.read()).freshApproval, 'a gate without scope evidence needs full cover');
+    assert.equal((await (await reopen(f)).automaticTick()).code, 'fresh-approval-required');
+    assert.equal(f.calls(), 0);
+    const full = await f.applyPull(await reopen(f));
+    assert.match(full.status, /^(applied|noop)$/, JSON.stringify(full));
+    assert.equal((await f.state.read()).freshApproval, null);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+  });
+}

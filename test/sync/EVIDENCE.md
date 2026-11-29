@@ -1224,3 +1224,32 @@ reviewer-x 针对 tip `c1a3738` 报告 2 个 P1 与 2 个 P2：丢回执后的�
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 33 条）：**321/321，0 跳过**。
 - 真实 M7 定向：**12/12**。
 - `git diff --check` 干净。
+
+## R39（reviewer-y r1：部分分类批准不得解除整次未知发布的审批门）证据
+
+reviewer-y 针对 tip `95a2729` 报告一个 P1：门的授权校验包含分类，但**消费时没有核对分类是否覆盖原待确认范围**。在真实 M7 上，用丢回执的混合发布建立门（原操作未落地的本机效果是 `instruction`），随后只预览并显式应用 `skills` 分类得到 `noop`，磁盘门被整体清除；下一次 `pollOnce()` 未经指令预览或批准就执行真实 writer，覆盖 `AGENTS.md` 并推进基线。
+
+### 精确 RED
+
+- 精确 `95a2729` 引擎 + R39 新 m35（37 条）：**33 通过 / 4 失败**——失败恰为 2 个新场景 × 2 种写模式：部分分类 noop 不得清门、无分类证据的历史门需全量覆盖。
+- reviewer-y 的真实 M7 脚本 `/tmp/dshsync-m6-review-y.PmPbmL/m7/test/sync/independent-y.mjs`：评审记录 **2/4**（两个失败是同一分类范围缺口），修复后 **4/4**。
+- reviewer-x 的 R38 真实 M7 脚本仍 **12/12**（本改动无回归）。
+
+### 修复
+
+1. **门持久最小相关分类范围**：`armFreshApproval` 记录 `categories`，取自原未决操作**尚未落地的本机效果**（`localActions[].item.category` / `previousLocal.category`），取不到时退回计划的分类集。历史门没有该字段时，读取端按全量 `instruction/plugin/skill` 保守要求。
+2. **覆盖决定**：`freshApprovalCovers(gate, approved)` 要求批准的分类集包含门仍需要的全部类别。显式 `apply` 在授权与输入校验之后应用该决定；**部分分类的合法 `apply`/`noop` 仍可在自己范围内成功**，但 `consumeFreshApproval` 置 false，门保留原分类。
+3. **原子消费不变**：全范围覆盖的成功结果（`applied`、`noop`、migration）仍在与完成/base/undo 同一次 `writeState` 中清门；noop 与迁移早返回同样适用。定时、跟随、重建后的进程内无授权等行为不变。
+4. 保留：全范围显式 noop 清门、冲突预览与完整选择、成功显式确认、多次调度零 Desktop/DAV 效果。
+
+### 新增用例（`test/sync/m35-unknown-outcome.harness.mjs`，两种写模式）
+
+- 部分分类（`skill`）显式 noop：成功返回 `noop`，门 id 与 `instruction` 范围保留；重建协调器后 `automaticTick`/`followOnce` 仍 `fresh-approval-required`，零 writer、指令文件不变；随后一次全范围 preview+apply 成功并清门。
+- 历史门（手工移除 `categories`）：部分分类 noop 不清门，需全范围显式批准才释放。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 37 条）：**325/325，0 跳过**。
+- 真实 M7 定向：reviewer-y `independent-y.mjs` **4/4**，reviewer-x `independent-x.mjs` **12/12**。
+- `git diff --check` 干净。

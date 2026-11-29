@@ -1580,6 +1580,12 @@ export function createSyncEngine(ports = {}) {
               message: '预览输入已变化，请重新预览后再应用。',
             });
           }
+          if (!freshApprovalCovers(gate, categories)) {
+            // A legitimate partial approval may apply its own scope, but the
+            // gate keeps the categories it did not approve. Only one explicit
+            // successful full-cover approval releases it.
+            consumeFreshApproval = false;
+          }
         }
 
         const prepared = await prepare({ mode, categories, choices: savedChoices, firstJoinAuthority: authority, state, bind: true });
@@ -2460,6 +2466,50 @@ export function createSyncEngine(ports = {}) {
     return gate && typeof gate === 'object' && !Array.isArray(gate) ? gate : null;
   }
 
+  /**
+   * The minimum relevant category scope of an operation that never finished.
+   *
+   * The unapplied local effects decide it: those are the writes a fresh
+   * approval would authorize. Without that evidence the plan's category set is
+   * used, and without either the reader treats the gate as full scope.
+   */
+  function relevantFreshApprovalCategories(op) {
+    const fromActions = (op?.localActions ?? [])
+      .map((action) => action?.item?.category ?? action?.previousLocal?.category ?? action?.kind)
+      .filter((category) => FULL_CATEGORIES.includes(category));
+    if (fromActions.length > 0) return [...new Set(fromActions)];
+    const fromPlan = Array.isArray(op?.categories)
+      ? op.categories.filter((category) => FULL_CATEGORIES.includes(category))
+      : [];
+    if (fromPlan.length > 0) return fromPlan;
+    return null;
+  }
+
+  /**
+   * The categories a gate still requires. A historical gate written before
+   * the scope was recorded carries no evidence, so the conservative full
+   * scope is required.
+   */
+  function requiredFreshApprovalCategories(gate) {
+    const stored = Array.isArray(gate?.categories)
+      ? gate.categories.filter((category) => FULL_CATEGORIES.includes(category))
+      : [];
+    return stored.length > 0 ? stored : [...FULL_CATEGORIES];
+  }
+
+  /**
+   * Whether an approved category selection covers every category the gate
+   * still requires. A partial approval may legitimately apply its own scope,
+   * but it does not consume the gate for the categories it did not approve.
+   */
+  function freshApprovalCovers(gate, categories) {
+    const required = requiredFreshApprovalCategories(gate);
+    const approved = categories === null || categories === undefined
+      ? [...FULL_CATEGORIES]
+      : (Array.isArray(categories) ? categories : []);
+    return required.every((category) => approved.includes(category));
+  }
+
   function armFreshApproval(state, op) {
     state.freshApproval = {
       id: `gate-${randomUUID()}`,
@@ -2469,6 +2519,7 @@ export function createSyncEngine(ports = {}) {
       operationId: typeof op?.id === 'string' ? op.id : null,
       planRevision: typeof op?.planRevision === 'string' ? op.planRevision : null,
       targetRevision: typeof op?.target?.revisionId === 'string' ? op.target.revisionId : null,
+      categories: relevantFreshApprovalCategories(op),
     };
   }
 
