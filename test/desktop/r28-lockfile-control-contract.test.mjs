@@ -130,9 +130,17 @@ test('an approved dependency transition compares parsed inline comments and type
   ].join('\n')
   const changedSequence = typedSequence.replace('      - peer-provider', '      - false')
   const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
+  const sequenceComment = typedSequence.replace('      - peer-provider\n', '      - peer-provider # sequence note\n')
+  const quotedSubtreeComment = lockfileText.replace('settings:', '"settings":').replace(
+    '  autoInstallPeers: false\n', '  autoInstallPeers: false # subtree note\n',
+  )
   assert.equal(desktopLockfileMatches(commented, apostrophe, options), false)
+  assert.equal(desktopLockfileMatches(sequenceComment, typedSequence, options), false)
+  assert.equal(desktopLockfileMatches(quotedSubtreeComment, lockfileText, options), false)
   assert.equal(desktopLockfileMatches(typedSequence, typedSequence, options), true)
   assert.equal(desktopLockfileMatches(changedSequence, typedSequence, options), false)
+  const unresolved = `${lockfileText}\nindependent: *unresolved\n`
+  assert.equal(desktopLockfileMatches(unresolved, lockfileText, options), false)
 })
 
 test('a malformed lockfile never matches, not even against itself', () => {

@@ -337,6 +337,28 @@ function parseLockfileTree(text, baseDir) {
   return parseLockfileEvidence(text, baseDir)?.tree
 }
 
+function lockfileCommentTokens(text) {
+  if (typeof text !== 'string') return undefined
+  const tokens = []
+  const visit = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { node.forEach(visit); return }
+    if (typeof node !== 'object') return
+    if (node.type === 'comment') {
+      tokens.push({ offset: node.offset, source: String(node.source ?? '') })
+      return
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (key === 'type' || key === 'source' || key === 'offset') continue
+      visit(child)
+    }
+  }
+  try {
+    for (const document of new Parser().parse(text)) visit(document)
+  } catch { return undefined }
+  return tokens.sort((left, right) => left.offset - right.offset)
+}
+
 function parseLockfileEvidence(text, baseDir) {
   if (typeof text !== 'string' || text.length === 0) return undefined
   let document
@@ -346,106 +368,12 @@ function parseLockfileEvidence(text, baseDir) {
     document = documents[0]
   } catch { return undefined }
   if (document.errors.length > 0 || document.warnings.length > 0) return undefined
-  const root = document.contents
-  if (root === undefined) return undefined
-
-  // Every comment token the parser emits is collected exactly once, keyed by
-  // the semantic path it is attached to. A token whose placement cannot be
-  // derived is recorded separately so the caller can refuse tolerance instead
-  // of silently accepting an unaccounted edit.
-  const comments = new Map()
-  const unaccounted = []
-  const addComment = (path, value) => {
-    if (typeof value !== 'string') return
-    const key = path.join('\u0000')
-    if (!comments.has(key)) comments.set(key, [])
-    comments.get(key).push(value.trim())
-  }
-  const commentTokens = (token) => {
-    if (token === null || token === undefined) return []
-    const tokens = Array.isArray(token) ? token : [token]
-    return tokens.filter((item) => item?.type === 'comment')
-  }
-  const semanticLabel = (node) => {
-    if (node === null || node === undefined) return String(node)
-    if (node.kind === 'scalar') return `${node.type}:${String(node.value)}`
-    if (node.kind === 'seq') return `seq(${node.items.map(semanticLabel).join(',')})`
-    return `map(${[...node.children.keys()].sort().join(',')})`
-  }
-  const tree = lockfileNode(document.toJS({ maxAliasCount: 100 }), baseDir)
-  if (tree === undefined) return undefined
-
-  // Pair a CST collection item with its parsed counterpart so a separator
-  // comment lands on the same path as the value it introduces.
-  const cstItems = (node) => (Array.isArray(node?.items) ? node.items : [])
-  const parsedItems = (node) => (Array.isArray(node?.items) ? node.items : [])
-  const visitCollection = (cstNode, parsedNode, path) => {
-    const cstList = cstItems(cstNode)
-    const parsedList = parsedItems(parsedNode)
-    const used = new Set()
-    cstList.forEach((cstItem) => {
-      let matchIndex = -1
-      if (cstItem && typeof cstItem === 'object' && 'key' in cstItem) {
-        const cstKey = String(cstItem.key?.source ?? cstItem.key?.value ?? '')
-        matchIndex = parsedList.findIndex((parsed, index) => !used.has(index)
-          && parsed && typeof parsed === 'object' && 'key' in parsed
-          && String(parsed.key?.value ?? '') === cstKey)
-      } else {
-        const label = semanticLabel(lockfileNode(cstItem?.value ?? cstItem, baseDir))
-        matchIndex = parsedList.findIndex((parsed, index) => !used.has(index) && semanticLabel(lockfileNode(parsed, baseDir)) === label)
-      }
-      if (matchIndex === -1) {
-        for (const value of commentTokens(cstItem?.start)) unaccounted.push(value.source)
-        for (const value of commentTokens(cstItem?.sep)) unaccounted.push(value.source)
-        return
-      }
-      used.add(matchIndex)
-      const parsed = parsedList[matchIndex]
-      const key = cstItem && typeof cstItem === 'object' && 'key' in cstItem
-        ? String(cstItem.key?.source ?? cstItem.key?.value ?? parsed?.key?.value ?? '')
-        : `[]:${semanticLabel(lockfileNode(parsed, baseDir))}`
-      const itemPath = [...path, key]
-      for (const value of commentTokens(cstItem?.start)) addComment(itemPath, value.source)
-      for (const value of commentTokens(cstItem?.sep)) addComment(itemPath, value.source)
-      if (cstItem && typeof cstItem === 'object' && 'key' in cstItem) {
-        for (const value of commentTokens(cstItem.key?.end)) addComment([...itemPath, '@key'], value.source)
-        visitNode(cstItem.value, parsed?.value, itemPath)
-      } else visitNode(cstItem, parsed, itemPath)
-    })
-  }
-  const visitNode = (cstNode, parsedNode, path) => {
-    if (cstNode === null || cstNode === undefined) return
-    if (Array.isArray(cstNode)) {
-      cstNode.forEach((item) => {
-        for (const value of commentTokens(item)) unaccounted.push(value.source)
-      })
-      return
-    }
-    if (typeof cstNode !== 'object') return
-    if (cstNode.type === 'comment') {
-      unaccounted.push(cstNode.source)
-      return
-    }
-    for (const value of commentTokens(cstNode.start)) addComment(path, value.source)
-    for (const value of commentTokens(cstNode.end)) addComment(path, value.source)
-    if (Array.isArray(cstNode.items)) visitCollection(cstNode, parsedNode, path)
-  }
-  const cstDocument = Array.from(new Parser().parse(text))[0]
-  for (const value of commentTokens(cstDocument?.start)) addComment([], value.source)
-  for (const value of commentTokens(cstDocument?.end)) addComment([], value.source)
-  visitNode(cstDocument?.value, root, [])
-  if (document.commentBefore !== null && document.commentBefore !== undefined) addComment([], document.commentBefore)
-  if (document.comment !== null && document.comment !== undefined) addComment([], document.comment)
-
-  return { tree, comments, unaccounted }
-}
-
-function lockfileEvidenceComments(evidence) {
-  const comments = new Map()
-  for (const [path, values] of evidence.comments) {
-    comments.set(path, [...values].sort())
-  }
-  return comments
+  let value
+  try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
+  const tree = lockfileNode(value, baseDir)
+  const comments = lockfileCommentTokens(text)
+  if (tree === undefined || comments === undefined) return undefined
+  return { tree, comments }
 }
 
 /**
@@ -454,28 +382,15 @@ function lockfileEvidenceComments(evidence) {
  * comment tokens the parser identified are cut out.
  */
 function stripLockfileComments(text) {
-  if (typeof text !== 'string') return text
-  const ranges = []
-  const visit = (node) => {
-    if (node === null || node === undefined || typeof node !== 'object') return
-    if (Array.isArray(node)) { node.forEach(visit); return }
-    if (node.type === 'comment') {
-      ranges.push([node.offset, node.offset + String(node.source ?? '').length])
-      return
-    }
-    for (const [key, child] of Object.entries(node)) {
-      if (key === 'type' || key === 'source' || key === 'offset') continue
-      if (Array.isArray(child)) child.forEach(visit)
-      else if (child !== null && typeof child === 'object') visit(child)
-    }
-  }
-  for (const token of new Parser().parse(text)) visit(token)
-  if (ranges.length === 0) return text
-  ranges.sort((left, right) => right[0] - left[0])
+  const tokens = lockfileCommentTokens(text)
+  if (tokens === undefined || tokens.length === 0) return text
   let stripped = text
-  for (const [start, end] of ranges) stripped = `${stripped.slice(0, start)}${stripped.slice(end)}`
+  for (const token of [...tokens].sort((left, right) => right.offset - left.offset)) {
+    stripped = `${stripped.slice(0, token.offset)}${stripped.slice(token.offset + token.source.length)}`
+  }
   return stripped
 }
+
 
 function lockfileNode(value, baseDir) {
   if (Array.isArray(value)) {
@@ -528,18 +443,10 @@ function lockfileEvidenceMatches(actualText, expectedText, { actualBaseDir, expe
   const actual = parseLockfileEvidence(actualText, actualBaseDir)
   const expected = parseLockfileEvidence(expectedText, expectedBaseDir)
   if (actual === undefined || expected === undefined) return false
-  // A comment token the parser emitted but whose placement could not be
-  // derived is never silently accepted.
-  if (actual.unaccounted.length > 0 || expected.unaccounted.length > 0) return false
-  if (!lockfileTreesMatch(actual.tree, expected.tree)) return false
-  const actualComments = lockfileEvidenceComments(actual)
-  const expectedComments = lockfileEvidenceComments(expected)
-  if (actualComments.size !== expectedComments.size) return false
-  for (const [path, values] of expectedComments) {
-    const other = actualComments.get(path)
-    if (other === undefined || other.length !== values.length || other.some((value, index) => value !== values[index])) return false
-  }
-  return true
+  // Any comment makes structural tolerance unsafe. Exact bytes are checked by
+  // the caller first; canonical comment-free pnpm output is compared here.
+  if (actual.comments.length > 0 || expected.comments.length > 0) return false
+  return lockfileTreesMatch(actual.tree, expected.tree)
 }
 
 /**
@@ -552,7 +459,12 @@ function lockfileEvidenceMatches(actualText, expectedText, { actualBaseDir, expe
 export function desktopLockfileMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir, dependencyTransitionApproved = false } = {}) {
   if (typeof actualText !== 'string' || typeof expectedText !== 'string') return false
   if (!dependencyTransitionApproved) return actualText === expectedText
-  return lockfileEvidenceMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir })
+  const actual = parseLockfileEvidence(actualText, actualBaseDir)
+  const expected = parseLockfileEvidence(expectedText, expectedBaseDir)
+  if (actual === undefined || expected === undefined) return false
+  if (actualText === expectedText) return true
+  if (actual.comments.length > 0 || expected.comments.length > 0) return false
+  return lockfileTreesMatch(actual.tree, expected.tree)
 }
 
 function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {}, controlBaseDir, expectedLockBaseDir, dependencyTransitionApproved = false } = {}) {
