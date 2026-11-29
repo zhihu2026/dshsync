@@ -208,10 +208,14 @@ function nativeInput(slot, key, value) {
 async function nativeClick(slot, key) {
   const button = slot.nodes().find(node => node.type === 'Button' && node.props.children === slot.t(key))
   assert.ok(button, `registered slot has ${key} button`)
-  assert.notEqual(button.props.disabled, true, `${key} is enabled`)
+  return await nativeClickNode(slot, button, key)
+}
+
+async function nativeClickNode(slot, button, label = 'button') {
+  assert.notEqual(button.props.disabled, true, `${label} is enabled`)
   await new Promise((resolve, reject) => {
     let busy = false
-    const timer = setTimeout(() => { unsubscribe(); reject(new Error(`${key} did not finish`)) }, 5000)
+    const timer = setTimeout(() => { unsubscribe(); reject(new Error(`${label} did not finish`)) }, 5000)
     const unsubscribe = slot.controller.subscribe(() => {
       const active = slot.controller.getSnapshot().busy
       if (active !== null) busy = true
@@ -1056,7 +1060,7 @@ test('registered slot keeps owner-entered destinations usable when Host response
       const before = requests.length
       await nativeClick(slot, 'provisionCollection')
       assert.equal(requests.length, before, 'a stale displayed destination sends no request')
-      assert.equal(slot.outbound.at(-1).response.error.code, 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+      assert.equal(slot.outbound.at(-1).response.error.code, 'DSHSYNC_WEBDAV_BINDING_MISMATCH')
       assert.equal(JSON.stringify(slot.outbound).includes(entry.password), false)
       assert.equal(JSON.stringify(diagnostics).includes(entry.password), false)
     })
@@ -1256,7 +1260,7 @@ test('owner rejects a changed binding between native Save and Create before any 
   assert.deepEqual(requests, [])
   assert.equal((await secrets.readWebDav()).baseUrl, `${origin}/different`)
   assert.equal(slot.controller.getSnapshot().drafts.baseUrl, `${origin}/owned/folder`)
-  assert.equal(slot.outbound.filter(item => item.method === 'provisionWebDavCollection').at(-1).response.error.code, 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+  assert.equal(slot.outbound.filter(item => item.method === 'provisionWebDavCollection').at(-1).response.error.code, 'DSHSYNC_WEBDAV_BINDING_MISMATCH')
   assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
   assert.equal(JSON.stringify(slot.outbound).includes('synthetic'), false)
 })
@@ -1411,14 +1415,18 @@ test('an owner-side revoked LAN approval can be reapproved after a rejected save
   nativeInput(slot, 'username', 'owner')
   nativeInput(slot, 'password', 'fixture-value')
   await nativeClick(slot, 'allowPrivateEndpoint')
-  assert.equal(slot.controller.getSnapshot().approvedEndpoint, target)
+  const approval = slot.controller.getSnapshot().draftApproval
+  assert.equal(approval.endpoint, target)
+  assert.equal(approval.id.length, 16)
   await service.updateSettings({ revokePlainHttpEndpoint: target })
   await nativeClick(slot, 'saveConnection')
   assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
-  assert.equal(slot.controller.getSnapshot().approvedEndpoint, null)
+  assert.equal(slot.controller.getSnapshot().draftApproval, null)
   assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')))
   await nativeClick(slot, 'allowPrivateEndpoint')
   assert.deepEqual(settings.get().allowPlainHttpEndpoints, [target])
+  assert.deepEqual(slot.controller.getSnapshot().draftApproval.id, approval.id)
+  assert.equal(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')), false)
 })
 
 
@@ -1467,4 +1475,258 @@ test('registered slot retries when a secret overlaps a hostname', async (t) => {
   assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
   assert.equal(JSON.stringify(slot.outbound).includes(secret), false)
   assert.equal(JSON.stringify(diagnostics).includes(secret), false)
+})
+
+
+test('native Create rejects a replaced credential binding even at the same URL', async (t) => {
+  for (const variant of ['save-account', 'connect-account', 'forget-resave', 'separate-owner-services-forget-resave', 'password-replacement']) {
+    await t.test(variant, async (subtest) => {
+      const requests = []
+      const firstPassword = 'synthetic'
+      const secondPassword = ['other', 'fixture'].join('-')
+      const authA = `Basic ${Buffer.from(`owner-a:${firstPassword}`).toString('base64')}`
+      const authB = `Basic ${Buffer.from(`${variant === 'password-replacement' ? 'owner-a' : 'owner-b'}:${secondPassword}`).toString('base64')}`
+      const dav = createServer((req, res) => {
+        requests.push({ method: req.method, url: req.url, identity: req.headers.authorization === authA ? 'A' : req.headers.authorization === authB ? 'B' : 'other' })
+        if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+        res.writeHead(207, { 'Content-Type': 'application/xml' })
+        res.end('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>')
+      })
+      await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+      subtest.after(() => new Promise(resolve => dav.close(resolve)))
+      const origin = `http://127.0.0.1:${dav.address().port}`
+      const credentials = createMemoryCredentials()
+      const { service } = await makeService(makeCoordinator(), { credentials, vaultModule: { available: true, module: { createWebDavTransport } } })
+      const peerService = variant === 'separate-owner-services-forget-resave'
+        ? (await makeService(makeCoordinator(), { credentials, vaultModule: { available: true, module: { createWebDavTransport } } })).service
+        : service
+      const second = makeRegisteredSlot(peerService)
+      await second.controller.load()
+      let interleaved = false
+      const replace = async () => {
+        if (variant === 'forget-resave' || variant === 'separate-owner-services-forget-resave') await nativeClick(second, 'forgetConnection')
+        nativeInput(second, 'baseUrl', `${origin}/owned`)
+        nativeInput(second, 'collection', 'folder')
+        const sameAccount = variant === 'password-replacement' || variant.endsWith('forget-resave')
+        nativeInput(second, 'username', sameAccount ? 'owner-a' : 'owner-b')
+        nativeInput(second, 'password', variant.endsWith('forget-resave') ? firstPassword : secondPassword)
+        await nativeClick(second, 'saveConnection')
+      }
+      const first = makeRegisteredSlot(service, { async beforeRpc(method) {
+        if (variant === 'connect-account' && method === 'provisionWebDavCollection' && !interleaved) {
+          interleaved = true
+          await replace()
+        }
+      } })
+      await first.controller.load()
+      nativeInput(first, 'baseUrl', `${origin}/owned`)
+      nativeInput(first, 'collection', 'folder')
+      nativeInput(first, 'username', 'owner-a')
+      nativeInput(first, 'password', firstPassword)
+      if (variant === 'connect-account') {
+        await nativeClick(first, 'connectAndProvision')
+      } else {
+        await nativeClick(first, 'saveConnection')
+        await replace()
+        await nativeClick(first, 'provisionCollection')
+      }
+      assert.deepEqual(requests, [], 'a stale native action never reaches DAV')
+      const refusal = first.outbound.filter(item => item.method === 'provisionWebDavCollection').at(-1)
+      assert.equal(refusal.response.error.code, 'DSHSYNC_WEBDAV_BINDING_MISMATCH')
+      assert.equal(first.controller.getSnapshot().notice.kind, 'error')
+      assert.equal(JSON.stringify([...first.outbound, ...second.outbound]).includes(firstPassword), false)
+      assert.equal(JSON.stringify([...first.outbound, ...second.outbound]).includes(secondPassword), false)
+    })
+  }
+})
+
+
+test('legacy binding authority remains stable for unchanged credentials and preserves receipts', async (t) => {
+  const requests = []
+  const password = 'synthetic'
+  const auth = `Basic ${Buffer.from(`owner-a:${password}`).toString('base64')}`
+  const dav = createServer((req, res) => {
+    requests.push({ method: req.method, authenticated: req.headers.authorization === auth })
+    if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+    res.writeHead(207, { 'Content-Type': 'application/xml' })
+    res.end('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>')
+  })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const origin = `http://127.0.0.1:${dav.address().port}`
+  const credentials = createMemoryCredentials()
+  let credentialWrites = 0
+  const modifyRecord = credentials.modifyRecord
+  credentials.modifyRecord = async (...args) => { credentialWrites += 1; return await modifyRecord(...args) }
+  credentials.records.set('dshsync/webdav', { kind: 'grant', payload: { baseUrl: `${origin}/owned/folder`, username: 'owner-a', password, vaultId: 'default' } })
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'current-undo', restoreAvailable: true, restoreRevision: 'current-restore' })
+  const { service, settings } = await makeService(coordinator, { credentials, vaultModule: { available: true, module: { createWebDavTransport } } })
+  await settings.setUndoRevision('current-undo')
+  await settings.recordLastRestore({ status: 'restored', revision: 'current-revision', restoreRevision: 'current-restore' })
+  const first = makeRegisteredSlot(service)
+  const second = makeRegisteredSlot(service)
+  await first.controller.load(); await second.controller.load()
+  assert.equal(credentialWrites, 0, 'status and Preview do not migrate a legacy credential')
+  await nativeClick(first, 'provisionCollection')
+  assert.deepEqual(requests, [], 'legacy Create requires an explicit Save first')
+  assert.match(first.controller.getSnapshot().notice.message, /save.*connection/i)
+  await service.provisionWebDavCollection({ expectedUrl: `${origin}/owned/folder` })
+  assert.deepEqual(requests, [{ method: 'MKCOL', authenticated: true }, { method: 'PROPFIND', authenticated: true }], 'an ID-less legacy caller still uses the saved credential')
+  assert.equal(credentialWrites, 0, 'legacy credential reads remain read-only')
+  requests.length = 0
+  await nativeClick(first, 'saveConnection')
+  const original = first.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value.bindingId
+  assert.ok(Array.isArray(original) && original.length === 16)
+  const remounted = await makeService(makeCoordinator(), { credentials, vaultModule: { available: true, module: { createWebDavTransport } } })
+  assert.deepEqual((await remounted.service.status()).secrets.webdav.bindingId, original, 'authority survives a Host remount')
+  await nativeClick(second, 'saveConnection')
+  const saved = second.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value
+  assert.deepEqual(saved.bindingId, original)
+  assert.equal(saved.bindingChanged, false)
+  assert.equal(second.controller.getSnapshot().data.undoRevision, 'current-undo')
+  nativeInput(second, 'password', password)
+  await nativeClick(second, 'saveConnection')
+  assert.deepEqual(second.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value.bindingId, original)
+  await nativeClick(first, 'provisionCollection')
+  assert.deepEqual(requests, [{ method: 'MKCOL', authenticated: true }, { method: 'PROPFIND', authenticated: true }])
+  assert.equal(first.controller.getSnapshot().data.undoRevision, 'current-undo')
+
+  const replacementPassword = ['new', 'fixture'].join('-')
+  nativeInput(second, 'password', replacementPassword)
+  await nativeClick(second, 'saveConnection')
+  const replacement = second.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value
+  assert.notDeepEqual(replacement.bindingId, original, 'a different password rotates Create authority')
+  assert.equal(replacement.bindingChanged, false, 'password replacement keeps the sync binding')
+  const snapshot = second.controller.getSnapshot()
+  assert.equal(snapshot.data.undoRevision, 'current-undo')
+  assert.equal(snapshot.data.sync.undoAvailable, true)
+  assert.equal(snapshot.data.sync.restoreAvailable, true)
+  assert.equal(snapshot.data.lastRestore.restoreRevision, 'current-restore')
+  assert.equal(settings.get().undoRevision, 'current-undo')
+  assert.equal(settings.get().lastRestore.restoreRevision, 'current-restore')
+  await nativeClick(first, 'provisionCollection')
+  assert.equal(requests.length, 2, 'old authority cannot send a DAV request after password replacement')
+  assert.equal(first.outbound.filter(item => item.method === 'provisionWebDavCollection').at(-1).response.error.code, 'DSHSYNC_WEBDAV_BINDING_MISMATCH')
+  assert.equal(JSON.stringify([...first.outbound, ...second.outbound]).includes(password), false)
+  assert.equal(JSON.stringify([...first.outbound, ...second.outbound]).includes(replacementPassword), false)
+})
+
+
+function nativeApprovalRows(slot) {
+  return slot.nodes().filter(node => node.type === 'li' && collect(node).some(child => child.type === 'Button' && child.props.children === slot.t('removeEndpoint')))
+    .map(row => collect(row).find(child => child.type === 'Button' && child.props.children === slot.t('removeEndpoint')))
+}
+
+test('draft LAN approval is distinct from the active binding and reconciles on revoke and Refresh', async (t) => {
+  for (const masked of [false, true]) {
+    await t.test(masked ? 'masked approval rows' : 'unmasked approval rows', async () => {
+      const host = '192.168.42.10'
+      const active = `http://${host}:8080/owned/A`
+      const draft = `http://${host}:8080/owned/B`
+      const password = masked ? host : 'fixture-local-value'
+      const { service, settings } = await makeService(makeCoordinator())
+      await settings.update({ allowPlainHttpEndpoints: [active] })
+      await service.saveWebDav({ baseUrl: active, username: 'owner', password })
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      nativeInput(slot, 'baseUrl', `http://${host}:8080/owned`)
+      nativeInput(slot, 'collection', 'B')
+      await nativeClick(slot, 'allowPrivateEndpoint')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, draft])
+      let rows = nativeApprovalRows(slot)
+      assert.equal(rows.length, 2)
+      assert.equal(rows[0].props.disabled, true, 'persisted A remains protected')
+      assert.notEqual(rows[1].props.disabled, true, 'unsaved B is removable')
+      await nativeClickNode(slot, rows[1], 'remove inactive draft approval')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active])
+      assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')))
+      await nativeClick(slot, 'allowPrivateEndpoint')
+      await service.updateSettings({ revokePlainHttpEndpoint: draft })
+      await nativeClick(slot, 'refresh')
+      rows = nativeApprovalRows(slot)
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].props.disabled, true)
+      assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')), 'Refresh forgets revoked B')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active])
+      if (masked) assert.equal(JSON.stringify(slot.outbound).includes(password), false)
+    })
+  }
+})
+
+
+test('failed explicit legacy identity write preserves the original credential', async () => {
+  const credentials = createMemoryCredentials()
+  const password = ['legacy', 'fixture'].join('-')
+  const original = { kind: 'grant', payload: { baseUrl: 'https://dav.example.test/owned/folder', username: 'owner', password, vaultId: 'default' } }
+  credentials.records.set('dshsync/webdav', structuredClone(original))
+  let fail = true
+  const modifyRecord = credentials.modifyRecord
+  credentials.modifyRecord = async (...args) => {
+    if (fail) { fail = false; throw new Error('local credential storage unavailable') }
+    return await modifyRecord(...args)
+  }
+  const { service, secrets } = await makeService(makeCoordinator(), { credentials })
+  const status = await service.status()
+  assert.equal(status.secrets.webdav.configured, true)
+  assert.equal(status.secrets.webdav.bindingId ?? null, null)
+  assert.deepEqual(credentials.records.get('dshsync/webdav'), original)
+  await assert.rejects(() => service.saveWebDav({ baseUrl: original.payload.baseUrl, username: 'owner' }))
+  assert.deepEqual(credentials.records.get('dshsync/webdav'), original)
+  assert.equal((await secrets.readWebDav()).password, password)
+  const saved = await service.saveWebDav({ baseUrl: original.payload.baseUrl, username: 'owner' })
+  assert.ok(Array.isArray(saved.bindingId) && saved.bindingId.length === 16)
+  assert.equal((await secrets.readWebDav()).password, password)
+})
+
+
+test('owner rejects malformed supplied binding identities and keeps explicit legacy current-binding calls', async (t) => {
+  const requests = []
+  const dav = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url })
+    if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+    res.writeHead(207, { 'Content-Type': 'application/xml' })
+    res.end('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>')
+  })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const target = `http://127.0.0.1:${dav.address().port}/owned/folder`
+  const { service } = await makeService(makeCoordinator(), { vaultModule: { available: true, module: { createWebDavTransport } } })
+  const password = ['fake', 'credential'].join('-')
+  const saved = await service.saveWebDav({ baseUrl: target, username: 'owner', password })
+  for (const expectedBindingId of [undefined, null, [], 'not-an-id', Array(16), Array(16).fill(-1), Array(16).fill(256)]) {
+    await assert.rejects(() => service.provisionWebDavCollection({ expectedUrl: target, expectedBindingId }), error => error.code === 'DSHSYNC_WEBDAV_BINDING_MISMATCH')
+  }
+  await assert.rejects(() => service.provisionWebDavCollection({ expectedUrl: `${target}-other`, expectedBindingId: saved.bindingId }), error => error.code === 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+  assert.deepEqual(requests, [])
+  const legacy = await service.provisionWebDavCollection({ expectedUrl: target })
+  assert.equal(legacy.created, true)
+  assert.deepEqual(requests, [{ method: 'MKCOL', url: '/owned/folder' }, { method: 'PROPFIND', url: '/owned/folder' }])
+  assert.equal(JSON.stringify(saved).includes(password), false)
+})
+
+
+test('Refresh never attaches an old native draft to another saved account', async (t) => {
+  const requests = []
+  const dav = createServer((req, res) => { requests.push(req.url); res.writeHead(201); res.end() })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const origin = `http://127.0.0.1:${dav.address().port}`
+  const { service } = await makeService(makeCoordinator(), { vaultModule: { available: true, module: { createWebDavTransport } } })
+  const first = makeRegisteredSlot(service)
+  const second = makeRegisteredSlot(service)
+  await first.controller.load(); await second.controller.load()
+  for (const [slot, username, password] of [[first, 'owner-a', 'first-fixture'], [second, 'owner-b', 'second-fixture']]) {
+    nativeInput(slot, 'baseUrl', `${origin}/owned`)
+    nativeInput(slot, 'collection', 'folder')
+    nativeInput(slot, 'username', username)
+    nativeInput(slot, 'password', password)
+    await nativeClick(slot, 'saveConnection')
+  }
+  await nativeClick(first, 'refresh')
+  assert.equal(first.controller.getSnapshot().draftBindingId, null)
+  await nativeClick(first, 'provisionCollection')
+  assert.deepEqual(requests, [])
+  assert.equal(first.outbound.some(item => item.method === 'provisionWebDavCollection'), false)
+  assert.match(first.controller.getSnapshot().notice.message, /save.*connection/i)
 })

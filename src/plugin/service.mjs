@@ -11,6 +11,8 @@ import { mountDecision } from './desktop.mjs'
 import { open, readFile, writeFile, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { isBindingId } from './secrets.mjs'
 import { firstSeedOf } from './first-seed.mjs'
 import { plainHttpPolicy, normalizePlainHttpEndpoint, normalizePlainHttpEndpoints } from './insecure-http.mjs'
 import { canonicalEndpoint, normalizeCollectionName, resolveCollection, splitCollectionUrl } from './webdav-collection.mjs'
@@ -94,6 +96,10 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function sameOpaqueId(left, right) {
+  return isBindingId(left) && isBindingId(right) && timingSafeEqual(Buffer.from(left), Buffer.from(right))
+}
+
 function nonEmptyString(value, code, field) {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new RemoteError(code, `${field} is required`, {})
@@ -173,6 +179,11 @@ export class DshSyncService extends ServiceBase {
     this.queue = Promise.resolve()
     this.settingsEpoch = 0
     this.reconciled = null
+    this.approvalKey = randomBytes(32)
+  }
+
+  approvalId(endpoint) {
+    return [...createHmac('sha256', this.approvalKey).update('dshsync/lan-approval/v1\0').update(endpoint).digest().subarray(0, 16)]
   }
 
   /** Mark a cached owner preview non-actionable without changing settings. */
@@ -353,7 +364,14 @@ export class DshSyncService extends ServiceBase {
           // Status stays readable; cache reconciliation is advisory.
         }
       }
+      let activeEndpoint = null
+      if (secrets.webdav?.configured === true && secrets.webdav.allowInsecureHttp === true) {
+        try { activeEndpoint = normalizePlainHttpEndpoint(secrets.webdav.baseUrl) } catch { /* Invalid bindings have no active LAN approval. */ }
+      }
+      const endpoints = Array.isArray(settings.allowPlainHttpEndpoints) ? settings.allowPlainHttpEndpoints : []
+      const lanApprovals = endpoints.map(endpoint => ({ id: this.approvalId(endpoint), active: endpoint === activeEndpoint }))
       return {
+        lanApprovals,
         desktop: {
           profile: this.desktop?.profile ?? null,
           platform: this.desktop?.platform ?? null,
@@ -1111,21 +1129,29 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
       const patch = { ...input }
-      if (input.approvePlainHttpEndpoint !== undefined || input.revokePlainHttpEndpoint !== undefined) {
-        if (input.allowPlainHttpEndpoints !== undefined || (input.approvePlainHttpEndpoint !== undefined && input.revokePlainHttpEndpoint !== undefined)) {
+      let approvalId = null
+      const operations = ['approvePlainHttpEndpoint', 'revokePlainHttpEndpoint', 'revokePlainHttpApprovalId'].filter(key => input[key] !== undefined)
+      if (operations.length > 0) {
+        if (input.allowPlainHttpEndpoints !== undefined || operations.length !== 1) {
           throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'Change one endpoint or replace the list, not both', {})
         }
-        const approving = input.approvePlainHttpEndpoint !== undefined
-        const endpoint = normalizePlainHttpEndpoint(approving ? input.approvePlainHttpEndpoint : input.revokePlainHttpEndpoint)
         const current = this.settings.get().allowPlainHttpEndpoints
-        if (!approving && !current.includes(endpoint)) {
-          throw new RemoteError('DSHSYNC_INSECURE_HTTP_NOT_FOUND', 'The entered endpoint is not in the approval list', {})
+        const operation = operations[0]
+        const approving = operation === 'approvePlainHttpEndpoint'
+        let endpoint
+        if (operation === 'revokePlainHttpApprovalId') {
+          endpoint = current.find(entry => sameOpaqueId(this.approvalId(entry), input.revokePlainHttpApprovalId))
+        } else {
+          endpoint = normalizePlainHttpEndpoint(input[operation])
+        }
+        if (!approving && (endpoint === undefined || !current.includes(endpoint))) {
+          throw new RemoteError('DSHSYNC_INSECURE_HTTP_NOT_FOUND', 'The endpoint is not in the approval list', {})
         }
         patch.allowPlainHttpEndpoints = approving
           ? (current.includes(endpoint) ? current : [...current, endpoint])
           : current.filter(entry => entry !== endpoint)
-        delete patch.approvePlainHttpEndpoint
-        delete patch.revokePlainHttpEndpoint
+        if (approving) approvalId = this.approvalId(endpoint)
+        delete patch[operation]
       }
       if (patch.allowPlainHttpEndpoints !== undefined) {
         const next = normalizePlainHttpEndpoints(patch.allowPlainHttpEndpoints)
@@ -1175,7 +1201,7 @@ export class DshSyncService extends ServiceBase {
           followError = typeof error?.code === 'string' ? error.code : 'follow-not-configured'
         }
       }
-      return { settings, status: await this.status(), ...(followError === null ? {} : { followError }) }
+      return { settings, status: await this.status(), ...(approvalId === null ? {} : { approvalId }), ...(followError === null ? {} : { followError }) }
     }))
   }
 
@@ -1333,8 +1359,9 @@ export class DshSyncService extends ServiceBase {
         vaultId: connection.vaultId,
         namespace: connection.namespace,
         bindingChanged: changed,
+        bindingId: connection.bindingId,
         ...(collection === null ? {} : { collection }),
-        ...(connection.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
+        ...(connection.allowInsecureHttp === true ? { allowInsecureHttp: true, activeApprovalId: this.approvalId(connection.baseUrl) } : {}),
       }
     }, [input?.password]))
   }
@@ -1375,6 +1402,9 @@ export class DshSyncService extends ServiceBase {
       const binding = await this.secrets.readWebDav()
       if (binding === undefined || typeof binding.baseUrl !== 'string' || binding.baseUrl.length === 0) {
         throw new RemoteError('DSHSYNC_WEBDAV_NOT_CONFIGURED', 'Save the WebDAV connection before provisioning a collection', {})
+      }
+      if (Object.hasOwn(input, 'expectedBindingId') && !sameOpaqueId(input.expectedBindingId, binding.bindingId)) {
+        throw new RemoteError('DSHSYNC_WEBDAV_BINDING_MISMATCH', 'The saved WebDAV connection changed; save or refresh the connection before creating its folder', {})
       }
       // The saved binding is the only source of the destination.
       let saved

@@ -2229,3 +2229,63 @@ passed on base `33b8030`. Against a disposable stock Apache instance, the
 three environment-gated DAV tests passed separately (3/3), and the same
 extracted package created and verified its Unicode collection twice. No live
 Desktop, user profile, Docker WebDAV service or actual credential was used.
+
+
+## 44. Review: exact credential authority and LAN approval reconciliation
+
+The independent review of `3b33b3f` identified two P2 issues. Tests exercise
+registered native Plugins slots, the real owner service, projected RPC results,
+and isolated loopback DAV. Before the fix, Save A followed by a same-URL Save B
+let A's stale Create use B's credentials; the same failure appeared when B
+interleaved between Connect's Save and Create, after Forget/re-save, across
+sequential owner service instances sharing a credential store, and after a
+password-only replacement. No actual credentials, profile, Desktop/Host, or
+user Docker server were used.
+
+The credential record now carries a random 16-byte numeric binding ID. A change
+to canonical URL, username, vault ID, or password rotates it; Forget followed
+by Save also creates a new ID. Saving the same credentials, including re-entering
+the identical password, preserves it. Current native Save/Create/retry sends
+both the captured exact URL and ID, and the serialized owner checks both before
+DAV access. Password-only replacement rotates Create authority while retaining
+same-binding undo and restore receipts. Status, Preview and ordinary reads never
+write a legacy record: a legacy credential still works for sync, while native
+Create asks the owner to Save first. An explicit Save writes the identity with
+the credential atomically; an injected failed write left the original intact.
+Legacy direct owner callers that omit the ID, including callers supplying only
+`expectedUrl`, retain their current-binding semantics. An unmigrated record was
+used by such a caller for an authenticated loopback DAV request without any
+credential write. A supplied malformed or stale ID is rejected without transport; an explicitly supplied `undefined`, a
+sparse array and out-of-range bytes were RED in two further tests before the
+validation fix and GREEN afterward. This does not protect an old cached renderer.
+The existing owner queue serializes concurrent actions within one Host service;
+persisted IDs also cover sequential services sharing storage, but do not
+serialize concurrent separate Hosts.
+
+LAN rows receive owner-derived opaque IDs and active flags independently of
+redacted display strings. The page keeps the unsaved draft approval separate,
+revokes rows by ID, and reconciles its draft proof against authoritative status
+on revoke and Refresh. The persisted active endpoint remains protected, while an
+unsaved approved endpoint can be removed, including when both display strings
+are masked. Tests also cover an externally revoked approval and reapproval;
+secret values are absent from projected results and diagnostics.
+
+After rebasing onto M16's merged `b84c0e8`, `npm test` passed **313/313** and
+`node --test 'test/*/*.test.mjs'` ran **1637 tests: 1634 passed, 0 failed,
+3 skipped**. The skipped tests require a disposable stock Apache DAV service
+for locking, damaged-revision repair and weak ETag behavior; they were not run
+in this round. `node src/client/build-endpoint.mjs --check` and
+`git diff --check` passed.
+
+Normal `npm pack` and `npm run pack:check` reported the same **176 files**;
+the archive was **486068 bytes**, SHA-256
+`b4831b9c52021ebafacfad7c61b885caa69ce61be3d5f805639dcb40133112e4`.
+Each archived entry was tracked and matched source bytes and mode; tests,
+archives, node_modules and credential files were absent. The packaged native
+helper's recorded source and binary hashes passed, its mode remained 0755, and
+`lipo` reported x86_64 and arm64. After extraction, the registered-slot test
+file and its fixture helpers were copied into the temporary tree and all
+**72/72** cases passed against the packaged source, including the real
+server-backed first-pull and new authority regressions. This is an isolated
+stub-Host proof; an installed Desktop GUI/restart and Intel execution remain
+downstream checks.

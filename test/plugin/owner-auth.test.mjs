@@ -109,7 +109,9 @@ test('status exposes desktop identity, redacted secrets and device version guida
   assert.equal(status.desktop.supported, true)
   assert.equal(status.desktop.version, '0.2.2-rc.5')
   assert.equal(status.desktop.hostProtocolVersion, 4)
-  assert.deepEqual(status.secrets, {
+  const { bindingId, ...webdav } = status.secrets.webdav
+  assert.ok(Array.isArray(bindingId) && bindingId.length === 16 && bindingId.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255))
+  assert.deepEqual({ ...status.secrets, webdav }, {
     passphrase: { configured: true },
     webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
   })

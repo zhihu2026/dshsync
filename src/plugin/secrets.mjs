@@ -9,6 +9,7 @@
  * @module dshsync/plugin/secrets
  */
 
+import { randomBytes } from 'node:crypto'
 import { canonicalEndpoint } from './webdav-collection.mjs'
 
 /** Credential record scope. */
@@ -68,6 +69,10 @@ function payloadOf(record) {
   return record !== undefined && record.kind === 'grant' && typeof record.payload === 'object' && record.payload !== null
     ? record.payload
     : undefined
+}
+
+export function isBindingId(value) {
+  return Array.isArray(value) && value.length === 16 && [...value].every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)
 }
 
 /**
@@ -151,7 +156,10 @@ export function createSecretStore({ credentials }) {
           throw new SecretError('DSHSYNC_PASSWORD_REQUIRED', 'A WebDAV password is required for a new connection')
         }
         const vaultId = requestedVaultId ?? (typeof existing?.vaultId === 'string' && existing.vaultId.length > 0 ? existing.vaultId : DEFAULT_VAULT_ID)
-        resolved = { baseUrl, username, password: nextPassword, vaultId, namespace: `dshsync/v1/${vaultId}/`, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
+        const sameCredential = existing !== undefined && canonicalExisting === baseUrl && existingUser === username
+          && (existing.vaultId ?? DEFAULT_VAULT_ID) === vaultId && existing.password === nextPassword
+        const bindingId = sameCredential && isBindingId(existing.bindingId) ? [...existing.bindingId] : [...randomBytes(16)]
+        resolved = { baseUrl, username, password: nextPassword, vaultId, bindingId, namespace: `dshsync/v1/${vaultId}/`, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
         const storedBaseUrl = existingUrl !== undefined && !bindingChanged ? existingUrl : baseUrl
         return { kind: 'grant', payload: { ...resolved, baseUrl: storedBaseUrl } }
       })
@@ -171,6 +179,7 @@ export function createSecretStore({ credentials }) {
         password: payload.password,
         vaultId,
         namespace: `dshsync/v1/${vaultId}/`,
+        ...(isBindingId(payload.bindingId) ? { bindingId: [...payload.bindingId] } : {}),
         ...(payload.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
       }
     },
@@ -196,6 +205,7 @@ export function createSecretStore({ credentials }) {
             username: webdav.username,
             vaultId: typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID,
             namespace: `dshsync/v1/${typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID}/`,
+            ...(isBindingId(webdav.bindingId) ? { bindingId: [...webdav.bindingId] } : {}),
             ...(webdav.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
           },
       }

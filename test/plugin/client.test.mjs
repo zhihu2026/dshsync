@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 const DAV_PASSWORD = 'dav-draft-u2jv70'
 const PASS_DRAFT = 'pass-draft-w8lq3m'
+const BINDING_ID = Array.from({ length: 16 }, (_, index) => index)
 
 const registered = []
 globalThis.window = {
@@ -68,7 +69,7 @@ function responseTable() {
       lastRestore: null,
     },
     // The owner stores the effective base URL, which already names the collection.
-    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice' } },
+    secrets: { passphrase: { configured: true }, webdav: { configured: true, baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice', bindingId: BINDING_ID } },
     coordinator: { available: true, reason: null },
     sync: {
       vaultId: 'vault-1', deviceId: 'device-A', connected: true, paired: true,
@@ -101,7 +102,7 @@ function responseTable() {
     preview,
     // The real service stores the effective base URL, which already names the
     // collection as its last segment.
-    saveWebDav: { baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice', password: DAV_PASSWORD, collection: 'dsh备份' },
+    saveWebDav: { baseUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', username: 'alice', bindingId: BINDING_ID, collection: 'dsh备份' },
     provisionWebDavCollection: { collection: 'dsh备份', collectionUrl: 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD', parentUrl: 'https://dav.example.test/dav', created: true, alreadyExisted: false },
     savePassphrase: { passphrase: { configured: true } },
     forgetPassphrase: { passphrase: { configured: false } },
@@ -556,6 +557,7 @@ test('the native Connect flow saves the connection and provisions its own saved 
   assert.equal(saved[1].collection, 'dsh备份')
   assert.equal(provisioned[1].collection, 'dsh备份')
   assert.equal(provisioned[1].expectedUrl, 'https://dav.example.test/dav/dsh%E5%A4%87%E4%BB%BD')
+  assert.deepEqual(provisioned[1].expectedBindingId, BINDING_ID)
   assert.equal(controller.getSnapshot().drafts.password, '')
 })
 

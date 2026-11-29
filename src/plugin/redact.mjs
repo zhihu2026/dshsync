@@ -10,7 +10,7 @@
 const SECRET_NAME = /pass(word|phrase)?|secret|token|credential|apikey|api_key/i
 const REDACTED = '[redacted]'
 
-const STATUS_KEYS = ['schemaVersion', 'desktop', 'preview', 'mode', 'settings', 'secrets', 'coordinator', 'sync', 'lastResult', 'lastRestore', 'undoRevision', 'undoAvailable', 'restoreAvailable', 'transaction', 'writeStrategy', 'capabilities', 'limits', 'localOverrides']
+const STATUS_KEYS = ['schemaVersion', 'desktop', 'preview', 'mode', 'settings', 'secrets', 'coordinator', 'sync', 'lastResult', 'lastRestore', 'undoRevision', 'undoAvailable', 'restoreAvailable', 'transaction', 'writeStrategy', 'capabilities', 'limits', 'localOverrides', 'lanApprovals']
 const SYNC_KEYS = ['schemaVersion', 'vaultId', 'deviceId', 'connected', 'paired', 'mode', 'devices', 'upgradeFirst', 'version', 'remote', 'transaction', 'lastResult', 'undoAvailable', 'undoRevision', 'restoreAvailable', 'restoreRevision', 'follow', 'localOverrides', 'writeStrategy', 'capabilities', 'limits', 'code', 'confirmation']
 const PREVIEW_KEYS = ['schemaVersion', 'status', 'operation', 'code', 'message', 'guidance', 'plan', 'observation', 'confirmation', 'firstSeed', 'localOnly', 'settings']
 const PLAN_KEYS = ['mode', 'status', 'firstJoin', 'firstJoinAuthority', 'categories', 'version', 'guidance', 'digests', 'summary', 'items', 'sides', 'conflicts', 'resolved', 'excluded', 'revision', 'confirmation']
@@ -210,7 +210,7 @@ export function projectStatus(status, secrets = []) {
   if (isPlainObject(status.desktop)) out.desktop = pickKeys(status.desktop, ['profile', 'platform', 'version', 'hostProtocolVersion', 'supported', 'hostAdapterAvailable', 'hostAdapterReason', 'hostAdapterError'], secrets, 2)
   if (isPlainObject(status.settings)) out.settings = projectSettings(status.settings, secrets)
   if (isPlainObject(status.secrets)) {
-    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp'], secrets, 2) : { configured: false } }
+    out.secrets = { passphrase: { configured: status.secrets.passphrase?.configured === true }, webdav: isPlainObject(status.secrets.webdav) ? pickKeys(status.secrets.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp', 'bindingId'], secrets, 2) : { configured: false } }
   }
   if (isPlainObject(status.coordinator)) out.coordinator = pickKeys(status.coordinator, ['available', 'reason', 'schemaVersion'], secrets, 2)
   if (isPlainObject(status.sync)) out.sync = projectSync(status.sync, secrets)
@@ -315,7 +315,7 @@ export function projectSecrets(value, secrets = []) {
   if (!isPlainObject(value)) return sanitizeValue(value, secrets)
   return {
     passphrase: { configured: value.passphrase?.configured === true },
-    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp'], secrets, 2) : { configured: false },
+    webdav: isPlainObject(value.webdav) ? pickKeys(value.webdav, ['configured', 'baseUrl', 'username', 'vaultId', 'namespace', 'writeStrategy', 'allowInsecureHttp', 'bindingId'], secrets, 2) : { configured: false },
   }
 }
 
@@ -324,6 +324,7 @@ export function projectSettingsResponse(value, secrets = []) {
   return {
     settings: projectSettings(value.settings, secrets),
     status: isPlainObject(value.status) ? projectStatus(value.status, secrets) : undefined,
+    ...(Array.isArray(value.approvalId) ? { approvalId: sanitizeValue(value.approvalId, secrets) } : {}),
     ...(typeof value.followError === 'string' ? { followError: redactText(value.followError, secrets) } : {}),
   }
 }
@@ -339,7 +340,7 @@ export function projectForAction(action, value, secrets = []) {
     case 'forgetWebDav': return projectSecrets(value, secrets)
     case 'saveWebDav': return {
       configured: true,
-      ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'collection', 'allowInsecureHttp', 'bindingChanged'], secrets, 1),
+      ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'collection', 'allowInsecureHttp', 'bindingChanged', 'bindingId', 'activeApprovalId'], secrets, 1),
     }
     case 'provisionWebDavCollection': return {
       configured: true,

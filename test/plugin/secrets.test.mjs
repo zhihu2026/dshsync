@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   createSecretStore,
+  isBindingId,
   PASS_KEY,
   WEBDAV_KEY,
   SecretError,
@@ -10,6 +11,16 @@ import { createMemoryCredentials } from './helpers.mjs'
 
 const PASSPHRASE = 'correct horse battery staple'
 const DAV_PASSWORD = 'dav-pass-8f2c71'
+
+function assertBindingId(value) {
+  assert.ok(Array.isArray(value) && value.length === 16 && value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255))
+}
+
+test('binding identity requires exactly sixteen explicit byte values', () => {
+  assert.equal(isBindingId(Array(16)), false)
+  assert.equal(isBindingId(Array(16).fill(0)), true)
+  assert.equal(isBindingId(Array(16).fill(256)), false)
+})
 
 test('passphrase and WebDAV login live only in the credential record store', async () => {
   const credentials = createMemoryCredentials()
@@ -23,7 +34,9 @@ test('passphrase and WebDAV login live only in the credential record store', asy
 
   await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/remote.php/dav/files/alice', username: 'alice', password: DAV_PASSWORD })
   assert.equal(credentials.records.has(WEBDAV_KEY), true)
-  assert.deepEqual(await secrets.readWebDav(), {
+  const { bindingId, ...webdav } = await secrets.readWebDav()
+  assertBindingId(bindingId)
+  assert.deepEqual(webdav, {
     baseUrl: 'https://dav.example.test/remote.php/dav/files/alice',
     username: 'alice',
     password: DAV_PASSWORD,
@@ -39,7 +52,9 @@ test('describe returns only configured flags and non-secret binding fields', asy
   await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
 
   const described = await secrets.describe()
-  assert.deepEqual(described, {
+  const { bindingId, ...webdav } = described.webdav
+  assertBindingId(bindingId)
+  assert.deepEqual({ ...described, webdav }, {
     passphrase: { configured: true },
     backupPassphrase: { configured: false },
     webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
@@ -62,7 +77,8 @@ test('the WebDAV password is bound to base URL and username', async () => {
     (error) => error instanceof SecretError && error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
   )
 
-  const unchanged = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' })
+  const { bindingId, ...unchanged } = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' })
+  assertBindingId(bindingId)
   assert.deepEqual(unchanged, { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD, vaultId: 'default', namespace: 'dshsync/v1/default/' })
 
   const second = 'dav-pass-2a9e44'
