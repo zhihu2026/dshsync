@@ -159,8 +159,18 @@ test('an approved dependency transition compares parsed inline comments and type
   const numericKey = quotedNumber.replace("'1':", '1:')
   assert.equal(desktopLockfileMatches(quotedNumber, quotedNumber, options), true)
   assert.equal(desktopLockfileMatches(numericKey, quotedNumber, options), false)
-  const mergeKey = `${lockfileText}\nsettings:\n  !!str <<: {autoInstallPeers: true}\n  autoInstallPeers: false\n`
+  const mergeKey = lockfileText.replace(
+    'settings:\n  autoInstallPeers: false\n',
+    'settings:\n  !!str <<: {autoInstallPeers: true}\n  autoInstallPeers: false\n',
+  )
+  assert.notEqual(mergeKey, lockfileText)
   assert.equal(desktopLockfileMatches(mergeKey, mergeKey, options), false)
+  const collectionTag = lockfileText.replace(
+    '  dsh-new-bundle@2.0.0:\n    resolution: {integrity: sha512-aaa}\n',
+    '  dsh-new-bundle@2.0.0: !!set {}\n',
+  )
+  assert.notEqual(collectionTag, lockfileText)
+  assert.equal(desktopLockfileMatches(collectionTag, lockfileText, options), false)
 })
 
 test('a malformed lockfile never matches, not even against itself', () => {

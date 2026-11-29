@@ -368,9 +368,12 @@ function lockfileCommentTokens(text) {
  */
 function lockfileTreeFromYaml(node, baseDir, stack = new Set()) {
   if (node === null || node === undefined) return undefined
+  // An explicit tag changes the meaning of a node, including collections that
+  // inherit from a map. Genuine pnpm output carries no tags, so any tagged
+  // node is refused before its shape is classified.
+  if (node.tag !== undefined && node.tag !== null) return undefined
   if (isAlias(node)) return undefined
   if (isScalar(node)) {
-    if (node.tag !== undefined && node.tag !== null) return undefined
     const value = node.value
     if (value === null) return { kind: 'scalar', type: 'null', value: null }
     if (typeof value === 'string') return { kind: 'scalar', type: 'string', value: normalizeLockfileFileReferences(value, baseDir) }
