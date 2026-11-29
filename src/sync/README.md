@@ -81,7 +81,7 @@ createSyncEngine({
 
 Desktop 端口（M6 导出 `createDesktopPort({hostAdapter, captureSnapshot, projectSnapshot, roots, stageRoot, ...})`：使用 M5 `hostAdapter.transactionOptions()`/`readInventory()`/`pluginConfigs()` 与 M4 capture/projection；M7 只负责从真实 ctx 取得 Host 事实并注入，不重复实现映射。底层 `buildDesktopPort` 仍可单独使用）：
 - M5 `pluginConfigs()` 按 async 调用；`readInventory().rows` 包含可解析的 disabled 行，`rowOrder` 仅启用行。
-- `rowOmissions` 合并进 capture omissions；出现 `row-id-unresolved`/`row-name-mismatch` 时整次同步 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
+- capture 为每条 omission 给出**可信身份**：`subject`（主题）、`scope`（规范名）、`path`（稳定行 id 或配置字段）、`slot`（槽位）。Host 的原始记录（`entryId`/`name`）不进入引擎、不进入诊断、不进入快照。同步层不按 reason 猜测身份，只按 capture 写下的身份匹配：行级不确定按**稳定行 id**（键里解码出来的 id）**独占**匹配，Host 不知道 id 时才按**精确插件名**匹配，并覆盖该行的 `plugin-row:`/`plugin-config:` 键与它在 `order:rows` 里的成员资格；它不覆盖已被 capture 完整观察的 package 项。`row-id-unresolved`/`row-name-mismatch`/`slot-conflict` 命中的既有键仍然 `blocked` `local-capture-incomplete`，不把未知行当作缺席或删除。
 
 ```js
 capture({ categories }) -> { items, dshVersion, omissions, absentKeys?, blobs?, source }
@@ -166,6 +166,11 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 ### 捕获 omissions 与安全删除
 
 - 任何 capture omission 若可能覆盖 base/remote 中已有键（按 category/scope/path），整次同步 `blocked local-capture-incomplete`，绝不把未观察项当作缺席删除；undo 仅对确认缺席的受影响键生成 `absentKeys`，覆盖到 omission 的键拒绝撤销。
+- capture omission 在同步层归一化成带**主题**的记录，主题决定它能遮住什么：`global`（`category:'global'`、截断、work-limit、私有边界不可用）遮住全部；`none`（device-local/secret/protected/row-excluded/self-package）什么都不遮；`file` 只遮该 root 下的文件；`package` 遮住该 package（按**精确规范名或精确槽位**匹配）、该插件的行与配置、以及它在 `order:bundles` 里的成员资格；`row` 遮住该行（按**解码后的稳定行 id** 独占匹配，Host 不知道 id 时才按精确插件名）、该行的配置、以及它在 `order:rows` 里的成员资格（没有 id 时通过同插件的行记录解析）；`config` 只遮该插件的配置，绝不遮启用行。
+- 归一化的顺序：**global 哨兵优先**（任何更窄的规则都不能收窄它），然后是不遮盖的 reason，然后是 capture 写下的主题；**不认识的主题按 `global` 处理**（fail closed）；旧形状（没有主题）的记录按 reason 归类，身份仍取自它写下的 `scope`/`path`。
+- 归一化同时去掉重复：同一条覆盖只保留一份（显式分类的记录优先于旧形状的记录），`global` 哨兵不会被行级记录吞掉，不同的行 id 与不同的配置字段各自保留；边界直接收到的旧记录也会被归一化。
+- 预览的公开诊断只暴露 `category`/`scope`/`reason`/`subject`，其中 `scope` 只接受**合法插件标识**（M4 认可的包名）；Host 的路径、entry id 等原始字节既不进入归一化记录，也不会出现在诊断里，嵌套的 `capture.snapshot.omissions` 也在边界被换成净化后的副本。
+- 插件键的解析只有一处（`src/sync/omissions.mjs` 的 `parsePluginKey`），与 M4 restore 的分隔符一致：插件名在**第二个** `#` 之前结束，因此配置字段本身可以包含 `#`。
 - 远端组合保留未选分类、ambiguous 键与本地未观察项；文件写入只包含实际变更项，携带 M4 `contentDigest/mode`，blob Map 交给 M5；删除以 `files.deletes` 精确路径/root/category/expectedContentDigest 传递，M5 5ae7e07 已提供 `planPortableDeletes`。
 
 ### M5 / M10 契约

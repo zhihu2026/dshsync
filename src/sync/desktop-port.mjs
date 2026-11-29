@@ -1,5 +1,51 @@
 import { createHash } from 'node:crypto';
 import { SyncError } from './errors.mjs';
+import { normalizeOmissions } from './omissions.mjs';
+
+/**
+ * The Host reports a contribution row whose id it could not resolve as a raw
+ * record. The engine only understands scoped omissions, so the record is
+ * converted here, at the boundary. The Host identifiers it carries are not
+ * copied: they never reach the engine, the diagnostics or the vault.
+ */
+function rowCoverageOmissions(records) {
+  return normalizeOmissions((Array.isArray(records) ? records : []).map((record) => ({
+    category: 'plugin',
+    subject: 'row',
+    scope: typeof record?.name === 'string' && record.name.length > 0 ? record.name : '$',
+    ...(typeof record?.slot === 'string' && record.slot.length > 0 ? { slot: record.slot } : {}),
+    reason: typeof record?.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
+  })));
+}
+
+/**
+ * The raw Host record of a contribution row whose id could not be resolved.
+ * The boundary converts it into the row coverage it describes; the Host
+ * identifiers it carries do not travel further.
+ */
+function isRawHostRow(record) {
+  return record !== null
+    && typeof record === 'object'
+    && record.category === undefined
+    && record.subject === undefined
+    && record.scopeKind === undefined
+    && typeof record.entryId === 'string';
+}
+
+/** Every omission the boundary hands over is a record the sync understands. */
+function boundaryOmissions(records) {
+  return normalizeOmissions((Array.isArray(records) ? records : []).map((record) => (
+    isRawHostRow(record)
+      ? {
+        category: 'plugin',
+        subject: 'row',
+        scope: typeof record.name === 'string' && record.name.length > 0 ? record.name : '$',
+        ...(typeof record.slot === 'string' && record.slot.length > 0 ? { slot: record.slot } : {}),
+        reason: typeof record.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
+      }
+      : record
+  )));
+}
 
 function clone(value) {
   return structuredClone(value);
@@ -215,13 +261,15 @@ export function buildDesktopPort(options = {}) {
     return {
       items: snapshot.items,
       dshVersion: snapshot.source?.dshVersion ?? dshVersion,
-      omissions: [
+      omissions: boundaryOmissions([
         ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
         ...(Array.isArray(extraOmissions) ? extraOmissions : []),
-      ],
+      ]),
       absentKeys: null,
       source: snapshot.source,
-      snapshot,
+      snapshot: snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.omissions)
+        ? { ...snapshot, omissions: normalizeOmissions(snapshot.omissions) }
+        : snapshot,
       blobs: snapshot.blobs instanceof Map ? snapshot.blobs : new Map(),
       coverage: {
         sourceRoots: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? null,
@@ -675,7 +723,7 @@ export function createDesktopPort(options = {}) {
       agentsHome: roots['agents-home'],
       inventory,
       pluginConfigs: await hostAdapter.pluginConfigs(),
-      omissions: inventory.rowOmissions ?? [],
+      omissions: rowCoverageOmissions(inventory.rowOmissions),
       ...(hostCwd === undefined ? {} : { hostCwd }),
       ...(hostHome === undefined ? {} : { hostHome }),
       ...(typeof capture === 'function' ? await capture() : capture ?? {}),

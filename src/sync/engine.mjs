@@ -9,6 +9,13 @@ import {
 } from './settings.mjs';
 import { createInitialState, normalizeState } from './state.mjs';
 import {
+  OMISSION_SUBJECT,
+  isKnownOmissionSubject,
+  normalizeOmissions,
+  omissionCovers,
+  publicScope,
+} from './omissions.mjs';
+import {
   confirmationTagOf,
   headGenerationOf,
   invalidHeadTag,
@@ -560,6 +567,17 @@ export function createSyncEngine(ports = {}) {
     return result;
   }
 
+  /**
+   * The nested snapshot is a copy of the capture. Its omissions may still
+   * carry the Host identifiers the capture reported, so they are replaced
+   * with the sanitized records the sync works with.
+   */
+  function sanitizedSnapshot(snapshot) {
+    if (snapshot === null || typeof snapshot !== 'object') return snapshot ?? null;
+    if (!Array.isArray(snapshot.omissions)) return snapshot;
+    return { ...snapshot, omissions: normalizeOmissions(snapshot.omissions) };
+  }
+
   async function captureLocal() {
     const capture = await desktop.capture({ categories: null });
     if (!isPlainObject(capture) || !Array.isArray(capture.items)) {
@@ -571,10 +589,10 @@ export function createSyncEngine(ports = {}) {
     return {
       items: capture.items,
       dshVersion: localVersion,
-      omissions: Array.isArray(capture.omissions) ? capture.omissions : [],
+      omissions: normalizeOmissions(Array.isArray(capture.omissions) ? capture.omissions : []),
       absentKeys: Array.isArray(capture.absentKeys) ? capture.absentKeys : null,
       source: capture.source ?? capture.snapshot?.source ?? null,
-      snapshot: capture.snapshot ?? null,
+      snapshot: sanitizedSnapshot(capture.snapshot),
       blobs: capture.blobs instanceof Map ? capture.blobs : null,
       coverage: capture.coverage ?? capture.approvedSourceRoots ?? capture.rootApprovals ?? null,
     };
@@ -1129,57 +1147,66 @@ export function createSyncEngine(ports = {}) {
     return plan.sameItem(current, expected) && plan.itemCategory(current) === plan.itemCategory(expected);
   }
 
-  function omissionCoversItem(omission, item) {
+  /**
+   * What a capture omission can hide. The subject decides the scope: a row
+   * uncertainty hides that row, its configurations and its enabled order
+   * membership; a package observation failure hides that package, its rows and
+   * its bundle order membership; a configuration field hides configurations
+   * only. Anything unknown hides everything.
+   */
+  function omissionCoversItem(omission, item, items = [], local = new Map()) {
     if (!omission || typeof omission !== 'object') return true;
-    if (omission.category === 'global' || omission.reason === 'omissions-truncated' || omission.reason === 'work-limit') return true;
-    if (typeof plan.itemCategory === 'function' && omission.category !== undefined
+    const subject = omission.subject ?? OMISSION_SUBJECT.GLOBAL;
+    if (subject === OMISSION_SUBJECT.GLOBAL) return true;
+    if (subject === OMISSION_SUBJECT.NONE) return false;
+    // An unknown classification hides everything, before any filtering: a
+    // record the sync does not understand must never narrow itself.
+    if (!isKnownOmissionSubject(subject)) return true;
+    if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
+      && omission.category.length > 0
       && plan.itemCategory(item) !== omission.category) return false;
-    if (['device-local-field', 'secret-field', 'protected-field', 'device-local-row', 'row-excluded', 'built-in-not-portable', 'self-package'].includes(omission.reason)) return false;
-    if (item?.kind === 'file') {
-      const root = item.value?.root;
-      const path = item.value?.path;
-      if (typeof omission.scope === 'string' && omission.scope !== '$' && omission.scope !== root) return false;
-      if (typeof omission.path === 'string' && omission.path.length > 0) {
-        return path === omission.path || (typeof path === 'string' && path.startsWith(`${omission.path}/`));
-      }
-      return omission.scope === root || omission.scope === '$' || omission.scope === undefined;
-    }
-    if (typeof omission.scope === 'string' && omission.scope.length > 0 && omission.scope !== '$') {
-      return item.key.includes(omission.scope);
-    }
-    if (typeof omission.path === 'string' && omission.path.length > 0) return item.key.includes(omission.path);
-    return !omission.scope && !omission.path;
+    return omissionCovers(omission, item, items, local);
+  }
+
+  function localIndex(capture) {
+    return new Map((capture.items ?? []).map((item) => [item.key, item]));
   }
 
   function omissionThreatenedKeys(capture, items) {
     if (capture.omissions.length === 0) return [];
+    const local = localIndex(capture);
     const threatened = [];
     for (const item of items ?? []) {
       for (const omission of capture.omissions) {
-        if (omissionCoversItem(omission, item)) {
+        if (omissionCoversItem(omission, item, items, local)) {
           threatened.push(item.key);
           break;
         }
       }
     }
-    return threatened.sort();
+    return [...new Set(threatened)].sort();
   }
 
   function omittedAffectedKeys(capture, record) {
     const present = new Set(capture.items.map((item) => item.key));
     const covered = [];
+    const items = [
+      ...capture.items,
+      ...record.affected.map((entry) => entry.after ?? entry.before).filter((entry) => entry !== null && entry !== undefined),
+    ];
     for (const affected of record.affected) {
       if (present.has(affected.key)) continue;
       for (const omission of capture.omissions) {
-        if (omission.category === 'global' || ['omissions-truncated', 'work-limit', 'private-boundary-unavailable'].includes(omission.reason)) {
+        if (omission.subject === OMISSION_SUBJECT.GLOBAL) {
           covered.push(affected.key);
           break;
         }
-        if (typeof plan.itemCategory === 'function' && omission.category !== undefined
+        if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
+          && omission.category.length > 0
           && plan.itemCategory(affected) !== omission.category
           && (affected.after ?? affected.before)?.category !== omission.category) continue;
         const item = affected.after ?? affected.before;
-        if (item && omissionCoversItem(omission, item)) {
+        if (item && omissionCoversItem(omission, item, items, localIndex(capture))) {
           covered.push(affected.key);
           break;
         }
@@ -1309,9 +1336,9 @@ export function createSyncEngine(ports = {}) {
           keys: threatened,
           omissions: local.omissions.map((entry) => ({
             category: entry.category ?? null,
-            scope: entry.scope ?? null,
-            path: entry.path ?? null,
+            scope: publicScope(entry),
             reason: entry.reason ?? null,
+            subject: entry.subject ?? null,
           })),
         },
       };

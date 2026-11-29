@@ -1330,3 +1330,304 @@ stage 父目录已存在但无法容纳一次性副本（属主 mode `0500`）�
 
 - `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（含 r33 新增 3 条）。
 - 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到本次修复提交）：**331/331，0 跳过**（m36 新增 1 条）。
+
+## M15 行级覆盖范围（ROWCOVER）
+
+### 问题
+
+一条贡献行（contribution row）的 id 无法解析时，Host 会报一条原始行记录，capture 又会把它转成一条行级 omission。这条行不确定被重复带过 capture 边界三次（capture 自身一次、`inventory.rowOmissions` 转换一次、Desktop 端口原样再带一次）。两种形状都会过度覆盖：
+
+- 原始记录没有 `category`/`scope`/`path`，`omissionCoversItem` 落到 `return !omission.scope && !omission.path` → **覆盖全部键**，连无关的 instruction 文件一起挡住；
+- 转换后的 omission `scope` 是行的名字，对非文件项用 `item.key.includes(scope)` → **把完全观察到的 package 项也判为未观察**（`plugin:@tt-a1i/archify-dsh` 含有行名）。
+
+结果是跟随端无法对自己的 head 出预览。
+
+### 修复
+
+行级不确定只描述一个插件的行与配置，描述不了 package：capture 独立观察 package（名称/槽位/版本/来源/内容指纹）。因此：
+
+1. `src/sync/omissions.mjs`（新增）：判定行级 omission（`scopeKind:'row'` 或行级 reason），给出 `plugin-row:`/`plugin-config:` 键所属的插件名，并提供 `mergeOmissions()`——同一条行覆盖只保留一份。
+2. `src/sync/engine.mjs`：`omissionCoversItem` 对行级 omission 走新分支，只覆盖该插件的 `plugin-row:`/`plugin-config:` 键；package 项、无关文件、其它插件的行都不在其范围内。其余 omission（global、截断、work-limit、未知形状）保持原有的全量覆盖，仍然 fail closed。
+3. `src/sync/desktop-port.mjs`：Host 的原始行记录在边界转成 `scopeKind:'row'` 的 omission，不再原样进入引擎；capture 自身产生的同一条行覆盖与之合并为一份。
+
+`src/snapshot/capture.mjs` 未改：固定 pin 的 M4 capture 与当前分支逐字节相同，改它会让分支与 pin 出现差异，而固定 pin 套件覆盖不到。
+
+### RED / GREEN（`test/sync/row-coverage.test.mjs`，6 条）
+
+旧引擎 + 旧端口跑新用例：**4 失败 / 2 通过**。
+
+```text
+not ok 1 - a fully observed package with a duplicate row uncertainty does not fence the preview
+not ok 2 - a row that cannot be verified still fails closed on the row it hides
+not ok 3 - a config field the row uncertainty hides still fails closed
+ok 4 - a package the capture could not observe still fails closed
+ok 5 - an unknown global omission still fences every key
+not ok 6 - the desktop port carries the row coverage once and never the raw host record
+# tests 6
+# pass 2
+# fail 4
+```
+
+RED 症状与 M14 报告一致：
+
+```text
+{"status":"blocked","code":"local-capture-incomplete",
+ "keys":["file:instruction/agents-home/AGENTS.md","plugin:@tt-a1i/archify-dsh"],
+ "omissions":[{"category":null,"scope":null,"path":null,"reason":"row-id-unresolved"},
+              {"category":"plugin","scope":"@tt-a1i/archify-dsh","path":"entry:archify","reason":"row-id-unresolved"}]}
+```
+
+端口 capture 里同一条行覆盖出现 3 次（capture 2 次 + 原始 Host 记录 1 次）。修复后 6/6 通过：跟随端预览 `ready`；被挡住的键只剩真正看不见的那一行（或那个配置字段）。
+
+### 保留的护栏
+
+- 真正无法核实的托管行：远端 `plugin-row:` 键仍然 `blocked local-capture-incomplete`，键列表精确到该行；
+- 行级不确定遮住的配置字段：远端 `plugin-config:` 键仍然被挡；
+- package 本身没被观察（package 级 omission）：package 项仍然被挡；
+- 明确的 unknown/global omission：仍然覆盖全部键。
+
+### 最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**6/6**。
+- `node --test test/sync/*.test.mjs`：**109/109，0 跳过**。
+- `node --test test/snapshot/*.test.mjs`：**162/162**。
+- 隔离套件 `test/sync/harness.sh`（默认 pin：M4 `33d717e`、M5 `03c6fb5`、M10 `f727960`）：**337/337，0 跳过**（含 M14 合入后的 m36 跟随端用例）。
+- 全量 `node --test test/*/*.test.mjs`：**1213 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（M14 合入后不变）。
+
+### 与 M14 的整合
+
+本节在 M14 合入 `main`（`cd13c717`）之后由 worker 在 `wt-15` 内 `git rebase main` 自行完成：唯一的冲突是 `test/sync/EVIDENCE.md` 两处尾部追加，解析结果保留 M14 与 M15 两节（顺序为 M14 在前、M15 在后），未改动任何其它文件；`harness.sh` 与 stage 相关用例保持 M14 合入后的原样。
+
+### 第二轮：reviewer-a round 1 的 P1/P2
+
+reviewer-a 在 `290373c` 上给出 2 个 P1 与 3 个 P2，结论是"两条合成的双向场景成功发布了真实未观察数据的删除"。本轮把 capture omission 从"一个松散形状"改成**带主题的归一化记录**，主题决定它能遮住什么。
+
+#### 归一化后的主题与覆盖范围（`src/sync/omissions.mjs`）
+
+| 主题 | 触发 | 覆盖范围 | 匹配方式 |
+| --- | --- | --- | --- |
+| `global` | `category:'global'`、截断、work-limit、私有边界不可用、不认识的主题 | 全部键 | — |
+| `none` | device-local / secret / protected / row-excluded / built-in-not-portable / self-package | 不覆盖任何键 | — |
+| `file` | `category:'skill'/'instruction'` | 该 root 下的文件 | root + 路径前缀 |
+| `package` | plugin 级观测失败（版本/指纹/provenance 等） | 该 package、该插件的行与配置、`order:bundles` 里的成员资格 | **精确规范名或精确槽位** |
+| `row` | `row-id-unresolved`、`row-name-mismatch`、`slot-conflict`、`row-not-managed`、`conditional-enablement` | 该行的 `plugin-row:`/`plugin-config:` 键、`order:rows` 里的成员资格 | **解码后的稳定行 id**；Host 不知道 id 时才用精确插件名 |
+| `config` | `invalid-value`/`invalid-config`/`dynamic-value`/`unknown-field`/`nonportable-field`/`unrepresentable-field` | 该插件的配置 | 精确插件名；**不遮启用行** |
+
+#### P1-1：稳定行冲突会删掉已发布的行、配置与启用顺序
+
+M4 的 `slot-conflict`/`row-name-mismatch` 把**稳定行 id**放在 `path` 里、冲突的名字放在 `scope` 里。旧实现只比对插件名，名字不一致时整条行、它的配置与它在 `order:rows` 里的成员资格都没被遮住，双向基线下的 plan 因此变成 `delete-remote`（行与配置）加 `push`（空顺序），apply 成功且解密后的 head 里数据已被删掉。
+
+现在按解码后的行 id 精确匹配，`order:rows` 的成员资格也参与覆盖判断（空顺序与无关成员仍然不在范围内）。
+
+#### P1-2：alias 的真实 package 观测失败会发布删除
+
+M4 的 `content-fingerprint-mismatch` 用**规范名**做 scope，而 package 键用的是**槽位**。旧实现用子串比对，alias（`archify-registry-alias` → `@tt-a1i/archify-dsh`）既没被 package 项遮住，`order:bundles` 里的成员资格也没被遮住，于是 plan 删掉了远端 alias package 并推了空 bundle order。
+
+现在 package 主题同时按精确规范名与精确槽位匹配，`order:bundles` 的成员资格通过已发布的 package 项解析别名后一并遮住。
+
+#### P2
+
+- **精确名字**：行级不再用子串，`@tt-a1i/archify-dsh` 不再遮住 `@tt-a1i/archify-dsh-extra` 的行。
+- **配置字段 vs 启用行**：`config` 主题只遮配置，不再遮同一包的启用行。
+- **去重**：覆盖身份改为（主题，scope，行 id / 配置字段 / 文件路径）；`color` 与 `size` 两个 `invalid-value` 不再被合并；`category:'global'` 哨兵不会被行级记录吞掉；显式分类的记录优先于旧形状的记录；边界直接收到的旧记录也会被归一化。
+- **原始 Host 标识**：`entryId`/`slot`/`name`/`path` 不再进入归一化记录，预览的公开诊断只暴露 `category`/`scope`/`reason`/`subject`。
+
+#### 精确 RED（reviewer tip `290373c` 的旧实现跑新用例）
+
+**9 失败 / 7 通过**：
+
+```text
+not ok 7 - a stable row conflict fences the row, its configuration and the enabled order
+not ok 8 - a stable row conflict leaves the published row, configuration and order untouched
+not ok 9 - a package observation failure fences the alias package and its bundle order
+not ok 11 - an unresolved package identity does not fence a different package name
+not ok 12 - a configuration field uncertainty does not fence the enablement row
+not ok 13 - the desktop port keeps distinct field identities and the global sentinel
+not ok 14 - the desktop port prefers the explicit row classification over a legacy duplicate
+not ok 15 - the desktop port normalizes raw Host records supplied directly
+not ok 16 - the public preview diagnostics keep raw Host identifiers out
+# tests 16 / # pass 7 / # fail 9
+```
+
+RED 症状与 reviewer 的复现一致：稳定行冲突的预览返回 `ready`，plan 里是 `order:rows`、config、row 三条 `pull`（在双向基线下即 `delete-remote` + 空顺序 push）；alias 场景被遮住的是 `plugin:@tt-a1i/archify-dsh`（子串命中），而不是 `plugin:archify-registry-alias` 与 `order:bundles`。
+
+修复后 **16/16**。
+
+#### 第二轮最终结果（提交 `dfcd117`）
+
+- `node --test test/sync/row-coverage.test.mjs`：**16/16**（第一轮 6 条 + reviewer 复现 10 条）。
+- `node --test test/sync/*.test.mjs`：**119/119，0 跳过**。
+- `node --test test/snapshot/*.test.mjs`：**162/162**。
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（M14 合入后不变）。
+- 隔离套件 `test/sync/harness.sh`（默认 pin：M4 `33d717e`、M5 `03c6fb5`、M10 `f727960`）：**347/347，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1223 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+第二轮没有改动 `src/snapshot/capture.mjs`，因此固定 pin 的 M4 仍然逐字节覆盖 capture 行为，无需改动 pin 接线；所有新行为都在 `src/sync/**` 内，隔离套件直接覆盖。
+
+### 第三轮：reviewer-b round 1 —— capture 给出可信身份，同步层不再用字符串猜
+
+reviewer-b 在 `75ff338` 上给出 2 个 P1 与 3 个 P2，结论是"任务 2 仍不完整：两个真实的 capture 丢失场景仍然成功发布了远端删除"。架构问题被点名：**按字符串推断覆盖范围会丢掉 capture 掌握的可信身份**。本轮把身份放回 capture。
+
+#### capture 侧（`src/snapshot/capture.mjs`，本任务范围内）
+
+每条 omission 现在写成 `{category, subject, scope, path?, slot?, reason}`，形状仍在归档契约允许的键里（备份侧的 `OMISSION_KEYS` 相应多出 `subject` 与 `slot`）：
+
+| 主题 | 身份 | 例子 |
+| --- | --- | --- |
+| `package` | `scope` = **声明的规范名**，`slot` = 槽位 | `installed-metadata-mismatch`、`content-fingerprint-mismatch`、版本/来源校验失败 |
+| `row` | `scope` = 规范名，`path` = **稳定行 id**（Host 知道时） | `slot-conflict`、`row-name-mismatch`、`row-not-managed`、`conditional-enablement` |
+| `row` | `scope` = 规范名，`slot` = 槽位（Host 不知道 id 时） | `row-id-unresolved` |
+| `config` | `scope` = 规范名，`path` = 配置字段路径 | `invalid-value`、`unknown-field`、`unrepresentable-field` |
+| `none` | `scope` = 规范名，`path` = 行 id | `row-excluded`、`protected-field`、`secret-field`、`device-local-field` |
+
+Host 的原始记录（`entryId`、`name`）**不再进入 omission**：P1-1 里那条被观察到的不一致名字（`@fixture/conflicting-name`）不再成为覆盖范围的身份，身份是声明的规范名 `@tt-a1i/archify-dsh` 与槽位 `archify-registry-alias`。`scope` 只接受合法插件标识；没有名字时写 `$`，绝不写 Host 的 entry id。
+
+#### 同步层侧（`src/sync/omissions.mjs`）
+
+- **一处键解析**：`parsePluginKey` 与 M4 restore 的分隔符一致，插件名在**第二个** `#` 之前结束，因此配置字段本身可以包含 `#`（`plugin-config:row%23hash#@fixture/hash-config#a#b`）。
+- **稳定 id 独占**：知道 id 时只匹配那一行，不因名字相同而牵连同插件的其它行；不知道 id 时才按精确插件名匹配。
+- **顺序成员资格**：没有 id 时，`order:rows` 的成员通过同插件的行记录解析，无关插件的行不受影响。
+- **global 优先**：global 哨兵先于任何更窄的规则；不认识的主题（`scopeKind:'future-kind'`）按 `global` 处理（fail closed）。
+- **诊断**：公开的 `scope` 只接受合法插件标识；嵌套的 `capture.snapshot.omissions` 在边界被换成净化后的副本。
+
+#### 精确 RED（被评审的 `75ff338` 跑新用例）
+
+**14 失败 / 12 通过**：
+
+```text
+not ok 18 - a package whose installed name disagrees with the declared source keeps its trusted identity
+not ok 19 - the alias package and its bundle order survive a package observation failure
+not ok 20 - a portable field containing # is fenced when its capture fails
+not ok 21 - a legacy stable row id matches that row exclusively
+not ok 23 - a row without an id covers its own rows and their enabled order membership
+not ok 24 - a row without an id leaves the rows of other plugins alone
+not ok 25 - a global sentinel and an unknown classification both fail closed
+not ok 26 - the nested capture copy keeps no Host identifier
+# tests 26 / # pass 12 / # fail 14
+```
+
+两个 P1 的 RED 症状与 reviewer 的复现一致：alias 场景被遮住的是错误的名字而不是 alias package 与 `order:bundles`；`a#b` 字段的 `plugin-config:row%23hash#@fixture/hash-config#a#b` 完全没有被遮住。
+
+修复后 **26/26**；两条 P1 都带**加密共享基线的 apply 前后检查**：预览被 `local-capture-incomplete` 挡住，apply 不成功，远端 head 的 generation/指针不变，解密后的远端快照仍然保有 alias package、bundle order 与那个 `a#b` 字段。
+
+#### 固定 pin 套件
+
+`test/sync/harness.sh` 现在与 `src/plan` 的做法一致：有 `src/snapshot` 时用分支里**正在评审的那份 capture**，没有时才回退到 M4 的固定 pin（`33d717e`）。隔离套件因此直接覆盖本轮的 capture，而不是旧的 pin。
+
+#### 归档契约的一处配套改动
+
+capture 的 omission 形状仍在归档契约允许的键里，只是多出 `subject`（主题）与 `slot`（槽位）两个键。备份侧校验快照元数据的 `src/backup/shape.mjs` 因此把这两个键加进允许列表并检查它们的长度上限（`src/backup/**` 不在本任务的范围内，这是一处必要的配套改动，已向 tower 报备）。
+
+#### 第三轮最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**26/26**。
+- `node --test test/sync/*.test.mjs`：**129/129，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs`：**234/234**。
+- 隔离套件 `test/sync/harness.sh`：**357/357，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1233 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+#### 归档/文档序列化边界（tower 指示）
+
+本地备份归档保持既有四键格式：`src/backup/service.mjs` 在 `snapshotEntries` 与严格元数据校验之前把 capture 的 omission 投影成 `{category, scope, path?, reason}`，内部 `subject`/`slot` 只留在同步运行时；`src/backup/shape.mjs` 回到 base（未放宽允许列表）。WebDAV 文档编码 `src/sync/documents.mjs` 同样只序列化这四个键，并丢弃绝对路径/URL 形式的 `path`。
+
+RED：在 `ee71300`（投影之前）跑新用例 —— 本地备份因 `omission-keys` 被拒、发布文档保留了内部身份与 `/Users/private/...` 私有路径；2 失败。GREEN：投影后 **2/2**。
+
+`src/backup/shape.mjs` 已回到 main 的版本（未放宽允许列表），严格分类器仍然只接受四个序列化键。`test/sync/harness.sh` 在分支自带 `src/snapshot` 时使用它，但显式 `M4_SHA` 诊断覆盖仍然优先。
+
+#### 第三轮最终结果（提交 `9fdddb7`）
+
+- `node --test test/sync/row-coverage.test.mjs`：**27/27**。
+- `node --test test/sync/*.test.mjs`：**130/130，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs`：**235/235**。
+- 隔离套件 `test/sync/harness.sh`（分支 `src/snapshot`，M5 `03c6fb5`，M10 `f727960`）：**358/358，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1235 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+### 第四轮：reviewer-c round 1 —— 不确定覆盖是"本机观测 vs 基线/远端"的判定，不是同名键的自动围栏
+
+reviewer-c 在 `ea2c992` 上给出 2 个 P1 与 2 个 P2：publisher 明明完整观测了自己 head 里的行，却仍被同名的未解析兄弟行挡住；带 `name` 的未知分类可以绕过 global 围栏并发布删除；WebDAV 能把旧 Host URI 与 Windows 绝对路径写进新修订；harness 在默认路径下仍然要求旧的 M4 仓库存在。
+
+#### 1. 覆盖判定改为对本机观测的判定（`src/sync/omissions.mjs` + `src/sync/engine.mjs`）
+
+不再"同名即围栏"，而是**本机是否已经观测到同一项**：
+
+- 本机 capture 里有同 key 且同 fingerprint 的项 → 已观测，不威胁；
+- 本机没有的行/配置 → 仍然威胁；
+- 顺序项：只有**本机顺序里丢失的成员**才让它受威胁（成员还在 → 成员资格没丢）；
+- **稳定 id 冲突**仍然围栏它那一行（capture 无法表示它），global 围栏不变。
+
+因此"publisher 观测到的兄弟行 + 未解析的无 id 兄弟"不再挡住自己 head 的预览，而"行确实缺失""顺序确实丢了成员"仍然挡住。
+
+#### 2. 未验证的 normalized 快路径已移除
+
+`normalizeOmission` 不再因为"带 `subject` 与 `name`"就整体信任一条记录：主题先过白名单校验，**再**做 category 过滤；不认识的主题一律按 global 处理。身份（name/slot）必须通过合法插件标识校验，`file://…` 之类的 URI 会被丢弃而不是发布。
+
+#### 3. 一处归档安全的投影（`archiveOmission`）
+
+旧记录与新记录共用**同一个**投影：序列化格式固定为 `category`/`scope`/`path`/`reason`，内部 `subject`/`slot` 不进入归档；不合法的 category、无效身份、绝对路径、Windows 盘符/UNC 与 URI 一律丢弃，相对路径保留。本地备份写入（`src/backup/service.mjs`）与 WebDAV 文档编码（`src/sync/documents.mjs`）都用它。
+
+#### 4. harness 的仓库选择
+
+默认路径使用分支自带的 `src/snapshot` 时**不再**要求旧的 M4 仓库存在；只有真正要归档 M4 pin 时才检查该提交。显式 `M4_SHA` 诊断覆盖仍然优先。
+
+#### 精确 RED
+
+新增 6 条用例（publisher 观测兄弟行、无 id 兄弟、未知命名分类、伪造身份、旧 head 重新发布、丢失成员）在 `ea2c992` 上：
+
+- publisher 观测兄弟行：**被挡住**（`blocked / local-capture-incomplete`，键为 `plugin-row:archify-observed#@tt-a1i/archify-dsh` 与 `order:rows`）→ 修复后 `ready`；
+- 未知命名分类：**preview `ready` 且 plan 含 `delete-remote`** → 修复后 `blocked`，apply 不成功，远端 head 不变，解密后 instruction 仍在；
+- 旧 head 重新发布：**修订里保留了完整 URI 与 Windows 路径** → 修复后两者都不出现，相对路径 `alpha/SKILL.md` 保留。
+
+修复后 `test/sync/row-coverage.test.mjs` **33/33**。
+
+#### 第四轮最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**33/33**。
+- `node --test test/sync/*.test.mjs`：**136/136，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs test/desktop/*.test.mjs`：**741/741**。
+- 隔离套件 `test/sync/harness.sh`（默认，分支 capture）：**364/364，0 跳过**；没有兄弟 `wt-4` 时同样 **364/364**（旧的"M4 pinned commit unavailable"退出码 2 已消失）。
+- 诊断覆盖 `M4_SHA=33d717e`：仍选中旧 capture，并按预期在两条 alias 回归上失败（362 通过 / 2 失败），证明覆盖有效。
+- 全量 `node --test test/*/*.test.mjs`：**1241 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+- 上述数字均在最终提交 `d6fe022` 上复跑确认。
+
+两条既有回归（`coordination.test.mjs` 的 follower 用例、`review-r1.test.mjs` 的"capture omission 保留远端项"用例）此前依赖"同名 omission 一定挡住"的旧语义，已改为表示**本机确实缺少**该项，语义与新判定一致。
+
+
+### Fifth review: classification, file coverage, and archive projection
+
+Reviewer-d's four findings were reproduced using synthetic fixtures. The reviewed source was extracted from `78097a81a253cdd291b9268874e0648f156de722` to a disposable directory and run with the new regression tests: **19 failed / 3 passed**. In particular, the verified bidirectional publisher's preview offered `delete-remote`, `syncNow()` applied it, and the remote head advanced. The same reviewed source blocked the real M4/Desktop sibling edit, rejected the nameless-row backup with `INVALID_SNAPSHOT / stats-mismatch`, and retained unsafe paths in a republished encrypted legacy manifest.
+
+The classifier now validates explicit subjects, scope kinds, recognized categories, and known incompatible reasons before an exclusion can suppress coverage. Unknown or contradictory classifications fail closed. A legacy or typed, correctly classified secret exclusion still permits an unrelated edit. Real publisher tests compare the head, ciphertext and decrypted items after `syncNow()`.
+
+For file omissions, the same validated relative path survives both Desktop-port and engine normalization. `$`, invalid paths, and conflicting path representations retain whole-root coverage. A real inaccessible skill root blocks deletion of a previously published skill while allowing an independent instruction edit in the same home.
+
+Before backup metadata validation, the writer recomputes `stats.omissionCount` from the projected omissions. A captured nameless row can therefore be redacted without invalidating the archive; both the M4 snapshot reader and strict backup reader open it. The archive still uses only `category`, `scope`, optional `path`, and `reason`; `src/backup/shape.mjs` and `src/snapshot/archive.mjs` remain identical to base.
+
+Archive omission paths use M4's `assertSafeRelativePath` rules for both fresh backups and WebDAV republishing. This also removes row/config omission path text that is not a safe relative path, a conservative change to diagnostic metadata; runtime row/config coverage remains unchanged. The legacy replay seals a manifest with unsafe paths using `snapshotEntries` directly, confirms the pre-existing decrypted manifest, publishes an instruction edit, and checks that URI, home-relative, absolute, UNC, nested-colon and ambiguous trailing paths are gone while `alpha/SKILL.md` remains. The fresh backup test also creates filesystem names rejected by capture and verifies that they do not enter the encrypted manifest.
+
+All fixtures use temporary profiles and loopback DAV. No existing Desktop, user profile, external WebDAV, Docker or credential was used.
+
+Verification on the finished source:
+
+- `node --test --test-reporter=spec test/*/*.test.mjs`: **1,273 passed / 0 failed / 3 skipped**. The skipped tests are the pre-existing stock Apache mod_dav cases.
+- `bash test/sync/harness.sh`: **393 passed / 0 failed / 0 skipped**. This uses the branch snapshot, M5 `03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833`, and M10 `f727960`.
+- `M4_WORKTREE="$PWD" M4_SHA=33d717e bash test/sync/harness.sh`: **391 passed / 2 failed / 0 skipped**. This explicit historical override selects the older capture and fails the two previously known alias cases: `a package whose installed name disagrees with the declared source keeps its trusted identity` and `the alias package and its bundle order survive a package observation failure`. It is a diagnostic of the old pin, not the default harness.
+- `git diff --check`: clean. The exact commit is supplied in the tower completion report because embedding a commit's own hash in its contents would change that hash.
+
+
+### Sixth review: preserve file-category coverage during deduplication
+
+The reviewed source was exactly `ed70d420faa2db87d3d33d15fbf60ef35ea34c1d`: `git diff --exit-code ed70d420 -- src` was clean before the new tests were run. The four round-6 cases produced **3 failures / 1 pass** on that source.
+
+The real M4 capture and Desktop-port regression seeded a small flat `skills/AGENTS.md` into an encrypted loopback DAV vault, asserted the bidirectional publisher's saved base equaled the current head, then made both that skill and the instruction `AGENTS.md` larger than the capture limit. Capture emitted both `instruction` and `skill` omissions with the same root and logical path, but the Desktop port retained only `instruction`; preview offered `delete-remote`, `syncNow()` returned `applied`, and the raw head advanced. The fixed code retains both categories, blocks `syncNow`, and preserves the raw head bytes, encrypted revision bytes, decrypted items, and original skill bytes.
+
+File coverage identity now contains the category, root, and relative path as a structured tuple. The new tests also check both input orders, deduplication and explicit-record preference within each category, repeat normalization, and a category-free file omission whose broader coverage must survive beside a category-specific one. A real Desktop-port publisher test verifies that broader coverage protects the remote skill regardless of record order. After the fix the four cases pass; existing row, config, package, whole-root and archive regressions remain in the default and full suites.
+
+Only temporary profiles and loopback DAV were used; no existing Desktop, profile, Docker, external WebDAV, or credentials were accessed.
+
+Verification on the finished source:
+
+- `node --test --test-reporter=spec --test-name-pattern='^round 6:' test/sync/row-coverage.test.mjs`: **4 passed / 0 failed**.
+- `node --test --test-reporter=spec test/*/*.test.mjs`: **1,277 passed / 0 failed / 3 skipped**. The skips are the existing stock Apache mod_dav cases.
+- `bash test/sync/harness.sh`: **397 passed / 0 failed / 0 skipped** using the branch snapshot, M5 `03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833`, and M10 `f727960`.
+- The previous explicit historical M4 `33d717e` override still predates the branch's alias capture fix; its prior diagnostic result was 391 passed / 2 expected alias failures. This round verifies the supported default harness above.

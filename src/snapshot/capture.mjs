@@ -7,6 +7,7 @@ import {
   createPortablePolicy,
   encodeConfigFieldPath,
   isDynamicValue,
+  isPackageName,
   sanitizePackageSource,
   validatePackageSource,
 } from './policy.mjs';
@@ -135,7 +136,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     }
     attemptedSlots.add(slot);
     if (typeof record.version !== 'string' || record.version.length === 0) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: record.name, reason: 'plugin-version-missing' });
+      omissions.push(pluginOmission({ subject: 'package', name: canonicalName, slot, reason: 'plugin-version-missing' }));
       continue;
     }
     const installKey = slot;
@@ -143,29 +144,32 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     let contentFingerprint = record.contentFingerprint;
     if (installed !== undefined && !installed.unreadable) {
       if (installed.name !== canonicalName || installed.version !== record.version) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: record.name,
+        omissions.push(pluginOmission({
+          subject: 'package',
+          name: canonicalName,
+          slot,
           reason: 'installed-metadata-mismatch',
-        });
+        }));
         continue;
       }
       if (validFingerprint(contentFingerprint) && contentFingerprint !== installed.fingerprint) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: record.name,
+        omissions.push(pluginOmission({
+          subject: 'package',
+          name: canonicalName,
+          slot,
           reason: 'content-fingerprint-mismatch',
-        });
+        }));
         continue;
       }
       contentFingerprint = installed.fingerprint;
     }
     if (!validFingerprint(contentFingerprint)) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
+      omissions.push(pluginOmission({
+        subject: 'package',
+        name: canonicalName,
+        slot,
         reason: 'content-fingerprint-missing',
-      });
+      }));
       continue;
     }
     const validation = validatePackageSource({
@@ -176,12 +180,12 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       alias: slot,
     });
     if (!validation.ok) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.name,
+      omissions.push(pluginOmission({
+        subject: 'package',
+        name: canonicalName,
+        slot,
         reason: validation.reason,
-      });
+      }));
       continue;
     }
     const sanitizedSource = sanitizePackageSource(record.source);
@@ -220,20 +224,21 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
         conditional,
       });
       if (conditional) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: canonicalName,
-          path: record.patchId,
+        omissions.push(pluginOmission({
+          subject: 'row',
+          name: canonicalName,
+          slot,
+          rowId: record.patchId,
           reason: 'conditional-enablement',
-        });
+        }));
       }
     } else {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.name,
+      omissions.push(pluginOmission({
+        subject: 'row',
+        name: canonicalName,
+        slot,
         reason: 'row-id-unresolved',
-      });
+      }));
     }
   }
   return {
@@ -254,24 +259,19 @@ async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }
     if (excluded(name)) continue;
     const installed = await installedPackage(profileDir, name);
     if (installed === undefined) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'plugin-not-installed' });
+      omissions.push(pluginOmission({ subject: 'package', name, slot: name, reason: 'plugin-not-installed' }));
       continue;
     }
     if (installed.unreadable || typeof installed.version !== 'string' || !installed.name) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'plugin-manifest-unreadable' });
+      omissions.push(pluginOmission({ subject: 'package', name, slot: name, reason: 'plugin-manifest-unreadable' }));
       continue;
     }
     if (!installed.local) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: name,
-        path: name,
-        reason: 'provenance-unverified',
-      });
+      omissions.push(pluginOmission({ subject: 'package', name, slot: name, reason: 'provenance-unverified' }));
       continue;
     }
     if (installed.name !== name) {
-      omissions.push({ category: SNAPSHOT_CATEGORIES.PLUGIN, scope: name, reason: 'local-mapping-mismatch' });
+      omissions.push(pluginOmission({ subject: 'package', name, slot: name, reason: 'local-mapping-mismatch' }));
       continue;
     }
     const source = { kind: 'local' };
@@ -282,12 +282,7 @@ async function fallbackPluginItems({ profileDir, manifest, omissions, excluded }
       contentFingerprint: installed.fingerprint,
     });
     if (!validation.ok) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: name,
-        path: name,
-        reason: validation.reason,
-      });
+      omissions.push(pluginOmission({ subject: 'package', name, slot: name, reason: validation.reason }));
       continue;
     }
     const value = {
@@ -320,6 +315,40 @@ function keysForRow(id, name) {
   };
 }
 
+/**
+ * The subject of an omission tells the sync what the missing observation was.
+ * The vocabulary is shared with the sync layer, which fails closed on any
+ * subject it does not know.
+ */
+const CONFIG_OMISSION_SUBJECTS = {
+  'protected-field': 'none',
+  'secret-field': 'none',
+  'device-local-field': 'none',
+};
+
+/**
+ * One capture omission with the trusted identity the capture knows: the
+ * canonical plugin name, the slot, the stable row id and the configuration
+ * field. The Host identifiers the inventory carries never enter an omission:
+ * they are not identities the sync may rely on, and they must not reach the
+ * diagnostics or the vault.
+ */
+function pluginOmission({ subject, name, slot, rowId, field, reason }) {
+  // The scope is the trusted identity: the canonical name, the slot it is
+  // installed under, or the unknown marker. A Host identifier that is not a
+  // plugin identity never becomes the scope.
+  const identity = isPackageName(name) ? name : (isPackageName(slot) ? slot : '$');
+  return {
+    category: SNAPSHOT_CATEGORIES.PLUGIN,
+    subject,
+    scope: identity,
+    ...(isPackageName(slot) ? { slot } : {}),
+    ...(typeof rowId === 'string' && rowId.length > 0 ? { path: rowId } : {}),
+    ...(typeof field === 'string' && field.length > 0 ? { path: field } : {}),
+    reason,
+  };
+}
+
 function captureConfigs({
   pluginConfigs, policy, omissions, rows, excluded, eligibleRowIds, negativeRowIds, slotById,
 }) {
@@ -348,31 +377,34 @@ function captureConfigs({
       ? record.slot
       : slotById.get(record.id)?.slot ?? record.name;
     if (excluded(record.name) || excluded(slot) || negativeRowIds.has(record.id)) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.id,
+      omissions.push(pluginOmission({
+        subject: 'none',
+        name: record.name,
+        slot,
+        rowId: record.id,
         reason: 'row-excluded',
-      });
+      }));
       continue;
     }
     if (!eligibleRowIds.has(record.id)) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.id,
+      omissions.push(pluginOmission({
+        subject: 'row',
+        name: record.name,
+        slot,
+        rowId: record.id,
         reason: 'row-not-managed',
-      });
+      }));
       continue;
     }
     const existing = rows.get(record.id);
     if (existing !== undefined && existing.name !== record.name) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.id,
+      omissions.push(pluginOmission({
+        subject: 'row',
+        name: record.name,
+        slot,
+        rowId: record.id,
         reason: 'row-name-mismatch',
-      });
+      }));
       continue;
     }
     const conditional = hasRawCondition(
@@ -389,12 +421,13 @@ function captureConfigs({
         disabled: existing?.disabled,
         conditional: true,
       });
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: record.id,
+      omissions.push(pluginOmission({
+        subject: 'row',
+        name: record.name,
+        slot,
+        rowId: record.id,
         reason: 'conditional-enablement',
-      });
+      }));
     } else if (typeof record.disabled === 'boolean') {
       rows.set(record.id, {
         id: record.id,
@@ -411,12 +444,14 @@ function captureConfigs({
       const value = field.value;
       const encodedField = encodeConfigFieldPath(field.segments);
       if (encodedField === undefined) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: record.name,
-          path: field.path,
+        omissions.push(pluginOmission({
+          subject: 'config',
+          name: record.name,
+          slot,
+          rowId: record.id,
+          field: field.path,
           reason: 'unrepresentable-field',
-        });
+        }));
         continue;
       }
       items.push({
@@ -428,12 +463,14 @@ function captureConfigs({
       });
     }
     for (const omission of collected.omissions) {
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: record.name,
-        path: omission.path,
+      omissions.push(pluginOmission({
+        subject: CONFIG_OMISSION_SUBJECTS[omission.reason] ?? 'config',
+        name: record.name,
+        slot,
+        rowId: record.id,
+        field: omission.path,
         reason: omission.reason,
-      });
+      }));
     }
   }
   return items;
@@ -632,45 +669,41 @@ export async function captureSnapshot(options = {}) {
     );
     for (const omission of Array.isArray(inventory.rowOmissions) ? inventory.rowOmissions : []) {
       if (omission === null || typeof omission !== 'object') continue;
-      omissions.push({
-        category: SNAPSHOT_CATEGORIES.PLUGIN,
-        scope: typeof omission.name === 'string' ? omission.name : String(omission.entryId ?? '$'),
-        path: typeof omission.entryId === 'string' ? omission.entryId : undefined,
+      omissions.push(pluginOmission({
+        subject: 'row',
+        name: omission.name,
+        slot: omission.slot,
         reason: typeof omission.reason === 'string' ? omission.reason : 'row-id-unresolved',
-      });
+      }));
     }
     for (const row of inventory.rows ?? []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string' || row.id.length === 0) {
         if (typeof row?.name === 'string') {
-          omissions.push({
-            category: SNAPSHOT_CATEGORIES.PLUGIN,
-            scope: row.name,
-            reason: 'row-id-unresolved',
-          });
+          omissions.push(pluginOmission({ subject: 'row', name: row.name, reason: 'row-id-unresolved' }));
         }
         continue;
       }
       if (negativeRowIds.has(row.id) || excluded(row.name) || builtInRows.has(row.id) || row.managed === false) {
         rows.delete(row.id);
         eligibleRowIds.delete(row.id);
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: row.name,
-          path: row.id,
+        omissions.push(pluginOmission({
+          subject: negativeReasons.get(row.id) === 'row-excluded' ? 'none' : 'row',
+          name: row.name,
+          rowId: row.id,
           reason: negativeReasons.get(row.id) ?? 'row-not-managed',
-        });
+        }));
         continue;
       }
       if (!trusted.managed.has(row.id) && !orderedManagedIds.has(row.id)
         && row.managed !== true && !managedNames.has(row.name)) continue;
       const current = rows.get(row.id);
       if (current !== undefined && current.name !== row.name) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: row.name,
-          path: row.id,
+        omissions.push(pluginOmission({
+          subject: 'row',
+          name: row.name,
+          rowId: row.id,
           reason: 'row-name-mismatch',
-        });
+        }));
         continue;
       }
       const conditional = hasRawCondition(
@@ -687,12 +720,12 @@ export async function captureSnapshot(options = {}) {
       });
       eligibleRowIds.add(row.id);
       if (conditional) {
-        omissions.push({
-          category: SNAPSHOT_CATEGORIES.PLUGIN,
-          scope: row.name,
-          path: row.id,
+        omissions.push(pluginOmission({
+          subject: 'row',
+          name: row.name,
+          rowId: row.id,
           reason: 'conditional-enablement',
-        });
+        }));
       }
     }
   } else {

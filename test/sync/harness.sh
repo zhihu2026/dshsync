@@ -10,6 +10,10 @@ HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$ROOT}"
+# The M4 capture is the fallback for a checkout that carries no snapshot
+# module. A checkout that has one uses it, so the isolated suite always
+# exercises the exact capture under review: the omissions it states are the
+# identity the sync layer matches against.
 M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
 # The pin that issues the ordinary committed proof. The matrix in
 # test/sync/m25-m13-integration.harness.mjs requires that proof, so a
@@ -28,7 +32,6 @@ M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
 # M5_SHA still override it for diagnosis against another candidate.
 M5_SHA_EXPECTED="${M5_SHA:-03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833}"
 M10_SHA_EXPECTED="${M10_SHA:-f727960}"
-if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$ROOT" cat-file -e "$M10_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M10 pinned commit unavailable: $M10_SHA_EXPECTED" >&2; exit 2; fi
 trap 'rm -rf "$HARNESS"' EXIT
@@ -43,7 +46,22 @@ fi
 git -C "$ROOT" archive "$M10_SHA_EXPECTED" src/vault test/vault | tar -x -C "$HARNESS"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$ROOT}"
-git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
+archive_pinned_snapshot() {
+  if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then
+    echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2
+    exit 2
+  fi
+  git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
+}
+# An explicit M4_SHA is a diagnostic override and always wins; otherwise the
+# branch capture under review is used when the checkout has one.
+if [ -n "${M4_SHA:-}" ]; then
+  archive_pinned_snapshot
+elif [ -d "$ROOT/src/snapshot" ]; then
+  cp -R "$ROOT/src/snapshot" "$HARNESS/src/snapshot"
+else
+  archive_pinned_snapshot
+fi
 git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mjs | tar -x -C "$HARNESS"
 
 

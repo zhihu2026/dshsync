@@ -22,6 +22,7 @@ import {
   SOURCE_OS,
 } from './shape.mjs';
 import { createBackupArchiveStore } from './store.mjs';
+import { archiveOmissions } from '../sync/omissions.mjs';
 
 const MAX_PASSPHRASE_BYTES = 1024;
 const CAPTURE_OPTION_KEYS = Object.freeze([
@@ -153,9 +154,23 @@ export async function createLocalBackupService(options = {}) {
     return new Date(normalizeTime(clock(), 'now'));
   }
 
+  function serializeCapturedOmissions(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.omissions)) return snapshot;
+    // The archive keeps its fixed four-key omission format; the sync-only
+    // subject/slot identity stays runtime state. A projected-away record is
+    // gone from the archive, so the derived metadata is recomputed from what
+    // is actually serialized.
+    const omissions = archiveOmissions(snapshot.omissions);
+    const stats = snapshot.stats !== null && typeof snapshot.stats === 'object'
+      ? { ...snapshot.stats, omissionCount: omissions.length }
+      : snapshot.stats;
+    return { ...snapshot, omissions, ...(stats === undefined ? {} : { stats }) };
+  }
+
   async function capturePortable(captureOptions) {
     const sanitized = sanitizeCaptureOptions(captureOptions, dshVersion);
-    const snapshot = await captureSnapshot(sanitized);
+    const captured = await captureSnapshot(sanitized);
+    const snapshot = serializeCapturedOmissions(captured);
     assertCapturedSnapshotShape(snapshot, { dshVersion });
     const entries = snapshotEntries(snapshot);
     const metadata = inspectSnapshotMetadata(snapshot, entries);
