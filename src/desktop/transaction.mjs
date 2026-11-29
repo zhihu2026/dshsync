@@ -263,9 +263,23 @@ function failedCompletionVerification(verification, code) {
   return verification
 }
 
-function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false } = {}) {
+function ordinaryApprovedDependencySpecs(request, plan) {
+  const allowed = {}
+  for (const action of request.packages.actions) {
+    if (action?.source?.kind !== 'git') continue
+    const slot = action.slot ?? action.name
+    const planned = plan.actionPlans.find((candidate) => (candidate.slot ?? candidate.name) === slot)
+    allowed[slot] = [action.version, planned?.installSpec].filter((value) => typeof value === 'string')
+  }
+  return allowed
+}
+
+function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowLockfile = false, allowWorkspace = false, allowPatch = false, allowedDependencySpecs = {} } = {}) {
   for (const name of PROFILE_FILES) {
     if (name === 'package.json') continue
+    if (name === 'pnpm-lock.yaml' && allowLockfile) continue
+    if (name === 'pnpm-workspace.yaml' && allowWorkspace) continue
+    if (name === 'cordis.patch.yml' && allowPatch) continue
     if (actualFiles[name] !== expectedFiles[name]) return false
   }
   try {
@@ -278,6 +292,9 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
         actualManifest.dsh.profile.bundles = [...actualOrder].sort()
         expectedManifest.dsh.profile.bundles = [...expectedOrder].sort()
       }
+    }
+    for (const [slot, allowed] of Object.entries(allowedDependencySpecs)) {
+      if (allowed.includes(actualManifest.dependencies?.[slot])) expectedManifest.dependencies[slot] = actualManifest.dependencies[slot]
     }
     return isDeepStrictEqual(actualManifest, expectedManifest)
   } catch { return false }
@@ -1315,6 +1332,8 @@ function ordinaryPlanContinuityDigest(journal) {
 
 function strictDeferredJournal(journal) {
   return journal?.reason === 'row-not-yet-addressable'
+    && journal.ordinaryProofProtocol === undefined
+    && journal.ordinaryPlanBinding === undefined
 }
 
 function ordinaryContinuityRefusal(journal) {
@@ -1360,10 +1379,19 @@ function committedReceipt(record) {
   } catch { return undefined }
 }
 
-async function ordinaryCommittedProof(profileDir, record) {
-  if (!isPlainObject(record) || record.reason === 'row-not-yet-addressable') return undefined
+async function ordinaryCommittedProof(profileDir, record, validReceipt = false) {
+  if (!isPlainObject(record)) return undefined
+  if (record.reason === 'row-not-yet-addressable' && validReceipt) return undefined
   const protocol = record.ordinaryProofProtocol
-  if (protocol === undefined) return record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined || record.effects?.deferredPlan !== undefined ? undefined : undefined
+  const mixedResidue = record.receiptBinding !== undefined
+    || record.receiptApproval !== undefined || record.receiptReplay !== undefined
+    || record.effects?.deferredPlan !== undefined
+  if (protocol === undefined) {
+    if (record.reason === 'row-not-yet-addressable' && record.ordinaryProofBinding === undefined) return undefined
+    return record.ordinaryProofBinding !== undefined || mixedResidue
+      ? { verificationState: 'unverified' }
+      : undefined
+  }
   const unverified = { verificationState: 'unverified' }
   const legacyBound = protocol === LEGACY_ORDINARY_PROOF_PROTOCOL
   if (!legacyBound && protocol !== ORDINARY_PROOF_PROTOCOL) return unverified
@@ -2488,7 +2516,8 @@ export function createDesktopTransaction(options = {}) {
               expectedOrder: plan.expectedProof.bundleOrder ?? null,
               progress: { rowIndex: 0, unsetIndex: 0, fileIndex: 0, orderDone: false, enablementDone: false },
             }
-            const pending = { ...journal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'row-not-yet-addressable' }
+            const { ordinaryPlanBinding, ordinaryProofProtocol, ...deferredJournal } = journal
+            const pending = { ...deferredJournal, state: 'restart-pending', pendingAt: nowStamp(now), reason: 'row-not-yet-addressable' }
             pending.receiptReplay = {
               version: 1, state: 'pending',
               planDigest: receiptReplayDigest(pending.effects.deferredPlan),
@@ -2715,6 +2744,12 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
+            if (!controlFilesMatchExpected(finalControl.files, plan.afterFiles, { exactBundleOrder: true, allowLockfile: request.packages.actions.some((action) => ['install', 'remove'].includes(action?.action)), allowWorkspace: request.approvals.builds.length > 0, allowPatch: request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+              || !controlModesMatch(finalControl.modes, plan.control.modes)) {
+              failedCompletionVerification(reorderedVerification, 'control-independent-edit')
+              const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
+              return { ok: false, status: 'failed', code: 'verify-failed', verification: reorderedVerification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+            }
             journal.after = { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof }
             const completion = await committedCompletionEvidence(profileDir, journal, journal.after.files)
             if (completion.ok) {
@@ -2741,7 +2776,15 @@ export function createDesktopTransaction(options = {}) {
         effect.afterSource = plugin.source ?? null
       }
     }
-    const completion = await committedCompletionEvidence(profileDir, journal, journal.after?.files)
+    const finalControl = await readStateFiles(profileDir)
+    if (!controlFilesMatchExpected(finalControl.files, plan.afterFiles, { exactBundleOrder: true, allowLockfile: request.packages.actions.some((action) => ['install', 'remove'].includes(action?.action)), allowWorkspace: request.approvals.builds.length > 0, allowPatch: request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+      || !controlModesMatch(finalControl.modes, plan.control.modes)) {
+      failedCompletionVerification(verification, 'control-independent-edit')
+      const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
+      return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+    }
+    journal.after = { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof }
+    const completion = await committedCompletionEvidence(profileDir, journal, journal.after.files)
     if (!completion.ok) {
       failedCompletionVerification(verification, completion.filesOk ? completion.modesOk ? 'portable-file-mismatch' : 'control-modes-mismatch' : 'control-files-mismatch')
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'verify-failed' })

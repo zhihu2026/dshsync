@@ -642,7 +642,8 @@ test('missing, unverified, malformed and ineligible committed records do not exp
         transactionId: record.id,
         committedAt: record.committedAt ?? null,
       }
-      if (record.ordinaryProofProtocol !== undefined && record.reason !== 'row-not-yet-addressable') {
+      if (name === 'wrong pending reason'
+        || (record.ordinaryProofProtocol !== undefined && record.reason !== 'row-not-yet-addressable')) {
         expected.proof = { verificationState: 'unverified' }
       }
       assert.deepEqual(status.lastCommitted, expected)
