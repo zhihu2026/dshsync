@@ -84,7 +84,10 @@ export async function readSyncAttempt(profileDir) {
     if (attempt?.schema !== TRANSACTION_SCHEMA || attempt.version !== 1
       || typeof attempt.planRevision !== 'string' || attempt.planRevision.length === 0 || attempt.planRevision.length > 512
       || typeof attempt.token !== 'string' || !/^[0-9a-f-]{36}$/.test(attempt.token)
-      || !['authorized', 'running', 'effect-possible', 'retired', 'acknowledged'].includes(attempt.state)) {
+      || !['authorized', 'running', 'effect-possible', 'rolled-back', 'retired', 'acknowledged'].includes(attempt.state)
+      || (attempt.executionId !== undefined && (typeof attempt.executionId !== 'string' || !/^[0-9a-f-]{36}$/.test(attempt.executionId)))
+      || (attempt.state === 'rolled-back' && (typeof attempt.executionId !== 'string'
+        || typeof attempt.rollbackTransactionId !== 'string' || attempt.rollbackTransactionId.length === 0))) {
       return { attempt: null, invalid: true }
     }
     return { attempt, invalid: false }

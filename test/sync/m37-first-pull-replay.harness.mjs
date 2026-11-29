@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { DEVICE_A as A, DEVICE_B as B, setupWorld, SYNC_MODULES } from './helpers/world.mjs';
 import { pluginItem, fileItem } from './helpers/items.mjs';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
@@ -873,6 +873,413 @@ test('a superseded remote head retires the delayed original before clearing its 
   assert.equal((await stateFile.read()).operation, null);
   assert.deepEqual((await world.stores[B].readHead()).head, newerHead);
   assert.deepEqual(headBytes(world), beforeHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('a first pull resumes after the Desktop authorization lock becomes available', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  const head = await publishFile(world, 'approved pull\n');
+  const beforeHead = headBytes(world);
+  const beforeControl = await controlBytes(fixture.files);
+  const writes = davWrites(world);
+  const attempts = [];
+  const lockDir = join(fixture.files.profileDir, '.dshsync');
+  await mkdir(lockDir, { recursive: true });
+  const lockPath = join(lockDir, 'package.json.lock');
+  let hold = true;
+  const observed = {
+    ...port,
+    async beginSyncAttempt(request) {
+      if (hold) await writeFile(lockPath, `${process.pid}\n`);
+      return port.beginSyncAttempt(request);
+    },
+    async apply(request) { attempts.push(request.planRevision); return port.apply(request); },
+  };
+  const coordinator = engine(world, observed, stateFile);
+  const preview = await coordinator.preview({});
+  const first = await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  const pending = await stateFile.read();
+  assert.ok(pending.operation, JSON.stringify({ first, pending }));
+  assert.equal(pending.operation.desktopDispatch, 'not-started');
+  assert.equal(pending.operation.desktopSyncAttempt, undefined);
+  assert.equal(attempts.length, 0);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  hold = false;
+  await rm(lockPath);
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.deepEqual(attempts, [`${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`]);
+  assert.equal((await reopened.read()).baseRevisionId, head.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'approved pull\n');
+  assert.deepEqual(await controlBytes(fixture.files), beforeControl);
+  assert.deepEqual(headBytes(world), beforeHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('a lost authorization reply is recovered with the same writer token and wire identity', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  const head = await publishFile(world, 'approved pull\n');
+  let lose = true;
+  let writesToDesktop = 0;
+  const observed = {
+    ...port,
+    async beginSyncAttempt(request) {
+      const result = await port.beginSyncAttempt(request);
+      if (lose) { lose = false; assert.equal(result.status, 'authorized'); return { status: 'unknown', code: 'reply-lost' }; }
+      return result;
+    },
+    async apply(request) { writesToDesktop += 1; return port.apply(request); },
+  };
+  const coordinator = engine(world, observed, stateFile);
+  const preview = await coordinator.preview({});
+  const first = await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  const pending = await stateFile.read();
+  const attemptFile = join(fixture.files.profileDir, '.dshsync', 'sync-attempt.json');
+  const authorized = JSON.parse(await readFile(attemptFile, 'utf8'));
+  assert.equal(authorized.state, 'authorized');
+  assert.equal(writesToDesktop, 0);
+  const rawHead = headBytes(world);
+  const writes = davWrites(world);
+
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  const after = JSON.parse(await readFile(attemptFile, 'utf8'));
+  assert.equal(after.planRevision, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal(after.token, authorized.token);
+  assert.equal(writesToDesktop, 1);
+  assert.equal((await reopened.read()).baseRevisionId, head.revision);
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('a lost acknowledgement resumes the next pull without replacing its wire identity', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'first pull\n');
+  const firstEngine = engine(world, port, stateFile);
+  const firstPreview = await firstEngine.preview({});
+  assert.equal((await firstEngine.apply({ revision: firstPreview.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+  const previous = await stateFile.read();
+  assert.ok(previous.desktopAttemptRelease);
+  const head = await publishFile(world, 'second pull\n');
+  let lose = true;
+  let appliedWire = null;
+  const observed = {
+    ...port,
+    async acknowledgeSyncAttempt(attempt) {
+      const result = await port.acknowledgeSyncAttempt(attempt);
+      if (lose) { lose = false; assert.equal(result.status, 'acknowledged'); return { status: 'unknown', code: 'reply-lost' }; }
+      return result;
+    },
+    async apply(request) { appliedWire = request.planRevision; return port.apply(request); },
+  };
+  const second = engine(world, observed, stateFile);
+  const preview = await second.preview({});
+  const first = await second.apply({ revision: preview.observation.planRevision });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  const pending = await stateFile.read();
+  assert.deepEqual(pending.desktopAttemptRelease, previous.desktopAttemptRelease);
+  assert.equal(appliedWire, null);
+  const rawHead = headBytes(world);
+  const writes = davWrites(world);
+
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(appliedWire, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal((await reopened.read()).baseRevisionId, head.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'second pull\n');
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('an undo retains its record through an interrupted authorization handoff', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  const head = await publishFile(world, 'approved pull\n');
+  const first = engine(world, port, stateFile);
+  const preview = await first.preview({});
+  assert.equal((await first.apply({ revision: preview.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+  const before = await stateFile.read();
+  assert.ok(before.undo);
+  let lose = true;
+  let appliedWire = null;
+  const observed = {
+    ...port,
+    async acknowledgeSyncAttempt(attempt) {
+      const result = await port.acknowledgeSyncAttempt(attempt);
+      if (lose) { lose = false; return { status: 'unknown', code: 'reply-lost' }; }
+      return result;
+    },
+    async apply(request) { appliedWire = request.planRevision; return port.apply(request); },
+  };
+  const rawHead = headBytes(world);
+  const writes = davWrites(world);
+  const undo = await engine(world, observed, stateFile).undo({ revision: before.undo.revision });
+  assert.equal(undo.status, 'unknown', JSON.stringify(undo));
+  const pending = await stateFile.read();
+  assert.deepEqual(pending.undo, before.undo);
+  assert.equal(pending.baseRevisionId, head.revision);
+  assert.equal(appliedWire, null);
+
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(appliedWire, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  const after = await reopened.read();
+  assert.equal(after.undo, null);
+  assert.equal(after.baseRevisionId, head.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('an interrupted token WAL write retries the same durable authorization', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  const head = await publishFile(world, 'approved pull\n');
+  let interrupted = false;
+  const faulty = {
+    read: () => stateFile.read(),
+    withExclusive: (work) => stateFile.withExclusive(work),
+    async write(next) {
+      if (interrupted || next.operation?.desktopSyncAttempt) {
+        if (next.operation?.desktopSyncAttempt) assert.equal(next.operation.desktopDispatch, 'started');
+        interrupted = true;
+        throw Object.assign(new Error('fixture interrupted state write'), { code: 'EIO' });
+      }
+      return stateFile.write(next);
+    },
+  };
+  let appliedWire = null;
+  const observed = { ...port, async apply(request) { appliedWire = request.planRevision; return port.apply(request); } };
+  const coordinator = engine(world, observed, faulty);
+  const preview = await coordinator.preview({});
+  await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(interrupted, true);
+  const pending = await stateFile.read();
+  assert.ok(pending.operation);
+  assert.equal(pending.operation.desktopDispatch, 'not-started');
+  assert.equal(pending.operation.desktopSyncAttempt, undefined);
+  const attemptFile = join(fixture.files.profileDir, '.dshsync', 'sync-attempt.json');
+  const authorized = JSON.parse(await readFile(attemptFile, 'utf8'));
+  assert.equal(authorized.state, 'authorized');
+  assert.equal(appliedWire, null);
+  const writes = davWrites(world);
+  const rawHead = headBytes(world);
+
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(appliedWire, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal(JSON.parse(await readFile(attemptFile, 'utf8')).token, authorized.token);
+  assert.equal((await reopened.read()).baseRevisionId, head.revision);
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('an incomplete pre-dispatch identity cannot create a different writer attempt', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'approved pull\n');
+  const lockDir = join(fixture.files.profileDir, '.dshsync');
+  await mkdir(lockDir, { recursive: true });
+  const lockPath = join(lockDir, 'package.json.lock');
+  let hold = true;
+  let applyCalls = 0;
+  const observed = {
+    ...port,
+    async beginSyncAttempt(request) { if (hold) await writeFile(lockPath, `${process.pid}\n`); return port.beginSyncAttempt(request); },
+    async apply(request) { applyCalls += 1; return port.apply(request); },
+  };
+  const coordinator = engine(world, observed, stateFile);
+  const preview = await coordinator.preview({});
+  assert.equal((await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true })).status, 'unknown');
+  hold = false;
+  await rm(lockPath);
+  const pending = await stateFile.read();
+  assert.equal(pending.operation.desktopDispatch, 'not-started');
+  pending.operation.desktopAttemptId = undefined;
+  await stateFile.write(pending);
+  const writes = davWrites(world);
+
+  const recovered = await engine(world, observed, stateFile).recover();
+  assert.equal(recovered.status, 'unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-transaction-unverified', JSON.stringify(recovered));
+  const after = await stateFile.read();
+  assert.equal(after.operation.id, pending.operation.id);
+  assert.equal(after.operation.desktopAttemptId, undefined);
+  assert.equal(applyCalls, 0);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  assert.equal(davWrites(world), writes);
+});
+
+test('a new pre-dispatch record cannot fall back to an unprotected writer', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'approved pull\n');
+  let calls = 0;
+  const observed = { ...port, async apply(request) { calls += 1; return port.apply(request); } };
+  let removed = false;
+  const stateStore = {
+    read: () => stateFile.read(),
+    withExclusive: (work) => stateFile.withExclusive(work),
+    async write(next) {
+      const result = await stateFile.write(next);
+      if (!removed && next.operation?.phase === 'local-pending' && next.operation?.desktopDispatch === 'not-started') {
+        removed = true;
+        observed.beginSyncAttempt = undefined;
+      }
+      return result;
+    },
+  };
+  const coordinator = engine(world, observed, stateStore);
+  const preview = await coordinator.preview({});
+  const outcome = await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(removed, true);
+  assert.equal(outcome.status, 'unknown', JSON.stringify(outcome));
+  assert.equal(calls, 0);
+  const pending = await stateFile.read();
+  assert.equal(pending.operation.desktopDispatch, 'not-started');
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+});
+
+test('a verified Desktop rollback permits the approved first pull to resume', async (t) => {
+  let fail = true;
+  const fixture = await realDesktopFixture(t, {
+    testHooks: { afterLiveFiles: async () => { if (fail) { fail = false; throw new Error('fixture failure'); } } },
+  });
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  const head = await publishFile(world, 'approved pull\n');
+  const beforeHead = headBytes(world);
+  const beforeControl = await controlBytes(fixture.files);
+  const writes = davWrites(world);
+  const outcomes = [];
+  const observed = { ...port, async apply(request) { const result = await port.apply(request); outcomes.push({ request, result }); return result; } };
+  const coordinator = engine(world, observed, stateFile);
+  const preview = await coordinator.preview({});
+  const first = await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  assert.equal(outcomes[0].result.status, 'failed', JSON.stringify(outcomes[0].result));
+  assert.equal(outcomes[0].result.rollback?.status, 'rolled-back', JSON.stringify(outcomes[0].result));
+  assert.equal(outcomes[0].result.rollback?.previousUsable, true);
+  assert.equal((await port.status()).transaction, null);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  assert.deepEqual(await controlBytes(fixture.files), beforeControl);
+  const pending = await stateFile.read();
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(outcomes[1].request.planRevision, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal(outcomes[1].result.status, 'committed', JSON.stringify(outcomes[1].result));
+  assert.equal((await reopened.read()).baseRevisionId, head.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'approved pull\n');
+  assert.deepEqual(await controlBytes(fixture.files), beforeControl);
+  assert.deepEqual(headBytes(world), beforeHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('unverifiable rollback evidence preserves the original WAL and undo state', async (t) => {
+  let fail = true;
+  const fixture = await realDesktopFixture(t, {
+    testHooks: { afterLiveFiles: async () => { if (fail) { fail = false; throw new Error('fixture failure'); } } },
+  });
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'approved pull\n');
+  const coordinator = engine(world, port, stateFile);
+  const preview = await coordinator.preview({});
+  assert.equal((await coordinator.apply({ revision: preview.observation.planRevision, confirmFirstPull: true })).status, 'unknown');
+  const before = await stateFile.read();
+  const rollbackFile = join(fixture.files.profileDir, '.dshsync', 'last-rollback.json');
+  const rollback = JSON.parse(await readFile(rollbackFile, 'utf8'));
+  rollback.verification.ok = false;
+  await writeFile(rollbackFile, JSON.stringify(rollback));
+  const rawHead = headBytes(world);
+  const controls = await controlBytes(fixture.files);
+  const writes = davWrites(world);
+
+  const recovered = await engine(world, port, stateFile).recover();
+  assert.equal(recovered.status, 'unknown', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-transaction-unverified', JSON.stringify(recovered));
+  const after = await stateFile.read();
+  assert.equal(after.operation.id, before.operation.id);
+  assert.equal(after.operation.desktopAttemptId, before.operation.desktopAttemptId);
+  assert.deepEqual(after.undo, before.undo);
+  assert.equal(after.baseRevisionId, before.baseRevisionId);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  assert.deepEqual(await controlBytes(fixture.files), controls);
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+});
+
+test('a verified rollback does not replay after the server head changes', async (t) => {
+  let fail = true;
+  const fixture = await realDesktopFixture(t, {
+    testHooks: { afterLiveFiles: async () => { if (fail) { fail = false; throw new Error('fixture failure'); } } },
+  });
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'old approval\n');
+  let calls = 0;
+  const observed = { ...port, async apply(request) { calls += 1; return port.apply(request); } };
+  const original = engine(world, observed, stateFile);
+  const preview = await original.preview({});
+  assert.equal((await original.apply({ revision: preview.observation.planRevision, confirmFirstPull: true })).status, 'unknown');
+  const pending = await stateFile.read();
+  assert.equal(pending.baseRevisionId, null);
+  assert.equal(pending.undo, null);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  const nextHead = await publishFile(world, 'new server state\n');
+  const rawHead = headBytes(world);
+  const controls = await controlBytes(fixture.files);
+  const writes = davWrites(world);
+
+  const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+  const recovered = await engine(world, observed, reopened).recover();
+  assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'remote-superseded');
+  assert.equal(calls, 1, 'the old approval must not replay');
+  const after = await reopened.read();
+  assert.equal(after.operation, null);
+  assert.equal(after.baseRevisionId, null);
+  assert.equal(after.undo, null);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'original\n');
+  assert.deepEqual(await controlBytes(fixture.files), controls);
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+
+  const fresh = engine(world, observed, reopened);
+  const next = await fresh.preview({});
+  assert.equal(next.status, 'ready', JSON.stringify(next));
+  const applied = await fresh.apply({ revision: next.observation.planRevision, confirmFirstPull: true });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.equal((await reopened.read()).baseRevisionId, nextHead.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'new server state\n');
   assert.equal(davWrites(world), writes);
 });
 

@@ -568,11 +568,20 @@ export function createSyncEngine(ports = {}) {
     return `${op.planRevision}#${attempt}`;
   }
 
+  function validPendingHandoff(op) {
+    return typeof op?.planRevision === 'string' && op.planRevision.length > 0
+      && typeof op.desktopAttemptId === 'string' && /^attempt-[0-9a-f-]{36}$/.test(op.desktopAttemptId)
+      && attemptPlanRevision(op).length <= 512;
+  }
+
   async function writeThroughDesktop(op, request, planRevision, state, replay = false) {
     // The writer receives this call's identity, not just the approved plan.
     const wirePlanRevision = attemptPlanRevision(op) ?? planRevision;
     let result;
     try {
+      if (op.desktopDispatch === 'not-started' && (replay || !supportsSyncAttempt() || !validPendingHandoff(op))) {
+        return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+      }
       if (!replay && supportsSyncAttempt()) {
         if (state.desktopAttemptRelease) {
           const released = await desktop.acknowledgeSyncAttempt(state.desktopAttemptRelease);
@@ -585,6 +594,7 @@ export function createSyncEngine(ports = {}) {
           return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
         }
         op.desktopSyncAttempt = { planRevision: wirePlanRevision, token: authorized.token };
+        op.desktopDispatch = 'started';
         state.operation = op;
         await writeState(state);
       }
@@ -2281,7 +2291,6 @@ export function createSyncEngine(ports = {}) {
         }
       }
       op.phase = 'local-pending';
-      if (op.desktopDispatch === 'not-started') op.desktopDispatch = 'started';
       state.operation = op;
       await writeState(state);
       const applied = await writeThroughDesktop(op, desktopRequest, planObject.revision, state);
@@ -3485,7 +3494,7 @@ export function createSyncEngine(ports = {}) {
           phase: 'local-pending',
           planRevision: record.planRevision,
           desktopAttemptId: `attempt-${randomUUID()}`,
-          ...(supportsSyncAttempt() ? { desktopDispatch: 'started' } : {}),
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: null,
           categories: null,
           excludedKeys: [],
@@ -3683,7 +3692,7 @@ export function createSyncEngine(ports = {}) {
           phase: 'local-pending',
           planRevision: planObject.revision,
           desktopAttemptId: `attempt-${randomUUID()}`,
-          ...(supportsSyncAttempt() ? { desktopDispatch: 'started' } : {}),
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: 'follow-server',
           categories: Array.isArray(categories) ? [...categories] : null,
           excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
@@ -3868,7 +3877,7 @@ export function createSyncEngine(ports = {}) {
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
           desktopAttemptId: `attempt-${randomUUID()}`,
-          ...(supportsSyncAttempt() ? { desktopDispatch: 'started' } : {}),
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: null, categories: null, excludedKeys: [],
           localDshVersion: local.dshVersion,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
@@ -5586,7 +5595,8 @@ export function createSyncEngine(ports = {}) {
             };
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
-            if (op.desktopDispatch === 'started' && !op.desktopSyncAttempt) {
+            if ((op.desktopDispatch === 'started' && !op.desktopSyncAttempt)
+              || (op.desktopDispatch === 'not-started' && (!supportsSyncAttempt() || !validPendingHandoff(op)))) {
               return {
                 status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified',
                 message: '本机写入许可缺失，保持待核对记录。', pending: sanitizePending(op),
@@ -5628,7 +5638,6 @@ export function createSyncEngine(ports = {}) {
             const replayOriginPhase = op.phase;
             const firstDesktopDispatch = op.desktopDispatch === 'not-started';
             op.phase = 'local-pending';
-            if (firstDesktopDispatch) op.desktopDispatch = 'started';
             // A replay is a new writer call. A legacy durable record has no
             // per-call identity, so the replay would otherwise go to the
             // writer under the bare approved plan revision and could not be
