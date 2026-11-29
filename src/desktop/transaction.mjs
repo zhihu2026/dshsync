@@ -299,70 +299,42 @@ function ordinaryExpectedControlFiles(request, plan) {
     }
     expected['cordis.patch.yml'] = [expected['cordis.patch.yml'], patchText]
   }
-  if (expected['pnpm-lock.yaml'] !== undefined && (plan.installPlans.length > 0 || plan.removePlans.length > 0)) {
-    const staged = plan.stagedLockfileText
-    if (typeof staged === 'string') expected['pnpm-lock.yaml'] = staged
+  if (plan.installPlans.length > 0 || plan.removePlans.length > 0) {
+    if (typeof plan.stagedLockfileText === 'string') expected['pnpm-lock.yaml'] = plan.stagedLockfileText
   }
   return expected
 }
 
-function parseDesktopLockfile(text) {
-  const dependencies = {}
-  let current
-  for (const line of text.split('\n')) {
-    if (/^ {4}dependencies:$/.test(line)) continue
-    const entry = /^ {6}([^ ].*):$/.exec(line)
-    if (entry !== null) { current = { name: entry[1] }; dependencies[current.name] = current; continue }
-    const field = /^ {8}(specifier|version): (.*)$/.exec(line)
-    if (field !== null && current !== undefined) current[field[1]] = field[2]
-    if (/^\S/.test(line) && !/^lockfileVersion:/.test(line)) current = undefined
+function normalizeLockfileImporterOrder(text) {
+  const lines = text.replaceAll('\r\n', '\n').split('\n')
+  const boundary = lines.findIndex((line) => /^packages:/.test(line))
+  const end = boundary === -1 ? lines.length : boundary
+  const start = lines.findIndex((line, index) => index < end && /^    dependencies:$/.test(line))
+  if (start === -1) return lines.join('\n')
+  const blocks = []
+  let index = start + 1
+  while (index < end && /^      [^ ].*:$/.test(lines[index])) {
+    const blockStart = index
+    index += 1
+    while (index < end && !/^      [^ ].*:$/.test(lines[index]) && !/^    \S/.test(lines[index])) index += 1
+    blocks.push(lines.slice(blockStart, index))
   }
-  for (const entry of Object.values(dependencies)) {
-    entry.version ??= null
-    entry.specifier ??= null
-  }
-  return dependencies
+  blocks.sort((left, right) => left[0].localeCompare(right[0]))
+  return [...lines.slice(0, start + 1), ...blocks.flat(), ...lines.slice(index)].join('\n')
 }
 
-function desktopLockfileMatches(actualText, expectedText, allowedDependencySpecs = {}) {
-  const actual = parseDesktopLockfile(actualText)
-  const expected = parseDesktopLockfile(expectedText)
-  const actualNames = Object.keys(actual).sort()
-  const expectedNames = Object.keys(expected).sort()
-  if (actualNames.length !== expectedNames.length) return false
-  for (const name of expectedNames) {
-    if (!Object.hasOwn(actual, name)) return false
-    if (actual[name].version !== expected[name].version) return false
-    const allowed = allowedDependencySpecs[name]
-    if (Array.isArray(allowed) ? !allowed.includes(actual[name].specifier) : actual[name].specifier !== expected[name].specifier) return false
-  }
-  return desktopLockfileMetadata(actualText) === desktopLockfileMetadata(expectedText)
-}
-
-function desktopLockfileMetadata(text) {
-  const lines = []
-  let inDependencies = false
-  for (const line of text.split('\n')) {
-    if (/^ {4}dependencies:$/.test(line)) { inDependencies = true; continue }
-    if (inDependencies && /^ {6}[^ ].*:$/.test(line)) continue
-    if (inDependencies && /^ {8}(specifier|version): /.test(line)) continue
-    if (inDependencies && (/^packages:/.test(line) || /^\S/.test(line))) inDependencies = false
-    const trimmed = line.trim()
-    if (trimmed.length === 0) continue
-    lines.push(trimmed)
-  }
-  return lines.sort().join('\n')
+function desktopLockfileMatches(actualText, expectedText) {
+  return typeof actualText === 'string' && typeof expectedText === 'string'
+    && normalizeLockfileImporterOrder(actualText) === normalizeLockfileImporterOrder(expectedText)
 }
 
 function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {} } = {}) {
   for (const name of PROFILE_FILES) {
-    if (name === 'package.json') continue
+    if (name === 'package.json' || name === 'pnpm-lock.yaml') continue
     const expectedValue = expectedFiles[name]
-    if (name === 'pnpm-lock.yaml' && typeof expectedValue === 'string' && typeof actualFiles[name] === 'string') {
-      if (!desktopLockfileMatches(actualFiles[name], expectedValue, allowedDependencySpecs)) return false
-      continue
+    if (Array.isArray(expectedValue) ? !expectedValue.includes(actualFiles[name]) : actualFiles[name] !== expectedValue) {
+      return false
     }
-    if (Array.isArray(expectedValue) ? !expectedValue.includes(actualFiles[name]) : actualFiles[name] !== expectedValue) return false
   }
   try {
     const actualManifest = JSON.parse(actualFiles['package.json'])
@@ -376,14 +348,38 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
       }
     }
     for (const [slot, allowed] of Object.entries(allowedDependencySpecs)) {
-      if (allowed.includes(actualManifest.dependencies?.[slot])) expectedManifest.dependencies[slot] = actualManifest.dependencies[slot]
+      if (allowed.includes(actualManifest.dependencies?.[slot])) {
+        expectedManifest.dependencies[slot] = actualManifest.dependencies[slot]
+        const expectedLock = expectedFiles['pnpm-lock.yaml']
+        const actualLock = actualFiles['pnpm-lock.yaml']
+        if (typeof expectedLock === 'string' && typeof actualLock === 'string') {
+          expectedFiles['pnpm-lock.yaml'] = expectedLock.replace(
+            new RegExp(`( {8}specifier: )${allowed.map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}`),
+            `$1${actualManifest.dependencies[slot]}`,
+          )
+        }
+      }
     }
-    return isDeepStrictEqual(actualManifest, expectedManifest)
+    for (const manifest of [actualManifest, expectedManifest]) {
+      if (isPlainObject(manifest.dependencies)) {
+        manifest.dependencies = Object.fromEntries(Object.entries(manifest.dependencies).sort(([left], [right]) => left.localeCompare(right)))
+      }
+    }
+    if (!isDeepStrictEqual(actualManifest, expectedManifest)) {
+      return false
+    }
+    const expectedLock = expectedFiles['pnpm-lock.yaml']
+    if (typeof expectedLock === 'string') {
+      return desktopLockfileMatches(actualFiles['pnpm-lock.yaml'], expectedLock)
+    }
+    return actualFiles['pnpm-lock.yaml'] === expectedLock
   } catch { return false }
 }
 
-function controlModesMatch(actualModes, expectedModes) {
-  return PROFILE_FILES.every((name) => actualModes[name] === expectedModes[name])
+function controlModesMatch(actualModes, expectedModes, { allowLockfile = false } = {}) {
+  return PROFILE_FILES.every((name) => allowLockfile && name === 'pnpm-lock.yaml'
+    ? true
+    : actualModes[name] === expectedModes[name])
 }
 
 function filesDigest(files) {
@@ -1413,13 +1409,11 @@ function ordinaryPlanContinuityDigest(journal) {
 }
 
 function strictDeferredJournal(journal) {
-  return journal?.reason === 'row-not-yet-addressable'
-    && journal.ordinaryProofProtocol === undefined
-    && journal.ordinaryPlanBinding === undefined
+  return journal?.reason === 'row-not-yet-addressable' && !ordinaryMarked(journal)
 }
 
 function ordinaryContinuityRefusal(journal) {
-  const markedOrdinary = journal?.ordinaryProofProtocol !== undefined || journal?.ordinaryPlanBinding !== undefined
+  const markedOrdinary = ordinaryMarked(journal)
   if (markedOrdinary && (journal.receiptBinding !== undefined || journal.receiptApproval !== undefined
     || journal.receiptReplay !== undefined || journal.effects?.deferredPlan !== undefined)) {
     return {
@@ -1472,21 +1466,47 @@ function committedReceipt(record) {
   } catch { return undefined }
 }
 
+function ordinaryEvidenceFields(record) {
+  return {
+    protocol: record?.ordinaryProofProtocol !== undefined,
+    plan: record?.ordinaryPlanBinding !== undefined,
+    proof: record?.ordinaryProofBinding !== undefined,
+  }
+}
+
+function ordinaryMarked(record) {
+  const fields = ordinaryEvidenceFields(record)
+  return fields.protocol || fields.plan || fields.proof
+}
+
+function deferredEvidenceFields(record) {
+  return {
+    reason: record?.reason === 'row-not-yet-addressable',
+    binding: record?.receiptBinding !== undefined,
+    approval: record?.receiptApproval !== undefined,
+    replay: record?.receiptReplay !== undefined,
+    plan: record?.effects?.deferredPlan !== undefined,
+  }
+}
+
+function hasDeferredEvidence(record) {
+  const fields = deferredEvidenceFields(record)
+  return fields.reason || fields.binding || fields.approval || fields.replay || fields.plan
+}
+
 async function ordinaryCommittedProof(profileDir, record, validReceipt = false) {
   if (!isPlainObject(record)) return undefined
   if (record.reason === 'row-not-yet-addressable' && validReceipt) return undefined
   const protocol = record.ordinaryProofProtocol
-  const mixedResidue = record.receiptBinding !== undefined
-    || record.receiptApproval !== undefined || record.receiptReplay !== undefined
-    || record.effects?.deferredPlan !== undefined
+  const mixedResidue = hasDeferredEvidence(record)
   if (protocol === undefined) {
     if (record.reason === 'row-not-yet-addressable' && record.ordinaryProofBinding === undefined) return undefined
-    return record.ordinaryProofBinding !== undefined || mixedResidue
+    return ordinaryMarked(record) || mixedResidue
       ? { verificationState: 'unverified' }
       : undefined
   }
   const unverified = { verificationState: 'unverified' }
-  if (record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined || record.effects?.deferredPlan !== undefined) return unverified
+  if (mixedResidue) return unverified
   const legacyBound = protocol === LEGACY_ORDINARY_PROOF_PROTOCOL
   if (!legacyBound && protocol !== ORDINARY_PROOF_PROTOCOL) return unverified
   const binding = record.ordinaryProofBinding
@@ -2404,7 +2424,7 @@ export function createDesktopTransaction(options = {}) {
     const staging = await stageInstall({
       profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
       installPlans: plan.installPlans,
-      removePlans: [],
+      removePlans: plan.removePlans,
       manifestText: plan.manifest.text, requestedApprovals: request.approvals.builds,
     })
     if (staging.ok === false) {
@@ -2803,7 +2823,8 @@ export function createDesktopTransaction(options = {}) {
     if (restarted.length > 0) {
       const restartControl = await readStateFiles(profileDir)
       if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
-        || !controlModesMatch(restartControl.modes, plan.control.modes)) {
+        || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
+        if (plan.installPlans.length > 0 || plan.removePlans.length > 0) return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
         const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
         return { ok: false, status: 'failed', code: 'verify-failed', verification: { ok: false, mismatches: [{ code: 'control-independent-edit' }] }, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
       }
@@ -2843,8 +2864,9 @@ export function createDesktopTransaction(options = {}) {
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
             if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
-              || !controlModesMatch(finalControl.modes, plan.control.modes)) {
+              || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
+              if (plan.installPlans.length > 0 || plan.removePlans.length > 0) return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
               const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
               return { ok: false, status: 'failed', code: 'verify-failed', verification: reorderedVerification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
             }
@@ -2875,8 +2897,9 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     const finalControl = await readStateFiles(profileDir)
-    if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
-      || !controlModesMatch(finalControl.modes, plan.control.modes)) {
+    const finalControlMatches = controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+    const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
+    if (!finalControlMatches || !finalModesMatch) {
       failedCompletionVerification(verification, 'control-independent-edit')
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
       return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
@@ -2894,6 +2917,23 @@ export function createDesktopTransaction(options = {}) {
     await deleteJournal(profileDir)
     await clearCommittedBackups(transactionId)
     return { ok: true, status: 'committed', transactionId, verification, application: { application: 'applied' }, evidence }
+  }
+
+  async function preserveControlConflict(journal, message = 'an independent control edit was detected; the transaction journal and current files were preserved') {
+    await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: message })
+    return {
+      ok: false, status: 'needs-attention', code: 'control-file-independent-edit', message,
+      targetUntouched: false, rollback: { ok: false, status: 'rollback-failed', previousUsable: false },
+      transaction: journalIdentity(journal),
+    }
+  }
+
+  async function lockfileWasEditedAfterSnapshot(journal) {
+    try {
+      const current = await readStateFiles(profileDir)
+      return current.files['pnpm-lock.yaml'] !== journal.after?.files?.['pnpm-lock.yaml']
+        || current.modes['pnpm-lock.yaml'] !== journal.after?.modes?.['pnpm-lock.yaml']
+    } catch { return true }
   }
 
   async function liveRollback({ journal, plan, beforeInventory, evidence, reason }) {
@@ -4141,7 +4181,7 @@ export function createDesktopTransaction(options = {}) {
     const { journal, invalid } = await readJournal(profileDir)
     const committed = await readRecord(profileDir, 'committed')
     const mixedCommitted = isPlainObject(committed)
-      && (committed.ordinaryProofProtocol !== undefined || committed.ordinaryProofBinding !== undefined)
+      && ordinaryMarked(committed)
       && (committed.reason === 'row-not-yet-addressable'
         || committed.receiptBinding !== undefined || committed.receiptApproval !== undefined
         || committed.receiptReplay !== undefined || committed.effects?.deferredPlan !== undefined)
