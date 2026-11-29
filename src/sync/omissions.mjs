@@ -295,7 +295,7 @@ export function coverageKey(omission) {
     case OMISSION_SUBJECT.NONE:
       return `none ${omission.name ?? ''} ${omission.rowId ?? ''} ${omission.reason ?? ''}`;
     case OMISSION_SUBJECT.FILE:
-      return `file ${omission.scope ?? ''} ${omission.filePath ?? ''}`;
+      return JSON.stringify([OMISSION_SUBJECT.FILE, omission.category, omission.scope, omission.filePath]);
     case OMISSION_SUBJECT.PACKAGE:
       return `package ${omission.name ?? ''} ${omission.slot ?? ''}`;
     case OMISSION_SUBJECT.ROW:

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createFakeDesktop } from './helpers/fake-desktop.mjs';
 import { loadUpstream, upstreamSkipReason } from './helpers/availability.mjs';
 import { buildDesktopPort, createDesktopPort } from '../../src/sync/desktop-port.mjs';
+import { normalizeOmissions } from '../../src/sync/omissions.mjs';
 import { FIELD_PORTABILITY, createPortablePolicy, itemFingerprint, sha256Digest } from '../../src/snapshot/index.mjs';
 
 const upstream = await loadUpstream();
@@ -1249,3 +1250,110 @@ test('round 5: an unavailable skill root does not fence an observed instruction 
   const item = remote.items.find((entry) => entry.key === 'file:instruction/agents-home/AGENTS.md');
   assert.equal(remote.snapshot.blobs.get(item.value.contentDigest).toString(), 'edited instruction\n');
 });
+
+
+test('round 6: real Desktop capture keeps instruction and skill omissions with the same logical path', { skip: SKIP }, async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const skillDir = join(profile.agentsHome, 'skills');
+  const skillPath = join(skillDir, 'AGENTS.md');
+  const instructionPath = join(profile.agentsHome, 'AGENTS.md');
+  const skillKey = 'file:skill/agents-home/AGENTS.md';
+  const initialBytes = Buffer.from('shared flat skill\n');
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(skillPath, initialBytes);
+  const inventory = { plugins: [], bundleOrder: [], rowOrder: [], rows: [], rowOmissions: [] };
+  const limits = { maxFileBytes: 128 };
+  const port = portFor({ ...profile, inventory, capture: { limits } });
+  const world = await makeWorld(t, { desktopA: port });
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const before = await world.stores[DEVICE_A].readHead();
+  assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, before.head.revision);
+  const headPath = `/dshsync/v1/${world.vaultId}/snapshots/head.json`;
+  const rawHeadBefore = Buffer.from(world.server.read(headPath));
+  const ciphertextBefore = Buffer.from((await world.stores[DEVICE_A].readRevision(before.head.revision)).bytes);
+  const remoteBefore = await world.readRemoteItems();
+  const skillBefore = remoteBefore.items.find((item) => item.key === skillKey);
+  assert.ok(skillBefore);
+  assert.deepEqual(remoteBefore.snapshot.blobs.get(skillBefore.value.contentDigest), initialBytes);
+
+  await writeFile(instructionPath, 'i'.repeat(300));
+  await writeFile(skillPath, 's'.repeat(300));
+  const rawCapture = await snapshotApi.captureSnapshot({ ...profile, inventory, limits, dshVersion: '0.2.2-rc.5' });
+  const rawOmissions = rawCapture.omissions.filter((entry) => entry.scope === 'agents-home'
+    && entry.path === 'AGENTS.md' && entry.reason === 'file-too-large');
+  assert.deepEqual(rawOmissions.map((entry) => entry.category).sort(), ['instruction', 'skill']);
+  const desktopCapture = await port.capture();
+  const preview = await world.engines[DEVICE_A].preview({});
+  const result = await world.engines[DEVICE_A].syncNow({});
+  const after = await world.stores[DEVICE_A].readHead();
+  const rawHeadAfter = Buffer.from(world.server.read(headPath));
+  const ciphertextAfter = Buffer.from((await world.stores[DEVICE_A].readRevision(after.head.revision)).bytes);
+  const remoteAfter = await world.readRemoteItems();
+  const evidence = JSON.stringify({
+    preview: preview.status,
+    actions: preview.plan?.items?.map(({ key, action }) => ({ key, action })),
+    result: result.status,
+    categories: desktopCapture.omissions.map((entry) => entry.category),
+  });
+  assert.deepEqual(rawHeadAfter, rawHeadBefore, evidence);
+  assert.deepEqual(after.head, before.head);
+  assert.deepEqual(ciphertextAfter, ciphertextBefore);
+  assert.deepEqual(remoteAfter.items, remoteBefore.items);
+  const skillAfter = remoteAfter.items.find((item) => item.key === skillKey);
+  assert.ok(skillAfter);
+  assert.deepEqual(remoteAfter.snapshot.blobs.get(skillAfter.value.contentDigest), initialBytes);
+  assert.deepEqual(desktopCapture.omissions
+    .filter((entry) => entry.scope === 'agents-home' && entry.filePath === 'AGENTS.md')
+    .map((entry) => entry.category).sort(), ['instruction', 'skill']);
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.deepEqual(preview.keys, [skillKey]);
+  assert.equal(result.status, 'blocked', JSON.stringify(result));
+});
+
+test('round 6: file omission deduplication preserves category union in either order', () => {
+  const legacy = (category) => ({ category, scope: 'agents-home', path: 'AGENTS.md', reason: 'file-too-large' });
+  const explicit = (category) => ({ ...legacy(category), subject: 'file' });
+  const records = [legacy('instruction'), explicit('instruction'), legacy('skill'), explicit('skill'), explicit(null)];
+  for (const input of [records, [...records].reverse()]) {
+    const normalized = normalizeOmissions(input);
+    assert.equal(normalized.length, 3, JSON.stringify(normalized));
+    assert.deepEqual(normalized.map((entry) => entry.category).sort((left, right) => String(left).localeCompare(String(right))),
+      ['instruction', null, 'skill']);
+    assert.ok(normalized.every((entry) => entry.subject === 'file' && entry.explicit));
+    assert.deepEqual(normalizeOmissions(normalized), normalized);
+  }
+});
+
+for (const knownFirst of [true, false]) {
+  test(`round 6: a category-free file omission still fences a lost skill with known category ${knownFirst ? 'first' : 'second'}`, { skip: SKIP }, async (t) => {
+    const profile = await makeCaptureProfile(t);
+    const skillDir = join(profile.agentsHome, 'skills');
+    const skillPath = join(skillDir, 'AGENTS.md');
+    const skillKey = 'file:skill/agents-home/AGENTS.md';
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(skillPath, 'shared flat skill\n');
+    const inventory = { plugins: [], bundleOrder: [], rowOrder: [], rows: [], rowOmissions: [] };
+    const common = { subject: 'file', scope: 'agents-home', path: 'AGENTS.md', reason: 'file-too-large' };
+    const known = { ...common, category: 'instruction' };
+    const broad = { ...common, category: null };
+    const port = portFor({ ...profile, inventory, capture: { omissions: knownFirst ? [known, broad] : [broad, known] } });
+    const world = await makeWorld(t, { desktopA: port });
+    await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+    const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+    assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+    const before = await world.stores[DEVICE_A].readHead();
+    assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, before.head.revision);
+    await rm(skillPath);
+    const preview = await world.engines[DEVICE_A].preview({});
+    const result = await world.engines[DEVICE_A].syncNow({});
+    assert.equal(preview.status, 'blocked', JSON.stringify({ preview, result }));
+    assert.equal(preview.code, 'local-capture-incomplete');
+    assert.deepEqual(preview.keys, [skillKey]);
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.deepEqual((await world.stores[DEVICE_A].readHead()).head, before.head);
+    assert.ok((await world.readRemoteItems()).items.some((item) => item.key === skillKey));
+  });
+}

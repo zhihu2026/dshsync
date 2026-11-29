@@ -1613,3 +1613,21 @@ Verification on the finished source:
 - `bash test/sync/harness.sh`: **393 passed / 0 failed / 0 skipped**. This uses the branch snapshot, M5 `03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833`, and M10 `f727960`.
 - `M4_WORKTREE="$PWD" M4_SHA=33d717e bash test/sync/harness.sh`: **391 passed / 2 failed / 0 skipped**. This explicit historical override selects the older capture and fails the two previously known alias cases: `a package whose installed name disagrees with the declared source keeps its trusted identity` and `the alias package and its bundle order survive a package observation failure`. It is a diagnostic of the old pin, not the default harness.
 - `git diff --check`: clean. The exact commit is supplied in the tower completion report because embedding a commit's own hash in its contents would change that hash.
+
+
+### Sixth review: preserve file-category coverage during deduplication
+
+The reviewed source was exactly `ed70d420faa2db87d3d33d15fbf60ef35ea34c1d`: `git diff --exit-code ed70d420 -- src` was clean before the new tests were run. The four round-6 cases produced **3 failures / 1 pass** on that source.
+
+The real M4 capture and Desktop-port regression seeded a small flat `skills/AGENTS.md` into an encrypted loopback DAV vault, asserted the bidirectional publisher's saved base equaled the current head, then made both that skill and the instruction `AGENTS.md` larger than the capture limit. Capture emitted both `instruction` and `skill` omissions with the same root and logical path, but the Desktop port retained only `instruction`; preview offered `delete-remote`, `syncNow()` returned `applied`, and the raw head advanced. The fixed code retains both categories, blocks `syncNow`, and preserves the raw head bytes, encrypted revision bytes, decrypted items, and original skill bytes.
+
+File coverage identity now contains the category, root, and relative path as a structured tuple. The new tests also check both input orders, deduplication and explicit-record preference within each category, repeat normalization, and a category-free file omission whose broader coverage must survive beside a category-specific one. A real Desktop-port publisher test verifies that broader coverage protects the remote skill regardless of record order. After the fix the four cases pass; existing row, config, package, whole-root and archive regressions remain in the default and full suites.
+
+Only temporary profiles and loopback DAV were used; no existing Desktop, profile, Docker, external WebDAV, or credentials were accessed.
+
+Verification on the finished source:
+
+- `node --test --test-reporter=spec --test-name-pattern='^round 6:' test/sync/row-coverage.test.mjs`: **4 passed / 0 failed**.
+- `node --test --test-reporter=spec test/*/*.test.mjs`: **1,277 passed / 0 failed / 3 skipped**. The skips are the existing stock Apache mod_dav cases.
+- `bash test/sync/harness.sh`: **397 passed / 0 failed / 0 skipped** using the branch snapshot, M5 `03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833`, and M10 `f727960`.
+- The previous explicit historical M4 `33d717e` override still predates the branch's alias capture fix; its prior diagnostic result was 391 passed / 2 expected alias failures. This round verifies the supported default harness above.
