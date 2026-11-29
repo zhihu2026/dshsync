@@ -646,7 +646,7 @@ RED 记录：同一套场景写成 `test/sync/m22-attempt-identity.harness.mjs`�
 - 「同计划、同 raw 的独立正常 M5 调用」→ 父提交同样误认（这正是语义摘要与控制镜像都相同时无法区分的情形）。
 - 「已知直接后继取代了本次尝试」→ 父提交持续 `remote-commit-unverified`，被无关的旧历史缺失拖住。
 
-通过的 3 条（既有正路径未被破坏）：不同计划的对照仍安全拒绝；已激活的普通 M5 写入恢复后可以撤销并继续同步；已证明的多级祖先仍被读回。
+通过的 3 条（既有正路径未被破坏）：不同计划的对照仍安全拒绝；已激活的普通 M5 写入恢复后可以撤销并继续同步；m22 的未绑定对照仍安全拒绝。更正（reviewer-p 指出）：第三条并不是「多级祖先仍被读回」，而是 `m22-attempt-identity.harness.mjs:153–187` 的 「a bound operation only accepts the journal of its own call」——该用例的 WAL **未绑定**，独立调用只传了裸 plan 修订与另一份 raw 摘要，没有构造当次的 wire 修订或原语义摘要，因此它独立验证的是「未绑定 + 不同 raw」这一形状，并不独立验证「已绑定同 wire」或「同 raw」本身；多级祖先由 m21 套件另行通过。
 
 修复：
 
@@ -885,3 +885,19 @@ MATRIX_EXPECT=legacy node --test test/sync/m28-raw-before-and-proof-types.harnes
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并提交 `5c240a4`）：**261/261，0 跳过**（两条权限漂移用例真实执行并通过）。
 - `git diff --check main...HEAD` 干净；工作树干净。
+
+
+## reviewer-p r1（针对旧 tip `5cdf51b` 的四条 P1）在当前 tip 的对应证据
+
+reviewer-p 的 round-1 评审针对的是 R22 时期的 tip `5cdf51b0c0e7e652436a58305c979fe665bfb60d`，四条 P1 在 R23–R28 已逐条修复；当前 tip 由塔台 rebase 到 main 后继续。当前树里逐条对应的 fixture（全部在 261/261 的隔离套件内）：
+
+| reviewer-p 的 P1 | 当前 tip 的修复 | 当前 fixture |
+|---|---|---|
+| 1. 未匹配的活动日志被记为本次同步完成 | R23：统一的归属状态 `desktopOwnership` = matched-journal / unmatched-journal / absent / unobservable，所有恢复入口共用；不匹配的活动日志与不可观测状态一律不产生完成、不推进共同基线、不暴露撤销 | `m23-ownership-states.harness.mjs:70`「an unknown coordinator write does not claim a separate real M5 write: parked / committed / committed then recovered」 |
+| 2. 普通提交的较新事务 ID 被认领为本次写入 | R23：未知完成必须有归属证据 —— 裸 `lastCommitted.transactionId` 永不认领，只接受本次 writer 直接返回的 ID 或 M13 可关联的普通证明 | `m23:285`「an ordinary replay that returns its transaction id settles the operation」、`m23:315`「an ordinary commit with M13 correlated proof settles the operation」（无证明则保持 pending） |
+| 3. 旧版未绑定 WAL 认领同计划同 raw 的独立日志 | R23：无调用标识的旧记录不能按裸 plan 修订回退绑定独立日志；已绑定的旧记录仍按原路径结案 | `m23:366`「a legacy unbound record never adopts a journal with the same bare plan revision」 |
+| 4. 读到空日志后仍无身份地提交另一笔 M5 事务 | R23：带 WAL 的恢复只在存在经精确校验并持久化绑定的日志时才调用 M5，且必带 `expectedTransaction`；读到空日志改为只读结案验证或受 before-image 保护的重放 | `m23:235`「recovery does not call M5 without an expected identity after seeing no active journal」 |
+
+P2 文档更正已写入上文 R22 段落（第三条通过项实为 m22 的未绑定对照，不是多级祖先；多级祖先由 m21 覆盖）。
+
+该评审绑定的是旧 tip，结论需在当前 tip `c0f1489` 上重新复评。
