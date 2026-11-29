@@ -901,3 +901,48 @@ reviewer-p 的 round-1 评审针对的是 R22 时期的 tip `5cdf51b0c0e7e652436
 P2 文档更正已写入上文 R22 段落（第三条通过项实为 m22 的未绑定对照，不是多级祖先；多级祖先由 m21 覆盖）。
 
 该评审绑定的是旧 tip，结论需在当前 tip `c0f1489` 上重新复评。
+
+## R30（reviewer-q r1 的三条 P1：归属、peer 围栏、活动日志门禁）证据
+
+reviewer-q 的 round-1 评审针对 tip `85bc921`，三条 P1 全部复现。使用评审自己的独立脚本 `/tmp/dshsync-m6-review-q.FedYvl/tip/test/sync/independent-q.mjs`（其 `parent/` 是真实的 pre-R22 引擎 `654e2a4`）在本仓库环境复跑：精确父提交 `85bc921` 上 **4 条中 3 条失败**（稳定指针对照通过），修复后 **4/4 通过**。
+
+同时新增 `test/sync/m30-recovery-guards.harness.mjs`（6 条，全部为普通合成 fixture + 真实 M4/M5 端口 + loopback DAV）：精确父提交 `85bc921` 上 **6 条中 3 条失败**，修复后 **6/6 通过**。三条失败与评审的三条 P1 一一对应；另三条为必须保留的正例。
+
+### P1.1 旧版未绑定操作认领独立普通提交
+
+无调用标识、无绑定的旧记录，其普通证明只带**裸 plan 修订**。同计划、同 raw、同语义摘要的另一次独立调用与它无法区分，因此它不得认领该提交。
+
+修复（`src/sync/engine.mjs` `correlatedCommitProof`）：证明必须指名本次调用 ——
+
+- 带调用标识的记录由**持久 wire 身份**指名：proof 的 `planRevision` 必须等于 `<已批准 plan 修订>#<调用标识>`（原有比较）；
+- 无调用标识的旧记录只能由**已经绑定的那笔事务**指名：`bound !== null && bound === proof.id`。
+
+正例保留：旧记录**已绑定**那笔事务时仍按原路径结案（m30 第 2 条）；带**新调用标识**的旧 WAL 重放仍由现代证明结案（m28 第 24–26 条）。
+
+### P1.2 双方升级至同版后仍被旧 peer 指纹锁住
+
+peer 指纹围栏防的是「对着已经变化的 peer 重放计划」。本机效果**已经落地且仍可证明**时不需要重放任何东西。
+
+修复（`src/sync/engine.mjs` `recover()`）：指纹围栏处先尝试**只读结案** —— 用同一份 Desktop 观察排除活动/不可观测日志后，`completeWhenLocallyLanded` 消费普通证明；证明的 raw before/after、三个语义摘要与调用标识证明都成立时才结案。结案只推进共同基线与撤销：不重放 writer、不重新发布、不调用带身份的恢复。
+
+保持不变：单端升级仍返回 `recovery-peer-version-mismatch` 且状态完全一致（版本一致性检查在指纹围栏之前）；配对认证与旧计划重放的阻断不变；`localOnlyRecovery`（undo/restoreUndo）仍不走这条路径。
+
+### P1.3 指针推进后越过活动 Desktop 日志门禁
+
+推进后的恢复路径此前先调用 `completeWhenLocallyLanded`，`verifyLandedProof` 先消费旧的 `lastCommitted`，函数末尾才看活动日志。
+
+修复（`src/sync/engine.mjs`）：新增共享的 `localProofGuard(op)` —— 用**同一份**可观察的 Desktop 状态分类（`matched-journal` / `unmatched-journal` / `absent` / `unobservable`），只有 `absent` 才允许消费本机完成证明；该观察同时传给 `verifyLandedProof`（新增可选参数），避免结案跨越观察之后才出现的事务。稳定指针路径本来就在日志检查之后结案；推进后的路径现在用同一条规则。
+
+审计：`completeWhenLocallyLanded` / `verifyLandedProof` 的调用点共三处 —— 推进后的指针分支（已加守卫）、`remote-committed`/`local-pending`/`local-unknown` 阶段分支（位于日志检查之后）、以及 `completeWhenLocallyLanded` 自身。`mapLocalApply` 的调用路径本来就先取归属状态。没有别的推进指针捷径。
+
+### 保留的正例（m30）
+
+- 旧版**已绑定**记录仍结案它绑定的那笔事务；
+- 稳定指针 + 无关活动事务仍阻断，状态逐字节不变；
+- **健康的推进指针**（无活动事务）仍结案已落地的效果并推进基线 —— 推进指针不是问题，活动事务才是。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**267/267，0 跳过**。
+- `git diff --check main...HEAD` 干净。

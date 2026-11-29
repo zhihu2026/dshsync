@@ -2206,6 +2206,22 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether a local completion proof may be consumed, and the observation it
+   * is based on.
+   *
+   * The local bytes belong to this call only when the Desktop holds no
+   * transaction of its own: an active journal - even one that belongs to
+   * another call - may have written them, and an unreadable status proves
+   * nothing. This is the same observation the stable recovery path uses, so
+   * no path can consume an ordinary proof or a strict deferred receipt
+   * across an active or unobservable Desktop transaction.
+   */
+  async function localProofGuard(op) {
+    const ownership = await desktopOwnership(op);
+    return { consumable: ownership.state === 'absent', status: ownership.status, ownership };
+  }
+
+  /**
    * The Desktop ownership state for one operation, classified once.
    *
    * - 'matched-journal': the Desktop holds this call's pending journal;
@@ -2275,6 +2291,17 @@ export function createSyncEngine(ports = {}) {
       const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
         ? op.desktopTransactionId
         : null;
+      // The proof must name this call. A per-call record names it through
+      // its durable wire identity, which the plan revision check above
+      // compares. A legacy record without a call identity carries only the
+      // bare approved plan revision, and an independent call with the same
+      // plan and the same images is indistinguishable from it - such a
+      // record may only be settled by the transaction it is already bound
+      // to.
+      const attempt = typeof op.desktopAttemptId === 'string' && op.desktopAttemptId.length > 0
+        ? op.desktopAttemptId
+        : null;
+      const attributable = attempt !== null || (bound !== null && bound === proof.id);
       const matches = proof.verificationState === 'verified'
         && proof.identityVersion === 1
         && proof.direction === 'apply'
@@ -2282,6 +2309,7 @@ export function createSyncEngine(ports = {}) {
         && proof.dshVersion === op.localDshVersion
         && proof.id === committed.transactionId
         && (bound === null || bound === proof.id)
+        && attributable
         && semantic.every((field) => typeof proof[field] === 'string' && proof[field] === op[field])
         && isDigestValue(proof.rawAfterDigest);
       if (!matches) return { ok: false, code: 'desktop-commit-unproven' };
@@ -3887,7 +3915,7 @@ export function createSyncEngine(ports = {}) {
    * committed transaction identity. It must not require the server, because
    * the server may be offline while the local undo is already committed.
    */
-  async function verifyLandedProof(state, op) {
+  async function verifyLandedProof(state, op, observed = null) {
     if (typeof op.expectedAfterSnapshotDigest !== 'string') {
       return { ok: false, code: 'local-after-image-unverified', landed: false };
     }
@@ -3914,15 +3942,20 @@ export function createSyncEngine(ports = {}) {
     if ((op.localActions ?? []).length === 0) {
       return { ok: true, code: 'remote-only-recovered', landed: true };
     }
-    if (typeof desktop.status !== 'function') {
-      return { ok: true, code: 'local-verified-applied', landed: true };
-    }
-    let desktopStatus;
-    try { desktopStatus = await desktop.status(); } catch {
-      return { ok: false, code: 'desktop-status-failed', landed: true };
-    }
-    if (!desktopStatus || typeof desktopStatus !== 'object') {
-      return { ok: false, code: 'desktop-status-failed', landed: true };
+    // The caller may hand in the Desktop state it already observed, so a
+    // settlement never crosses a transaction that appeared after that
+    // observation.
+    let desktopStatus = observed;
+    if (desktopStatus === null) {
+      if (typeof desktop.status !== 'function') {
+        return { ok: true, code: 'local-verified-applied', landed: true };
+      }
+      try { desktopStatus = await desktop.status(); } catch {
+        return { ok: false, code: 'desktop-status-failed', landed: true };
+      }
+      if (!desktopStatus || typeof desktopStatus !== 'object') {
+        return { ok: false, code: 'desktop-status-failed', landed: true };
+      }
     }
     if (desktopStatus.invalidJournal === true) {
       return { ok: false, code: 'desktop-journal-unreadable', landed: true };
@@ -4074,8 +4107,8 @@ export function createSyncEngine(ports = {}) {
    * Completes an operation whose local effect already landed. The proof comes
    * from the shared validation, so a moved pointer cannot skip the receipt.
    */
-  async function completeWhenLocallyLanded(state, op) {
-    const proof = await verifyLandedProof(state, op);
+  async function completeWhenLocallyLanded(state, op, observed = null) {
+    const proof = await verifyLandedProof(state, op, observed);
     if (!proof.ok) return null;
     const headForBase = {
       revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
@@ -4269,6 +4302,17 @@ export function createSyncEngine(ports = {}) {
           };
         }
         if (!localOnlyRecovery && op.remoteBefore?.peerFingerprint && recoveryPeer && recoveryPeer.fingerprint !== op.remoteBefore.peerFingerprint) {
+          // The peer fingerprint fence guards re-executing the plan against a
+          // peer that changed. A local effect that already landed and is
+          // still proven re-executes nothing: once both authenticated peers
+          // agree on the version, it settles read-only under the same rules
+          // every other settlement uses. Nothing is replayed and nothing is
+          // published.
+          const guard = await localProofGuard(op);
+          if (guard.consumable) {
+            const landedReadOnly = await completeWhenLocallyLanded(state, op, guard.status);
+            if (landedReadOnly) return landedReadOnly;
+          }
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
         let localIdentityNow = null;
@@ -4309,25 +4353,31 @@ export function createSyncEngine(ports = {}) {
                 transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
               };
             }
-            const landedLocally = await completeWhenLocallyLanded(state, op);
-            if (landedLocally) return landedLocally;
-            const settled = await settleNeverApplied(state, op);
-            if (settled) return settled;
-            const proof = await verifyLandedProof(state, op);
-            if (proof.ok) {
-              const headForBase = {
-                revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
-                generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
-              };
-              await completeOperation(state, op, headForBase);
-              lastPreview = null;
-              const result = {
-                status: 'applied', operation: 'recover', code: proof.code, recovered: true,
-                headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
-              };
-              recordResult(state, result);
-              await writeState(state);
-              return result;
+            // The same observation the stable path uses rules out an active
+            // or unobservable Desktop transaction before any local
+            // completion is consumed here.
+            const guard = await localProofGuard(op);
+            if (guard.consumable) {
+              const landedLocally = await completeWhenLocallyLanded(state, op, guard.status);
+              if (landedLocally) return landedLocally;
+              const settled = await settleNeverApplied(state, op);
+              if (settled) return settled;
+              const proof = await verifyLandedProof(state, op, guard.status);
+              if (proof.ok) {
+                const headForBase = {
+                  revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
+                  generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
+                };
+                await completeOperation(state, op, headForBase);
+                lastPreview = null;
+                const result = {
+                  status: 'applied', operation: 'recover', code: proof.code, recovered: true,
+                  headGeneration: headForBase.generation, changed: null, undoRevision: op.undo?.revision ?? null,
+                };
+                recordResult(state, result);
+                await writeState(state);
+                return result;
+              }
             }
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }
