@@ -2219,6 +2219,75 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether the record holds evidence that a conditional write succeeded.
+   *
+   * The identity captured at the successful conditional write, or the full
+   * observation of a completed commit, is that evidence. A record with it may
+   * not be reported as never written.
+   */
+  function publicationWasConfirmed(op) {
+    if (op.publishIdentity !== undefined) return true;
+    const committed = op.committed ?? null;
+    return Boolean(committed && typeof committed.revision === 'string'
+      && typeof committed.generation === 'string' && committed.generation.length > 0
+      && typeof committed.validator === 'string' && committed.validator.length > 0
+      && typeof committed.rawDigest === 'string' && committed.rawDigest.length > 0);
+  }
+
+  /**
+   * Whether the current pointer still represents the commit this operation
+   * published, before its approved local write is replayed.
+   *
+   * The recorded raw digest of the commit must match the pointer's bytes, and
+   * the validator captured with the actual write mode must hold. A record
+   * that published nothing has nothing to check.
+   */
+  function publishedPointerStillOwns(op, headRead) {
+    const identity = op.publishIdentity ?? null;
+    const committed = op.committed && typeof op.committed.revision === 'string' ? op.committed : null;
+    if (identity === null && committed === null) return true;
+    if (headRead === null || headRead?.invalid) return false;
+    const observed = headObservation(headRead);
+    if (committed !== null) {
+      if (observed.revision !== committed.revision) return false;
+      if (typeof committed.rawDigest === 'string' && committed.rawDigest.length > 0
+        && observed.rawDigest !== committed.rawDigest) return false;
+    } else if (observed.revision !== identity.revision) {
+      return false;
+    }
+    if (identity !== null && !publishObservationMatches(identity, headRead, op.publishStrategy ?? null)) return false;
+    return true;
+  }
+
+  /**
+   * Whether a genuinely unknown conditional write may settle on the current
+   * pointer.
+   *
+   * The record never received the identity of a successful write, so the
+   * pointer cannot be tied to the commit by identity. It may only settle when
+   * the local effect provably did not apply - the fresh local image is still
+   * the approved before-image, and the Desktop holds neither an active
+   * journal nor a completed record that names this call. The caller also
+   * requires that the current pointer is the published candidate and that the
+   * revision is read and decrypted; the identity is never reconstructed from
+   * the revision alone.
+   */
+  async function unknownPublishMaySettle(op) {
+    if (!isRemoteOnlyPublish(op)) {
+      let localNow;
+      try { localNow = await captureLocal(); } catch { return false; }
+      if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return false;
+    }
+    if (typeof desktop.status === 'function') {
+      let status;
+      try { status = await desktop.status(); } catch { return false; }
+      if (!statusWithoutActiveTransaction(status)) return false;
+      if (statusShowsThisCallCommitted(status, op)) return false;
+    }
+    return true;
+  }
+
+  /**
    * Whether a Desktop observation shows that this operation committed.
    *
    * A negative settlement - "this write never happened" - may only be
@@ -3445,11 +3514,44 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
+  /**
+   * The superseded outcome of an unresolved publication, when an explicit
+   * repair may take over its record.
+   *
+   * The local effect of the old publication must provably not have applied:
+   * the Desktop holds neither an active journal nor a completed record that
+   * names that call. The old outcome is then recorded with the repair
+   * operation instead of being thrown away.
+   */
+  async function supersedablePublication(op) {
+    if (!op || typeof op !== 'object') return null;
+    if (op.phase !== 'remote-pending' && op.phase !== 'remote-unknown') return null;
+    if (typeof op.target?.revisionId !== 'string' || op.target.revisionId.length === 0) return null;
+    if (typeof desktop.status === 'function') {
+      let status;
+      try { status = await desktop.status(); } catch { return null; }
+      if (!statusWithoutActiveTransaction(status)) return null;
+      if (statusShowsThisCallCommitted(status, op)) return null;
+    }
+    return {
+      code: 'published-superseded',
+      phase: op.phase,
+      reason: op.reason ?? null,
+      revision: op.target.revisionId,
+      generation: op.committed?.generation ?? null,
+      supersededAt: nowIso(now),
+    };
+  }
+
   async function repairRemote(options = {}) {
     return exclusive(async () => {
       const state = await readState();
       const pendingOperation = activeOperation(state);
-      if (pendingOperation) return operationFence(pendingOperation, 'repairRemote');
+      let supersededPublication = null;
+      if (pendingOperation) {
+        supersededPublication = await supersedablePublication(pendingOperation);
+        if (supersededPublication === null) return operationFence(pendingOperation, 'repairRemote');
+      }
       try {
         const headRead = await store.readHead({ allowMissingEtag: true });
         let invalidRepresentation = headRead.invalid;
@@ -3610,6 +3712,7 @@ export function createSyncEngine(ports = {}) {
           reason: null,
           transaction: null,
           startedAt: nowIso(now),
+          ...(supersededPublication === null ? {} : { superseded: supersededPublication }),
         };
         state.operation = repairOperation;
         await writeState(state);
@@ -4037,6 +4140,16 @@ export function createSyncEngine(ports = {}) {
       state.operation = null;
       state.pending = null;
       lastPreview = null;
+      // A record that holds the identity of a successful conditional write
+      // did publish: a pointer that came back to its predecessor means the
+      // publication was superseded, not that it never happened. The audit
+      // keeps that outcome.
+      if (publicationWasConfirmed(op)) {
+        const result = { status: 'stale-preview', operation: 'recover', code: 'published-superseded', message: '这次发布曾经成功，服务器指针随后回到发布之前的表示；请重新预览。', reconciled: 'superseded' };
+        recordResult(state, result);
+        await writeState(state);
+        return result;
+      }
       await writeState(state);
       // A head that never moved (or no head at all) means this publish was
       // simply not applied. A head that moved to an unrelated revision was
@@ -4844,7 +4957,10 @@ export function createSyncEngine(ports = {}) {
               digest: recorded.validator,
             });
             const strategy = op.publishStrategy ?? null;
-            if (identity === null || !publishObservationMatches(identity, headRead, strategy)) {
+            const unknownOutcome = identity === null
+              && op.reason !== 'head-representation-changed'
+              && await unknownPublishMaySettle(op);
+            if (identity === null ? !unknownOutcome : !publishObservationMatches(identity, headRead, strategy)) {
               op.phase = 'remote-pending';
               op.reason = 'head-representation-changed';
               state.operation = op;
@@ -4861,7 +4977,7 @@ export function createSyncEngine(ports = {}) {
             const observed = headObservation(headRead);
             op.phase = 'remote-committed';
             op.committed = {
-              generation: identity.generation ?? observed.generation,
+              generation: identity?.generation ?? observed.generation,
               revision: targetRevision,
               validator: recorded !== null ? recorded.validator : observed.validator,
               rawDigest: observed.rawDigest,
@@ -4878,8 +4994,21 @@ export function createSyncEngine(ports = {}) {
             if (unchanged) {
               state.operation = null;
               lastPreview = null;
+              // A record that holds the identity of a successful conditional
+              // write did publish: the pointer coming back to its predecessor
+              // means the publication was superseded, not that it never
+              // happened. The audit keeps that outcome.
+              const published = op.publishIdentity !== undefined || (
+                op.committed && typeof op.committed.revision === 'string'
+                && typeof op.committed.generation === 'string' && op.committed.generation.length > 0
+                && typeof op.committed.validator === 'string' && op.committed.validator.length > 0
+                && typeof op.committed.rawDigest === 'string' && op.committed.rawDigest.length > 0);
+              const result = published
+                ? { status: 'stale-preview', operation: 'recover', code: 'published-superseded', message: '这次发布曾经成功，服务器指针随后回到发布之前的表示；请重新预览。', reconciled: 'superseded' }
+                : { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
+              recordResult(state, result);
               await writeState(state);
-              return { status: 'noop', operation: 'recover', code: 'write-not-applied', reconciled: 'not-applied' };
+              return result;
             }
             // The head moved on. A remote-only publish is decided by the
             // authenticated head: the published revision may still be the
@@ -4980,6 +5109,18 @@ export function createSyncEngine(ports = {}) {
             if (blobs === null && retained) blobs = new Map();
             if (blobs instanceof Map && retained) {
               for (const [digest, encoded] of Object.entries(retained)) blobs.set(digest, Buffer.from(encoded, 'base64'));
+            }
+            // The pointer must still represent the commit this operation
+            // published before the approved local write is replayed: the
+            // recorded raw digest and the actual write mode's validator both
+            // have to hold.
+            if (!publishedPointerStillOwns(op, recoveryHead)) {
+              return {
+                status: 'pending', operation: 'recover', code: 'head-representation-changed',
+                message: '服务器指针不再代表本次提交，保留待核对记录；本机未做修改。',
+                pending: sanitizePending(op),
+                transaction: { state: 'unknown', reason: 'head-representation-changed', restartRequired: false },
+              };
             }
             op.phase = 'local-pending';
             // A replay is a new writer call. A legacy durable record has no
