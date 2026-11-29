@@ -3136,9 +3136,31 @@ export function createDesktopTransaction(options = {}) {
     return states
   }
 
+  function lockfileComments(text) {
+    if (typeof text !== 'string') return undefined
+    return text.split('\n').filter((line) => /^\s*#/.test(line)).join('\n')
+  }
+
   function lockfileBytesMatch(actual, expected, baseDir) {
     if (typeof actual !== 'string' || typeof expected !== 'string') return false
     return normalizeLockfileFileReferences(actual, baseDir) === normalizeLockfileFileReferences(expected, baseDir)
+  }
+
+  function lockfileStateMatches(actual, actualMode, state, baseDir) {
+    if (state.bytes === undefined) return actual === undefined
+    if (typeof actual !== 'string') return false
+    if (lockfileBytesMatch(actual, state.bytes, baseDir)) {
+      return state.mode === undefined || actualMode === state.mode
+    }
+    // A Host that rewrites the lockfile may reorder an already approved
+    // dependency map. Only a state explicitly approved for this transaction
+    // gets this tolerance; comments and line endings remain byte-significant.
+    return lockfileComments(actual) === lockfileComments(state.bytes)
+      && actual.replaceAll('\r\n', '\n') !== state.bytes.replaceAll('\r\n', '\n')
+      && desktopLockfileMatches(actual, state.bytes, {
+        actualBaseDir: baseDir, expectedBaseDir: baseDir, dependencyTransitionApproved: true,
+      })
+      && (state.mode === undefined || actualMode === state.mode)
   }
 
   /**
@@ -3154,7 +3176,7 @@ export function createDesktopTransaction(options = {}) {
     for (const state of approvedLockfileStates(journal, plan)) {
       if (state.bytes === undefined) { if (currentLock === undefined) return undefined; continue }
       if (currentLock === undefined) continue
-      if (!lockfileBytesMatch(currentLock, state.bytes, profileDir)) continue
+      if (!lockfileStateMatches(currentLock, currentMode, state, profileDir)) continue
       // Same bytes, but the permissions have to match the matching image too.
       if (state.mode !== undefined && currentMode !== state.mode) {
         return 'the lockfile permissions changed outside the approved transaction; the inverse was not invoked'
@@ -3170,7 +3192,7 @@ export function createDesktopTransaction(options = {}) {
     }
     for (const state of intermediate) {
       if (state.bytes === undefined) continue
-      if (!lockfileBytesMatch(observed, state.bytes, profileDir)) continue
+      if (!lockfileStateMatches(observed, currentMode, state, profileDir)) continue
       if (state.mode !== undefined && currentMode !== state.mode) {
         return 'the lockfile permissions changed outside the approved transaction; the inverse was not invoked'
       }
@@ -3200,26 +3222,18 @@ export function createDesktopTransaction(options = {}) {
     // The evidence the inverse is allowed to use: the approved states plus the
     // bytes this inverse produced itself. A live snapshot is never a new
     // authorization, so an edit between two inverse steps is refused.
-    const ownStates = []
     const stillApproved = async () => {
       try {
         const current = await readStateFiles(profileDir)
         const currentLock = current.files['pnpm-lock.yaml']
         const currentMode = current.modes?.['pnpm-lock.yaml']
-        const states = [...approvedStates, ...ownStates]
-        return states.some((state) => {
+        return approvedStates.some((state) => {
           if (state.bytes === undefined) return currentLock === undefined
           if (currentLock === undefined) return false
-          if (!lockfileBytesMatch(currentLock, state.bytes, profileDir)) return false
+          if (!lockfileStateMatches(currentLock, currentMode, state, profileDir)) return false
           return state.mode === undefined || currentMode === state.mode
         })
       } catch { return false }
-    }
-    const recordOwnState = async () => {
-      try {
-        const current = await readStateFiles(profileDir)
-        ownStates.push({ bytes: current.files['pnpm-lock.yaml'], mode: current.modes?.['pnpm-lock.yaml'] })
-      } catch { /* the next check will refuse */ }
     }
     const hold = async () => await holdInverse(journal, 'the lockfile changed before the inverse was invoked')
     const rollbackJournal = { ...journal, state: 'rolling-back', rollbackReason: reason }
@@ -3245,7 +3259,9 @@ export function createDesktopTransaction(options = {}) {
           const inventory = await host.inventory()
           const present = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
           if (!present) continue
+          if (!(await stillApproved())) return await hold()
           const removal = await host.pluginManager.removeBundle(slot)
+          if (!(await stillApproved())) return await hold()
           if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
             let stillPresent = true
             try {
@@ -3254,7 +3270,6 @@ export function createDesktopTransaction(options = {}) {
             } catch { stillPresent = true }
             if (stillPresent) throw new Error(`the previous ${slot} could not be removed`)
           }
-          await recordOwnState()
           continue
         }
         if (effect.beforeSpec === undefined) throw new Error(`no exact restoration spec for ${slot}`)
@@ -3267,8 +3282,9 @@ export function createDesktopTransaction(options = {}) {
           present = (inventory.plugins ?? []).some((plugin) => (plugin.slot ?? plugin.name) === slot && plugin.version !== null)
         } catch { present = true }
         if (present) {
+          if (!(await stillApproved())) return await hold()
           const removal = await host.pluginManager.removeBundle(slot)
-          await recordOwnState()
+          if (!(await stillApproved())) return await hold()
           if (removal?.application === 'failed' || removal?.application === 'cancelled' || removal?.application === 'overridden') {
             let stillPresent = true
             try {
@@ -3278,16 +3294,17 @@ export function createDesktopTransaction(options = {}) {
             if (stillPresent) throw new Error(`the previous ${slot} could not be removed before reinstalling`)
           }
         }
+        if (!(await stillApproved())) return await hold()
         let reinstalled = true
         try {
           const restored = await host.pluginManager.installBundle(effect.beforeSpec, {
             saveExact: true, expected: { name: slot, version: effect.beforeVersion },
           })
           if (restored?.application === 'failed' || restored?.application === 'cancelled') reinstalled = false
-          await recordOwnState()
         } catch {
           reinstalled = false
         }
+        if (!(await stillApproved())) return await hold()
         if (!reinstalled && effect.byteBackup === undefined) {
           throw new Error(`the previous ${slot} could not be reinstalled`)
         }
@@ -3345,13 +3362,17 @@ export function createDesktopTransaction(options = {}) {
       }
       // pnpm rewrites the whole lockfile while it undoes the install. The
       // approved before-image is the exact state to return to, comments and
-      // line endings included.
+      // line endings included. Only that image authorizes this last write: the
+      // inverse's own intermediate states must not overwrite an edit that
+      // landed after the final Host call.
       const beforeLockfile = journal.before?.files?.['pnpm-lock.yaml']
+      const beforeLockfileMode = journal.before?.modes?.['pnpm-lock.yaml']
       const lockfilePath = join(profileDir, 'pnpm-lock.yaml')
       if (typeof beforeLockfile === 'string') {
-        const beforeMode = journal.before?.modes?.['pnpm-lock.yaml'] ?? 0o600
+        const beforeMode = beforeLockfileMode ?? 0o600
         const currentLockfile = await optionalText(lockfilePath)
-        const currentMode = (await optionalLstat(lockfilePath))?.mode
+        const currentMode = (await optionalLstat(lockfilePath))?.mode & 0o777
+        if (!(await stillApproved())) return await hold()
         if (currentLockfile !== beforeLockfile || currentMode !== beforeMode) {
           await writeFileAtomic(lockfilePath, beforeLockfile, { mode: beforeMode })
           await chmod(lockfilePath, beforeMode)
@@ -3362,7 +3383,13 @@ export function createDesktopTransaction(options = {}) {
           throw new Error('the restored lockfile does not match the approved before-image')
         }
       } else {
-        await rm(lockfilePath, { force: true })
+        if (await optionalText(lockfilePath) !== undefined) {
+          if (!(await stillApproved())) return await hold()
+          await rm(lockfilePath, { force: true })
+        }
+        if (await optionalText(lockfilePath) !== undefined) {
+          throw new Error('the removed lockfile returned after the inverse')
+        }
       }
       if ((journal.effects.files ?? []).length > 0) await restorePortableWrites(hydrateFileEffects(journal.effects.files))
       if ((journal.effects.files ?? []).length > 0
