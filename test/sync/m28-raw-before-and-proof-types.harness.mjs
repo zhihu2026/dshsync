@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
@@ -358,4 +358,126 @@ test('a legacy replay whose reply is lost settles through the modern ordinary pr
   const committed = await replay.port.status();
   assert.equal(committed.lastCommitted?.proof?.verificationState, 'verified',
     'the upgraded writer must report a verified ordinary proof for the replay commit');
+});
+
+/**
+ * Real applied-state drift for the ordinary proof.
+ *
+ * The pinned Desktop decides its ordinary proof by re-reading the approved
+ * control files and the applied portable files. A raw mode change that keeps
+ * the file's normalised mode class is invisible to the coordinator's snapshot,
+ * so only the Desktop's own re-check can catch it. A Desktop that does not
+ * perform that re-check is skipped: the case becomes meaningful on the pin
+ * that implements it.
+ */
+function writes(world) {
+  return world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'LOCK', 'UNLOCK', 'MOVE']);
+}
+
+async function committedLostReply(t) {
+  const { port, profileFile, files } = await fixture(t);
+  const world = await setupWorld(t, { desktopB: port });
+  const head = await publishFile(world, 'approved pull\n');
+  let committedId = null;
+  let hideCommitted = true;
+  const lost = {
+    ...port,
+    async apply(request) {
+      const result = await port.apply(request);
+      committedId = result?.transactionId ?? null;
+      return { status: 'unknown' };
+    },
+    async status() {
+      const observed = await port.status();
+      if (hideCommitted && observed.lastCommitted) return { ...observed, lastCommitted: null };
+      return observed;
+    },
+  };
+  const first = await pull(engine(world, lost));
+  assert.notEqual(first.status, 'applied', JSON.stringify(first));
+  assert.equal(typeof committedId, 'string', 'the fixture commit must have happened');
+  hideCommitted = false;
+  const state = await world.stateOf(B);
+  assert.ok(state.operation, `the fixture must leave a pending record: ${JSON.stringify(first)}`);
+  // The lost reply leaves the record without a bound transaction id; the
+  // ordinary proof is what has to correlate it with this call.
+  assert.ok([undefined, null, committedId].includes(state.operation.desktopTransactionId),
+    JSON.stringify(state.operation.desktopTransactionId));
+  assert.equal(await readFile(profileFile, 'utf8'), 'approved pull\n');
+  return { world, port, profileFile, files, head, committedId };
+}
+
+async function driftStaysPending(t, pickTarget) {
+  const bound = await committedLostReply(t);
+  const before = await bound.port.status();
+  assert.equal(before.lastCommitted?.proof?.verificationState, 'verified',
+    'the fixture commit must start with a verified ordinary proof');
+  const target = pickTarget(bound);
+  const mode = (await stat(target)).mode & 0o777;
+  await chmod(target, mode === 0o644 ? 0o600 : 0o644);
+  const drifted = await bound.port.status();
+  if (drifted.lastCommitted?.proof?.verificationState === 'verified') {
+    t.skip('the pinned Desktop does not re-check the applied mode yet');
+    return;
+  }
+  assert.equal(drifted.lastCommitted.proof.verificationState, 'unverified',
+    `a raw mode drift must make the proof unverified: ${JSON.stringify(drifted.lastCommitted.proof)}`);
+
+  const davWrites = writes(bound.world);
+  let replays = 0;
+  let recoveries = 0;
+  const desktop = {
+    ...bound.port,
+    async apply(request) {
+      replays++;
+      return bound.port.apply(request);
+    },
+    async recover(input) {
+      recoveries++;
+      return bound.port.recover(input);
+    },
+  };
+  const recovered = await engine(bound.world, desktop).recover();
+  assert.notEqual(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-commit-unproven', JSON.stringify(recovered));
+  const state = await bound.world.stateOf(B);
+  assert.ok(state.operation, 'a drifted applied state keeps the operation pending');
+  if (state.operation.desktopTransactionId !== undefined) {
+    assert.equal(state.operation.desktopTransactionId, bound.committedId, 'the pending record keeps its bound identity');
+  }
+  assert.equal(state.baseRevisionId, null, 'a drifted applied state must not advance the base');
+  assert.equal(state.undo, null, 'a drifted applied state must not expose an undo');
+  assert.equal(replays, 0, 'a drifted applied state must never replay the writer');
+  assert.equal(recoveries, 0, 'a drifted applied state must never call the guarded recovery');
+  assert.equal(writes(bound.world), davWrites, 'a drifted applied state must never republish');
+  assert.equal(await readFile(bound.profileFile, 'utf8'), 'approved pull\n');
+}
+
+test('an ordinary proof whose applied portable file mode drifted stays pending', async (t) => {
+  await driftStaysPending(t, (bound) => bound.profileFile);
+});
+
+test('an ordinary proof whose control lockfile mode drifted stays pending', async (t) => {
+  await driftStaysPending(t, (bound) => join(bound.files.profileDir, 'pnpm-lock.yaml'));
+});
+
+test('an ordinary proof with the applied state intact completes without a replay', async (t) => {
+  const bound = await committedLostReply(t);
+  const davWrites = writes(bound.world);
+  let replays = 0;
+  const desktop = {
+    ...bound.port,
+    async apply(request) {
+      replays++;
+      return bound.port.apply(request);
+    },
+  };
+  const recovered = await engine(bound.world, desktop).recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'desktop-commit-proof-verified', JSON.stringify(recovered));
+  assert.equal(replays, 0, 'a healthy applied state must not replay the writer');
+  assert.equal(writes(bound.world), davWrites, 'a healthy applied state must not republish');
+  const state = await bound.world.stateOf(B);
+  assert.equal(state.operation, null);
+  assert.equal(state.baseRevisionId, bound.head.revision);
 });

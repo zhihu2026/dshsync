@@ -822,3 +822,39 @@ fixture 让一次普通拉取的真实 writer 从未运行（返回 `unknown`）
 - 明确 unverified 的现代 proof 仍只保持 pending，不降级。
 
 与 M13 的合同协调（经 tower）：M13 保持 `localDigest`/receipt 格式不变，普通 status 只读核对当前已批准 control 与受影响文件的内容/权限，漂移时发内部 `{verificationState:'unverified'}`，不新增公开字段。M6 侧既有「明确 unverified 不降级」的规则直接适用；等正式合并 pin 到位后，再把「普通丢回执 + 受影响文件权限被 chmod 改变」的两种情形纳入真实端口测试。
+
+## R29（普通证明的已应用状态权限漂移，真实 Desktop 端口）证据
+
+塔台此前欠下的两个真实端口权限漂移用例已补齐，加入 `test/sync/m28-raw-before-and-proof-types.harness.mjs`，使用**真实 Desktop 端口**（`buildDesktopPort` + 真实 M4 capture、真实 loopback DAV）与 M13 精确 pin `46d99e9de2fd905a4d664f1cad43cb7965791b9c`（`M5_SHA` 覆盖；默认 pin 仍为 `7b8ffec`，未改动）。
+
+优先独立验证，不串行等待 M13 的锁文件复评。
+
+### 两个漂移用例
+
+一次真实的普通拉取真正提交、回复丢失，WAL 留下待核对记录（丢回执时协调器不绑定事务 ID；由普通证明负责关联本次调用）。随后对**已应用状态**做真实 `chmod`，再调用 `recover()`：
+
+1. **真实 portable 文件**：把 `agents-home/AGENTS.md` 从 `0o644` 改为 `0o600`。文件模式按 `normalizeMode` 仍属 `0o644` 类，因此协调器的语义快照不变 —— 只有 Desktop 自己重新核对已应用文件时才能发现漂移。
+2. **真实 control 锁文件**：把 profile 的 `pnpm-lock.yaml` 从 `0o644` 改为 `0o600`。该文件不在协调器的同步项里，同样只有 Desktop 的已批准 control 模式核对能发现。
+
+两个用例都断言：
+
+- 漂移后 Desktop 的普通证明变为 `{verificationState:'unverified'}`；
+- `recover()` 不结案，code 为 `desktop-commit-unproven`；
+- WAL 保留原操作（若已绑定事务 ID 则保持不变），共同基线不推进，撤销不暴露；
+- **不重新发布**（loopback DAV 写请求计数不变）、**不重放 writer**（`apply` 调用 0 次）、**不调用带身份的恢复**（`recover` 调用 0 次）；
+- 已应用文件内容不变（`approved pull\n`）。
+
+### 健康正例
+
+同一 fixture、不改动权限：`recover()` 结案为 `desktop-commit-proof-verified`，同样断言不重新发布、不重放 writer，WAL 清空且共同基线推进到已发布修订。
+
+### 能力探测与 pin 边界
+
+`ordinaryProofCurrentState`（当前已批准 control 模式 + `portableWriteUnchanged` 的精确模式与内容核对）是 M13 新 pin 才有的。用例先做真实探测：提交后 `chmod`，若 Desktop 仍报告 `verified`，说明该 pin 不做已应用状态复核，用例显式 `SKIP`（消息写明原因）而不是假装通过。
+
+- 在 `46d99e9` 上：两条漂移用例真实执行并通过（无跳过），健康正例通过。
+- 在默认 pin `7b8ffec` 上：两条漂移用例跳过，健康正例通过 —— 默认套件保持全绿。
+
+**合并后必须收紧**：M13 正式合并 pin 到位后，这两条用例应改为强制断言（去掉探测跳过），否则新 pin 若回归「不再复核已应用模式」会被跳过掩盖。这一点同时写进本轮 interim 报告。
+
+实测：`46d99e9` pin 下 m28 21/21；隔离套件与直接套件结果见本轮报告。
