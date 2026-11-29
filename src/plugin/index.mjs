@@ -20,6 +20,7 @@ import { loadCoordinator } from './coordinator.mjs'
 import { loadDesktopPort } from './ports.mjs'
 import { createFollowScheduler } from './scheduler.mjs'
 import { loadBackupModule } from './backup.mjs'
+import { loadVaultModule } from './vault.mjs'
 import { createBackupScheduler } from './backup-scheduler.mjs'
 import { DshSyncService, SERVICE_KEY, typertProtocolAvailable } from './service.mjs'
 
@@ -125,6 +126,9 @@ export async function apply(ctx, config = {}) {
   }
 
   const backupModule = await loadBackupModule()
+  // The DAV transport lives in the shared vault library; the owner
+  // provisioning call needs it, so the mounted service must carry it.
+  const vaultModule = await loadVaultModule()
   const backupCaptureOptions = async () => {
     const facts = {
       profileDir: profile.dir,
@@ -146,6 +150,7 @@ export async function apply(ctx, config = {}) {
   const service = new DshSyncService(ctx, {
     settings, secrets, desktop, coordinator, stateDir, scheduler: null,
     backupModule,
+    vaultModule,
     backupCaptureOptions,
     dshVersion: desktop.version,
     runningHostProvider: ports.available && typeof ports.hostAdapter?.readInventory === 'function'

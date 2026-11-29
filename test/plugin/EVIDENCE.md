@@ -1902,3 +1902,51 @@ expected mode is changed.
 The real two-window UI acceptance is the tower's and M8's to run on this
 bundle; this mission did not install, mount, launch, quit or restart anything,
 and touched no real profile, credential, Docker or WebDAV service.
+
+## 39. Packaged GUI failure: the mounted plugin never loaded the DAV transport
+
+**Reported failure.** In the already-running B rc.5 window, `连接并创建备份文件夹`
+returned *The WebDAV library is not installed* before any WebDAV request.
+
+**Root cause.** `src/plugin/vault.mjs` provides `loadVaultModule`, but
+`src/plugin/index.mjs` `apply()` never called it and never passed a
+`vaultModule` to `DshSyncService`. The service therefore kept its default
+`{ available: false, reason: 'not-installed' }` and `provisionWebDavCollection`
+refused at `src/plugin/service.mjs:1349` before touching the network. The
+earlier `webdav-collection-service` tests injected availability directly, so
+they never exercised the mount path.
+
+**RED (before any product change).** New `test/plugin/vault-mount.test.mjs`
+mounts the plugin through the **real** `apply()` (the DSH Typert protocol, an
+app-provided peer dependency, is resolved to a stub through a Node resolver
+hook so the production mount path can run), then calls the owner action against
+an **in-process ephemeral WebDAV fixture** that records every request:
+
+```
+not ok 1 - the mounted plugin provisions the backup collection over a real WebDAV request
+  error: 'The WebDAV library is not installed'
+  code: 'DSHSYNC_WEBDAV_UNAVAILABLE'
+```
+
+The failure was exactly the packaged GUI failure, with no HTTP request made.
+
+**GREEN (minimal wiring).** `apply()` now loads the vault library and passes it
+to the service:
+
+- `import { loadVaultModule } from './vault.mjs'`
+- `const vaultModule = await loadVaultModule()`
+- `vaultModule` in the `DshSyncService` options
+
+The test then passes and proves the **real request path**: a `MKCOL` to
+`/owned/dsh%E5%A4%87%E4%BB%BD`, a depth-`0` `PROPFIND` to that same path, and
+**exactly two requests** — the parent and any sibling are never touched.
+Reverting only the `vaultModule` option reproduces the packaged failure, so
+the wiring is both necessary and sufficient.
+
+**Suite.** `node --test 'test/*/*.test.mjs'` → **1445 tests: 1442 pass, 0 fail,
+3 skipped** (the same three stock-Apache env-gated cases).
+
+**Scope.** No M14 scope was touched: the desktop layer's discovered-package
+staging is not part of this change. No DSH instance, profile, credential or
+Docker WebDAV was touched, and no persistent test service was left behind —
+the WebDAV fixture is an in-process ephemeral HTTP server closed with the test.
