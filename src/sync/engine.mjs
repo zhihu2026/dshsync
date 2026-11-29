@@ -2768,10 +2768,35 @@ export function createSyncEngine(ports = {}) {
     return isLegacyBoundRecord(op);
   }
 
-  async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
+  async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase, replayPhase = null }) {
     const status = result?.status;
     const transaction = transactionFromResult(result);
     const preDigest = localDigest(planObject, context.local);
+    const refusalNamesPendingJournal = replayPhase !== null
+      && status === 'rejected'
+      && (result?.code === 'transaction-pending'
+        || (Array.isArray(result?.refusals) && result.refusals.some((entry) => entry?.reason === 'transaction-pending')));
+    if (refusalNamesPendingJournal) {
+      // The read-only pre-check cannot see a journal that appears before the
+      // writer takes its lock. The refusal proves only that this replay did
+      // not write: the earlier attempt is still unverified, so its durable
+      // record and its original uncertainty must survive.
+      const reason = typeof op.reason === 'string' && op.reason.length > 0 ? op.reason : 'apply-outcome-unknown';
+      const preservedPhase = ['remote-committed', 'local-pending', 'local-unknown'].includes(replayPhase)
+        ? replayPhase
+        : 'local-unknown';
+      op.phase = preservedPhase;
+      op.transaction = { state: 'unknown', reason, restartRequired: false };
+      state.operation = op;
+      return {
+        status: 'unknown',
+        code: 'desktop-transaction-unverified',
+        message: '本机事务日志仍需核对，无法确认本次写入是否已提交，保持待核对。',
+        pending: sanitizePending(op),
+        transaction: op.transaction,
+        refusals: sanitizeRefusals(result?.refusals),
+      };
+    }
 
     if (status === 'applied' || status === 'committed') {
       if (typeof op.desktopRawAfterDigest !== 'string' && typeof desktop.localDigest === 'function') {
@@ -5077,15 +5102,17 @@ export function createSyncEngine(ports = {}) {
           try { desktopStatus = await desktop.status(); } catch {
             return { status: 'unknown', operation: 'recover', code: 'desktop-status-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-status-failed', restartRequired: false } };
           }
+          if (desktopStatus?.invalidJournal === true
+            || desktopStatus?.transaction?.state === 'invalid-journal'
+            || desktopStatus?.transaction?.state === 'needs-attention') {
+            return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
+          }
           if (!desktopStatus?.transaction && op.desktopRawAfterDigest === null
             && op.desktopTransactionMode === 'live' && op.desktopJournalState === 'restart-pending'
             && op.desktopTransactionReason === 'row-not-yet-addressable') {
             return settleDeferredReceipt(state, op, desktopStatus);
           }
           if (desktopStatus?.transaction) {
-            if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
-              return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
-            }
             const journal = desktopStatus.transaction;
             // A WAL whose transaction identity was never bound — the writer
             // reply was lost while the Desktop status could not be read — can
@@ -5506,6 +5533,7 @@ export function createSyncEngine(ports = {}) {
                 transaction: { state: 'unknown', reason: 'head-representation-changed', restartRequired: false },
               };
             }
+            const replayOriginPhase = op.phase;
             op.phase = 'local-pending';
             // A replay is a new writer call. A legacy durable record has no
             // per-call identity, so the replay would otherwise go to the
@@ -5550,6 +5578,7 @@ export function createSyncEngine(ports = {}) {
               // an operation carrying its candidate/committed revision may
               // classify a local rejection as a remote-committed fence.
               remotePublished: Boolean(op.target?.revisionId || op.committed?.revision),
+              replayPhase: replayOriginPhase,
               headForBase: {
                 revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
                 generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
