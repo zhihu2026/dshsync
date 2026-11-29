@@ -1805,3 +1805,52 @@ clearing is removed.
 
 No live service, no real credentials or profile, no Desktop launch, quit,
 relaunch or mutation.
+
+## 37. Integration preflight: merged M13 main + M6 exact tip + M7 delta
+
+Preflight only — not a tagged or official pack, no mounting, no app lifecycle,
+no profile or DAV access.
+
+**Assembly** (disposable, `/tmp/m7-integration-5c240a4`, built with
+`git archive` per exact pin; the old `assemble-package.mjs` was not used and no
+stale `src` content was taken):
+
+- base: merged M13 `main` `5c240a448aa38faf7875ebe215086426f143f5b9`
+- plus only `src/sync` and `test/sync` from M6 `c0f1489e941f3a898c57b90c0e6f114f92d70b10`
+- overlaid only the M7 scoped delta at `daef501` (the files M7 added or changed
+  against its rebase base `9b9af955`): `package.json`, `README.md`,
+  `cordis.patch.yml`, `.gitignore`, `src/client/client.js`, `src/plugin/**`,
+  `test/plugin/**`, `test/vault/webdav-collection-proof.test.mjs`, and the two
+  granted vault files `src/vault/{index,webdav}.mjs`.
+
+Byte-verified: every `main` file is identical except the two granted vault
+files, whose diff against `main` is purely additive (the
+`verifyRequestedCollection` helper and its barrel export); all 45 M6 sync files
+are identical to `c0f1489`; every M7 delta file is identical to `daef501`.
+
+**Full suite on that exact assembled source:** `node --test 'test/*/*.test.mjs'`
+→ **1440 pass / 0 fail / 3 skipped** (the 3 are the pre-existing stock-Apache
+tests needing an external DAV URL). Per directory: sync 103, plugin 225, vault
+299, backup 72, desktop 497, snapshot 162, plan 82.
+
+**Pack checks.** `npm run pack:check` → 173 entries; a real
+`npm pack --ignore-scripts` → 173 entries, 454,383 bytes, SHA-256
+`bd33877c521622f12bf315cd09ad253a50b9f22605efc148b708dcbc7dc5a2b5`. No
+`test/`, `.tower/`, `node_modules/`, `*.tgz`, `.env` or `.credentials` entry
+leaks.
+
+**Extracted-runtime verify (from the preflight checklist).** M13 vendor parser
+present with `LICENSE`, `NOTICE.md` and `dist/index.js` (78 vendor entries);
+native helper `src/snapshot/native/anchor-read` at mode `0755`, universal
+x86_64+arm64, `verify-native.sh` passing against `BUILD.sha256`; every sibling
+module present (`src/plugin/index.mjs`, `src/client/client.js`,
+`src/desktop/index.mjs`, `src/snapshot/index.mjs`, `src/vault/index.mjs`,
+`src/backup/index.mjs`, `src/sync/index.mjs`, `src/plugin/coordinator.mjs`,
+`cordis.patch.yml`); owner routes present (29 `REMOTE_ENDPOINTS` including
+`provisionWebDavCollection` and all ten backup routes); the plugin's own sibling
+loads resolve from the extracted package (`../sync/index.mjs` coordinator loads
+positively, `../backup/index.mjs` and `../vault/index.mjs` available). The
+disposable merged-M11 cadence proof runs green against the **extracted**
+package.
+
+No integration defect was found, so no product code was changed.
