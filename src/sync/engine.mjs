@@ -2260,23 +2260,28 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * Whether a genuinely unknown conditional write may settle on the current
-   * pointer.
+   * Whether a genuinely unknown conditional write may be finished without a
+   * correlation identity.
    *
    * The record never received the identity of a successful write, so the
-   * pointer cannot be tied to the commit by identity. It may only settle when
-   * the local effect provably did not apply - the fresh local image is still
-   * the approved before-image, and the Desktop holds neither an active
-   * journal nor a completed record that names this call. The caller also
-   * requires that the current pointer is the published candidate and that the
-   * revision is read and decrypted; the identity is never reconstructed from
-   * the revision alone.
+   * pointer cannot be tied to the commit by identity. The publication can
+   * only be accounted for when the local effect provably did not apply - the
+   * fresh raw and semantic before-images are still the approved ones, and one
+   * Desktop observation shows neither an active journal nor a completed
+   * record that names this call - and the remote candidate revision is
+   * readable and decryptable. The identity is never reconstructed from the
+   * revision.
    */
   async function unknownPublishMaySettle(op) {
     if (!isRemoteOnlyPublish(op)) {
       let localNow;
       try { localNow = await captureLocal(); } catch { return false; }
       if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return false;
+      if (typeof op.approvedTransactionDigest === 'string' && op.approvedTransactionDigest.length > 0) {
+        let rawNow;
+        try { rawNow = await desktop.localDigest(); } catch { return false; }
+        if (rawNow !== op.approvedTransactionDigest) return false;
+      }
     }
     if (typeof desktop.status === 'function') {
       let status;
@@ -2285,6 +2290,20 @@ export function createSyncEngine(ports = {}) {
       if (statusShowsThisCallCommitted(status, op)) return false;
     }
     return true;
+  }
+
+  /**
+   * Whether the candidate revision is readable and decryptable.
+   */
+  async function revisionDecrypts(revisionId) {
+    try {
+      const revision = await store.readRevision(revisionId);
+      const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
+      const document = await documents.decode(entries);
+      return Array.isArray(document.items);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -3519,26 +3538,46 @@ export function createSyncEngine(ports = {}) {
    * repair may take over its record.
    *
    * The local effect of the old publication must provably not have applied:
-   * the Desktop holds neither an active journal nor a completed record that
-   * names that call. The old outcome is then recorded with the repair
+   * the fresh raw and semantic before-images are still the approved ones, and
+   * one Desktop observation shows neither an active journal nor a completed
+   * record that names that call. The old outcome - its publish identity and
+   * the committed evidence it did observe - is recorded with the repair
    * operation instead of being thrown away.
    */
   async function supersedablePublication(op) {
     if (!op || typeof op !== 'object') return null;
     if (op.phase !== 'remote-pending' && op.phase !== 'remote-unknown') return null;
     if (typeof op.target?.revisionId !== 'string' || op.target.revisionId.length === 0) return null;
+    let localNow;
+    try { localNow = await captureLocal(); } catch { return null; }
+    if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
+    if (typeof op.approvedTransactionDigest === 'string' && op.approvedTransactionDigest.length > 0) {
+      let rawNow;
+      try { rawNow = await desktop.localDigest(); } catch { return null; }
+      if (rawNow !== op.approvedTransactionDigest) return null;
+    }
     if (typeof desktop.status === 'function') {
       let status;
       try { status = await desktop.status(); } catch { return null; }
       if (!statusWithoutActiveTransaction(status)) return null;
       if (statusShowsThisCallCommitted(status, op)) return null;
     }
+    const observed = op.committed && typeof op.committed.revision === 'string'
+      ? {
+        revision: op.committed.revision,
+        generation: op.committed.generation ?? null,
+        validator: op.committed.validator ?? null,
+        rawDigest: op.committed.rawDigest ?? null,
+      }
+      : null;
     return {
       code: 'published-superseded',
       phase: op.phase,
       reason: op.reason ?? null,
       revision: op.target.revisionId,
-      generation: op.committed?.generation ?? null,
+      generation: observed?.generation ?? null,
+      identity: op.publishIdentity === undefined ? null : { ...op.publishIdentity },
+      observed,
       supersededAt: nowIso(now),
     };
   }
@@ -3714,6 +3753,10 @@ export function createSyncEngine(ports = {}) {
           startedAt: nowIso(now),
           ...(supersededPublication === null ? {} : { superseded: supersededPublication }),
         };
+        // The old publication's evidence must outlive the repair record: a
+        // successful repair clears the operation, so the bounded audit keeps
+        // the last superseded publication on its own.
+        if (supersededPublication !== null) state.supersededPublication = supersededPublication;
         state.operation = repairOperation;
         await writeState(state);
         if (typeof store.prepareHeadRepair === 'function') {
@@ -4957,9 +5000,31 @@ export function createSyncEngine(ports = {}) {
               digest: recorded.validator,
             });
             const strategy = op.publishStrategy ?? null;
-            const unknownOutcome = identity === null
+            const uncorrelated = identity === null
               && op.reason !== 'head-representation-changed'
-              && await unknownPublishMaySettle(op);
+              && await unknownPublishMaySettle(op)
+              && await revisionDecrypts(targetRevision);
+            if (uncorrelated && !isRemoteOnlyPublish(op)) {
+              // A mixed operation would need the local writer under an
+              // approval nobody can correlate with the publication. The
+              // record is finished with a bounded audit instead: the remote
+              // revision is available, the local state is provably unchanged,
+              // and a fresh preview is the user-approved path.
+              state.operation = null;
+              state.pending = null;
+              lastPreview = null;
+              const result = {
+                status: 'stale-preview',
+                operation: 'recover',
+                code: 'publication-unresolved',
+                message: '这次发布的服务器结果无法与本次调用关联；服务器修订可用，本机未修改。请重新预览后再同步。',
+                reconciled: 'unresolved',
+              };
+              recordResult(state, result);
+              await writeState(state);
+              return result;
+            }
+            const unknownOutcome = uncorrelated;
             if (identity === null ? !unknownOutcome : !publishObservationMatches(identity, headRead, strategy)) {
               op.phase = 'remote-pending';
               op.reason = 'head-representation-changed';

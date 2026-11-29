@@ -1124,3 +1124,38 @@ reviewer-v 的 round-1 评审针对 tip `21b7796`。用评审自己的聚焦脚�
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**299/299，0 跳过**。
 - `git diff --check main...HEAD` 干净。
+
+## R36（tower pre-review hold：未知 CAS 必须重新批准，修复接管须核前像）证据
+
+塔台在 R35 提交后下了 pre-review hold，明确要求**不要送 `56665cc` 复评**：未知 CAS 在 `engine.mjs` 的 same-revision 分支从无法关联的指针填充 `op.committed` 并放行旧本机 writer，在「原始响应不可观测」时重新引入了同修订修复的歧义。R36 按 hold 的取舍重做该分支。
+
+### 精确 RED（引擎 = `56665cc`，测试 = 新 m35）
+
+用 `git show 56665cc:src/sync/engine.mjs` 替换隔离沙箱引擎，跑新的 `test/sync/m35-unknown-outcome.harness.mjs`：**17 条中 8 条失败**，全部落在 hold 指出的三点：
+
+- `etag`/`lock` 混合丢回执：返回 `applied`（且 writer 被调用），新策略要求 `stale-preview` + 零 writer。
+- `etag`/`lock` 同修订修复+不可观测响应：writer 调用 **1** 次，新策略要求 **0** 次。
+- `etag`/`lock` raw 漂移、语义漂移后显式修复：返回 `repaired`，新策略要求 `blocked/operation-pending`。
+
+`21b7796` 对照同样暴露 predecessor 的两个 P1（混合被永久围栏、显式修复被围栏挡住），说明本轮测试能同时区分 predecessor、被 hold 的 tip 与修复后的行为。
+
+### 修复
+
+1. **混合未知 CAS 只做只读 re-preview 终态**：`unknownPublishMaySettle` 对非纯远端发布同时要求新鲜 **raw**（`desktop.localDigest()` 等于 `approvedTransactionDigest`）与**语义**（`fullSnapshotDigest(captureLocal())` 等于 `approvedSnapshotDigest`）before-image，再加一次 Desktop 观察（无活动日志、无指名本次调用的完成记录）；新增 `revisionDecrypts` 核验候选修订可读、可解包、可解码。满足后混合操作只清活动围栏，记录 `stale-preview` / `publication-unresolved` / `reconciled:'unresolved'`，base/undo 不动，**不调用 writer、不发布**；后续新 preview + apply 才是用户批准路径。纯远端发布保留 `applied` 只读结案。
+2. **显式修复接管必须核 before-image**：`supersedablePublication` 增加与上面相同的 raw + 语义 before-image 校验；任一漂移即返回 `null`，`repairRemote` 以 `operation-pending` 围栏拒绝，指向不变。
+3. **旧证据挺过修复终态**：`superseded` 记录保留旧发布的 `identity`（revision/generation/etag/digest）与 `observed`（revision/generation/validator/rawDigest），并另存为有界的 `state.supersededPublication` —— 修复成功清掉 `state.operation` 后仍在。
+
+### GREEN 与保留的真回归
+
+- `m35` 新套件（17 条，两种传输合同）在新引擎上 **17/17 通过**。
+- 保留：健康且身份匹配的发布仍一次写入结案；旧版明确拒绝的观察仍保持围栏（m34）；纯远端正例仍 `applied` + 零 writer；成功身份下指针回退仍按 `published-superseded` 审计；写入模式（lock 内容 token / strong ETag）仍决定恢复；合法后继仍只读结案。
+
+### 已知的按设计变更
+
+reviewer-v 的聚焦脚本 `/tmp/dshsync-m6-review-v.d0sqnn/focused/test/sync/independent-v.mjs` 的第 1 条仍期望混合丢回执后 `applied`（父版本语义）。按本轮 tower hold，混合的正确行为是 `stale-preview` + 零 writer + 新 preview/apply 后才落地，因此该脚本第 1 条会按设计失败；这不是回归，m35 已用同场景断言新语义。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`，含 m35 新增 6 条）：**305/305，0 跳过**。
+- `git diff --check` 干净。

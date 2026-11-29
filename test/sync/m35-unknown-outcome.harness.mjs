@@ -116,10 +116,142 @@ for (const transport of ['etag', 'lock']) {
       const after = await f.state.read();
       assert.equal(davWrites(f.world), davBefore, 'the recovery must not republish');
       assert.deepEqual(await f.actual.readHead(), exact, 'the pointer is left as it is');
-      assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
       assert.equal(repeated.code, 'nothing-to-recover');
-      assert.equal(after.baseRevisionId, exact.head.revision);
-      assert.equal(f.calls(), shape === 'pure' ? 0 : 1, 'the local effect happens at most once');
+      if (shape === 'pure') {
+        // A remote-only publish has no local effect to authorize: the head
+        // proves it, and the record settles without a writer.
+        assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+        assert.equal(after.baseRevisionId, exact.head.revision);
+        assert.equal(f.calls(), 0, 'a remote-only publish needs no local writer');
+      } else {
+        // A mixed operation must not replay its local effect under an
+        // approval that cannot be correlated with the publication. The
+        // recovery records the bounded unresolved audit and asks for a fresh
+        // preview, which is the user-approved path.
+        assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+        assert.equal(recovered.code, 'publication-unresolved');
+        assert.equal(recovered.reconciled, 'unresolved');
+        assert.equal(f.calls(), 0, 'no local writer runs under an uncorrelated approval');
+        assert.equal(after.operation, null, 'only the active fence is cleared');
+        assert.equal(after.pending, null);
+        assert.equal(after.baseRevisionId, f.before.baseRevisionId, 'the base is left where it was');
+        assert.deepEqual(after.undo, f.before.undo, 'the undo record is left as it was');
+        const appliedAgain = await f.applyPull(await reopen(f));
+        assert.match(appliedAgain.status, /^(applied|noop)$/, JSON.stringify(appliedAgain));
+        assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+        assert.equal((await f.state.read()).baseRevisionId, exact.head.revision);
+      }
+    });
+  }
+
+  test(`${transport}: a same-revision repair after an unobservable mixed response never replays the old writer`, async (t) => {
+    const f = await prepare(t, transport, false);
+    const engine = await reopen(f);
+    let dispatched = 0;
+    f.world.server.faults.onRequest = ({ method, path }) => {
+      if (path !== f.filePath) return undefined;
+      if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+      if (method === 'GET' && dispatched) return { status: 503 };
+      return undefined;
+    };
+    const pending = await f.applyPull(engine);
+    f.world.server.faults.onRequest = null;
+    assert.equal(dispatched, 1);
+    assert.equal(pending.status, 'unknown', JSON.stringify(pending));
+    assert.equal(f.calls(), 0);
+    const old = await f.state.read();
+    const candidate = old.operation.target.revisionId;
+    assert.equal(old.operation.publishIdentity, undefined);
+    assert.equal(old.operation.committed, null);
+    assert.equal((await f.actual.readHead()).head.revision, candidate);
+
+    // Another device repairs the unreadable pointer into a new root that
+    // carries the same revision but a different generation and bytes. The
+    // revision number is the only thing the old record still shares with the
+    // pointer, and it is never enough to replay the old approval.
+    const beforeRepair = await f.actual.readHead();
+    f.world.server.seedFile(f.filePath, Buffer.from('{"truncated":'));
+    const repairStore = f.world.stores[A];
+    const invalid = (await repairStore.readHead()).invalid;
+    assert.ok(invalid);
+    const attempt = repairStore.prepareHeadRepair({
+      kind: 'invalid-head', invalid,
+      newHead: { format: 'dshsync.head/1', revision: candidate, parent: null, deviceId: A, createdAt: f.world.clock().toISOString() },
+    });
+    assert.match((await repairStore.repairHead({ attempt })).status, /^(applied|exact-landed)$/);
+    const repairedHead = await f.actual.readHead();
+    assert.equal(repairedHead.head.revision, candidate);
+    assert.notEqual(repairedHead.head.generation, beforeRepair.head.generation);
+    assert.notDeepEqual(repairedHead.raw, beforeRepair.raw);
+
+    const davBefore = davWrites(f.world);
+    const recovered = await (await reopen(f)).recover();
+    const after = await f.state.read();
+    assert.equal(davWrites(f.world), davBefore, 'the recovery must not republish');
+    assert.equal(f.calls(), 0, 'the old writer is never authorized by a repaired same revision');
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    assert.equal(after.baseRevisionId, f.before.baseRevisionId, 'the base is left where it was');
+    assert.deepEqual(after.undo, f.before.undo, 'the undo record is left as it was');
+    assert.equal(after.operation, null);
+    assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+    assert.equal(recovered.code, 'publication-unresolved');
+  });
+
+  for (const drift of ['raw', 'semantic']) {
+    test(`${transport}: explicit repair is declined when the ${drift} local before-image drifts`, async (t) => {
+      const f = await prepare(t, transport, false);
+      let published = null;
+      const store = {
+        ...f.actual,
+        async publish(options) {
+          published = await f.actual.publish(options);
+          assert.equal(published.status, 'applied');
+          f.world.server.seedFile(f.filePath, Buffer.from('{"truncated":'));
+          return published;
+        },
+      };
+      const applied = await f.applyPull(await reopen(f, store));
+      assert.ok(published);
+      assert.notEqual(applied.status, 'applied');
+      assert.equal(f.calls(), 0);
+
+      const recovery = await reopen(f);
+      const blocked = await recovery.recover();
+      assert.equal(blocked.code, 'head-invalid', JSON.stringify(blocked));
+      const status = await recovery.status();
+      assert.equal(status.remote.invalid.reason, 'invalid-json');
+      assert.ok(status.remote.invalid.confirmationTag);
+      assert.ok(status.remote.headGeneration);
+
+      const rawBefore = await f.port.localDigest();
+      const semanticBefore = JSON.stringify((await f.port.capture()).items);
+      if (drift === 'raw') {
+        await writeFile(join(f.files.profileDir, 'pnpm-lock.yaml'), 'drifted after approval\n');
+      } else {
+        await writeFile(f.pullFile, 'drifted after approval\n');
+      }
+      const rawAfter = await f.port.localDigest();
+      const semanticAfter = JSON.stringify((await f.port.capture()).items);
+      if (drift === 'raw') {
+        assert.notEqual(rawAfter, rawBefore, 'the raw before-image drifted');
+        assert.equal(semanticAfter, semanticBefore, 'the semantic before-image is unchanged');
+      } else {
+        assert.equal(rawAfter, rawBefore, 'the raw before-image is unchanged');
+        assert.notEqual(semanticAfter, semanticBefore, 'the semantic before-image drifted');
+      }
+
+      const davBefore = davWrites(f.world);
+      const declined = await recovery.repairRemote({
+        expectedHeadGeneration: status.remote.headGeneration,
+        confirmationTag: status.remote.invalid.confirmationTag,
+      });
+      const after = await f.state.read();
+      assert.equal(declined.status, 'blocked', JSON.stringify(declined));
+      assert.equal(declined.code, 'operation-pending');
+      assert.equal(f.calls(), 0, 'the drift never authorizes the old writer');
+      assert.equal(davWrites(f.world), davBefore, 'the repair is declined before any write');
+      assert.ok(after.operation, 'the old record keeps its fence');
+      assert.equal((await f.actual.readHead()).invalid.reason, 'invalid-json', 'the pointer is untouched');
     });
   }
 
@@ -153,8 +285,16 @@ for (const transport of ['etag', 'lock']) {
     assert.equal(repaired.status, 'repaired', JSON.stringify(repaired));
     assert.ok((await f.actual.readHead()).head);
     assert.ok(davWrites(f.world) > before);
-    assert.equal(f.before.baseRevisionId, after.baseRevisionId === undefined ? f.before.baseRevisionId : f.before.baseRevisionId);
+    assert.equal(after.baseRevisionId, f.before.baseRevisionId);
     assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    // The repair record is cleared on success, so the superseded publication
+    // has to be kept in its own bounded audit record.
+    assert.equal(after.operation, null);
+    assert.ok(after.supersededPublication, 'the superseded evidence survives the repair');
+    assert.equal(after.supersededPublication.code, 'published-superseded');
+    assert.equal(after.supersededPublication.revision, published.revisionId);
+    assert.equal(after.supersededPublication.identity.revision, published.revisionId);
+    assert.equal(after.supersededPublication.observed, null);
   });
 }
 
