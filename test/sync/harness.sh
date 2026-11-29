@@ -18,14 +18,15 @@ M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
 #
 # The pin also carries the Desktop side of the follower's exact registry
 # install: the dedicated stage parent is created before the first staging
-# copy, so test/sync/m36-follower-stage-root.harness.mjs exercises the fixed
+# copy, and a parent that cannot hold the copy fails in a typed way, so
+# test/sync/m36-follower-stage-root.harness.mjs exercises the fixed
 # transaction rather than the older one.
 #
 # The pin is M13 as merged into main, taken from this repository: the merged
 # commit carries src/desktop and test/desktop/helpers.mjs, so the harness no
 # longer depends on a disposable M13 worktree being present. M5_WORKTREE and
 # M5_SHA still override it for diagnosis against another candidate.
-M5_SHA_EXPECTED="${M5_SHA:-b983e023155f65f0fbacd47134d8e0c59087b052}"
+M5_SHA_EXPECTED="${M5_SHA:-03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833}"
 M10_SHA_EXPECTED="${M10_SHA:-f727960}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
