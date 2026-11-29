@@ -274,13 +274,91 @@ function ordinaryApprovedDependencySpecs(request, plan) {
   return allowed
 }
 
-function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowLockfile = false, allowWorkspace = false, allowPatch = false, allowedDependencySpecs = {} } = {}) {
+function ordinaryExpectedControlFiles(request, plan) {
+  const expected = { ...plan.control.files }
+  expected['package.json'] = plan.afterFiles['package.json']
+  if (request.approvals.builds.length > 0 && expected['pnpm-workspace.yaml'] !== undefined) {
+    const approved = applyBuildApprovals(expected['pnpm-workspace.yaml'], request.approvals.builds, { allowAdd: true })
+    if (approved.ok === true) expected['pnpm-workspace.yaml'] = [expected['pnpm-workspace.yaml'], approved.text]
+  }
+  if ((request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0)
+    && typeof expected['cordis.patch.yml'] === 'string') {
+    let patchText = expected['cordis.patch.yml']
+    for (const change of plan.changes) {
+      const applied = applyConfigRow(patchText, { id: change.id, name: change.name }, change.config, {
+        ...(change.disabled === undefined ? {} : { disabled: change.disabled }),
+        patch: change.patch ?? 'update',
+      })
+      if (applied.ok === true) patchText = applied.text
+    }
+    for (const unset of request.rows.unset ?? []) {
+      const segments = decodeConfigFieldPath(unset.field)
+      if (segments === undefined) continue
+      const applied = unsetConfigField(patchText, { id: unset.rowId }, segments)
+      if (applied.ok === true) patchText = applied.text
+    }
+    expected['cordis.patch.yml'] = [expected['cordis.patch.yml'], patchText]
+  }
+  if (expected['pnpm-lock.yaml'] !== undefined) {
+    const dependencies = parseDesktopLockfile(expected['pnpm-lock.yaml'])
+    for (const action of plan.installPlans) {
+      dependencies[action.slot ?? action.name] = { specifier: action.version, version: action.version }
+    }
+    for (const action of plan.removePlans) delete dependencies[action.slot ?? action.name]
+    expected['pnpm-lock.yaml'] = serializeDesktopLockfile(dependencies)
+  }
+  return expected
+}
+
+function parseDesktopLockfile(text) {
+  const dependencies = {}
+  let current
+  for (const line of text.split('\n')) {
+    if (/^ {4}dependencies:$/.test(line)) continue
+    const entry = /^ {6}([^ ].*):$/.exec(line)
+    if (entry !== null) { current = { name: entry[1] }; dependencies[current.name] = current; continue }
+    const field = /^ {8}(specifier|version): (.*)$/.exec(line)
+    if (field !== null && current !== undefined) current[field[1]] = field[2]
+    if (/^\S/.test(line) && !/^lockfileVersion:/.test(line)) current = undefined
+  }
+  for (const entry of Object.values(dependencies)) {
+    entry.version ??= null
+    entry.specifier ??= null
+  }
+  return dependencies
+}
+
+function desktopLockfileMatches(actualText, expectedText) {
+  const actual = parseDesktopLockfile(actualText)
+  const expected = parseDesktopLockfile(expectedText)
+  const actualNames = Object.keys(actual).sort()
+  const expectedNames = Object.keys(expected).sort()
+  if (actualNames.length !== expectedNames.length) return false
+  for (const name of expectedNames) {
+    if (!Object.hasOwn(actual, name)) return false
+    if (actual[name].version !== expected[name].version) return false
+  }
+  return true
+}
+
+function serializeDesktopLockfile(dependencies) {
+  const lines = ["lockfileVersion: '9.0'", 'importers:', '  .:', '    dependencies:']
+  for (const [name, value] of Object.entries(dependencies)) {
+    lines.push(`      ${name}:`, `        specifier: ${value.specifier}`, `        version: ${value.version}`)
+  }
+  lines.push('packages: {}', '')
+  return lines.join('\n')
+}
+
+function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {} } = {}) {
   for (const name of PROFILE_FILES) {
     if (name === 'package.json') continue
-    if (name === 'pnpm-lock.yaml' && allowLockfile) continue
-    if (name === 'pnpm-workspace.yaml' && allowWorkspace) continue
-    if (name === 'cordis.patch.yml' && allowPatch) continue
-    if (actualFiles[name] !== expectedFiles[name]) return false
+    const expectedValue = expectedFiles[name]
+    if (name === 'pnpm-lock.yaml' && typeof expectedValue === 'string' && typeof actualFiles[name] === 'string') {
+      if (!desktopLockfileMatches(actualFiles[name], expectedValue)) return false
+      continue
+    }
+    if (Array.isArray(expectedValue) ? !expectedValue.includes(actualFiles[name]) : actualFiles[name] !== expectedValue) return false
   }
   try {
     const actualManifest = JSON.parse(actualFiles['package.json'])
@@ -1393,6 +1471,7 @@ async function ordinaryCommittedProof(profileDir, record, validReceipt = false) 
       : undefined
   }
   const unverified = { verificationState: 'unverified' }
+  if (record.receiptBinding !== undefined || record.receiptApproval !== undefined || record.receiptReplay !== undefined || record.effects?.deferredPlan !== undefined) return unverified
   const legacyBound = protocol === LEGACY_ORDINARY_PROOF_PROTOCOL
   if (!legacyBound && protocol !== ORDINARY_PROOF_PROTOCOL) return unverified
   const binding = record.ordinaryProofBinding
@@ -2703,6 +2782,13 @@ export function createDesktopTransaction(options = {}) {
       return { ok: false, status: 'failed', code: 'live-write-failed', message: String(error.message ?? error), rollback: rolled, evidence }
     }
     if (restarted.length > 0) {
+      const restartControl = await readStateFiles(profileDir)
+      if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+        || !controlModesMatch(restartControl.modes, plan.control.modes)) {
+        const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
+        return { ok: false, status: 'failed', code: 'verify-failed', verification: { ok: false, mismatches: [{ code: 'control-independent-edit' }] }, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+      }
+      journal.after = { ...(journal.after ?? {}), files: restartControl.files, digest: restartControl.digest, modes: restartControl.modes, inventory: plan.expectedProof }
       const pending = withOrdinaryPlanBinding({
         ...journal, state: 'restart-pending', pendingAt: nowStamp(now),
         reason: restarted[0].reason,
@@ -2712,13 +2798,6 @@ export function createDesktopTransaction(options = {}) {
         ok: true, status: 'restart-pending', transactionId,
         application: { application: 'restart-required', restartReason: restarted[0].reason }, evidence,
       }
-    }
-    controlBeforeVerify ??= await readStateFiles(profileDir)
-    const controlBeforeCheck = await readStateFiles(profileDir)
-    if (!controlFilesMatchExpected(controlBeforeCheck.files, controlBeforeVerify.files)
-      || !controlModesMatch(controlBeforeCheck.modes, controlBeforeVerify.modes)) {
-      const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
-      return { ok: false, status: 'failed', code: 'verify-failed', verification: { ok: false, mismatches: [{ code: 'control-file-independent-edit' }] }, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
     }
     const actualInventory = await host.inventory()
     const verification = verifyProof(plan.expectedProof, actualInventory)
@@ -2744,7 +2823,7 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
-            if (!controlFilesMatchExpected(finalControl.files, plan.afterFiles, { exactBundleOrder: true, allowLockfile: request.packages.actions.some((action) => ['install', 'remove'].includes(action?.action)), allowWorkspace: request.approvals.builds.length > 0, allowPatch: request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+            if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
               || !controlModesMatch(finalControl.modes, plan.control.modes)) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
               const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
@@ -2777,7 +2856,7 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     const finalControl = await readStateFiles(profileDir)
-    if (!controlFilesMatchExpected(finalControl.files, plan.afterFiles, { exactBundleOrder: true, allowLockfile: request.packages.actions.some((action) => ['install', 'remove'].includes(action?.action)), allowWorkspace: request.approvals.builds.length > 0, allowPatch: request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+    if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
       || !controlModesMatch(finalControl.modes, plan.control.modes)) {
       failedCompletionVerification(verification, 'control-independent-edit')
       const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
