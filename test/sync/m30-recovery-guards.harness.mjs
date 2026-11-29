@@ -87,6 +87,8 @@ async function legacyUnboundRecord(t) {
   assert.ok(before.operation, 'the fixture must leave a pending record');
   assert.equal(before.operation.desktopTransactionId ?? null, null);
   before.operation.desktopAttemptId = undefined;
+  before.operation.desktopSyncAttempt = undefined;
+  before.operation.desktopDispatch = undefined;
   await world.states[B].write(before);
   const legacy = await world.stateOf(B);
   assert.equal(legacy.operation.desktopAttemptId, undefined);
@@ -99,7 +101,7 @@ test('a legacy unbound record never claims an independently committed ordinary w
   // An independent call that copies the coordinator's own request but goes to
   // the writer under the bare approved plan revision: no call identity, so
   // nothing names this call.
-  const independent = await bound.port.apply({ ...bound.request, planRevision: bound.operation.planRevision });
+  const independent = await bound.port.apply({ ...bound.request, planRevision: bound.operation.planRevision, syncAttempt: undefined });
   assert.equal(independent.status, 'committed', JSON.stringify(independent));
   const status = await bound.port.status();
   assert.equal(status.transaction, null);
@@ -126,7 +128,7 @@ test('a legacy unbound record never claims an independently committed ordinary w
 
 test('a legacy bound record still settles the commit it is bound to', async (t) => {
   const bound = await legacyUnboundRecord(t);
-  const independent = await bound.port.apply({ ...bound.request, planRevision: bound.operation.planRevision });
+  const independent = await bound.port.apply({ ...bound.request, planRevision: bound.operation.planRevision, syncAttempt: undefined });
   assert.equal(independent.status, 'committed', JSON.stringify(independent));
   // The legacy record is bound to that very transaction: the identity is the
   // one thing that can name this call for it.

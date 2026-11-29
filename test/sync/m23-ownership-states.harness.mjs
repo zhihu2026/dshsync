@@ -82,7 +82,7 @@ for (const scenario of ['parked', 'committed', 'committed then recovered']) {
         assert.equal(request.planRevision, `${wal.planRevision}#${wal.desktopAttemptId}`);
         assert.equal(request.expectedLocalDigest, wal.approvedTransactionDigest);
         assert.equal(wal.desktopTransactionId ?? null, null);
-        otherResult = await port.apply({ ...request, planRevision: 'independent-approved-plan' });
+        otherResult = await port.apply({ ...request, planRevision: 'independent-approved-plan', syncAttempt: undefined });
         suppressNextCapture = scenario === 'committed then recovered';
         return { status: 'unknown' };
       },
@@ -253,7 +253,7 @@ test('recovery does not call M5 without an expected identity after seeing no act
       const observed = await port.status();
       if (request && externalWrite === null && (await world.stateOf(B)).operation.phase === 'local-unknown') {
         assert.equal(observed.transaction, null);
-        externalWrite = await port.apply({ ...request, planRevision: 'a-separate-plan' });
+        externalWrite = await port.apply({ ...request, planRevision: 'a-separate-plan', syncAttempt: undefined });
         assert.equal(externalWrite.status, 'restart-pending');
       }
       return observed;
@@ -386,12 +386,14 @@ test('a legacy unbound record never adopts a journal with the same bare plan rev
   const before = await world.stateOf(B);
   // A legacy record: no attempt identity.
   before.operation.desktopAttemptId = undefined;
+  before.operation.desktopSyncAttempt = undefined;
+  before.operation.desktopDispatch = undefined;
   await world.states[B].write(before);
   const legacy = await world.stateOf(B);
   assert.equal(legacy.operation.desktopAttemptId, undefined);
   assert.equal(legacy.operation.desktopTransactionId ?? null, null);
   // An independent call that carries the same bare plan revision.
-  const independent = { ...approvedRequest, planRevision: legacy.operation.planRevision };
+  const independent = { ...approvedRequest, planRevision: legacy.operation.planRevision, syncAttempt: undefined };
   const applied = await port.apply(independent);
   assert.equal(applied.status, 'restart-pending', JSON.stringify(applied));
   const journal = (await transaction.status()).transaction;

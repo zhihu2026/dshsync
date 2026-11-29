@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
@@ -11,6 +12,12 @@ const REMOTE_PHASES = new Set(['remote-pending', 'remote-committed']);
 const LOCAL_PHASES = new Set(['local-pending', 'local-unknown']);
 const LOCAL_ONLY_KINDS = new Set(['undo', 'restoreUndo']);
 
+function validSyncAttempt(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.planRevision === 'string' && value.planRevision.length > 0 && value.planRevision.length <= 512
+    && typeof value.token === 'string' && /^[0-9a-f-]{36}$/.test(value.token);
+}
+
 export class StateError extends Error {
   constructor(code, message) {
     super(message);
@@ -19,6 +26,15 @@ export class StateError extends Error {
   }
 }
 export const STATE_FILE = 'coordinator.json';
+const INJECTED_LOCKS = Symbol.for('dshsync.coordinator.injected-locks.v1');
+const injectedLocks = globalThis[INJECTED_LOCKS] ??= new WeakSet();
+
+export async function withStateExclusive(store, work) {
+  if (typeof store?.withExclusive === 'function') return store.withExclusive(work);
+  if (injectedLocks.has(store)) throw new StateError('STATE_BUSY', 'coordinator state is in use');
+  injectedLocks.add(store);
+  try { return await work(); } finally { injectedLocks.delete(store); }
+}
 
 export function createInitialState({ deviceId = null } = {}) {
   return {
@@ -69,6 +85,18 @@ export function normalizeState(value) {
     if (operation.localActions !== undefined && !Array.isArray(operation.localActions)) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation localActions is corrupted');
     }
+    if (operation.desktopDispatch !== undefined
+      && (!['not-started', 'started'].includes(operation.desktopDispatch)
+        || (operation.desktopDispatch === 'not-started'
+          && (operation.desktopSyncAttempt !== undefined || typeof operation.desktopTransactionId === 'string')))) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable Desktop dispatch state is corrupted');
+    }
+    if (operation.desktopSyncAttempt !== undefined
+      && (!validSyncAttempt(operation.desktopSyncAttempt) || typeof operation.planRevision !== 'string'
+        || typeof operation.desktopAttemptId !== 'string'
+        || operation.desktopSyncAttempt.planRevision !== `${operation.planRevision}#${operation.desktopAttemptId}`)) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable Desktop attempt identity is corrupted');
+    }
     if (operation.phase === 'prepared' && (typeof operation.approvedSnapshotDigest !== 'string'
       || typeof operation.approvedLocalDigest !== 'string'
       || typeof operation.expectedAfterSnapshotDigest !== 'string'
@@ -116,6 +144,10 @@ export function normalizeState(value) {
         || operation.excludedKeys.some((key) => typeof key !== 'string' || key.length === 0))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation excludedKeys are corrupted');
     }
+  }
+  if (value.desktopAttemptRelease !== undefined && value.desktopAttemptRelease !== null
+    && !validSyncAttempt(value.desktopAttemptRelease)) {
+    throw new StateError('STATE_CORRUPTED', 'pending Desktop attempt release is corrupted');
   }
   const state = {
     ...initial,
@@ -173,6 +205,34 @@ export async function createFileStateStore({ directory }) {
     throw new TypeError('a state directory is required');
   }
   const file = join(directory, STATE_FILE);
+  const lockFile = join(directory, '.coordinator.lock');
+
+  async function withExclusive(work) {
+    if (process.platform !== 'darwin' || typeof fsConstants.O_NOFOLLOW !== 'number') {
+      throw new StateError('STATE_LOCK_UNSUPPORTED', 'safe coordinator locking requires macOS');
+    }
+    let handle;
+    try {
+      await mkdir(directory, { recursive: true });
+      const darwinExclusive = 0x20;
+      handle = await open(lockFile, fsConstants.O_CREAT | fsConstants.O_RDWR | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW | darwinExclusive, 0o600);
+    } catch (error) {
+      if (error?.code === 'EAGAIN' || error?.code === 'EWOULDBLOCK') {
+        throw new StateError('STATE_BUSY', 'coordinator state is in use');
+      }
+      throw new StateError('STATE_LOCK_INVALID', 'coordinator lock is unavailable');
+    }
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || (info.mode & 0o077) !== 0
+        || (typeof process.getuid === 'function' && info.uid !== process.getuid())) {
+        throw new StateError('STATE_LOCK_INVALID', 'coordinator lock must be a private regular file');
+      }
+      return await work();
+    } finally {
+      await handle.close();
+    }
+  }
 
   async function read() {
     try {
@@ -207,5 +267,5 @@ export async function createFileStateStore({ directory }) {
     return write(createInitialState({ deviceId: current.deviceId, vaultId: current.vaultId }));
   }
 
-  return { file, read, write, clear };
+  return { file, read, write, clear, withExclusive };
 }

@@ -9,7 +9,7 @@ import {
   normalizeSettings,
   DEFAULT_SETTINGS,
 } from './settings.mjs';
-import { createFileStateStore, createMemoryStateStore, createInitialState, normalizeState } from './state.mjs';
+import { createFileStateStore, createMemoryStateStore, createInitialState, normalizeState, withStateExclusive } from './state.mjs';
 import { loadDefaultPorts } from './defaults.mjs';
 import { sha256Hex, sanitizeLastResult } from './observation.mjs';
 
@@ -215,20 +215,23 @@ export async function createSyncCoordinator(input = {}) {
 
   const providedPorts = input.ports && typeof input.ports === 'object' ? input.ports : null;
   const stateStore = providedPorts?.state ?? await createFileStateStore({ directory: stateDir });
-  let state = normalizeState(await stateStore.read());
-  if (!state.deviceId) {
-    state.deviceId = `dev-${randomUUID()}`;
-  }
-  if (!state.vaultId) state.vaultId = null;
-  const initialSettings = normalizeSettings({
-    ...(input.mode === undefined ? {} : { mode: input.mode }),
-    ...(typeof input.settings?.get === 'function' ? (await input.settings.get()) ?? {} : {}),
+  let state;
+  await withStateExclusive(stateStore, async () => {
+    state = normalizeState(await stateStore.read());
+    if (!state.deviceId) {
+      state.deviceId = `dev-${randomUUID()}`;
+    }
+    if (!state.vaultId) state.vaultId = null;
+    const initialSettings = normalizeSettings({
+      ...(input.mode === undefined ? {} : { mode: input.mode }),
+      ...(typeof input.settings?.get === 'function' ? (await input.settings.get()) ?? {} : {}),
+    });
+    if (state.pairedDeviceIds.length === 0) state.pairedDeviceIds = [state.deviceId];
+    if (JSON.stringify(normalizeSettings(state.settings)) === JSON.stringify(normalizeSettings(DEFAULT_SETTINGS))) {
+      state.settings = initialSettings;
+    }
+    await stateStore.write(state);
   });
-  if (state.pairedDeviceIds.length === 0) state.pairedDeviceIds = [state.deviceId];
-  if (JSON.stringify(normalizeSettings(state.settings)) === JSON.stringify(normalizeSettings(DEFAULT_SETTINGS))) {
-    state.settings = initialSettings;
-  }
-  await stateStore.write(state);
 
   let engine = null;
   let engineSignature = null;
@@ -484,6 +487,17 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function connect(options = {}) {
+    try {
+      return await withStateExclusive(stateStore, () => connectWithState(options));
+    } catch (error) {
+      if (error?.code === 'STATE_BUSY') {
+        return stamp({ status: 'blocked', operation: 'connect', code: 'coordinator-busy', message: '另一个同步操作正在使用本机状态，请稍后重试。' });
+      }
+      throw error;
+    }
+  }
+
+  async function connectWithState(options = {}) {
     requireSync(!disposed, '同步协调器已关闭。', 'disposed');
     const current = await currentState();
     const paired = normalizePairWith(options.pairWith, current.deviceId);

@@ -1,6 +1,6 @@
 // Desktop profile transactions: preflight, exact staged install, anchored
 // writes, load verification, rollback, durable recovery and local undo.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmod, cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join, normalize, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -18,7 +18,7 @@ import {
   mergeLiveConfig, normalizeOrder, validatePortableConfig, parseAllowBuildsPolicy, pendingBuildKeys,
 } from './yaml.mjs'
 import {
-  beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal as writeJournalRecord, writeRecord,
+  beginJournal, deleteJournal, readJournal, readRecord, readRecordEvidence, readSyncAttempt, removeRecord, transactionDirectory, writeJournal as writeJournalRecord, writeRecord, writeSyncAttempt,
 } from './journal.mjs'
 import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, sha256, writeFileAtomic } from './util.mjs'
 
@@ -2079,6 +2079,76 @@ export function createDesktopTransaction(options = {}) {
     }
   }
 
+  function attemptMatches(attempt, input) {
+    return isPlainObject(input) && typeof input.planRevision === 'string'
+      && typeof input.token === 'string' && attempt?.planRevision === input.planRevision
+      && attempt.token === input.token
+  }
+
+  async function beginSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      if (!isPlainObject(input) || typeof input.planRevision !== 'string'
+        || input.planRevision.length === 0 || input.planRevision.length > 512) {
+        return { status: 'rejected', code: 'sync-attempt-invalid' }
+      }
+      const { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (attempt?.state === 'authorized' && attempt.planRevision === input.planRevision) {
+        return { status: 'authorized', token: attempt.token }
+      }
+      if (attempt !== null && attempt.state !== 'acknowledged') {
+        return { status: 'rejected', code: 'sync-attempt-pending' }
+      }
+      if (attempt?.planRevision === input.planRevision) {
+        return { status: 'rejected', code: 'sync-attempt-retired' }
+      }
+      const token = randomUUID()
+      await writeSyncAttempt(profileDir, { planRevision: input.planRevision, token, state: 'authorized' })
+      return { status: 'authorized', token }
+    })
+  }
+
+  async function retireSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      const { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (!attemptMatches(attempt, input)) return { status: 'unknown', code: 'sync-attempt-mismatch' }
+      if (attempt.state !== 'authorized' && attempt.state !== 'retired') return { status: 'effect-possible', code: 'sync-attempt-unverified' }
+      if (await pendingJournalRefusal() !== undefined) return { status: 'effect-possible', code: 'transaction-pending' }
+      const { record: committed, invalid: commitInvalid } = await readRecordEvidence(profileDir, 'committed')
+      if (commitInvalid) return { status: 'unknown', code: 'desktop-commit-unreadable' }
+      if (committed && ![committed.planRevision, committed.requestSummary?.planRevision]
+        .some((revision) => typeof revision === 'string' && revision.length > 0)) {
+        return { status: 'unknown', code: 'desktop-commit-unverified' }
+      }
+      if (committed?.planRevision === attempt.planRevision || committed?.requestSummary?.planRevision === attempt.planRevision) {
+        return { status: 'effect-possible', code: 'sync-attempt-committed' }
+      }
+      if (attempt.state !== 'retired') await writeSyncAttempt(profileDir, { ...attempt, state: 'retired' })
+      return { status: 'retired', planRevision: attempt.planRevision, token: attempt.token }
+    })
+  }
+
+  async function acknowledgeSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      const { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (!attemptMatches(attempt, input)) return { status: 'unknown', code: 'sync-attempt-mismatch' }
+      if (attempt.state !== 'acknowledged' && await pendingJournalRefusal() !== undefined) {
+        return { status: 'unknown', code: 'sync-attempt-unverified' }
+      }
+      if (attempt.state === 'running') {
+        const committed = await readRecord(profileDir, 'committed')
+        if (committed?.state !== 'committed'
+          || (committed.planRevision !== attempt.planRevision && committed.requestSummary?.planRevision !== attempt.planRevision)) {
+          return { status: 'unknown', code: 'sync-attempt-unverified' }
+        }
+      }
+      await writeSyncAttempt(profileDir, { ...attempt, state: 'acknowledged' })
+      return { status: 'acknowledged' }
+    })
+  }
+
   async function pendingJournalRefusal() {
     const { journal, invalid } = await readJournal(profileDir)
     if (journal === null && !invalid) return undefined
@@ -2328,7 +2398,28 @@ export function createDesktopTransaction(options = {}) {
   }
 
   async function apply(input) {
-    return await exclusive('rejected', () => applyUnlocked(input))
+    return await exclusive('rejected', async () => {
+      const authorization = input?.syncAttempt
+      const { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (authorization === undefined) {
+        if (!invalid && attempt?.planRevision === input?.planRevision) {
+          return { status: 'rejected', code: 'sync-attempt-mismatch', targetUntouched: true }
+        }
+        return await applyUnlocked(input)
+      }
+      if (invalid) return { status: 'rejected', code: 'sync-attempt-unreadable', targetUntouched: true }
+      if (!attemptMatches(attempt, authorization) || input.planRevision !== attempt?.planRevision) {
+        return { status: 'rejected', code: 'sync-attempt-mismatch', targetUntouched: true }
+      }
+      if (attempt.state !== 'authorized') {
+        return { status: 'rejected', code: attempt.state === 'retired' || attempt.state === 'acknowledged' ? 'sync-attempt-retired' : 'sync-attempt-unverified', targetUntouched: true }
+      }
+      await writeSyncAttempt(profileDir, { ...attempt, state: 'running' })
+      const result = await applyUnlocked(input)
+      const untouched = result?.status === 'rejected' && result.targetUntouched === true
+      await writeSyncAttempt(profileDir, { ...attempt, state: untouched ? 'authorized' : 'effect-possible' })
+      return result
+    })
   }
 
   async function applyUnlocked(input) {
@@ -4698,7 +4789,7 @@ export function createDesktopTransaction(options = {}) {
     }
   }
 
-  return { preflight, apply, recover, undo, status, localDigest }
+  return { preflight, apply, recover, undo, status, localDigest, beginSyncAttempt, retireSyncAttempt, acknowledgeSyncAttempt }
 }
 
 function restoreSpecOfInventoryRecord(plugin, target) {

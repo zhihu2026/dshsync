@@ -174,7 +174,7 @@ test('a pending restore undo binds the desktop journal identity', { skip: SKIP }
   assert.equal(op?.desktopTransactionId, (await journal()).id, 'a pending restore undo must bind the journal identity');
 });
 
-test('a published mixed operation with unchanged local bytes and no desktop journal settles', { skip: SKIP }, async (t) => {
+test('a published legacy operation with no retirement proof keeps its WAL', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
   await world.engines[DEVICE_B].configure({ mode: 'bidirectional' });
@@ -190,10 +190,11 @@ test('a published mixed operation with unchanged local bytes and no desktop jour
   assert.equal(applied.status, 'unknown', JSON.stringify(applied));
   world.desktops[DEVICE_A].setItem(settingItem(COLOR, 'amber'));
   assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const before = await world.stateOf(DEVICE_B);
   const recovered = await engine.recover();
-  assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
-  assert.equal(recovered.code, 'remote-superseded');
-  assert.equal((await world.stateOf(DEVICE_B)).operation, null, 'a settled operation must not keep the WAL');
+  assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'recovery-head-changed');
+  assert.equal((await world.stateOf(DEVICE_B)).operation.id, before.operation.id);
 });
 
 test('a wrong passphrase on a fresh device keeps the state file byte-identical', { skip: SKIP }, async (t) => {
