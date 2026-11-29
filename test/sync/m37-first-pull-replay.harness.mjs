@@ -962,6 +962,236 @@ test('a lost authorization reply is recovered with the same writer token and wir
   assert.equal(davWrites(world), writes);
 });
 
+for (const interruption of ['lost-begin-reply', 'token-wal-write']) {
+  test(`a superseded ${interruption} handoff retires its original authorization without applying`, async (t) => {
+    const fixture = await realDesktopFixture(t);
+    const port = fixture.buildPort();
+    const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+    const stateFile = await fileState(world, fixture.files);
+    await publishFile(world, 'first pull\n');
+    const first = engine(world, port, stateFile);
+    const firstPreview = await first.preview({});
+    assert.equal((await first.apply({ revision: firstPreview.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+    const established = await stateFile.read();
+    assert.ok(established.baseRevisionId);
+    assert.ok(established.undo);
+    await publishFile(world, 'old approval\n');
+
+    let lose = interruption === 'lost-begin-reply';
+    let interrupted = false;
+    const begins = [];
+    const retirements = [];
+    const applications = [];
+    const observed = {
+      ...port,
+      async beginSyncAttempt(request) {
+        const result = await port.beginSyncAttempt(request);
+        begins.push({ planRevision: request.planRevision, status: result.status, code: result.code ?? null });
+        if (lose) { lose = false; assert.equal(result.status, 'authorized'); return { status: 'unknown', code: 'reply-lost' }; }
+        return result;
+      },
+      async retireSyncAttempt(attempt) {
+        const durable = await stateFile.read();
+        assert.deepEqual(durable.operation.desktopSyncAttempt, attempt, 'the token must be durable before retirement');
+        assert.equal(durable.operation.desktopDispatch, 'started');
+        retirements.push(attempt);
+        return port.retireSyncAttempt(attempt);
+      },
+      async apply(request) { applications.push(request.planRevision); return port.apply(request); },
+    };
+    const faulty = {
+      read: () => stateFile.read(),
+      withExclusive: (work) => stateFile.withExclusive(work),
+      async write(next) {
+        if (interruption === 'token-wal-write' && (interrupted || next.operation?.desktopSyncAttempt)) {
+          interrupted = true;
+          throw Object.assign(new Error('fixture interrupted state write'), { code: 'EIO' });
+        }
+        return stateFile.write(next);
+      },
+    };
+    const coordinator = engine(world, observed, interruption === 'token-wal-write' ? faulty : stateFile);
+    const preview = await coordinator.preview({});
+    assert.equal(preview.status, 'ready', JSON.stringify(preview));
+    const outcome = await coordinator.apply({ revision: preview.observation.planRevision });
+    assert.notEqual(outcome.status, 'applied', JSON.stringify(outcome));
+    const pending = await stateFile.read();
+    assert.equal(pending.operation.desktopDispatch, 'not-started');
+    assert.equal(pending.operation.desktopSyncAttempt, undefined);
+    assert.equal(applications.length, 0);
+    if (interruption === 'token-wal-write') assert.equal(interrupted, true);
+    const wire = `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`;
+    const attemptFile = join(fixture.files.profileDir, '.dshsync', 'sync-attempt.json');
+    const authorized = JSON.parse(await readFile(attemptFile, 'utf8'));
+    assert.equal(authorized.state, 'authorized');
+    assert.equal(authorized.planRevision, wire);
+
+    const newest = await publishFile(world, 'new server state\n');
+    const rawHead = headBytes(world);
+    const controls = await controlBytes(fixture.files);
+    const writes = davWrites(world);
+    const reopened = await createFileStateStore({ directory: join(fixture.files.root, 'coordinator') });
+    await writeFile(fixture.profileFile, 'local edit after interruption\n');
+    const localChange = await engine(world, observed, reopened).recover();
+    assert.equal(localChange.status, 'blocked', JSON.stringify(localChange));
+    assert.equal(localChange.code, 'recovery-head-changed');
+    assert.equal(begins.length, 1, 'a changed local image must stop before the authorization handoff');
+    assert.equal((await reopened.read()).operation.id, pending.operation.id);
+    assert.equal(JSON.parse(await readFile(attemptFile, 'utf8')).state, 'authorized');
+    assert.equal(applications.length, 0);
+    assert.deepEqual(headBytes(world), rawHead);
+    assert.equal(davWrites(world), writes);
+    await writeFile(fixture.profileFile, 'first pull\n');
+    const lockPath = join(fixture.files.profileDir, '.dshsync', 'package.json.lock');
+    await writeFile(lockPath, `${process.pid}\n`);
+    const blocked = await engine(world, observed, reopened).recover();
+    assert.equal(blocked.status, 'blocked', JSON.stringify(blocked));
+    assert.equal(begins.at(-1).code, 'lock-timeout', JSON.stringify(begins));
+    const retained = await reopened.read();
+    assert.equal(retained.operation.id, pending.operation.id);
+    assert.equal(retained.operation.desktopAttemptId, pending.operation.desktopAttemptId);
+    assert.equal(retained.operation.desktopDispatch, 'not-started');
+    assert.deepEqual(retained.undo, established.undo);
+    assert.equal(retained.baseRevisionId, established.baseRevisionId);
+    assert.equal(applications.length, 0);
+    assert.equal(retirements.length, 0);
+    await rm(lockPath);
+
+    if (interruption === 'token-wal-write') {
+      let failedAgain = false;
+      const faultyAgain = {
+        ...reopened,
+        async write(next) {
+          if (next.operation?.desktopSyncAttempt) {
+            failedAgain = true;
+            throw Object.assign(new Error('fixture retry state write failure'), { code: 'EIO' });
+          }
+          return reopened.write(next);
+        },
+      };
+      const failed = await engine(world, observed, faultyAgain).recover();
+      assert.notEqual(failed.status, 'stale-preview', JSON.stringify(failed));
+      assert.equal(failedAgain, true);
+      assert.equal((await reopened.read()).operation.desktopDispatch, 'not-started');
+      assert.equal(JSON.parse(await readFile(attemptFile, 'utf8')).state, 'authorized');
+      assert.equal(retirements.length, 0, 'failed token persistence must not retire the attempt');
+      assert.equal(applications.length, 0);
+      let failedAfterWrite = false;
+      const uncertainWrite = {
+        ...reopened,
+        async write(next) {
+          const result = await reopened.write(next);
+          if (next.operation?.desktopSyncAttempt && !failedAfterWrite) {
+            failedAfterWrite = true;
+            throw Object.assign(new Error('fixture reply lost after state write'), { code: 'EIO' });
+          }
+          return result;
+        },
+      };
+      const uncertain = await engine(world, observed, uncertainWrite).recover();
+      assert.notEqual(uncertain.status, 'stale-preview', JSON.stringify(uncertain));
+      assert.equal(failedAfterWrite, true);
+      const persisted = await reopened.read();
+      assert.equal(persisted.operation.desktopDispatch, 'started');
+      assert.equal(persisted.operation.desktopSyncAttempt.token, authorized.token);
+      assert.equal(retirements.length, 0, 'an uncertain state write must not retire the attempt');
+      assert.equal(applications.length, 0);
+    }
+    const recovered = await engine(world, observed, reopened).recover();
+    assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+    assert.equal(recovered.code, 'remote-superseded', JSON.stringify(recovered));
+    assert.ok(begins.every((entry) => entry.planRevision === wire), JSON.stringify(begins));
+    assert.equal(applications.length, 0);
+    const retired = JSON.parse(await readFile(attemptFile, 'utf8'));
+    assert.equal(retired.state, 'retired');
+    assert.equal(retired.planRevision, wire);
+    assert.equal(retired.token, authorized.token);
+    assert.equal(retirements.length, 1);
+    const after = await reopened.read();
+    assert.equal(after.operation, null);
+    assert.equal(after.baseRevisionId, established.baseRevisionId);
+    assert.deepEqual(after.undo, established.undo);
+    assert.equal(await readFile(fixture.profileFile, 'utf8'), 'first pull\n');
+    assert.deepEqual(await controlBytes(fixture.files), controls);
+    assert.deepEqual(headBytes(world), rawHead);
+    assert.equal(davWrites(world), writes);
+
+    const fresh = engine(world, observed, reopened);
+    const stale = await fresh.apply({ revision: pending.operation.planRevision });
+    assert.equal(stale.status, 'stale-preview', JSON.stringify(stale));
+    const next = await fresh.preview({});
+    assert.equal(next.status, 'ready', JSON.stringify(next));
+    const applied = await fresh.apply({ revision: next.observation.planRevision });
+    assert.equal(applied.status, 'applied', JSON.stringify(applied));
+    assert.equal((await reopened.read()).baseRevisionId, newest.revision);
+    assert.equal(await readFile(fixture.profileFile, 'utf8'), 'new server state\n');
+    assert.deepEqual(headBytes(world), rawHead);
+    assert.equal(davWrites(world), writes);
+  });
+}
+
+test('a superseded handoff retries a lost acknowledgement without dispatching', async (t) => {
+  const fixture = await realDesktopFixture(t);
+  const port = fixture.buildPort();
+  const world = await setupWorld(t, { desktopB: port, versionA: version, versionB: version });
+  const stateFile = await fileState(world, fixture.files);
+  await publishFile(world, 'first pull\n');
+  const first = engine(world, port, stateFile);
+  const firstPreview = await first.preview({});
+  assert.equal((await first.apply({ revision: firstPreview.observation.planRevision, confirmFirstPull: true })).status, 'applied');
+  const established = await stateFile.read();
+  assert.ok(established.desktopAttemptRelease);
+  assert.ok(established.undo);
+  await publishFile(world, 'old approval\n');
+  let lose = true;
+  let begins = 0;
+  let applies = 0;
+  const observed = {
+    ...port,
+    async acknowledgeSyncAttempt(attempt) {
+      const result = await port.acknowledgeSyncAttempt(attempt);
+      if (lose) { lose = false; assert.equal(result.status, 'acknowledged'); return { status: 'unknown', code: 'reply-lost' }; }
+      return result;
+    },
+    async beginSyncAttempt(request) { begins += 1; return port.beginSyncAttempt(request); },
+    async apply(request) { applies += 1; return port.apply(request); },
+  };
+  const coordinator = engine(world, observed, stateFile);
+  const preview = await coordinator.preview({});
+  assert.equal((await coordinator.apply({ revision: preview.observation.planRevision })).status, 'unknown');
+  const pending = await stateFile.read();
+  assert.equal(pending.operation.desktopDispatch, 'not-started');
+  assert.deepEqual(pending.desktopAttemptRelease, established.desktopAttemptRelease);
+  assert.equal(begins, 0);
+  const newest = await publishFile(world, 'new server state\n');
+  const rawHead = headBytes(world);
+  const controls = await controlBytes(fixture.files);
+  const writes = davWrites(world);
+
+  const recovered = await engine(world, observed, stateFile).recover();
+  assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'remote-superseded');
+  assert.equal(begins, 1);
+  assert.equal(applies, 0);
+  const after = await stateFile.read();
+  assert.equal(after.operation, null);
+  assert.equal(after.baseRevisionId, established.baseRevisionId);
+  assert.deepEqual(after.undo, established.undo);
+  assert.equal(after.desktopAttemptRelease.planRevision, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'first pull\n');
+  assert.deepEqual(await controlBytes(fixture.files), controls);
+  assert.deepEqual(headBytes(world), rawHead);
+  assert.equal(davWrites(world), writes);
+
+  const fresh = engine(world, observed, stateFile);
+  const next = await fresh.preview({});
+  assert.equal(next.status, 'ready', JSON.stringify(next));
+  assert.equal((await fresh.apply({ revision: next.observation.planRevision })).status, 'applied');
+  assert.equal((await stateFile.read()).baseRevisionId, newest.revision);
+  assert.equal(await readFile(fixture.profileFile, 'utf8'), 'new server state\n');
+  assert.equal(davWrites(world), writes);
+});
+
 test('a lost acknowledgement resumes the next pull without replacing its wire identity', async (t) => {
   const fixture = await realDesktopFixture(t);
   const port = fixture.buildPort();

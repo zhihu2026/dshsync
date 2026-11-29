@@ -574,29 +574,48 @@ export function createSyncEngine(ports = {}) {
       && attemptPlanRevision(op).length <= 512;
   }
 
+  async function handoffDesktopAttempt(state, op) {
+    if (op.desktopDispatch !== 'not-started' || op.desktopSyncAttempt !== undefined
+      || !supportsSyncAttempt() || !validPendingHandoff(op)) {
+      return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+    }
+    if (state.desktopAttemptRelease) {
+      const released = await desktop.acknowledgeSyncAttempt(state.desktopAttemptRelease);
+      if (released?.status !== 'acknowledged') return { status: 'unknown', code: 'sync-attempt-release-unverified' };
+      state.desktopAttemptRelease = null;
+      await writeState(state);
+    }
+    const wirePlanRevision = attemptPlanRevision(op);
+    const authorized = await desktop.beginSyncAttempt({ planRevision: wirePlanRevision });
+    if (authorized?.status !== 'authorized' || typeof authorized.token !== 'string') {
+      return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+    }
+    op.desktopSyncAttempt = { planRevision: wirePlanRevision, token: authorized.token };
+    op.desktopDispatch = 'started';
+    state.operation = op;
+    try {
+      await writeState(state);
+    } catch (error) {
+      delete op.desktopSyncAttempt;
+      op.desktopDispatch = 'not-started';
+      throw error;
+    }
+    return null;
+  }
+
   async function writeThroughDesktop(op, request, planRevision, state, replay = false) {
     // The writer receives this call's identity, not just the approved plan.
     const wirePlanRevision = attemptPlanRevision(op) ?? planRevision;
     let result;
     try {
-      if (op.desktopDispatch === 'not-started' && (replay || !supportsSyncAttempt() || !validPendingHandoff(op))) {
+      if (op.desktopDispatch === 'not-started' && replay) {
         return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
       }
       if (!replay && supportsSyncAttempt()) {
-        if (state.desktopAttemptRelease) {
-          const released = await desktop.acknowledgeSyncAttempt(state.desktopAttemptRelease);
-          if (released?.status !== 'acknowledged') return { status: 'unknown', code: 'sync-attempt-release-unverified' };
-          state.desktopAttemptRelease = null;
-          await writeState(state);
-        }
-        const authorized = await desktop.beginSyncAttempt({ planRevision: wirePlanRevision });
-        if (authorized?.status !== 'authorized' || typeof authorized.token !== 'string') {
-          return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
-        }
-        op.desktopSyncAttempt = { planRevision: wirePlanRevision, token: authorized.token };
-        op.desktopDispatch = 'started';
-        state.operation = op;
-        await writeState(state);
+        const pending = await handoffDesktopAttempt(state, op);
+        if (pending) return pending;
+      } else if (op.desktopDispatch === 'not-started') {
+        return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
       }
       result = await desktop.apply({ ...request, planRevision: wirePlanRevision,
         ...(op.desktopSyncAttempt ? { syncAttempt: op.desktopSyncAttempt } : {}) });
@@ -4870,8 +4889,9 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function settleNeverApplied(state, op) {
-    if (typeof op.approvedSnapshotDigest !== 'string' || !op.desktopSyncAttempt
-      || typeof desktop.retireSyncAttempt !== 'function') return null;
+    if (typeof op.approvedSnapshotDigest !== 'string' || typeof desktop.retireSyncAttempt !== 'function') return null;
+    if (!op.desktopSyncAttempt && (op.desktopDispatch !== 'not-started'
+      || !supportsSyncAttempt() || !validPendingHandoff(op) || typeof desktop.status !== 'function')) return null;
     // The observation and capture reject visible effects; only retirement
     // under the writer lock can fence a request that has not entered yet.
     if (typeof desktop.status === 'function') {
@@ -4885,6 +4905,11 @@ export function createSyncEngine(ports = {}) {
     let localNow;
     try { localNow = await captureLocal(); } catch { localNow = null; }
     if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
+    if (!op.desktopSyncAttempt) {
+      let pending;
+      try { pending = await handoffDesktopAttempt(state, op); } catch { return null; }
+      if (pending) return null;
+    }
     let retired;
     try { retired = await desktop.retireSyncAttempt(op.desktopSyncAttempt); } catch { return null; }
     if (retired?.status !== 'retired' || retired.planRevision !== attemptPlanRevision(op)
