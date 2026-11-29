@@ -8,7 +8,7 @@ import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
-import { parseAllDocuments } from './vendor/yaml/dist/index.js'
+import { parseAllDocuments, Parser } from './vendor/yaml/dist/index.js'
 import { normalizeSource, verifyPackageAction } from './provenance.mjs'
 import { stageInstall } from './stage.mjs'
 import { verifyReleaseToolchain } from './toolchain.mjs'
@@ -334,17 +334,102 @@ function normalizeLockfileFileReferences(text, baseDir) {
  * document invalid, and an invalid document never matches.
  */
 function parseLockfileTree(text, baseDir) {
+  return parseLockfileEvidence(text, baseDir)?.tree
+}
+
+function parseLockfileEvidence(text, baseDir) {
   if (typeof text !== 'string' || text.length === 0) return undefined
-  let documents
+  let document
   try {
-    documents = parseAllDocuments(text, { strict: true, uniqueKeys: true })
+    const documents = parseAllDocuments(text, { strict: true, uniqueKeys: true, keepSourceTokens: true })
+    if (documents.length !== 1) return undefined
+    document = documents[0]
   } catch { return undefined }
-  if (documents.length !== 1) return undefined
-  const document = documents[0]
   if (document.errors.length > 0 || document.warnings.length > 0) return undefined
+  const root = document.contents
+  if (root === undefined) return undefined
+  const comments = new Map()
+  const addComment = (path, value) => {
+    if (typeof value !== 'string') return
+    const key = path.join('\u0000')
+    if (!comments.has(key)) comments.set(key, [])
+    comments.get(key).push(value.trim())
+  }
+  const inspectTokenComments = (token, path) => {
+    if (token === null || token === undefined) return
+    const tokens = Array.isArray(token) ? token : [token]
+    for (const item of tokens) {
+      if (item?.type === 'comment') addComment(path, item.source)
+    }
+  }
+  const semanticLabel = (node) => {
+    if (node === null || node === undefined) return String(node)
+    if (node.kind === 'scalar') return `${node.type}:${String(node.value)}`
+    return node.kind
+  }
+  const visit = (node, path) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    inspectTokenComments(node.srcToken?.start, path)
+    inspectTokenComments(node.srcToken?.end, path)
+    if (Array.isArray(node.items)) node.items.forEach((item) => {
+      if (item && typeof item === 'object' && 'key' in item) {
+        const key = String(item.key?.value ?? item.key?.source ?? '')
+        inspectTokenComments(item.srcToken?.start, [...path, key])
+        visit(item.key, [...path, key, '@key'])
+        visit(item.value, [...path, key])
+      } else {
+        visit(item, [...path, `[]:${semanticLabel(item)}`])
+      }
+    })
+    else if (Array.isArray(node.pairs)) node.pairs.forEach((pair) => {
+      const key = String(pair.key?.value ?? '')
+      visit(pair.key, [...path, key, '@key'])
+      visit(pair.value, [...path, key])
+    })
+  }
+  visit(root, [])
+  if (document.commentBefore !== null && document.commentBefore !== undefined) addComment([], document.commentBefore)
+  if (document.comment !== null && document.comment !== undefined) addComment([], document.comment)
   let value
   try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
-  return lockfileNode(value, baseDir)
+  return { tree: lockfileNode(value, baseDir), comments }
+}
+
+function lockfileEvidenceComments(evidence) {
+  const comments = new Map()
+  for (const [path, values] of evidence.comments) {
+    comments.set(path, [...values].sort())
+  }
+  return comments
+}
+
+/**
+ * Remove YAML comments using the parser's own token offsets. The canonical
+ * base given to pnpm must keep the approved structure byte-for-byte; only the
+ * comment tokens the parser identified are cut out.
+ */
+function stripLockfileComments(text) {
+  if (typeof text !== 'string') return text
+  const ranges = []
+  const visit = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (Array.isArray(node)) { node.forEach(visit); return }
+    if (node.type === 'comment') {
+      ranges.push([node.offset, node.offset + String(node.source ?? '').length])
+      return
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (key === 'type' || key === 'source' || key === 'offset') continue
+      if (Array.isArray(child)) child.forEach(visit)
+      else if (child !== null && typeof child === 'object') visit(child)
+    }
+  }
+  for (const token of new Parser().parse(text)) visit(token)
+  if (ranges.length === 0) return text
+  ranges.sort((left, right) => right[0] - left[0])
+  let stripped = text
+  for (const [start, end] of ranges) stripped = `${stripped.slice(0, start)}${stripped.slice(end)}`
+  return stripped
 }
 
 function lockfileNode(value, baseDir) {
@@ -388,10 +473,25 @@ function lockfileTreesMatch(left, right) {
 }
 
 function lockfileNodeKey(node) {
-  if (node.kind === 'scalar') return node.value
-  if (node.kind === 'null') return 'null'
+  if (node.kind === 'scalar') return `${node.type}:${String(node.value)}`
   if (node.kind === 'seq') return `seq(${node.items.map(lockfileNodeKey).join(',')})`
   return `map(${[...node.children.keys()].sort().join(',')})`
+}
+
+function lockfileEvidenceMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir } = {}) {
+  if (typeof actualText !== 'string' || typeof expectedText !== 'string') return false
+  const actual = parseLockfileEvidence(actualText, actualBaseDir)
+  const expected = parseLockfileEvidence(expectedText, expectedBaseDir)
+  if (actual === undefined || expected === undefined) return false
+  if (!lockfileTreesMatch(actual.tree, expected.tree)) return false
+  const actualComments = lockfileEvidenceComments(actual)
+  const expectedComments = lockfileEvidenceComments(expected)
+  if (actualComments.size !== expectedComments.size) return false
+  for (const [path, values] of expectedComments) {
+    const other = actualComments.get(path)
+    if (other === undefined || other.length !== values.length || other.some((value, index) => value !== values[index])) return false
+  }
+  return true
 }
 
 /**
@@ -404,10 +504,7 @@ function lockfileNodeKey(node) {
 export function desktopLockfileMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir, dependencyTransitionApproved = false } = {}) {
   if (typeof actualText !== 'string' || typeof expectedText !== 'string') return false
   if (!dependencyTransitionApproved) return actualText === expectedText
-  const actual = parseLockfileTree(actualText, actualBaseDir)
-  const expected = parseLockfileTree(expectedText, expectedBaseDir)
-  if (actual === undefined || expected === undefined) return false
-  return lockfileTreesMatch(actual, expected)
+  return lockfileEvidenceMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir })
 }
 
 function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {}, controlBaseDir, expectedLockBaseDir, dependencyTransitionApproved = false } = {}) {
@@ -3200,49 +3297,6 @@ export function createDesktopTransaction(options = {}) {
     return states
   }
 
-  function stripLockfileComments(text) {
-    if (typeof text !== 'string') return text
-    return text.split('\n').map((line) => {
-      let quote = null
-      let escaped = false
-      for (let index = 0; index < line.length; index += 1) {
-        const char = line[index]
-        if (quote === '"' && escaped) { escaped = false; continue }
-        if (quote === '"' && char === '\\') { escaped = true; continue }
-        if ((char === '"' || char === "'") && (quote === null || quote === char)) {
-          quote = quote === null ? char : null
-          continue
-        }
-        if (char !== '#' || quote !== null) continue
-        if (index === 0 || /\s/.test(line[index - 1])) return line.slice(0, index).trimEnd()
-        break
-      }
-      return line
-    }).join('\n')
-  }
-
-  function lockfileComments(text) {
-    if (typeof text !== 'string') return undefined
-    const comments = []
-    for (const line of text.split('\n')) {
-      let quote = null
-      let escaped = false
-      for (let index = 0; index < line.length; index += 1) {
-        const char = line[index]
-        if (quote === '"' && escaped) { escaped = false; continue }
-        if (quote === '"' && char === '\\') { escaped = true; continue }
-        if ((char === '"' || char === "'") && (quote === null || quote === char)) {
-          quote = quote === null ? char : null
-          continue
-        }
-        if (char !== '#' || quote !== null) continue
-        if (index === 0 || /\s/.test(line[index - 1])) comments.push(line.slice(index).trim())
-        break
-      }
-    }
-    return comments.sort().join('\n')
-  }
-
   function lockfileBytesMatch(actual, expected, baseDir) {
     if (typeof actual !== 'string' || typeof expected !== 'string') return false
     return normalizeLockfileFileReferences(actual, baseDir) === normalizeLockfileFileReferences(expected, baseDir)
@@ -3255,10 +3309,7 @@ export function createDesktopTransaction(options = {}) {
     // A Host that rewrites the lockfile may reorder an already approved
     // dependency map. Only an approved state gets this tolerance, and every
     // comment plus the typed YAML meaning must still be identical.
-    return lockfileComments(actual) === lockfileComments(expected)
-      && desktopLockfileMatches(actual, expected, {
-        actualBaseDir: baseDir, expectedBaseDir: baseDir, dependencyTransitionApproved: true,
-      })
+    return lockfileEvidenceMatches(actual, expected, { actualBaseDir: baseDir, expectedBaseDir: baseDir })
   }
 
   function lockfileStateMatches(actual, actualMode, state, baseDir) {
@@ -3316,7 +3367,7 @@ export function createDesktopTransaction(options = {}) {
 
   async function liveRollback({ journal, plan, beforeInventory, evidence, reason }) {
     let rollbackEvidence
-    try { rollbackEvidence = await inverseEvidenceStates(journal, plan) } catch { return await holdInverse(journal, 'the lockfile evidence could not be read before the inverse') }
+    try { rollbackEvidence = await inverseEvidenceStates(journal, plan) } catch (error) { return await holdInverse(journal, `the lockfile evidence could not be read before the inverse: ${String(error.message ?? error)}`) }
     if (rollbackEvidence.failed !== undefined) return await holdInverse(journal, rollbackEvidence.failed)
     const conflict = await independentLockfileEdit(journal, plan, rollbackEvidence)
     if (conflict !== undefined) return await holdInverse(journal, conflict)

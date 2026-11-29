@@ -105,6 +105,36 @@ test('a pnpm peer dependency sequence is a genuine lockfile shape', () => {
   assert.equal(desktopLockfileMatches(moved, peer, options), false)
 })
 
+test('an approved dependency transition compares parsed inline comments and typed sequence items', () => {
+  const apostrophe = [
+    "lockfileVersion: '9.0'",
+    'packages:',
+    '',
+    "  new@file:../archives'lab/new-2.0.0.tgz:",
+    "    resolution: {tarball: file:../archives'lab/new-2.0.0.tgz}",
+    '',
+  ].join('\n')
+  const commented = apostrophe.replace(
+    "    resolution: {tarball: file:../archives'lab/new-2.0.0.tgz}",
+    "    resolution: {tarball: file:../archives'lab/new-2.0.0.tgz} # independent inline note",
+  )
+  const typedSequence = [
+    "lockfileVersion: '9.0'",
+    'snapshots:',
+    '',
+    '  peer-top@1.0.0:',
+    '    transitivePeerDependencies:',
+    '      - peer-provider',
+    '      - peer-provider',
+    '',
+  ].join('\n')
+  const changedSequence = typedSequence.replace('      - peer-provider', '      - false')
+  const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
+  assert.equal(desktopLockfileMatches(commented, apostrophe, options), false)
+  assert.equal(desktopLockfileMatches(typedSequence, typedSequence, options), true)
+  assert.equal(desktopLockfileMatches(changedSequence, typedSequence, options), false)
+})
+
 test('a malformed lockfile never matches, not even against itself', () => {
   const malformed = lockfileText.replace('  autoInstallPeers: false', '   autoInstallPeers: false')
   const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
@@ -153,6 +183,27 @@ test('an independent lockfile edit is preserved, the journal is kept and no inve
   assert.match(await readFile(lockPath(fixture), 'utf8'), /autoInstallPeers: true/)
   const journal = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'transaction.json'), 'utf8'))
   assert.equal(journal.state, 'rollback-failed')
+  assert.equal(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8').then(() => true, () => false), false)
+})
+
+test('a successful install never binds an after-image edit as ordinary proof', async () => {
+  const fixture = await makeFixture()
+  const host = makeLiveHost(fixture)
+  const install = host.pluginManager.installBundle.bind(host.pluginManager)
+  host.pluginManager.installBundle = async (...args) => {
+    const result = await install(...args)
+    const before = await readFile(lockPath(fixture), 'utf8')
+    const after = before.replace("lockfileVersion: '9.0'\n", "lockfileVersion: '9.0' # independent inline note\n")
+    assert.notEqual(before, after)
+    await writeFile(lockPath(fixture), after)
+    return result
+  }
+  const tx = await createTransaction(fixture, { host })
+  const applied = await tx.apply(await installRequest(fixture, 'after-image-inline-comment'))
+  assert.equal(applied.status, 'needs-attention', JSON.stringify(applied))
+  assert.equal(applied.code, 'control-file-independent-edit')
+  assert.equal(host.calls.some((call) => call.method === 'removeBundle'), false, JSON.stringify(host.calls))
+  assert.match(await readFile(lockPath(fixture), 'utf8'), /# independent inline note/)
   assert.equal(await readFile(join(fixture.profileDir, '.dshsync', 'last-committed.json'), 'utf8').then(() => true, () => false), false)
 })
 
