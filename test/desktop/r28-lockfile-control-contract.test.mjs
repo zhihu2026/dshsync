@@ -69,7 +69,14 @@ test('an approved dependency transition compares the lockfile by its YAML path',
   assert.equal(desktopLockfileMatches(moved, lockfileText, { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }), false)
 })
 
+test('an approved dependency transition preserves YAML scalar types and comments', () => {
+  const typed = lockfileText.replace('  autoInstallPeers: false\n', '  autoInstallPeers: "false"\n')
+  const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
+  assert.equal(desktopLockfileMatches(typed, lockfileText, options), false)
+})
+
 test('a pnpm peer dependency sequence is a genuine lockfile shape', () => {
+
   const peer = [
     "lockfileVersion: '9.0'",
     '',

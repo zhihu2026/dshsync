@@ -150,8 +150,9 @@ export async function stageInstall({
   profileDir, stageRoot, pnpmPath, runner, fingerprintPackage, timeoutMs,
   installPlans, removePlans = [], manifestText, requestedApprovals = [],
   baseLockfileText, baseLockfileProvided = false, baseWorkspaceText, baseWorkspaceProvided = false,
+  refreshInstall = false,
 }) {
-  if (installPlans.length === 0 && removePlans.length === 0) {
+  if (installPlans.length === 0 && removePlans.length === 0 && !refreshInstall) {
     return { ok: true, installPlans, evidence: [], approvals: [], textChanged: false }
   }
   const currentManifest = await optionalText(join(profileDir, 'package.json'))
