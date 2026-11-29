@@ -1424,6 +1424,71 @@ section is carried from reviewer-q's independent verification of product
 `39dbf29`; a new real Host smoke was not run for this offline-undo change.
 M6's pending recovery gate remains separate.
 
+## M14 — the dedicated stage parent of an exact registry install
+
+An exact registry install stages into a dedicated stage parent: a throwaway
+copy of the profile is resolved there first, and the live profile is only
+touched once the staged tree, the bundle declaration and the full content
+fingerprint all verify. The caller may hand over a path whose own directory
+does not exist yet — production supplies `join(stateDir, 'stage')` under the
+plugin state directory — and `mkdtemp` then failed with ENOENT.
+
+The throw happened inside `stageInstall`, before the transaction journal was
+written, so it escaped `apply` and reached the sync layer as a persistent
+`unexpected` outcome instead of a typed failure.
+
+### RED
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 6
+# pass 0
+# fail 6
+```
+
+The stack names the boundary exactly:
+
+```
+error: "ENOENT: no such file or directory, mkdtemp '.../home/state/stage/dshsync-stage-NOP40L'"
+stack:
+  async withStageDirectory (src/desktop/util.mjs:79:21)
+  async stageInstall (src/desktop/stage.mjs:168:10)
+  async liveApply (src/desktop/transaction.mjs:2620:21)
+```
+
+### The fix
+
+`ensureStageRoot()` creates the stage parent privately (0700) before the
+first throwaway copy; an existing parent keeps its own mode and owner. A
+parent that cannot become a directory is reported as a typed `install-failed`
+result with `targetUntouched`, so no filesystem error escapes the
+transaction and the profile stays untouched.
+
+### GREEN
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 6
+# pass 6
+# fail 0
+
+node --test test/desktop/*.test.mjs
+# tests 503
+# pass 503
+# fail 0
+```
+
+The six cases cover: the exact registry install through a stage parent that
+does not exist yet; the private (0700) parent and the cleanup of every
+throwaway copy; the preserved order of the unrelated bundles; a failed
+install that writes nothing; an unusable stage parent that fails without
+touching the profile; and the real registry package `@tt-a1i/archify-dsh`
+at `1.1.0` installed exactly through the bundled pnpm.
+
+The fixture's lockfile serializer now quotes a scoped package name the way
+pnpm does (`'@tt-a1i/archify-dsh':`); a plain YAML scalar cannot start with
+`@`, so the unquoted form made the lockfile evidence unparseable.
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is
