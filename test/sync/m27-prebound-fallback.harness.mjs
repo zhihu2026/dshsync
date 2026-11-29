@@ -119,7 +119,11 @@ async function bindRecord(t, shape) {
 
   op.desktopTransactionId = committedId;
   op.desktopIdentitySource = 'writer';
-  if (shape.legacy) op.desktopAttemptId = undefined;
+  if (shape.legacy) {
+    op.desktopAttemptId = undefined;
+    op.desktopSyncAttempt = undefined;
+    op.desktopDispatch = undefined;
+  }
   op.desktopRawAfterDigest = shape.after === 'live' ? localDigest : (shape.after ?? null);
   if (shape.before === 'approved') op.desktopRawBeforeDigest = op.approvedTransactionDigest;
   else if (shape.before !== undefined) op.desktopRawBeforeDigest = shape.before;

@@ -10,9 +10,11 @@ import { chmod, mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/pro
 import { join } from 'node:path';
 import * as snapshot from '../../src/snapshot/index.mjs';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
+import { createSyncEngine } from '../../src/sync/engine.mjs';
+import { createFileStateStore } from '../../src/sync/state.mjs';
 import { createTransaction, makeFixture, makeLiveHost } from '../desktop/helpers.mjs';
 import { fileItem, orderItem } from './helpers/items.mjs';
-import { DEVICE_A as A, DEVICE_B as B, setupWorld } from './helpers/world.mjs';
+import { DEVICE_A as A, DEVICE_B as B, setupWorld, SYNC_MODULES } from './helpers/world.mjs';
 
 const version = '0.2.2-rc.5';
 const ARCHIFY = '@tt-a1i/archify-dsh';
@@ -131,6 +133,59 @@ test('a follower installs the exact registry package into a stage parent that do
   const info = await stat(fixture.stageRoot);
   assert.equal(info.mode & 0o777, 0o700);
   assert.deepEqual(await readdir(fixture.stageRoot), []);
+});
+
+test('a verified registry-install rollback resumes the original follower plan', async (t) => {
+  const { fixture, host, port } = await followerFixture(t);
+  const world = await setupWorld(t, { desktopB: port });
+  await joinAsFollower(world);
+  const stateStore = await createFileStateStore({ directory: join(fixture.root, 'coordinator') });
+  await stateStore.write(await world.states[B].read());
+  await publishArchify(world, fixture);
+  const makeEngine = () => createSyncEngine({
+    plan: SYNC_MODULES.PLAN_PORT, snapshots: SYNC_MODULES.SNAPSHOT_PORT, documents: SYNC_MODULES.DOCUMENTS_PORT,
+    store: world.stores[B], peers: world.peerRegistries[B], stateStore, desktop: port,
+    deviceId: B, vaultId: world.vaultId, dshVersion: version, passphraseProvider: async () => world.passphrase, now: world.clock,
+  });
+  const controls = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.patch.yml'];
+  const beforeControls = await Promise.all(controls.map((name) => readFile(join(fixture.profileDir, name))));
+  const before = await stateStore.read();
+  const headPath = `/dshsync/v1/${world.vaultId}/snapshots/head.json`;
+  const rawHead = world.server.read(headPath);
+  const writes = world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'LOCK', 'UNLOCK']);
+  host.state.failVerify = true;
+  const coordinator = makeEngine();
+  const preview = await coordinator.preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const first = await coordinator.apply({ revision: preview.observation.planRevision });
+  assert.equal(first.status, 'unknown', JSON.stringify(first));
+  assert.equal(existsSync(join(fixture.profileDir, 'node_modules', ARCHIFY)), false);
+  assert.deepEqual(await Promise.all(controls.map((name) => readFile(join(fixture.profileDir, name)))), beforeControls);
+  const pending = await stateStore.read();
+  assert.ok(pending.operation);
+  assert.equal(pending.baseRevisionId, before.baseRevisionId);
+  assert.deepEqual(pending.undo, before.undo);
+  const attempt = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'sync-attempt.json'), 'utf8'));
+  const rollback = JSON.parse(await readFile(join(fixture.profileDir, '.dshsync', 'last-rollback.json'), 'utf8'));
+  assert.equal(attempt.state, 'rolled-back');
+  assert.equal(rollback.state, 'rolled-back');
+  assert.equal(rollback.verification.ok, true);
+  assert.equal(rollback.planRevision, `${pending.operation.planRevision}#${pending.operation.desktopAttemptId}`);
+  assert.equal(rollback.syncAttemptExecutionId, attempt.executionId);
+  assert.ok(host.calls.some((call) => call.method === 'installBundle'));
+  assert.ok(host.calls.some((call) => call.method === 'removeBundle'));
+  host.state.failVerify = false;
+
+  const recovered = await makeEngine().recover();
+  assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
+  const installed = JSON.parse(await readFile(join(fixture.profileDir, 'node_modules', ARCHIFY, 'package.json'), 'utf8'));
+  assert.equal(installed.name, ARCHIFY);
+  assert.equal(installed.version, ARCHIFY_VERSION);
+  const after = await stateStore.read();
+  assert.equal(after.operation, null);
+  assert.equal(after.baseRevisionId, (await world.stores[B].readHead()).head.revision);
+  assert.deepEqual(world.server.read(headPath), rawHead);
+  assert.equal(world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'LOCK', 'UNLOCK']), writes);
 });
 
 test('a follower reports a typed refusal when the stage parent cannot hold the copy', async (t) => {

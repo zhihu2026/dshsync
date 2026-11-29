@@ -416,7 +416,7 @@ test('an independent local attempt is never claimed by the coordinator', async (
   assert.ok(before.operation, 'the coordinator keeps its operation');
 
   // An independent call that carries a different wire identity.
-  const independent = await port.apply({ ...capturedRequest, planRevision: 'independent-approved-plan' });
+  const independent = await port.apply({ ...capturedRequest, planRevision: 'independent-approved-plan', syncAttempt: undefined });
   assert.equal(independent.status, 'restart-pending', JSON.stringify(independent));
   const journal = (await transaction.status()).transaction;
   assert.equal(journal.planRevision, 'independent-approved-plan');

@@ -53,6 +53,20 @@ export async function readRecord(profileDir, kind) {
   }
 }
 
+export async function readRecordEvidence(profileDir, kind) {
+  const text = await optionalText(recordPath(profileDir, kind))
+  if (text === undefined) return { record: null, invalid: false }
+  try {
+    const record = JSON.parse(text)
+    if (!record || typeof record !== 'object' || Array.isArray(record) || record.schema !== TRANSACTION_SCHEMA) {
+      return { record: null, invalid: true }
+    }
+    return { record, invalid: false }
+  } catch {
+    return { record: null, invalid: true }
+  }
+}
+
 export async function writeRecord(profileDir, kind, record) {
   await ensurePrivateDirectory(transactionDirectory(profileDir), 0o700)
   await writeFileAtomic(recordPath(profileDir, kind), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
@@ -60,6 +74,30 @@ export async function writeRecord(profileDir, kind, record) {
 
 export async function removeRecord(profileDir, kind) {
   await rm(recordPath(profileDir, kind), { force: true })
+}
+
+export async function readSyncAttempt(profileDir) {
+  const text = await optionalText(recordPath(profileDir, 'sync-attempt'))
+  if (text === undefined) return { attempt: null, invalid: false }
+  try {
+    const attempt = JSON.parse(text)
+    if (attempt?.schema !== TRANSACTION_SCHEMA || attempt.version !== 1
+      || typeof attempt.planRevision !== 'string' || attempt.planRevision.length === 0 || attempt.planRevision.length > 512
+      || typeof attempt.token !== 'string' || !/^[0-9a-f-]{36}$/.test(attempt.token)
+      || !['authorized', 'running', 'effect-possible', 'rolled-back', 'retired', 'acknowledged'].includes(attempt.state)
+      || (attempt.executionId !== undefined && (typeof attempt.executionId !== 'string' || !/^[0-9a-f-]{36}$/.test(attempt.executionId)))
+      || (attempt.state === 'rolled-back' && (typeof attempt.executionId !== 'string'
+        || typeof attempt.rollbackTransactionId !== 'string' || attempt.rollbackTransactionId.length === 0))) {
+      return { attempt: null, invalid: true }
+    }
+    return { attempt, invalid: false }
+  } catch {
+    return { attempt: null, invalid: true }
+  }
+}
+
+export async function writeSyncAttempt(profileDir, attempt) {
+  await writeRecord(profileDir, 'sync-attempt', { ...attempt, schema: TRANSACTION_SCHEMA, version: 1 })
 }
 
 

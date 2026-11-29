@@ -63,8 +63,15 @@ else
   archive_pinned_snapshot
 fi
 git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mjs | tar -x -C "$HARNESS"
+# Exercise the candidate writer protocol against the pinned Desktop baseline.
+# Explicit M5 overrides remain a way to test a different writer unchanged.
+if [ -z "${M5_SHA:-}" ] && [ -z "${M5_WORKTREE:-}" ]; then
+  cp "$ROOT/src/desktop/transaction.mjs" "$ROOT/src/desktop/journal.mjs" "$HARNESS/src/desktop/"
+fi
+git -C "$ROOT" show 03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833:src/sync/engine.mjs > "$HARNESS/src/sync/engine-legacy.mjs"
+export DSHSYNC_M16_LEGACY_ENGINE="$HARNESS/src/sync/engine-legacy.mjs"
 
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
-node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs test/sync/m33-publish-identity.harness.mjs test/sync/m34-publish-evidence.harness.mjs test/sync/m35-unknown-outcome.harness.mjs test/sync/m36-follower-stage-root.harness.mjs
+node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs test/sync/m33-publish-identity.harness.mjs test/sync/m34-publish-evidence.harness.mjs test/sync/m35-unknown-outcome.harness.mjs test/sync/m36-follower-stage-root.harness.mjs test/sync/m37-first-pull-replay.harness.mjs

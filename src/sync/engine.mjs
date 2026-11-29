@@ -7,7 +7,7 @@ import {
   normalizeSettings,
   DEFAULT_SETTINGS,
 } from './settings.mjs';
-import { createInitialState, normalizeState } from './state.mjs';
+import { createInitialState, normalizeState, withStateExclusive } from './state.mjs';
 import {
   OMISSION_SUBJECT,
   isKnownOmissionSubject,
@@ -297,7 +297,18 @@ export function createSyncEngine(ports = {}) {
   let lastPreview = null;
   let lastOverrides = [];
   function exclusive(work) {
-    const run = tail.then(work, work);
+    const guarded = async () => {
+      try { return await withStateExclusive(stateStore, work); } catch (error) {
+        if (error?.code === 'STATE_BUSY') {
+          return { status: 'blocked', code: 'coordinator-busy', message: '另一个同步操作正在使用本机状态，请稍后重试。' };
+        }
+        if (error?.code === 'STATE_LOCK_UNSUPPORTED' || error?.code === 'STATE_LOCK_INVALID') {
+          return { status: 'blocked', code: 'coordinator-lock-unavailable', message: '无法安全锁定本机同步状态。' };
+        }
+        throw error;
+      }
+    };
+    const run = tail.then(guarded, guarded);
     tail = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -318,6 +329,12 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function writeState(state) {
+    if (state.operation === null) {
+      const previous = await stateStore.read();
+      if (previous.operation?.desktopSyncAttempt) {
+        state.desktopAttemptRelease = previous.operation.desktopSyncAttempt;
+      }
+    }
     return stateStore.write(normalizeState(state));
   }
 
@@ -536,6 +553,11 @@ export function createSyncEngine(ports = {}) {
    * same plan and the same semantic digests — cannot be mistaken for this
    * operation's transaction.
    */
+  function supportsSyncAttempt() {
+    return typeof desktop.beginSyncAttempt === 'function'
+      && typeof desktop.retireSyncAttempt === 'function' && typeof desktop.acknowledgeSyncAttempt === 'function';
+  }
+
   function attemptPlanRevision(op) {
     if (!op || typeof op !== 'object') return null;
     const attempt = typeof op.desktopAttemptId === 'string' && op.desktopAttemptId.length > 0
@@ -546,12 +568,57 @@ export function createSyncEngine(ports = {}) {
     return `${op.planRevision}#${attempt}`;
   }
 
-  async function writeThroughDesktop(op, request, planRevision) {
+  function validPendingHandoff(op) {
+    return typeof op?.planRevision === 'string' && op.planRevision.length > 0
+      && typeof op.desktopAttemptId === 'string' && /^attempt-[0-9a-f-]{36}$/.test(op.desktopAttemptId)
+      && attemptPlanRevision(op).length <= 512;
+  }
+
+  async function handoffDesktopAttempt(state, op) {
+    if (op.desktopDispatch !== 'not-started' || op.desktopSyncAttempt !== undefined
+      || !supportsSyncAttempt() || !validPendingHandoff(op)) {
+      return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+    }
+    if (state.desktopAttemptRelease) {
+      const released = await desktop.acknowledgeSyncAttempt(state.desktopAttemptRelease);
+      if (released?.status !== 'acknowledged') return { status: 'unknown', code: 'sync-attempt-release-unverified' };
+      state.desktopAttemptRelease = null;
+      await writeState(state);
+    }
+    const wirePlanRevision = attemptPlanRevision(op);
+    const authorized = await desktop.beginSyncAttempt({ planRevision: wirePlanRevision });
+    if (authorized?.status !== 'authorized' || typeof authorized.token !== 'string') {
+      return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+    }
+    op.desktopSyncAttempt = { planRevision: wirePlanRevision, token: authorized.token };
+    op.desktopDispatch = 'started';
+    state.operation = op;
+    try {
+      await writeState(state);
+    } catch (error) {
+      delete op.desktopSyncAttempt;
+      op.desktopDispatch = 'not-started';
+      throw error;
+    }
+    return null;
+  }
+
+  async function writeThroughDesktop(op, request, planRevision, state, replay = false) {
     // The writer receives this call's identity, not just the approved plan.
     const wirePlanRevision = attemptPlanRevision(op) ?? planRevision;
     let result;
     try {
-      result = await desktop.apply({ ...request, planRevision: wirePlanRevision });
+      if (op.desktopDispatch === 'not-started' && replay) {
+        return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+      }
+      if (!replay && supportsSyncAttempt()) {
+        const pending = await handoffDesktopAttempt(state, op);
+        if (pending) return pending;
+      } else if (op.desktopDispatch === 'not-started') {
+        return { status: 'unknown', code: 'sync-attempt-authorization-unverified' };
+      }
+      result = await desktop.apply({ ...request, planRevision: wirePlanRevision,
+        ...(op.desktopSyncAttempt ? { syncAttempt: op.desktopSyncAttempt } : {}) });
     } catch (error) {
       result = { status: 'unknown', code: describeError(error).code };
     }
@@ -1910,6 +1977,7 @@ export function createSyncEngine(ports = {}) {
       phase: 'prepared',
       planRevision: planObject.revision,
       desktopAttemptId: `attempt-${randomUUID()}`,
+      ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
       mode,
       categories: Array.isArray(categories) ? [...categories] : null,
       excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
@@ -2244,7 +2312,7 @@ export function createSyncEngine(ports = {}) {
       op.phase = 'local-pending';
       state.operation = op;
       await writeState(state);
-      const applied = await writeThroughDesktop(op, desktopRequest, planObject.revision);
+      const applied = await writeThroughDesktop(op, desktopRequest, planObject.revision, state);
       if (op.desktopTransactionId) {
         state.operation = op;
         await writeState(state);
@@ -2768,10 +2836,69 @@ export function createSyncEngine(ports = {}) {
     return isLegacyBoundRecord(op);
   }
 
-  async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase }) {
+  async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase, replayPhase = null }) {
     const status = result?.status;
     const transaction = transactionFromResult(result);
     const preDigest = localDigest(planObject, context.local);
+    const replayRefusal = replayPhase !== null && status === 'rejected';
+    const refusalCode = typeof result?.code === 'string' ? result.code : null;
+    if (replayPhase === null && status === 'rejected' && op.desktopSyncAttempt) {
+      let retired = null;
+      try { retired = await desktop.retireSyncAttempt(op.desktopSyncAttempt); } catch { retired = null; }
+      if (retired?.status !== 'retired' || retired.planRevision !== attemptPlanRevision(op)
+        || retired.planRevision !== op.desktopSyncAttempt.planRevision || retired.token !== op.desktopSyncAttempt.token) {
+        op.phase = 'local-unknown';
+        op.reason = refusalCode ?? 'apply-outcome-unknown';
+        op.transaction = { state: 'unknown', reason: op.reason, restartRequired: false };
+        state.operation = op;
+        return { status: 'unknown', code: 'desktop-transaction-unverified',
+          message: '本机写入被拒绝，但无法确认该写入没有生效，保持待核对记录。',
+          pending: sanitizePending(op), transaction: op.transaction, refusals: sanitizeRefusals(result?.refusals) };
+      }
+    }
+    const driftRefusal = new Set(['plan-mismatch', 'local-changed-after-approval', 'sync-attempt-retired']).has(refusalCode);
+    let replayAbsenceProven = false;
+    if (replayRefusal && driftRefusal && op.desktopSyncAttempt
+      && typeof desktop.status === 'function' && typeof desktop.retireSyncAttempt === 'function') {
+      let before = null;
+      let observedStatus = null;
+      try { before = await captureLocal(); } catch { before = null; }
+      if (before && fullSnapshotDigest(before) === op.approvedSnapshotDigest) {
+        try { observedStatus = await desktop.status(); } catch { observedStatus = null; }
+        if (statusWithoutActiveTransaction(observedStatus) && !statusShowsThisCallCommitted(observedStatus, op)) {
+          let retired = null;
+          try { retired = await desktop.retireSyncAttempt(op.desktopSyncAttempt); } catch { retired = null; }
+          if (retired?.status === 'retired' && retired.planRevision === attemptPlanRevision(op)
+            && retired.planRevision === op.desktopSyncAttempt.planRevision && retired.token === op.desktopSyncAttempt.token) {
+            let after = null;
+            try { after = await captureLocal(); } catch { after = null; }
+            replayAbsenceProven = Boolean(after && fullSnapshotDigest(after) === op.approvedSnapshotDigest);
+          }
+        }
+      }
+    }
+    if (replayRefusal && !replayAbsenceProven) {
+      // A replay refusal only proves that this new call did not write. Lock
+      // contention, a pending journal, and every other unclassified refusal
+      // provide no proof about the earlier attempt, so retain its WAL and
+      // original uncertainty. Only a drift refusal with fresh, stable
+      // evidence about the original attempt may take the clean reset path.
+      const reason = typeof op.reason === 'string' && op.reason.length > 0 ? op.reason : (refusalCode ?? 'apply-outcome-unknown');
+      const preservedPhase = ['remote-committed', 'local-pending', 'local-unknown'].includes(replayPhase)
+        ? replayPhase
+        : 'local-unknown';
+      op.phase = preservedPhase;
+      op.transaction = { state: 'unknown', reason, restartRequired: false };
+      state.operation = op;
+      return {
+        status: 'unknown',
+        code: 'desktop-transaction-unverified',
+        message: '本机写入被拒绝，但无法证明上一次写入未发生，保持待核对记录。',
+        pending: sanitizePending(op),
+        transaction: op.transaction,
+        refusals: sanitizeRefusals(result?.refusals),
+      };
+    }
 
     if (status === 'applied' || status === 'committed') {
       if (typeof op.desktopRawAfterDigest !== 'string' && typeof desktop.localDigest === 'function') {
@@ -3386,6 +3513,7 @@ export function createSyncEngine(ports = {}) {
           phase: 'local-pending',
           planRevision: record.planRevision,
           desktopAttemptId: `attempt-${randomUUID()}`,
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: null,
           categories: null,
           excludedKeys: [],
@@ -3427,7 +3555,7 @@ export function createSyncEngine(ports = {}) {
           affected: affectedSet(undoResult.actions, local),
           retain: [],
           blobs: blobMapFromRecord(record),
-        }, record.planRevision);
+        }, record.planRevision, state);
         if (operation.desktopTransactionId) {
           state.operation = operation;
           await writeState(state);
@@ -3583,6 +3711,7 @@ export function createSyncEngine(ports = {}) {
           phase: 'local-pending',
           planRevision: planObject.revision,
           desktopAttemptId: `attempt-${randomUUID()}`,
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: 'follow-server',
           categories: Array.isArray(categories) ? [...categories] : null,
           excludedKeys: (planObject.excluded ?? []).map((entry) => entry.key),
@@ -3628,7 +3757,7 @@ export function createSyncEngine(ports = {}) {
           affected: affectedSet(localActions, recheck.local),
           retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
           blobs: recheck.remote.snapshot?.blobs ?? null,
-        }, planObject.revision);
+        }, planObject.revision, state);
         if (operation.desktopTransactionId) {
           state.operation = operation;
           await writeState(state);
@@ -3767,6 +3896,7 @@ export function createSyncEngine(ports = {}) {
         const operation = {
           id: `op-${randomUUID()}`, kind: 'restoreUndo', vaultId, deviceId, phase: 'local-pending', planRevision: entry.planRevision,
           desktopAttemptId: `attempt-${randomUUID()}`,
+          ...(supportsSyncAttempt() ? { desktopDispatch: 'not-started' } : {}),
           mode: null, categories: null, excludedKeys: [],
           localDshVersion: local.dshVersion,
           approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, approvedTransactionDigest: typeof desktop.localDigest === 'function' ? beforeDigest : null,
@@ -3783,7 +3913,7 @@ export function createSyncEngine(ports = {}) {
         const applied = await writeThroughDesktop(operation, {
           planRevision: entry.planRevision, expectedLocalDigest: beforeDigest, approvedSnapshotDigest, approvedLocalDigest: approvedSemanticDigest, expectedAfterSnapshotDigest,
           dshVersion: local.dshVersion, actions: undoResult.actions, affected: affectedSet(undoResult.actions, local), retain: [], blobs: blobMapFromRecord(entry),
-        }, entry.planRevision);
+        }, entry.planRevision, state);
         if (operation.desktopTransactionId) {
           state.operation = operation;
           await writeState(state);
@@ -4759,10 +4889,11 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function settleNeverApplied(state, op) {
-    if (typeof op.approvedSnapshotDigest !== 'string') return null;
-    // The Desktop observation comes first. A commit that lands after it is
-    // seen by the capture below, and a commit that already landed is seen by
-    // the observation itself; neither may be reported as "never applied".
+    if (typeof op.approvedSnapshotDigest !== 'string' || typeof desktop.retireSyncAttempt !== 'function') return null;
+    if (!op.desktopSyncAttempt && (op.desktopDispatch !== 'not-started'
+      || !supportsSyncAttempt() || !validPendingHandoff(op) || typeof desktop.status !== 'function')) return null;
+    // The observation and capture reject visible effects; only retirement
+    // under the writer lock can fence a request that has not entered yet.
     if (typeof desktop.status === 'function') {
       let status;
       try { status = await desktop.status(); } catch { return null; }
@@ -4772,6 +4903,17 @@ export function createSyncEngine(ports = {}) {
       return null;
     }
     let localNow;
+    try { localNow = await captureLocal(); } catch { localNow = null; }
+    if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
+    if (!op.desktopSyncAttempt) {
+      let pending;
+      try { pending = await handoffDesktopAttempt(state, op); } catch { return null; }
+      if (pending) return null;
+    }
+    let retired;
+    try { retired = await desktop.retireSyncAttempt(op.desktopSyncAttempt); } catch { return null; }
+    if (retired?.status !== 'retired' || retired.planRevision !== attemptPlanRevision(op)
+      || retired.planRevision !== op.desktopSyncAttempt.planRevision || retired.token !== op.desktopSyncAttempt.token) return null;
     try { localNow = await captureLocal(); } catch { localNow = null; }
     if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
     state.operation = null;
@@ -5077,15 +5219,17 @@ export function createSyncEngine(ports = {}) {
           try { desktopStatus = await desktop.status(); } catch {
             return { status: 'unknown', operation: 'recover', code: 'desktop-status-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-status-failed', restartRequired: false } };
           }
+          if (desktopStatus?.invalidJournal === true
+            || desktopStatus?.transaction?.state === 'invalid-journal'
+            || desktopStatus?.transaction?.state === 'needs-attention') {
+            return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
+          }
           if (!desktopStatus?.transaction && op.desktopRawAfterDigest === null
             && op.desktopTransactionMode === 'live' && op.desktopJournalState === 'restart-pending'
             && op.desktopTransactionReason === 'row-not-yet-addressable') {
             return settleDeferredReceipt(state, op, desktopStatus);
           }
           if (desktopStatus?.transaction) {
-            if (desktopStatus.transaction.state === 'invalid-journal' || desktopStatus.transaction.state === 'needs-attention') {
-              return { status: 'blocked', operation: 'recover', code: 'desktop-journal-needs-attention', message: '本机事务日志需要人工处理，拒绝自动恢复。', pending: sanitizePending(op) };
-            }
             const journal = desktopStatus.transaction;
             // A WAL whose transaction identity was never bound — the writer
             // reply was lost while the Desktop status could not be read — can
@@ -5468,12 +5612,22 @@ export function createSyncEngine(ports = {}) {
             }
           }
           if (snapshotNow !== op.approvedSnapshotDigest && snapshotNow !== op.expectedAfterSnapshotDigest) {
-            state.operation = null;
-            lastPreview = null;
-            await writeState(state);
-            return { status: 'blocked', operation: 'recover', code: 'local-changed-after-failure', message: '本机在失败后又发生变化，请重新预览后再同步。' };
+            return {
+              status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified',
+              message: '本机在写入结果未确认时发生变化，保持待核对记录。',
+              pending: sanitizePending(op),
+              transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false },
+            };
           }
           if (op.phase === 'remote-committed' || op.phase === 'local-pending' || op.phase === 'local-unknown') {
+            if ((op.desktopDispatch === 'started' && !op.desktopSyncAttempt)
+              || (op.desktopDispatch === 'not-started' && (!supportsSyncAttempt() || !validPendingHandoff(op)))) {
+              return {
+                status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified',
+                message: '本机写入许可缺失，保持待核对记录。', pending: sanitizePending(op),
+                transaction: { state: 'unknown', reason: 'desktop-transaction-unverified', restartRequired: false },
+              };
+            }
             let blobs = null;            const blobRevision = localOnlyRecovery ? null : (op.committed?.revision ?? op.remoteBefore?.revision ?? null);
             if (blobRevision) {
               try {
@@ -5506,6 +5660,8 @@ export function createSyncEngine(ports = {}) {
                 transaction: { state: 'unknown', reason: 'head-representation-changed', restartRequired: false },
               };
             }
+            const replayOriginPhase = op.phase;
+            const firstDesktopDispatch = op.desktopDispatch === 'not-started';
             op.phase = 'local-pending';
             // A replay is a new writer call. A legacy durable record has no
             // per-call identity, so the replay would otherwise go to the
@@ -5534,7 +5690,7 @@ export function createSyncEngine(ports = {}) {
               affected: affectedSet(op.localActions ?? [], local),
               retain: (op.localActions ?? []).filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
               blobs,
-            }, op.planRevision);
+            }, op.planRevision, state, !firstDesktopDispatch);
             if (op.desktopTransactionId) {
               state.operation = op;
               await writeState(state);
@@ -5546,7 +5702,11 @@ export function createSyncEngine(ports = {}) {
               planObject: { items: op.localActions ?? [], categories: op.categories, excluded: (op.excludedKeys ?? []).map((key) => ({ key })) },
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
-              remotePublished: !localOnlyRecovery,
+              // A follower pull has no remote publication of its own. Only
+              // an operation carrying its candidate/committed revision may
+              // classify a local rejection as a remote-committed fence.
+              remotePublished: Boolean(op.target?.revisionId || op.committed?.revision),
+              replayPhase: firstDesktopDispatch ? null : replayOriginPhase,
               headForBase: {
                 revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
                 generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,

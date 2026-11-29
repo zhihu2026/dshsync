@@ -104,10 +104,11 @@ for (const variant of ['different plan', 'same plan, different raw approval', 's
     assert.equal(op.desktopTransactionId ?? null, null);
     assert.equal(op.approvedTransactionDigest, await transaction.localDigest());
 
-    const unrelatedRequest = { ...capturedRequest };
+    const unrelatedRequest = { ...capturedRequest, syncAttempt: undefined };
     if (variant === 'different plan') {
       unrelatedRequest.planRevision = 'separate-approved-plan';
     } else if (variant === 'same plan, different raw approval') {
+      unrelatedRequest.planRevision = `${op.planRevision}#independent-call`;
       const patchPath = join(files.profileDir, 'cordis.patch.yml');
       const patch = await readFile(patchPath, 'utf8');
       await writeFile(patchPath, `# unrelated local control edit\n${patch}`);

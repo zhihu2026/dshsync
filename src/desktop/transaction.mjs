@@ -1,6 +1,6 @@
 // Desktop profile transactions: preflight, exact staged install, anchored
 // writes, load verification, rollback, durable recovery and local undo.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmod, cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join, normalize, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -18,13 +18,14 @@ import {
   mergeLiveConfig, normalizeOrder, validatePortableConfig, parseAllowBuildsPolicy, pendingBuildKeys,
 } from './yaml.mjs'
 import {
-  beginJournal, deleteJournal, readJournal, readRecord, removeRecord, transactionDirectory, writeJournal as writeJournalRecord, writeRecord,
+  beginJournal, deleteJournal, readJournal, readRecord, readRecordEvidence, readSyncAttempt, removeRecord, transactionDirectory, writeJournal as writeJournalRecord, writeRecord, writeSyncAttempt,
 } from './journal.mjs'
 import { PROFILE_FILES, cloneJson, isPlainObject, newTransactionId, optionalLstat, optionalText, sha256, writeFileAtomic } from './util.mjs'
 
 const DEFAULT_MANAGED_LOCK_WAIT_MS = 120_000
 const ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@2'
 const LEGACY_ORDINARY_PROOF_PROTOCOL = 'dshsync/desktop-ordinary-proof@1'
+const SYNC_SEMANTIC_FIELDS = ['approvedSnapshotDigest', 'approvedLocalDigest', 'expectedAfterSnapshotDigest']
 const secretFieldNames = new Set([
   'apikey', 'apikeyvalue', 'password', 'passphrase', 'token', 'accesstoken', 'refreshtoken',
   'secret', 'clientsecret', 'credentials', 'authorization', 'bearer', 'privatekey', 'cookie',
@@ -2008,7 +2009,7 @@ async function rollbackTo({ journal, profileDir, runner, pnpmPath, timeoutMs, re
     const record = { ...journal, state: 'rolled-back', rolledBackAt: new Date().toISOString(), verification }
     await writeRecord(profileDir, 'rollback', record)
     await deleteJournal(profileDir)
-    return { ok: true, status: 'rolled-back', previousUsable: true, verification }
+    return { ok: true, status: 'rolled-back', previousUsable: true, verification, transactionId: journal.id }
   } catch (error) {
     await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: String(error.message ?? error) }).catch(() => undefined)
     return { ok: false, status: 'rollback-failed', code: 'rollback-failed', message: String(error.message ?? error), previousUsable: false }
@@ -2077,6 +2078,132 @@ export function createDesktopTransaction(options = {}) {
         refusals: [refusal('lock-timeout', String(error.message ?? error))], targetUntouched: true,
       }
     }
+  }
+
+  function attemptMatches(attempt, input) {
+    return isPlainObject(input) && typeof input.planRevision === 'string'
+      && typeof input.token === 'string' && attempt?.planRevision === input.planRevision
+      && attempt.token === input.token
+  }
+
+  function syncSemanticIdentity(value) {
+    if (!isPlainObject(value) || SYNC_SEMANTIC_FIELDS.some((field) => typeof value[field] !== 'string'
+      || !/^sha256:[0-9a-f]{64}$/.test(value[field]))) return undefined
+    return Object.fromEntries(SYNC_SEMANTIC_FIELDS.map((field) => [field, value[field]]))
+  }
+
+  async function beginSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      if (!isPlainObject(input) || typeof input.planRevision !== 'string'
+        || input.planRevision.length === 0 || input.planRevision.length > 512) {
+        return { status: 'rejected', code: 'sync-attempt-invalid' }
+      }
+      const { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (attempt?.state === 'authorized' && attempt.planRevision === input.planRevision) {
+        return { status: 'authorized', token: attempt.token }
+      }
+      if (attempt !== null && attempt.state !== 'acknowledged') {
+        return { status: 'rejected', code: 'sync-attempt-pending' }
+      }
+      if (attempt?.planRevision === input.planRevision) {
+        return { status: 'rejected', code: 'sync-attempt-retired' }
+      }
+      const token = randomUUID()
+      await writeSyncAttempt(profileDir, { planRevision: input.planRevision, token, state: 'authorized' })
+      return { status: 'authorized', token }
+    })
+  }
+
+  async function verifiedSyncRollback(attempt) {
+    if (!['running', 'rolled-back'].includes(attempt?.state)
+      || typeof attempt.executionId !== 'string' || typeof attempt.dshVersion !== 'string' || attempt.dshVersion.length === 0
+      || !['live', 'offline'].includes(attempt.mode)
+      || !/^sha256:[0-9a-f]{64}$/.test(attempt.expectedLocalDigest ?? '')
+      || !isPlainObject(attempt.semanticIdentity)) return null
+    if (!syncSemanticIdentity(attempt.semanticIdentity)) return null
+    const { journal, invalid: journalInvalid } = await readJournal(profileDir)
+    if (journalInvalid || journal !== null) return null
+    const { record, invalid } = await readRecordEvidence(profileDir, 'rollback')
+    if (invalid || !record || record.state !== 'rolled-back' || record.direction !== 'apply'
+      || typeof record.id !== 'string' || record.id.length === 0
+      || record.planRevision !== attempt.planRevision || record.requestSummary?.planRevision !== attempt.planRevision
+      || record.dshVersion !== attempt.dshVersion || record.mode !== attempt.mode
+      || record.syncAttemptExecutionId !== attempt.executionId
+      || record.before?.digest !== attempt.expectedLocalDigest || record.verification?.ok !== true
+      || !Array.isArray(record.verification.mismatches) || record.verification.mismatches.length !== 0
+      || SYNC_SEMANTIC_FIELDS.some((field) => record.requestSummary?.semanticIdentity?.[field] !== attempt.semanticIdentity[field])
+      || (attempt.state === 'rolled-back' && attempt.rollbackTransactionId !== record.id)
+      || !isPlainObject(record.before?.files)) return null
+    try { if (filesDigest(record.before.files) !== attempt.expectedLocalDigest) return null } catch { return null }
+    const { record: committed, invalid: commitInvalid } = await readRecordEvidence(profileDir, 'committed')
+    if (commitInvalid) return null
+    if (committed && ![committed.planRevision, committed.requestSummary?.planRevision]
+      .some((revision) => typeof revision === 'string' && revision.length > 0)) return null
+    if (committed?.planRevision === attempt.planRevision || committed?.requestSummary?.planRevision === attempt.planRevision) return null
+    return record
+  }
+
+  async function retireSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      let { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (!attemptMatches(attempt, input)) return { status: 'unknown', code: 'sync-attempt-mismatch' }
+      if (attempt.state === 'running' || attempt.state === 'rolled-back') {
+        const rollback = await verifiedSyncRollback(attempt)
+        if (!rollback) return { status: 'effect-possible', code: 'sync-attempt-unverified' }
+        if (attempt.state === 'running') {
+          attempt = { ...attempt, state: 'rolled-back', rollbackTransactionId: rollback.id }
+          await writeSyncAttempt(profileDir, attempt)
+        }
+      }
+      if (!['authorized', 'rolled-back', 'retired'].includes(attempt.state)) return { status: 'effect-possible', code: 'sync-attempt-unverified' }
+      if (await pendingJournalRefusal() !== undefined) return { status: 'effect-possible', code: 'transaction-pending' }
+      const { record: committed, invalid: commitInvalid } = await readRecordEvidence(profileDir, 'committed')
+      if (commitInvalid) return { status: 'unknown', code: 'desktop-commit-unreadable' }
+      if (committed && ![committed.planRevision, committed.requestSummary?.planRevision]
+        .some((revision) => typeof revision === 'string' && revision.length > 0)) {
+        return { status: 'unknown', code: 'desktop-commit-unverified' }
+      }
+      if (committed?.planRevision === attempt.planRevision || committed?.requestSummary?.planRevision === attempt.planRevision) {
+        return { status: 'effect-possible', code: 'sync-attempt-committed' }
+      }
+      if (attempt.state !== 'retired') await writeSyncAttempt(profileDir, { ...attempt, state: 'retired' })
+      return { status: 'retired', planRevision: attempt.planRevision, token: attempt.token }
+    })
+  }
+
+  async function acknowledgeSyncAttempt(input) {
+    return await exclusive('unknown', async () => {
+      let { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (invalid) return { status: 'unknown', code: 'sync-attempt-unreadable' }
+      if (!attemptMatches(attempt, input)) return { status: 'unknown', code: 'sync-attempt-mismatch' }
+      if (attempt.state !== 'acknowledged' && await pendingJournalRefusal() !== undefined) {
+        return { status: 'unknown', code: 'sync-attempt-unverified' }
+      }
+      if (attempt.state === 'running' || attempt.state === 'rolled-back') {
+        const rollback = await verifiedSyncRollback(attempt)
+        if (rollback) {
+          if (attempt.state === 'running') {
+            attempt = { ...attempt, state: 'rolled-back', rollbackTransactionId: rollback.id }
+            await writeSyncAttempt(profileDir, attempt)
+          }
+        } else {
+          if (attempt.state === 'rolled-back') return { status: 'unknown', code: 'sync-attempt-unverified' }
+          const committed = await readRecord(profileDir, 'committed')
+          if (committed?.state !== 'committed'
+            || (committed.planRevision !== attempt.planRevision && committed.requestSummary?.planRevision !== attempt.planRevision)
+            || (typeof attempt.executionId === 'string'
+              && (committed.planRevision !== attempt.planRevision || committed.requestSummary?.planRevision !== attempt.planRevision
+                || committed.syncAttemptExecutionId !== attempt.executionId || committed.dshVersion !== attempt.dshVersion
+                || committed.mode !== attempt.mode))) {
+            return { status: 'unknown', code: 'sync-attempt-unverified' }
+          }
+        }
+      }
+      await writeSyncAttempt(profileDir, { ...attempt, state: 'acknowledged' })
+      return { status: 'acknowledged' }
+    })
   }
 
   async function pendingJournalRefusal() {
@@ -2328,10 +2455,59 @@ export function createDesktopTransaction(options = {}) {
   }
 
   async function apply(input) {
-    return await exclusive('rejected', () => applyUnlocked(input))
+    return await exclusive('rejected', async () => {
+      const authorization = input?.syncAttempt
+      let { attempt, invalid } = await readSyncAttempt(profileDir)
+      if (authorization === undefined) {
+        if (!invalid && attempt?.planRevision === input?.planRevision) {
+          return { status: 'rejected', code: 'sync-attempt-mismatch', targetUntouched: true }
+        }
+        return await applyUnlocked(input)
+      }
+      if (invalid) return { status: 'rejected', code: 'sync-attempt-unreadable', targetUntouched: true }
+      if (!attemptMatches(attempt, authorization) || input.planRevision !== attempt?.planRevision) {
+        return { status: 'rejected', code: 'sync-attempt-mismatch', targetUntouched: true }
+      }
+      if (attempt.state === 'running' || attempt.state === 'rolled-back') {
+        const rollback = await verifiedSyncRollback(attempt)
+        if (!rollback) return { status: 'rejected', code: 'sync-attempt-unverified', targetUntouched: true }
+        if (input.dshVersion !== attempt.dshVersion || (input.expectedLocalDigest ?? input.localDigest) !== attempt.expectedLocalDigest
+          || SYNC_SEMANTIC_FIELDS.some((field) => input.semanticIdentity?.[field] !== attempt.semanticIdentity[field])) {
+          return { status: 'rejected', code: 'sync-attempt-mismatch', targetUntouched: true }
+        }
+        if (attempt.state === 'running') {
+          attempt = { ...attempt, state: 'rolled-back', rollbackTransactionId: rollback.id }
+          await writeSyncAttempt(profileDir, attempt)
+        }
+      }
+      if (attempt.state !== 'authorized' && attempt.state !== 'rolled-back') {
+        return { status: 'rejected', code: attempt.state === 'retired' || attempt.state === 'acknowledged' ? 'sync-attempt-retired' : 'sync-attempt-unverified', targetUntouched: true }
+      }
+      const localDigest = input.expectedLocalDigest ?? input.localDigest
+      const running = {
+        ...attempt, state: 'running', executionId: randomUUID(),
+        dshVersion: typeof input.dshVersion === 'string' && input.dshVersion.length <= 128 ? input.dshVersion : undefined,
+        mode: host === undefined ? 'offline' : 'live',
+        expectedLocalDigest: typeof localDigest === 'string' && /^sha256:[0-9a-f]{64}$/.test(localDigest) ? localDigest : undefined,
+        semanticIdentity: syncSemanticIdentity(input.semanticIdentity),
+      }
+      delete running.rollbackTransactionId
+      await writeSyncAttempt(profileDir, running)
+      const result = await applyUnlocked(input, running.executionId)
+      const untouched = result?.status === 'rejected' && result.targetUntouched === true
+      let finished = { ...running, state: untouched ? 'authorized' : 'effect-possible' }
+      if (result?.rollback?.status === 'rolled-back' && result.rollback.ok === true && result.rollback.previousUsable === true) {
+        const rollback = await verifiedSyncRollback(running)
+        if (rollback && result.rollback.transactionId === rollback.id) {
+          finished = { ...running, state: 'rolled-back', rollbackTransactionId: rollback.id }
+        }
+      }
+      await writeSyncAttempt(profileDir, finished)
+      return result
+    })
   }
 
-  async function applyUnlocked(input) {
+  async function applyUnlocked(input, syncAttemptExecutionId = null) {
     const pending = await pendingJournalRefusal()
     if (pending !== undefined) {
       return { ok: false, status: 'rejected', code: pending.code, refusals: [pending], targetUntouched: true }
@@ -2341,11 +2517,11 @@ export function createDesktopTransaction(options = {}) {
       return { ok: false, status: 'rejected', code: pre.code, refusals: pre.refusals, targetUntouched: true, evidence: pre.evidence }
     }
     return host !== undefined
-      ? liveApply(pre.request, pre.inventory, pre.evidence)
-      : offlineApply(pre.request, pre.inventory, pre.evidence)
+      ? liveApply(pre.request, pre.inventory, pre.evidence, syncAttemptExecutionId)
+      : offlineApply(pre.request, pre.inventory, pre.evidence, syncAttemptExecutionId)
   }
 
-  async function offlineApply(request, inventory, evidence) {
+  async function offlineApply(request, inventory, evidence, syncAttemptExecutionId = null) {
     const transactionId = newId()
     return await withProfileLock(profileDir, { isProcessAlive, waitMs: lockWaitMs }, async () => {
       const idle = await inspectTarget(profileDir, { isProcessAlive, isProcessGroupAlive, scanProcesses, hostPaths: [profileDir, roots['dsh-home']] })
@@ -2407,6 +2583,7 @@ export function createDesktopTransaction(options = {}) {
         schema: TRANSACTION_SCHEMA,
         id: transactionId, direction: 'apply', state: 'applying', createdAt: nowStamp(now),
         planRevision: request.planRevision, dshVersion: request.dshVersion, mode: 'offline',
+        ...(syncAttemptExecutionId === null ? {} : { syncAttemptExecutionId }),
         bootId,
         release: { version: expected.version, hostProtocolVersion: expected.hostProtocolVersion, pnpm: expected.pnpm },
         before: { files: plan.control.files, digest: plan.control.digest, modes: plan.control.modes, inventory: proofFromInventory(inventory, plan.managedNames) },
@@ -2588,7 +2765,7 @@ export function createDesktopTransaction(options = {}) {
     if (previous !== null && previous.id !== exceptId) await clearTransactionBackups(profileDir, previous.id)
   }
 
-  async function liveApply(request, inventory, evidence) {
+  async function liveApply(request, inventory, evidence, syncAttemptExecutionId = null) {
     if (request.approvals.builds.length > 0) {
       const workspace = await optionalText(join(profileDir, 'pnpm-workspace.yaml')) ?? ''
       const pending = pendingBuildKeys(workspace)
@@ -2660,6 +2837,7 @@ export function createDesktopTransaction(options = {}) {
       schema: TRANSACTION_SCHEMA,
       id: transactionId, direction: 'apply', state: 'applying', createdAt: nowStamp(now),
       planRevision: request.planRevision, dshVersion: request.dshVersion, mode: 'live',
+      ...(syncAttemptExecutionId === null ? {} : { syncAttemptExecutionId }),
       release: { version: expected.version, hostProtocolVersion: expected.hostProtocolVersion, pnpm: expected.pnpm },
       before: { files: plan.control.files, digest: plan.control.digest, modes: plan.control.modes, inventory: proofFromInventory(beforeInventory, plan.managedNames) },
       after: { files: null, digest: null, inventory: plan.expectedProof },
@@ -3548,7 +3726,7 @@ export function createDesktopTransaction(options = {}) {
       await writeRecord(profileDir, 'rollback', record)
       await deleteJournal(profileDir)
       await clearTransactionBackups(profileDir, journal.id)
-      return { ok: true, status: 'rolled-back', previousUsable: true, verification }
+      return { ok: true, status: 'rolled-back', previousUsable: true, verification, transactionId: journal.id }
     } catch (error) {
       const message = String(error.message ?? error)
       await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: message }).catch(() => undefined)
@@ -4698,7 +4876,7 @@ export function createDesktopTransaction(options = {}) {
     }
   }
 
-  return { preflight, apply, recover, undo, status, localDigest }
+  return { preflight, apply, recover, undo, status, localDigest, beginSyncAttempt, retireSyncAttempt, acknowledgeSyncAttempt }
 }
 
 function restoreSpecOfInventoryRecord(plugin, target) {

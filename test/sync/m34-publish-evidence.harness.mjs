@@ -148,6 +148,7 @@ for (const transport of ['etag', 'lock']) {
     let published = null;
     let original = null;
     let writerCalls = 0;
+    let writerAttempt = null;
     const store = {
       ...actual,
       async publish(options) {
@@ -159,7 +160,7 @@ for (const transport of ['etag', 'lock']) {
         return published;
       },
     };
-    const desktop = { ...port, async apply(request) { writerCalls += 1; return port.apply(request); } };
+    const desktop = { ...port, async apply(request) { writerCalls += 1; writerAttempt = request.syncAttempt; return port.apply(request); } };
     const applied = await applyPull(engine(desktop, version, store));
     const initial = await world.stateOf(B);
     assert.ok(published);
@@ -181,6 +182,7 @@ for (const transport of ['etag', 'lock']) {
     assert.equal(davWrites(world), davBefore);
     assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
     assert.equal(writerCalls, 1, 'the local effect is applied exactly once');
+    assert.equal(typeof writerAttempt?.token, 'string', 'the first Desktop dispatch must carry a writer-issued token');
     assert.equal(after.baseRevisionId, published.revisionId);
     assert.equal(after.operation, null);
     assert.equal(await readFile(pullFile, 'utf8'), 'pull server edit\n');

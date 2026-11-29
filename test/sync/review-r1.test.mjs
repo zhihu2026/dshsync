@@ -541,7 +541,7 @@ test('a mixed plan with an unsupported row reorder is refused before publishing'
   assert.equal((await world.stores[DEVICE_A].readHead()).head.revision, headBefore, 'a refused local effect must not publish');
 });
 
-test('a superseded operation that never applied locally settles instead of blocking', { skip: SKIP }, async (t) => {
+test('a superseded legacy operation without retirement proof keeps its WAL', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
   const key = 'plugin-config:row-1#alpha#color';
@@ -553,12 +553,11 @@ test('a superseded operation that never applied locally settles instead of block
   world.desktops[DEVICE_A].setItem(settingItem(key, 'amber'));
   assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
   const stateStore = createMemoryStateStore(await world.states[DEVICE_B].read());
+  const before = await stateStore.read();
   const recovered = await engineFor(world, DEVICE_B, { stateStore }).recover();
-  assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
-  assert.equal(recovered.code, 'remote-superseded');
-  assert.equal((await stateStore.read()).operation, null);
-  const next = await world.engines[DEVICE_B].preview({});
-  assert.notEqual(next.code, 'operation-pending');
+  assert.equal(recovered.status, 'blocked', JSON.stringify(recovered));
+  assert.equal(recovered.code, 'recovery-head-changed');
+  assert.equal((await stateStore.read()).operation.id, before.operation.id);
 });
 
 test('a first join that re-enabled a category seeds instead of refusing a scoped base', { skip: SKIP }, async (t) => {

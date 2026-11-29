@@ -120,7 +120,11 @@ async function bindRecord(t, shape = {}) {
 
   op.desktopTransactionId = committedId;
   op.desktopIdentitySource = 'writer';
-  if (shape.legacy) op.desktopAttemptId = undefined;
+  if (shape.legacy) {
+    op.desktopAttemptId = undefined;
+    op.desktopSyncAttempt = undefined;
+    op.desktopDispatch = undefined;
+  }
   op.desktopRawAfterDigest = shape.after === 'live' ? localDigest : (shape.after ?? null);
   if (shape.before === 'approved') op.desktopRawBeforeDigest = op.approvedTransactionDigest;
   else if (shape.before !== undefined) op.desktopRawBeforeDigest = shape.before;
@@ -269,6 +273,8 @@ async function legacyReplay(t) {
   // The record is what an older coordinator wrote: no per-call identity and
   // no bound transaction.
   op.desktopAttemptId = undefined;
+  op.desktopSyncAttempt = undefined;
+  op.desktopDispatch = undefined;
   op.desktopTransactionId = undefined;
   await world.states[B].write(state);
   assert.equal((await world.stateOf(B)).operation.desktopAttemptId, undefined);

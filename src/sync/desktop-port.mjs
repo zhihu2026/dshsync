@@ -509,6 +509,7 @@ export function buildDesktopPort(options = {}) {
     }
     const m5Request = {
       planRevision: request.planRevision,
+      ...(request.syncAttempt === undefined ? {} : { syncAttempt: request.syncAttempt }),
       ...(typeof request.approvedSnapshotDigest === 'string' && typeof request.approvedLocalDigest === 'string'
         && typeof request.expectedAfterSnapshotDigest === 'string'
         ? {
@@ -645,6 +646,9 @@ export function buildDesktopPort(options = {}) {
     ...(typeof transaction.localDigest === 'function' ? { localDigest: () => transaction.localDigest() } : {}),
     ...(typeof transaction.status === 'function' ? { status: () => transaction.status() } : {}),
     ...(typeof transaction.recover === 'function' ? { recover: (options) => transaction.recover(options) } : {}),
+    ...(typeof transaction.beginSyncAttempt === 'function' ? { beginSyncAttempt: (attempt) => transaction.beginSyncAttempt(attempt) } : {}),
+    ...(typeof transaction.retireSyncAttempt === 'function' ? { retireSyncAttempt: (attempt) => transaction.retireSyncAttempt(attempt) } : {}),
+    ...(typeof transaction.acknowledgeSyncAttempt === 'function' ? { acknowledgeSyncAttempt: (attempt) => transaction.acknowledgeSyncAttempt(attempt) } : {}),
   };
 }
 
