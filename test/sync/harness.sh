@@ -64,7 +64,10 @@ else
 fi
 git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mjs | tar -x -C "$HARNESS"
 # Exercise the candidate writer protocol against the pinned Desktop baseline.
-cp "$ROOT/src/desktop/transaction.mjs" "$ROOT/src/desktop/journal.mjs" "$HARNESS/src/desktop/"
+# Explicit M5 overrides remain a way to test a different writer unchanged.
+if [ -z "${M5_SHA:-}" ] && [ -z "${M5_WORKTREE:-}" ]; then
+  cp "$ROOT/src/desktop/transaction.mjs" "$ROOT/src/desktop/journal.mjs" "$HARNESS/src/desktop/"
+fi
 git -C "$ROOT" show 03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833:src/sync/engine.mjs > "$HARNESS/src/sync/engine-legacy.mjs"
 export DSHSYNC_M16_LEGACY_ENGINE="$HARNESS/src/sync/engine-legacy.mjs"
 
