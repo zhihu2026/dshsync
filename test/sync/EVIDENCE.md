@@ -984,3 +984,45 @@ reviewer-r 的 round-1 评审针对 tip `0d0bd57`。用评审自己的独立脚�
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**271/271，0 跳过**。
 - `git diff --check main...HEAD` 干净。
+
+## R32（reviewer-s r1 的三条 P1：证明入口的观察、否定结案、完成表示归属）证据
+
+reviewer-s 的 round-1 评审针对 tip `6b1c489`。用评审自己的独立脚本 `/tmp/dshsync-m6-review-s.zPycYI/tip/test/sync/independent-s.mjs` 在本仓库环境复跑：精确父提交 `6b1c489` 上 **7 条中 3 条失败**（正是三条 P1；健康即时丢回执、确实未开始的清理、健康混合对齐结案通过），修复后 **7/7 通过**。
+
+同时新增 `test/sync/m32-completion-evidence.harness.mjs`（7 条）：精确父提交 `6b1c489` 上 **7 条中 3 条失败**，修复后 **7/7 通过**。
+
+### P1.1 即时同步丢回执时消费了与活动日志同一次读取返回的普通证明
+
+`mapLocalApply` 查完 `desktopOwnership(op)` 却没用它的 status，`correlatedCommitProof(op)` 另读一次且没检查这份观察里的活动日志 → 返回 applied、推进基线、开放撤销、清 WAL，而独立日志继续活跃。
+
+修复（`src/sync/engine.mjs`）：**普通证明入口自己核对承载它的那份状态** —— `correlatedCommitProof` 在消费证明之前用承载该证明的**同一份** status 对象排除活动、失效或不可观测的日志，检查与读取之间没有第二次 status 读取；`mapLocalApply` 把已经观察到的归属状态一并传下去，由同一个入口统一裁决，控制方不再另做一次读取。
+
+### P1.2 指针推进后把已提交的本机写入误报为未应用并清 WAL
+
+`settleNeverApplied` 先读本机镜像、再读 Desktop 状态；恢复期间原请求正好在这次状态读取里真正提交，于是状态带着原 wire plan 修订、原事务 ID 与匹配当前 raw after 的 verified 证明，而该函数只看日志是否为空 → 返回 `stale-preview/remote-superseded` 并清 WAL。文件已经写入，基线仍为空。
+
+修复：**否定结案也要看当次完成证据**，且两次观察按安全顺序收集 ——
+
+- Desktop 观察**在前**：其中若有任何当次完成证据（已提交的事务 ID，或指名本次调用 wire 身份的普通证明，**即使它无法验证或自相矛盾**），就不能报告未应用；
+- 本机镜像读回**在后**：两次读取之间才落地的效果由这次读回发现（镜像已不是批准前镜像）。
+
+结果是保留待核对记录（随后由共享的确证结案路径以完整 after-image 确认落地）。**确实从未开始的写入**仍按原路径清理（`remote-superseded`，WAL 清空、基线不动）。
+
+### P1.3 成功 CAS 回读把同修订的新指针误记为本次提交
+
+`reconcilePublish` 只比对 revision，直接以修复后的 head（不同 generation、validator、原始字节与父指针）替换成功回复的观察，随后再次读到同一结果就通过完整门禁，实际覆盖批准的本地文件并清 WAL。
+
+修复：**成功 CAS 的回复拥有它的身份** —— 新增 `publishIdentityMatches(published, current)`，第一次回读必须与成功回复一致：generation 相同、head 指针的**强 ETag**（若两侧都有）相同、Vault 的**便携摘要 token**（若两侧都有）相同；回读的 raw 摘要取自这份匹配观察。同一修订号的修复（表示变了）或已推进的指针都不再被记作本次提交的表示，改为 `head-representation-changed` → 保持待核对，不在旧批准下执行本机写入。
+
+### 保留的真回归
+
+- 健康即时丢回执仍结案（applied、基线推进、撤销开放、一次 writer、零 DAV 修改）；
+- 确实未开始的拉取在指针推进后仍清理（WAL 清空、基线与撤销不动）；
+- **对齐后的混合操作仍按原已发布修订结案**（1 个与 2 个真实后继各一例）：基线停在原发布的修订、当前远端指针保留、零 Desktop 重放、零 DAV 写入、本机效果只发生一次 —— 远端只读结案与真正的混合成功都保住；
+- 修复过的同修订指针不再触发本机写入（writer 调用 0 次、文件未变、基线与撤销不变）。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**278/278，0 跳过**。
+- `git diff --check main...HEAD` 干净。

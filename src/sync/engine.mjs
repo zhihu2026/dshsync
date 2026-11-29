@@ -2206,6 +2206,28 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether a Desktop observation shows that this operation committed.
+   *
+   * A negative settlement - "this write never happened" - may only be
+   * reported when the observation shows neither an active transaction nor any
+   * evidence that this call committed. A proof that names this call's wire
+   * identity counts even when it cannot be verified: a contradictory or
+   * unverifiable observation must never be read as "not applied".
+   */
+  function statusShowsThisCallCommitted(status, op) {
+    const committed = status?.lastCommitted ?? null;
+    if (!committed || typeof committed !== 'object') return false;
+    const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0
+      ? op.desktopTransactionId
+      : null;
+    if (bound !== null && committed.transactionId === bound) return true;
+    const proof = committed.proof ?? null;
+    if (!isPlainObject(proof)) return false;
+    const wire = attemptPlanRevision(op);
+    return typeof proof.planRevision === 'string' && proof.planRevision.length > 0 && proof.planRevision === wire;
+  }
+
+  /**
    * Whether a Desktop status may be used to settle a local effect.
    *
    * The status object that carries the proof or the receipt is also the only
@@ -2274,12 +2296,24 @@ export function createSyncEngine(ports = {}) {
    * A bare committed transaction id is not a proof: it only says that some
    * transaction appeared.
    */
-  async function correlatedCommitProof(op, desktopStatus = null) {
+  async function correlatedCommitProof(op, desktopStatus = null, observedStatus = null) {
     let status = desktopStatus;
     if (status === null) {
       if (typeof desktop.status !== 'function') return { ok: false, code: 'desktop-commit-unproven' };
       try { status = await desktop.status(); } catch { return { ok: false, code: 'desktop-status-unreadable' }; }
       if (!status || typeof status !== 'object') return { ok: false, code: 'desktop-status-unreadable' };
+    }
+    // The status that carries the proof is also the only observation of the
+    // Desktop's own transactions: an active journal may have written the
+    // local bytes, so the proof may not be consumed across one. The check
+    // runs on that very object - there is no refetch between the check and
+    // the read of the proof. A status the caller observed earlier must be
+    // free of an active transaction as well.
+    if (!statusWithoutActiveTransaction(status)) {
+      return { ok: false, code: 'desktop-transaction-unverified' };
+    }
+    if (observedStatus !== null && !statusWithoutActiveTransaction(observedStatus)) {
+      return { ok: false, code: 'desktop-transaction-unverified' };
     }
     const committed = status.lastCommitted ?? null;
     if (!committed || typeof committed.transactionId !== 'string') return { ok: false, code: 'desktop-commit-unproven' };
@@ -2516,8 +2550,10 @@ export function createSyncEngine(ports = {}) {
           };
         }
         // No pending journal: the write may have committed, but only a
-        // correlated proof can say so.
-        const proof = await correlatedCommitProof(op);
+        // correlated proof can say so. The ownership observation is handed
+        // on; the proof is read from the observation that carries it, and
+        // that observation is checked for an active transaction of its own.
+        const proof = await correlatedCommitProof(op, null, ownership.status);
         if (!proof.ok) {
           op.phase = 'local-unknown';
           op.reason = proof.code;
@@ -2575,6 +2611,15 @@ export function createSyncEngine(ports = {}) {
         }
         if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
         if (current.head?.revision === revisionId) {
+          // The successful response owns this commit's identity. A read back
+          // that carries the same revision but a different generation or a
+          // different pointer representation is a different representation -
+          // a same-revision repair - and must not be stored as this commit's
+          // observation, because it would authorize local writes under the
+          // old approval.
+          if (!publishIdentityMatches(published, current)) {
+            return { status: 'unknown', reason: 'head-representation-changed' };
+          }
           const observed = headObservation(current);
           head = current.head;
           validator = observed.validator;
@@ -3781,6 +3826,30 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether a head read back is the same representation as the one a
+   * successful conditional write returned.
+   *
+   * The successful response owns this commit's identity: the generation it
+   * generated, the strong ETag of the head pointer and the portable digest
+   * token the Vault returns for it. A read back that carries the same
+   * revision but a different generation or a different pointer
+   * representation is a different representation and is not this commit.
+   */
+  function publishIdentityMatches(published, current) {
+    const expected = published?.head ?? null;
+    const observed = current?.head ?? null;
+    if (!expected || !observed) return true;
+    if (expected.generation !== observed.generation) return false;
+    const expectedEtag = typeof published.etag === 'string' ? published.etag : null;
+    const observedEtag = typeof current.etag === 'string' ? current.etag : null;
+    if (expectedEtag !== null && observedEtag !== null && expectedEtag !== observedEtag) return false;
+    const expectedToken = typeof published.revisionToken === 'string' ? published.revisionToken : null;
+    const observedToken = typeof current.revisionToken === 'string' ? current.revisionToken : null;
+    if (expectedToken !== null && observedToken !== null && expectedToken !== observedToken) return false;
+    return true;
+  }
+
+  /**
    * Whether the current pointer still allows a settlement that executes
    * nothing locally.
    *
@@ -4175,16 +4244,20 @@ export function createSyncEngine(ports = {}) {
 
   async function settleNeverApplied(state, op) {
     if (typeof op.approvedSnapshotDigest !== 'string') return null;
-    let localNow;
-    try { localNow = await captureLocal(); } catch { localNow = null; }
-    if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
+    // The Desktop observation comes first. A commit that lands after it is
+    // seen by the capture below, and a commit that already landed is seen by
+    // the observation itself; neither may be reported as "never applied".
     if (typeof desktop.status === 'function') {
       let status;
       try { status = await desktop.status(); } catch { return null; }
       if (!statusWithoutActiveTransaction(status)) return null;
+      if (statusShowsThisCallCommitted(status, op)) return null;
     } else if (typeof desktop.recover === 'function') {
       return null;
     }
+    let localNow;
+    try { localNow = await captureLocal(); } catch { localNow = null; }
+    if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return null;
     state.operation = null;
     state.pending = null;
     lastPreview = null;
