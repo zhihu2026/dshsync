@@ -151,6 +151,14 @@ test('an approved dependency transition compares parsed inline comments and type
     '# file:archives/../note', '# file:/note',
   )
   assert.equal(desktopLockfileMatches(normalizedCommentFileReference, commentFileReference, options), false)
+  const quotedTrue = `${lockfileText}\n'true':\n  value: 1\n`
+  const booleanTrue = quotedTrue.replace("'true':", 'true:')
+  assert.equal(desktopLockfileMatches(quotedTrue, quotedTrue, options), true)
+  assert.equal(desktopLockfileMatches(booleanTrue, quotedTrue, options), false)
+  const quotedNumber = `${lockfileText}\n'1':\n  value: 1\n`
+  const numericKey = quotedNumber.replace("'1':", '1:')
+  assert.equal(desktopLockfileMatches(quotedNumber, quotedNumber, options), true)
+  assert.equal(desktopLockfileMatches(numericKey, quotedNumber, options), false)
 })
 
 test('a malformed lockfile never matches, not even against itself', () => {

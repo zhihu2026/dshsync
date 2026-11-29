@@ -8,7 +8,7 @@ import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
-import { parseAllDocuments, Parser } from './vendor/yaml/dist/index.js'
+import { isAlias, isMap, isScalar, isSeq, parseAllDocuments, Parser } from './vendor/yaml/dist/index.js'
 import { normalizeSource, verifyPackageAction } from './provenance.mjs'
 import { stageInstall } from './stage.mjs'
 import { verifyReleaseToolchain } from './toolchain.mjs'
@@ -359,6 +359,33 @@ function lockfileCommentTokens(text) {
   return tokens.sort((left, right) => left.offset - right.offset)
 }
 
+function validateLockfileYamlNode(node, baseDir, stack = new Set()) {
+  if (node === null || node === undefined) return false
+  if (isAlias(node)) return false
+  if (isScalar(node)) return true
+  if (isSeq(node)) {
+    if (stack.has(node)) return false
+    stack.add(node)
+    const ok = node.items.every((item) => validateLockfileYamlNode(item, baseDir, stack))
+    stack.delete(node)
+    return ok
+  }
+  if (isMap(node)) {
+    if (stack.has(node)) return false
+    stack.add(node)
+    const keys = new Set()
+    for (const pair of node.items) {
+      if (!isScalar(pair.key) || typeof pair.key.value !== 'string') { stack.delete(node); return false }
+      const key = normalizeLockfileFileReferences(pair.key.value, baseDir)
+      if (keys.has(key) || !validateLockfileYamlNode(pair.value, baseDir, stack)) { stack.delete(node); return false }
+      keys.add(key)
+    }
+    stack.delete(node)
+    return true
+  }
+  return false
+}
+
 function parseLockfileEvidence(text, baseDir) {
   if (typeof text !== 'string' || text.length === 0) return undefined
   let document
@@ -368,6 +395,12 @@ function parseLockfileEvidence(text, baseDir) {
     document = documents[0]
   } catch { return undefined }
   if (document.errors.length > 0 || document.warnings.length > 0) return undefined
+  // Validate the supported lockfile model on parsed nodes, before object
+  // conversion can collapse typed keys (for example boolean `true` and the
+  // genuine quoted package name 'true') into one JavaScript property.
+  let valid = false
+  try { valid = validateLockfileYamlNode(document.contents, baseDir) } catch { return undefined }
+  if (!valid) return undefined
   let value
   try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
   // Genuine pnpm output contains no aliases; a cycle or an unsupported alias
