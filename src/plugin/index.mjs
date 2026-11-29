@@ -107,7 +107,7 @@ export async function apply(ctx, config = {}) {
     secrets: {
       passphrase: () => secrets.readPassphrase(),
       webdav: async () => {
-        const stored = await secrets.readWebDav()
+        const stored = await secrets.readWebDav({ preserveStoredBaseUrl: true })
         if (stored === undefined) return undefined
         try {
           const policy = plainHttpPolicy(stored.baseUrl, settings.get().allowPlainHttpEndpoints)

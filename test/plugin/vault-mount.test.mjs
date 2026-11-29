@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createMemoryCredentials } from './helpers.mjs'
+import { startLoopbackDav } from '../sync/helpers/loopback-dav.mjs'
 
 // The DSH Typert protocol is installed by the Desktop app, not by this
 // package. Resolving it to a stub lets the real mount path run here.
@@ -109,6 +110,51 @@ async function bind(service, origin) {
     vaultId: 'default',
   })
 }
+
+test('provisioning sends MKCOL to the exact saved and asserted encoded child', async (t) => {
+  const cases = [
+    { name: 'full URL with trailing space', root: '/owned/Team%20', collection: undefined, target: '/owned/Team%20' },
+    { name: 'explicit child with surrounding spaces', root: '/owned', collection: ' Team ', target: '/owned/%20Team%20' },
+    { name: 'encoded parent boundary', root: '/Owned%20Group', collection: 'Team', target: '/Owned%20Group/Team' },
+    { name: 'encoded parent byte stays encoded', root: '/Owned%41', collection: 'Team', target: '/Owned%41/Team' },
+    { name: 'literal percent in parent', root: '/a%252Fb', collection: 'Team', target: '/a%252Fb/Team' },
+  ]
+  for (const entry of cases) {
+    await t.test(entry.name, async (subtest) => {
+      const dav = await startDav(req => req.method === 'MKCOL'
+        ? { status: 201 }
+        : { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(`${entry.target}/`) })
+      subtest.after(() => dav.close())
+      const { service, root, dispose } = await mountPlugin()
+      subtest.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+      const saved = await service.saveWebDav({ baseUrl: `${dav.origin}${entry.root}`, collection: entry.collection, username: USERNAME, password: PASSWORD })
+      const result = await service.provisionWebDavCollection({ expectedUrl: `${dav.origin}${entry.target}`, collection: entry.collection }).catch(error => error)
+      assert.equal(dav.requests[0]?.url, entry.target, 'the actual MKCOL is the owner-asserted child')
+      assert.equal(saved.baseUrl, `${dav.origin}${entry.target}`, 'the saved binding names the same child')
+      assert.equal(result.collectionUrl, `${dav.origin}${entry.target}`)
+      assert.ok(dav.requests.every(request => request.authenticated))
+    })
+  }
+})
+
+test('unrepresentable collection paths are refused before any WebDAV request', async (t) => {
+  const dav = await startDav(() => ({ status: 201 }))
+  t.after(() => dav.close())
+  const { service, ctx, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  for (const path of ['/owned//Team', '/owned/a%2Fb/Team', '/owned/a%5Cb/Team', '/owned/%2e%2e/Team', '/owned/%ZZ/Team', '/owned/Team%41']) {
+    await t.test(path, async () => {
+      const baseUrl = `${dav.origin}${path}`
+      await assert.rejects(() => service.saveWebDav({ baseUrl, username: USERNAME, password: PASSWORD }))
+      if (!path.endsWith('Team%41')) {
+        await assert.rejects(() => service.saveWebDav({ baseUrl, collection: 'child', username: USERNAME, password: PASSWORD }))
+      }
+      await ctx.credentials.modifyRecord('dshsync/webdav', async () => ({ kind: 'grant', payload: { baseUrl, username: USERNAME, password: PASSWORD, vaultId: 'default' } }))
+      await assert.rejects(() => service.provisionWebDavCollection({ expectedUrl: baseUrl }))
+      assert.deepEqual(dav.requests, [])
+    })
+  }
+})
 
 test('the mounted plugin provisions the backup collection over a real WebDAV request', async (t) => {
   const dav = await startDav((req) => {
@@ -296,4 +342,55 @@ test('a collection proof for another resource is refused', async (t) => {
     () => service.provisionWebDavCollection({}),
     (error) => error.code === 'DSHSYNC_WEBDAV_NOT_A_COLLECTION',
   )
+})
+
+
+test('two mounted owners create the folder before A–B–A pairing', async (t) => {
+  const backend = await startLoopbackDav({ auth: { username: USERNAME, password: PASSWORD } })
+  t.after(() => backend.close())
+  const proxy = createServer((req, res) => {
+    if (req.method === 'PROPFIND' && req.url === `/${ENCODED}`) {
+      res.writeHead(301, { Location: `/${ENCODED}/` })
+      res.end()
+      return
+    }
+    const upstream = request(new URL(req.url, backend.url), { method: req.method, headers: req.headers }, response => {
+      res.writeHead(response.statusCode, response.headers)
+      response.pipe(res)
+    })
+    upstream.on('error', error => res.destroy(error))
+    req.pipe(upstream)
+  })
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => proxy.close(resolve)))
+  const origin = `http://127.0.0.1:${proxy.address().port}`
+  const first = await mountPlugin()
+  const second = await mountPlugin()
+  t.after(async () => {
+    await first.dispose(); await second.dispose()
+    await rm(first.root, { recursive: true, force: true }); await rm(second.root, { recursive: true, force: true })
+  })
+  for (const device of [first, second]) {
+    await device.service.saveWebDav({ baseUrl: origin, collection: COLLECTION, username: USERNAME, password: PASSWORD })
+    await device.service.savePassphrase({ passphrase: 'two-owner-fixture-seal-phrase' })
+  }
+  const legacyUrl = `${origin}/${ENCODED.replace(/%[0-9A-F]{2}/gu, triplet => triplet.toLowerCase())}`
+  await first.ctx.credentials.modifyRecord('dshsync/webdav', async record => ({ ...record, payload: { ...record.payload, baseUrl: legacyUrl } }))
+  const idA = (await first.service.status()).sync.deviceId
+  const idB = (await second.service.status()).sync.deviceId
+  assert.notEqual(idA, idB)
+  await assert.rejects(() => first.service.connect({ pairWith: [idA, idB] }), error => error.code === 'dshsync/connection')
+  const folder = await first.service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: `${origin}/${ENCODED}` })
+  assert.equal(folder.created, true)
+  const aFirst = await first.service.connect({ pairWith: [idA, idB] })
+  const b = await second.service.connect({ pairWith: [idA, idB] })
+  const aAgain = await first.service.connect({ pairWith: [idA, idB] })
+  assert.equal(aFirst.paired, false)
+  assert.equal(b.paired, true)
+  assert.equal(aAgain.paired, true)
+  assert.equal((await second.service.status()).sync.paired, true)
+  await first.service.saveWebDav({ baseUrl: `${origin}/${ENCODED}`, username: USERNAME })
+  const afterEquivalentSave = await first.service.status()
+  assert.notEqual(afterEquivalentSave.sync.code, 'connection-changed', 'an equivalent encoding does not change the coordinator connection')
+  assert.equal(afterEquivalentSave.sync.paired, true)
 })

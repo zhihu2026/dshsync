@@ -8,6 +8,8 @@
  * @module dshsync/plugin/insecure-http
  */
 
+import { canonicalEndpoint } from './webdav-collection.mjs'
+
 const MAX_ENDPOINT = 2048
 const MAX_ENDPOINTS = 8
 
@@ -41,22 +43,11 @@ export function isLoopbackHost(hostname) {
 }
 
 function parse(value) {
-  if (typeof value === 'string' && /\/%(?:2e|2f|5c)/iu.test(value)) {
-    throw new PlainHttpError('DSHSYNC_INVALID_PLAIN_HTTP_ENDPOINT', 'WebDAV subfolder contains encoded path characters')
-  }
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new PlainHttpError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is required')
-  }
-  let url
   try {
-    url = new URL(value.trim())
-  } catch {
-    throw new PlainHttpError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is not a valid URL')
+    return new URL(canonicalEndpoint(value))
+  } catch (error) {
+    throw new PlainHttpError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'WebDAV base URL is not valid')
   }
-  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
-    throw new PlainHttpError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not carry credentials, query or fragment')
-  }
-  return url
 }
 
 function canonicalPath(pathname) {
@@ -141,7 +132,10 @@ export function plainHttpPolicy(value, allowed = []) {
   } catch (error) {
     return { allowInsecureHttp: false, endpoint: null, code: error.code ?? 'DSHSYNC_INVALID_PLAIN_HTTP_ENDPOINT', message: error.message }
   }
-  if (!Array.isArray(allowed) || !allowed.includes(endpoint)) {
+  const approved = Array.isArray(allowed) && allowed.some(entry => {
+    try { return normalizePlainHttpEndpoint(entry) === endpoint } catch { return false }
+  })
+  if (!approved) {
     return {
       allowInsecureHttp: false,
       endpoint,

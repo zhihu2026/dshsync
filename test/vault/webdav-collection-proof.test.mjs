@@ -61,6 +61,14 @@ test('a percent-encoded collection name matches its encoded requested path', () 
   assert.deepEqual(result, { status: 'collection', collection: true });
 });
 
+test('an encoded parent is normalized consistently with the DAV href', () => {
+  const result = verifyRequestedCollection(apacheDirectory('/Owned%41/Team/'), {
+    basePath: '/Owned%41',
+    requestedPath: '/Team',
+  });
+  assert.deepEqual(result, { status: 'collection', collection: true });
+});
+
 test('a name containing a percent sign is matched exactly once', () => {
   // The resource is literally named "a%b", so its href is "/owned/a%25b".
   const result = verifyRequestedCollection(apacheDirectory('/owned/a%25b/'), {

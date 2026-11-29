@@ -6,7 +6,7 @@ import { DEFAULT_BACKUP_COLLECTION, encodeCollectionSegment, normalizeCollection
 
 test('a collection name is one safe path segment', () => {
   assert.equal(normalizeCollectionName('dsh备份'), 'dsh备份')
-  assert.equal(normalizeCollectionName('  backups  '), 'backups')
+  assert.equal(normalizeCollectionName('  backups  '), '  backups  ')
   assert.equal(encodeCollectionSegment('dsh备份'), ENCODED)
   for (const bad of ['', '   ', 'a/b', 'a\\b', '.', '..', 'a\u0000b', 'a\nb', 'x'.repeat(65)]) {
     assert.throws(() => normalizeCollectionName(bad), (error) => error.code === 'DSHSYNC_INVALID_COLLECTION', `rejects ${JSON.stringify(bad)}`)

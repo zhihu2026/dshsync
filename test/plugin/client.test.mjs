@@ -695,3 +695,14 @@ test('a combined Connect that changes the binding clears cached receipts and pre
   assert.equal(after.data?.undoRevision, null)
   assert.equal(calls.filter(([method]) => method === 'provisionWebDavCollection').length, 1)
 })
+
+
+test('Create this folder refuses an invalid draft instead of provisioning the prior binding', async () => {
+  const { controller, calls } = harness()
+  await controller.load()
+  controller.setDraft('baseUrl', 'https://dav.example.test/owned//other')
+  const before = calls.length
+  await controller.provisionCollection()
+  assert.equal(calls.slice(before).some(([method]) => method === 'provisionWebDavCollection'), false)
+  assert.equal(controller.getSnapshot().notice.kind, 'error')
+})

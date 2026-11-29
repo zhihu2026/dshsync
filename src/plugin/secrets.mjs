@@ -9,6 +9,8 @@
  * @module dshsync/plugin/secrets
  */
 
+import { canonicalEndpoint } from './webdav-collection.mjs'
+
 /** Credential record scope. */
 export const SECRET_SCOPE = 'dshsync'
 
@@ -48,26 +50,11 @@ function nonEmptyString(value, field) {
 }
 
 function normalizeBaseUrl(value) {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is required')
-  }
-  let url
   try {
-    url = new URL(value.trim())
-  } catch {
-    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL is not a valid URL')
+    return canonicalEndpoint(value)
+  } catch (error) {
+    throw new SecretError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'WebDAV base URL is not valid')
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must use http or https')
-  }
-  if (url.username !== '' || url.password !== '') {
-    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not embed credentials')
-  }
-  if (url.search !== '' || url.hash !== '') {
-    throw new SecretError('DSHSYNC_INVALID_WEBDAV_URL', 'WebDAV base URL must not carry a query or fragment')
-  }
-  const normalized = url.toString().replace(/\/+$/, '')
-  return normalized
 }
 
 function normalizeVaultId(value) {
@@ -143,8 +130,12 @@ export function createSecretStore({ credentials }) {
       await credentials.modifyRecord(WEBDAV_KEY, async (currentRecord) => {
         const existing = payloadOf(currentRecord)
         const existingUrl = typeof existing?.baseUrl === 'string' ? existing.baseUrl : undefined
+        let canonicalExisting = existingUrl
+        if (existingUrl !== undefined) {
+          try { canonicalExisting = normalizeBaseUrl(existingUrl) } catch { /* An invalid legacy binding cannot authorize reuse. */ }
+        }
         const existingUser = typeof existing?.username === 'string' ? existing.username : undefined
-        const bindingChanged = existingUrl !== undefined && (existingUrl !== baseUrl || existingUser !== username)
+        const bindingChanged = existingUrl !== undefined && (canonicalExisting !== baseUrl || existingUser !== username)
 
         if (bindingChanged && (password === undefined || password.length === 0)) {
           throw new SecretError(
@@ -161,18 +152,21 @@ export function createSecretStore({ credentials }) {
         }
         const vaultId = requestedVaultId ?? (typeof existing?.vaultId === 'string' && existing.vaultId.length > 0 ? existing.vaultId : DEFAULT_VAULT_ID)
         resolved = { baseUrl, username, password: nextPassword, vaultId, namespace: `dshsync/v1/${vaultId}/`, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
-        return { kind: 'grant', payload: resolved }
+        const storedBaseUrl = existingUrl !== undefined && !bindingChanged ? existingUrl : baseUrl
+        return { kind: 'grant', payload: { ...resolved, baseUrl: storedBaseUrl } }
       })
       return resolved
     },
 
-    async readWebDav() {
+    async readWebDav({ preserveStoredBaseUrl = false } = {}) {
       const payload = await readPayload(WEBDAV_KEY)
       if (payload === undefined) return undefined
       if (typeof payload.baseUrl !== 'string' || typeof payload.username !== 'string' || typeof payload.password !== 'string') return undefined
+      let canonical
+      try { canonical = normalizeBaseUrl(payload.baseUrl) } catch { return undefined }
       const vaultId = typeof payload.vaultId === 'string' && payload.vaultId.length > 0 ? payload.vaultId : DEFAULT_VAULT_ID
       return {
-        baseUrl: payload.baseUrl,
+        baseUrl: preserveStoredBaseUrl ? payload.baseUrl : canonical,
         username: payload.username,
         password: payload.password,
         vaultId,
@@ -189,6 +183,8 @@ export function createSecretStore({ credentials }) {
       const passphrase = await readPayload(PASS_KEY)
       const backupPassphrase = await readPayload(BACKUP_PASS_KEY)
       const webdav = await readPayload(WEBDAV_KEY)
+      let displayedBaseUrl = webdav?.baseUrl
+      try { displayedBaseUrl = normalizeBaseUrl(displayedBaseUrl) } catch { /* Keep an invalid saved address visible for correction. */ }
       const described = {
         passphrase: { configured: typeof passphrase?.secret === 'string' && passphrase.secret.length > 0 },
         backupPassphrase: { configured: typeof backupPassphrase?.secret === 'string' && backupPassphrase.secret.length > 0 },
@@ -196,7 +192,7 @@ export function createSecretStore({ credentials }) {
           ? { configured: false }
           : {
             configured: true,
-            baseUrl: webdav.baseUrl,
+            baseUrl: displayedBaseUrl,
             username: webdav.username,
             vaultId: typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID,
             namespace: `dshsync/v1/${typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID}/`,

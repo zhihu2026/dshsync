@@ -19,6 +19,103 @@ window.__ModuleLoader__.load({
     const INTERVALS = [0, 3, 15, 30, 60]
     const CATEGORIES = ['plugins', 'instructions', 'skills']
 
+    // BEGIN GENERATED ENDPOINT TOOLS
+    const endpoint = (function createEndpointTools() {
+      const DEFAULT_BACKUP_COLLECTION = 'dsh备份'
+      const MAX_COLLECTION_LENGTH = 64
+
+      class CollectionError extends Error {
+        constructor(code, message) {
+          super(message)
+          this.name = 'CollectionError'
+          this.code = code
+        }
+      }
+
+      function normalizeCollectionName(value) {
+        if (typeof value !== 'string' || value.trim().length === 0) {
+          throw new CollectionError('DSHSYNC_INVALID_COLLECTION', 'A backup collection name is required')
+        }
+        if (value.length > MAX_COLLECTION_LENGTH) {
+          throw new CollectionError('DSHSYNC_INVALID_COLLECTION', 'The backup collection name is too long')
+        }
+        if (value === '.' || value === '..' || value.includes('/') || value.includes('\\') || /[\u0000-\u001f\u007f]/u.test(value)) {
+          throw new CollectionError('DSHSYNC_INVALID_COLLECTION', 'The backup collection name must be a safe single folder name')
+        }
+        try { encodeURIComponent(value) } catch {
+          throw new CollectionError('DSHSYNC_INVALID_COLLECTION', 'The backup collection name is not valid URL text')
+        }
+        return value
+      }
+
+      function encodeCollectionSegment(value) {
+        return encodeURIComponent(normalizeCollectionName(value))
+      }
+
+      function canonicalEndpoint(value) {
+        if (typeof value !== 'string' || value.length === 0 || value !== value.trim()
+          || /[\\\u0000-\u001f\u007f?#]/u.test(value)) {
+          throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must be a complete URL without whitespace, credentials, query or fragment')
+        }
+        const match = /^(https?):\/\/[^/?#\\]+(\/[^?#]*)?$/iu.exec(value)
+        if (match === null) throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must use http or https')
+        const rawPath = match[2] ?? ''
+        const segments = rawPath === '' || rawPath === '/' ? [] : rawPath.slice(1).split('/')
+        if (segments.at(-1) === '') segments.pop()
+        for (const segment of segments) {
+          let text
+          try { text = decodeURIComponent(segment) } catch {
+            throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV path is not valid URL text')
+          }
+          if (text.length === 0 || text === '.' || text === '..' || /[/\\\u0000-\u001f\u007f]/u.test(text)) {
+            throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV path contains an unsafe segment')
+          }
+        }
+        let url
+        try { url = new URL(value) } catch {
+          throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address is not a valid URL')
+        }
+        if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+          throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The WebDAV address must not carry credentials, query or fragment')
+        }
+        const path = url.pathname.replace(/\/$/u, '').replace(/%[0-9a-f]{2}/giu, triplet => triplet.toUpperCase())
+        return `${url.origin}${path}`
+      }
+
+      function splitCollectionUrl(baseUrl) {
+        const canonical = canonicalEndpoint(baseUrl)
+        const url = new URL(canonical)
+        const path = url.pathname === '/' ? '' : url.pathname
+        if (path === '') throw new CollectionError('DSHSYNC_INVALID_COLLECTION', 'The WebDAV address must name the backup collection')
+        const index = path.lastIndexOf('/')
+        const child = path.slice(index + 1)
+        const collection = normalizeCollectionName(decodeURIComponent(child))
+        if (encodeCollectionSegment(collection) !== child) {
+          throw new CollectionError('DSHSYNC_INVALID_WEBDAV_URL', 'The backup folder cannot be represented without changing its path')
+        }
+        const parentUrl = `${url.origin}${path.slice(0, index)}`
+        return { parentUrl, collection, collectionUrl: canonical }
+      }
+
+      function resolveCollection(input) {
+        const baseUrl = canonicalEndpoint(input?.baseUrl)
+        const explicit = input?.collection
+        if (explicit === undefined || explicit === null || explicit === '') {
+          const split = splitCollectionUrl(baseUrl)
+          return { baseUrl: split.collectionUrl, ...split }
+        }
+        const collection = normalizeCollectionName(explicit)
+        const url = new URL(baseUrl)
+        const path = url.pathname === '/' ? '' : url.pathname
+        const last = path === '' ? null : decodeURIComponent(path.slice(path.lastIndexOf('/') + 1))
+        const split = splitCollectionUrl(last === collection ? baseUrl : `${baseUrl}/${encodeCollectionSegment(collection)}`)
+        return { baseUrl: split.collectionUrl, ...split }
+      }
+
+      return { CollectionError, DEFAULT_BACKUP_COLLECTION, MAX_COLLECTION_LENGTH, normalizeCollectionName, encodeCollectionSegment, canonicalEndpoint, splitCollectionUrl, resolveCollection }
+    })()
+    // END GENERATED ENDPOINT TOOLS
+
     const zh = {
       tab: 'DSHSYNC 同步',
       title: 'DSHSYNC 同步',
@@ -50,7 +147,7 @@ window.__ModuleLoader__.load({
       collectionDestination: '实际写入位置',
       provisionCollection: '创建此文件夹',
       connectAndProvision: '连接并创建备份文件夹',
-      connectionNextSteps: '连接已保存，服务器上的文件夹也已就绪。接下来仍需要：保存本机密封口令，并与另一台设备配对后才会开始同步。',
+      connectionNextSteps: '连接已保存。请确认服务器文件夹已创建，保存本机密封口令，并与另一台设备配对。',
       provisionCollectionOk: '服务器上的备份文件夹已就绪。',
       provisionCollectionExists: '服务器上的备份文件夹已存在，已确认可用。',
       username: '用户名',
@@ -181,6 +278,7 @@ window.__ModuleLoader__.load({
       pair: '建立配对',
       noticeOk: '已完成：{message}',
       noticeError: '失败：{message}',
+      noticeConnectionSavedCreateFailed: '连接已保存，但服务器文件夹创建或验证失败：{message}。请检查后重试“创建此文件夹”。',
       noticePending: '已提交，等待确认：{message}',
       noticeUnknown: '结果未知：{message}',
       noticeStale: '预览已过期，请重新预览。',
@@ -219,7 +317,7 @@ window.__ModuleLoader__.load({
       collectionDestination: 'Actual destination',
       provisionCollection: 'Create this folder',
       connectAndProvision: 'Connect and create the backup folder',
-      connectionNextSteps: 'The connection is saved and the folder on the server is ready. Sync still needs the device-local seal passphrase and a paired second device.',
+      connectionNextSteps: 'The connection is saved. Confirm the server folder exists, save the device-local seal passphrase, and pair the second device.',
       provisionCollectionOk: 'The backup folder on the server is ready.',
       provisionCollectionExists: 'The backup folder already exists on the server and is confirmed usable.',
       username: 'Username',
@@ -350,6 +448,7 @@ window.__ModuleLoader__.load({
       pair: 'Pair',
       noticeOk: 'Done: {message}',
       noticeError: 'Failed: {message}',
+      noticeConnectionSavedCreateFailed: 'Connection saved, but the server folder could not be created or verified: {message}. Check the error and retry Create this folder.',
       noticePending: 'Submitted, awaiting confirmation: {message}',
       noticeUnknown: 'Outcome unknown: {message}',
       noticeStale: 'Preview is stale; run Preview again.',
@@ -393,96 +492,30 @@ window.__ModuleLoader__.load({
       return text
     }
 
-    /**
-     * The collection named by the last path segment of one stored base URL.
-     * Returns null when the URL names no segment.
-     */
     function collectionNameOf(baseUrl) {
-      const raw = String(baseUrl ?? '').trim()
-      if (raw === '') return null
-      let url
-      try {
-        url = new URL(raw)
-      } catch {
-        return null
-      }
-      const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
-      const last = segments.at(-1)
-      if (last === undefined) return null
-      try {
-        return decodeURIComponent(last)
-      } catch {
-        return null
-      }
+      try { return endpoint.splitCollectionUrl(baseUrl).collection } catch { return null }
     }
 
-    /**
-     * The one derivation of the effective server destination.
-     *
-     * The destination is the draft address with the named collection as its
-     * last path segment. The address may already name the collection, because
-     * a saved connection stores the effective base URL: appending the name
-     * again would produce a doubled path that names a different resource, so
-     * an address that already ends with the collection is used as it is.
-     *
-     * The displayed destination, the plain-HTTP approval, the saved binding
-     * and the asserted `expectedUrl` all come from this one function, so they
-     * can never disagree.
-     *
-     * Returns null when the draft does not form a usable URL, so the page
-     * never shows an invented location.
-     */
     function effectiveDestination(snapshot) {
-      const raw = String(snapshot?.drafts?.baseUrl ?? '').trim()
-      const name = String(snapshot?.drafts?.collection ?? '').trim()
-      if (raw === '' || name === '') return null
-      let url
       try {
-        url = new URL(raw)
-      } catch {
-        return null
-      }
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-      const segments = url.pathname.split('/').filter((segment) => segment.length > 0)
-      const last = segments.length === 0 ? '' : segments.at(-1)
-      let decodedLast = ''
-      try {
-        decodedLast = decodeURIComponent(last)
-      } catch {
-        decodedLast = last
-      }
-      const root = `${url.origin}${url.pathname.replace(/\/+$/u, '')}`
-      if (decodedLast === name) return root
-      return `${root}/${encodeURIComponent(name)}`
+        const collection = snapshot?.drafts?.collection
+        if (typeof collection !== 'string') return null
+        if (collection.length === 0) return endpoint.splitCollectionUrl(snapshot?.drafts?.baseUrl).collectionUrl
+        return endpoint.resolveCollection({ baseUrl: snapshot?.drafts?.baseUrl, collection }).collectionUrl
+      } catch { return null }
     }
 
-    /**
-     * The canonical plain-HTTP approval key for one URL.
-     *
-     * This must agree with the owner's own normalization
-     * (`normalizePlainHttpEndpoint`): the same origin, and the same path with
-     * its trailing slashes removed. The path is split **after** the leading
-     * slash, so a normal endpoint such as `/dsh%E5%A4%87%E4%BB%BD` yields its
-     * segments rather than one empty leading segment.
-     */
     function plainHttpEndpointOf(value) {
       try {
-        const url = new URL(String(value ?? '').trim())
+        const canonical = endpoint.canonicalEndpoint(value)
+        const url = new URL(canonical)
         if (url.protocol !== 'http:') return null
-        if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return null
         const parts = url.hostname.split('.').map(Number)
         if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return null
         const privateLan = parts[0] === 10 || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] === 192 && parts[1] === 168)
-        if (!privateLan) return null
-        const path = url.pathname.replace(/\/+$/u, '')
-        if (path !== '' && path !== '/') {
-          const segments = path.slice(1).split('/')
-          if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) return null
-        }
-        return `${url.origin}${path === '/' ? '' : path}`
-      } catch {
-        return null
-      }
+        if (!privateLan || (url.pathname !== '/' && url.pathname.slice(1).split('/').length > 16)) return null
+        return canonical
+      } catch { return null }
     }
 
     const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
@@ -641,6 +674,32 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function reconcileSavedConnection(saved) {
+        const data = state.data
+        const old = data?.secrets?.webdav
+        let oldUrl = old?.baseUrl
+        try { oldUrl = endpoint.canonicalEndpoint(oldUrl) } catch { /* Invalid legacy bindings are treated as changed. */ }
+        const bindingChanged = old?.configured === true
+          && (oldUrl !== saved.baseUrl || old.username !== saved.username || (old.vaultId ?? 'default') !== (saved.vaultId ?? 'default'))
+        if (data !== null) {
+          const next = bindingChanged ? clearReceipts(data) : data
+          const sync = bindingChanged && next.sync != null
+            ? { ...next.sync, connected: false, paired: false, remote: null }
+            : next.sync
+          publish({ data: {
+            ...next,
+            sync,
+            preview: { valid: false, invalidated: true, planRevision: null, headGeneration: null },
+            secrets: { ...next.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(saved.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) } },
+          } })
+        }
+        publish({
+          drafts: { ...state.drafts, baseUrl: saved.baseUrl, collection: saved.collection ?? collectionNameOf(saved.baseUrl) ?? state.drafts.collection, password: '' },
+          ...(bindingChanged ? { collection: null } : {}),
+        })
+        clearPreviewConsent()
+      }
+
       function reconcilePreviewValidity(data) {
         const validity = data?.preview
         if (state.preview === null) return
@@ -769,30 +828,13 @@ window.__ModuleLoader__.load({
           await controller.run('saveConnection', async () => {
             const result = await call('saveWebDav', {
               baseUrl: state.drafts.baseUrl,
-              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
+              collection: state.drafts.collection === '' ? undefined : state.drafts.collection,
               username: state.drafts.username,
               password: state.drafts.password,
               vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
             })
-            const data = state.data
-            if (data !== null) {
-              const old = data.secrets?.webdav
-              const bindingChanged = old?.configured === true
-                && (old.baseUrl !== result.baseUrl || old.username !== result.username || (old.vaultId ?? 'default') !== (result.vaultId ?? 'default'))
-              const nextData = bindingChanged ? clearReceipts(data) : data
-              publish({
-                data: {
-                  ...nextData,
-                  secrets: { ...nextData.secrets, webdav: { configured: true, baseUrl: result.baseUrl, username: result.username, vaultId: result.vaultId ?? 'default', namespace: result.namespace ?? `dshsync/v1/${result.vaultId ?? 'default'}/` } },
-                },
-                drafts: { ...state.drafts, password: '' },
-                notice: { kind: 'ok', message: 'WebDAV connection saved' },
-              })
-              clearPreviewConsent()
-              reconcileConsent()
-            } else {
-              publish({ drafts: { ...state.drafts, password: '' }, notice: { kind: 'ok', message: 'WebDAV connection saved' } })
-            }
+            reconcileSavedConnection(result)
+            publish({ notice: { kind: 'ok', message: 'WebDAV connection saved' } })
           })
         },
 
@@ -804,54 +846,41 @@ window.__ModuleLoader__.load({
          */
         async connectAndProvision() {
           await controller.run('connectAndProvision', async () => {
+            const expected = effectiveDestination(state)
+            const submittedPassword = state.drafts.password
             const saved = await call('saveWebDav', {
               baseUrl: state.drafts.baseUrl,
-              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
+              collection: state.drafts.collection === '' ? undefined : state.drafts.collection,
               username: state.drafts.username,
-              password: state.drafts.password,
+              password: submittedPassword,
               vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
             })
-            // The destination comes from the one derivation, applied to the
-            // base URL the owner just stored. It is the same URL the page
-            // showed and the owner approved.
-            const expected = effectiveDestination({ drafts: { ...state.drafts, baseUrl: saved.baseUrl } })
-              ?? effectiveDestination(state)
-            const result = await call('provisionWebDavCollection', {
-              collection: saved.collection ?? undefined,
-              expectedUrl: expected ?? undefined,
-            })
-            const data = state.data
-            if (data !== null) {
-              // A changed binding invalidates cached receipts and preview
-              // consent, exactly as the standalone save does.
-              const old = data.secrets?.webdav
-              const bindingChanged = old?.configured === true
-                && (old.baseUrl !== saved.baseUrl || old.username !== saved.username || (old.vaultId ?? 'default') !== (saved.vaultId ?? 'default'))
-              const nextData = bindingChanged ? clearReceipts(data) : data
+            reconcileSavedConnection(saved)
+            try {
+              if (expected === null || expected !== saved.baseUrl) throw new Error('The saved destination differs from the displayed destination')
+              const result = await call('provisionWebDavCollection', {
+                collection: saved.collection ?? undefined,
+                expectedUrl: expected,
+              })
               publish({
-                data: {
-                  ...nextData,
-                  secrets: { ...nextData.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(saved.collection === undefined ? {} : { collection: saved.collection }) } },
-                },
-                drafts: { ...state.drafts, password: '' },
                 collection: result,
                 notice: { kind: 'ok', message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable' },
               })
-              clearPreviewConsent()
-              reconcileConsent()
-            } else {
-              publish({ drafts: { ...state.drafts, password: '' }, collection: result, notice: { kind: 'ok', message: 'The backup folder on the server is ready' } })
+            } catch (error) {
+              const raw = error?.message ?? String(error)
+              const message = submittedPassword.length > 0 ? String(raw).split(submittedPassword).join('[redacted]') : String(raw)
+              publish({ notice: { kind: 'error', code: 'noticeConnectionSavedCreateFailed', params: { message }, message: `Connection saved, but the server folder could not be created or verified: ${message}` } })
             }
           })
         },
 
         async provisionCollection() {
           await controller.run('provisionCollection', async () => {
+            const expectedUrl = effectiveDestination(state)
+            if (expectedUrl === null) throw new Error('Enter a valid server address and folder before creating it')
             const result = await call('provisionWebDavCollection', {
-              collection: state.drafts.collection.trim() === '' ? undefined : state.drafts.collection.trim(),
-              // The page must not provision a binding that changed since it
-              // was rendered, so the expected destination is asserted.
-              expectedUrl: effectiveDestination(state) ?? undefined,
+              collection: state.drafts.collection === '' ? undefined : state.drafts.collection,
+              expectedUrl,
             })
             publish({
               collection: result,
@@ -1278,7 +1307,7 @@ window.__ModuleLoader__.load({
               return
             }
             const current = state.data?.settings?.allowPlainHttpEndpoints ?? []
-            if (current.includes(endpoint)) {
+            if (current.some(entry => plainHttpEndpointOf(entry) === endpoint)) {
               publish({ notice: { kind: 'ok', message: 'This endpoint is already allowed on this device' } })
               return
             }
@@ -1516,7 +1545,7 @@ window.__ModuleLoader__.load({
         const passphrase = data?.secrets?.passphrase
         const allowedPlain = data?.settings?.allowPlainHttpEndpoints ?? []
         const draftPlain = plainHttpEndpointOf(effectiveDestination(snapshot) ?? '')
-        const needsPlainApproval = draftPlain !== null && !allowedPlain.includes(draftPlain)
+        const needsPlainApproval = draftPlain !== null && !allowedPlain.some(entry => plainHttpEndpointOf(entry) === draftPlain)
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('connHeading')),
           h('p', { className: 'dshsync-hint' }, t('connIntro')),
@@ -1575,7 +1604,7 @@ window.__ModuleLoader__.load({
                     h(Button, {
                       size: 'sm',
                       variant: 'outline',
-                      disabled: webdav?.configured === true && plainHttpEndpointOf(webdav.baseUrl) === entry,
+                      disabled: webdav?.configured === true && plainHttpEndpointOf(webdav.baseUrl) === plainHttpEndpointOf(entry),
                       onClick: () => { void controller.removePlainHttpEndpoint(entry) },
                     }, t('removeEndpoint')))))),
             needsPlainApproval

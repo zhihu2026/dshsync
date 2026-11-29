@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { createServer } from 'node:http'
+import { createWebDavTransport } from '../../src/vault/index.mjs'
 import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
@@ -133,7 +135,7 @@ function makeCoordinator() {
   return coordinator
 }
 
-async function makeService(coordinator) {
+async function makeService(coordinator, options = {}) {
   const dir = await tempDir()
   const settings = createLocalSettings({ file: join(dir, 'settings.json') })
   await settings.load()
@@ -141,6 +143,7 @@ async function makeService(coordinator) {
   const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
     settings, secrets, desktop: createDesktopFacts(),
     coordinator: { available: true, reason: null, coordinator },
+    ...(options.vaultModule === undefined ? {} : { vaultModule: options.vaultModule }),
   })
   return { service, settings, dir, secrets }
 }
@@ -737,4 +740,126 @@ test('the next-steps hint disappears once the passphrase is saved and a device i
   const nodes = collect(Page({ t: key => key, controller }))
   const hints = nodes.filter(node => node.type === 'p' && node.props.children === 'connectionNextSteps')
   assert.equal(hints.length, 0, 'a fully set up connection needs no further step')
+})
+
+
+test('a failed folder creation reconciles the committed connection without Refresh', async (t) => {
+  const requests = []
+  const dav = createServer((req, res) => { requests.push({ method: req.method, url: req.url }); res.writeHead(403); res.end() })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const origin = `http://127.0.0.1:${dav.address().port}`
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'old-undo', restoreAvailable: true, restoreRevision: 'old-restore' })
+  const { service, settings } = await makeService(coordinator, { vaultModule: { available: true, module: { createWebDavTransport } } })
+  await service.saveWebDav({ baseUrl: 'https://old.example.test/old-folder', username: 'owner', password: 'old-fixture-password' })
+  await settings.setUndoRevision('old-undo')
+  await settings.recordLastRestore({ status: 'restored', revision: 'old-revision', restoreRevision: 'old-restore' })
+  const controller = makeController(service)
+  await controller.load()
+  await controller.preview({ silent: false })
+  controller.setSeed(true)
+  assert.ok(controller.getSnapshot().preview)
+  assert.equal(controller.getSnapshot().data.sync.undoAvailable, true)
+  controller.setDraft('baseUrl', `${origin}/owned`)
+  controller.setDraft('collection', 'new-folder')
+  controller.setDraft('username', 'owner')
+  controller.setDraft('password', 'new-fixture-password')
+
+  await controller.connectAndProvision()
+
+  const snapshot = controller.getSnapshot()
+  assert.equal(snapshot.data.secrets.webdav.baseUrl, `${origin}/owned/new-folder`)
+  assert.equal((await service.status()).secrets.webdav.baseUrl, `${origin}/owned/new-folder`)
+  assert.equal(snapshot.drafts.password, '')
+  assert.equal(snapshot.preview, null)
+  assert.equal(snapshot.consentKey, null)
+  assert.equal(snapshot.data.undoRevision, null)
+  assert.equal(snapshot.data.lastRestore, null)
+  assert.equal(snapshot.data.sync.undoAvailable, false)
+  assert.equal(snapshot.data.sync.restoreAvailable, false)
+  assert.equal(snapshot.notice.kind, 'error')
+  assert.match(snapshot.notice.message, /connection.*saved/i)
+  assert.match(snapshot.notice.message, /folder|collection/i)
+  assert.equal(snapshot.notice.message.includes('new-fixture-password'), false)
+  assert.deepEqual(requests, [{ method: 'MKCOL', url: '/owned/new-folder' }])
+  const { Page } = loadPlugin().__test
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(buttons.find(node => node.props.children === 'apply').props.disabled, true)
+  assert.equal(buttons.find(node => node.props.children === 'restore').props.disabled, true)
+})
+
+
+test('the page, LAN approval, credential binding and provisioning share one canonical destination', async () => {
+  const lower = 'http://192.168.1.10:8080/Owned/dsh%e5%a4%87%e4%bb%bd'
+  const canonical = 'http://192.168.1.10:8080/Owned/dsh%E5%A4%87%E4%BB%BD'
+  const paths = []
+  const vaultModule = { available: true, module: { createWebDavTransport(options) {
+    assert.equal(options.baseUrl, 'http://192.168.1.10:8080/Owned')
+    assert.equal(options.allowInsecureHttp, true)
+    return {
+      origin: 'http://192.168.1.10:8080', basePath: '/Owned/',
+      urlFor(path) { return `${options.baseUrl}/${encodeURIComponent(path.slice(1))}` },
+      async mkcol(path) { paths.push(['MKCOL', path]); return { status: 201 } },
+      async propfind(path, depth) {
+        paths.push(['PROPFIND', path, depth])
+        return { status: 207, bytes: Buffer.from('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/Owned/dsh%E5%A4%87%E4%BB%BD/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>') }
+      },
+    }
+  } } }
+  const coordinator = makeCoordinator()
+  const { service, settings, secrets } = await makeService(coordinator, { vaultModule })
+  const controller = makeController(service)
+  await controller.load()
+  controller.setDraft('baseUrl', lower)
+  controller.setDraft('collection', 'dsh备份')
+  controller.setDraft('username', 'owner')
+  controller.setDraft('password', 'fixture-lowcase-password')
+  const { Page } = loadPlugin().__test
+  assert.ok(JSON.stringify(Page({ t: key => key, controller })).includes(canonical), 'the page displays the canonical destination')
+  await controller.approvePlainHttpEndpoint()
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [canonical])
+  await controller.connectAndProvision()
+  assert.equal(controller.getSnapshot().data.secrets.webdav.baseUrl, canonical)
+  assert.equal((await secrets.readWebDav()).baseUrl, canonical)
+  assert.equal(controller.getSnapshot().collection.collectionUrl, canonical)
+  assert.deepEqual(paths, [['MKCOL', '/dsh备份'], ['PROPFIND', '/dsh备份', '0']])
+  assert.equal(controller.getSnapshot().notice.kind, 'ok')
+})
+
+
+test('the native page provisions the exact explicit or full-URL child', async (t) => {
+  for (const entry of [
+    { name: 'explicit spaced child', path: '/owned', collection: ' Team ', expected: '/owned/%20Team%20' },
+    { name: 'full URL spaced child', path: '/owned/Team%20', collection: 'Team ', expected: '/owned/Team%20' },
+  ]) {
+    await t.test(entry.name, async (subtest) => {
+      const requests = []
+      const dav = createServer((req, res) => {
+        requests.push({ method: req.method, url: req.url, authenticated: typeof req.headers.authorization === 'string' })
+        if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+        res.writeHead(207, { 'Content-Type': 'application/xml' })
+        res.end(`<D:multistatus xmlns:D="DAV:"><D:response><D:href>${entry.expected}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+      })
+      await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+      subtest.after(() => new Promise(resolve => dav.close(resolve)))
+      const origin = `http://127.0.0.1:${dav.address().port}`
+      const { service, secrets } = await makeService(makeCoordinator(), { vaultModule: { available: true, module: { createWebDavTransport } } })
+      const controller = makeController(service)
+      await controller.load()
+      controller.setDraft('baseUrl', `${origin}${entry.path}`)
+      controller.setDraft('collection', entry.collection)
+      controller.setDraft('username', 'owner')
+      controller.setDraft('password', 'local-example-value')
+      const { Page } = loadPlugin().__test
+      const displayed = JSON.stringify(Page({ t: key => key, controller }))
+      await controller.connectAndProvision()
+      assert.equal(requests[0]?.url, entry.expected)
+      assert.ok(displayed.includes(`${origin}${entry.expected}`))
+      assert.equal((await secrets.readWebDav()).baseUrl, `${origin}${entry.expected}`)
+      assert.equal(controller.getSnapshot().collection.collectionUrl, `${origin}${entry.expected}`)
+      assert.deepEqual(requests.map(request => request.method), ['MKCOL', 'PROPFIND'])
+      assert.ok(requests.every(request => request.authenticated))
+    })
+  }
 })

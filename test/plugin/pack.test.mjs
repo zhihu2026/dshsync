@@ -5,6 +5,10 @@ import { readFile } from 'node:fs/promises'
 
 const root = new URL('../../', import.meta.url)
 
+test('the native client contains the current shared endpoint implementation', () => {
+  execFileSync(process.execPath, ['src/client/build-endpoint.mjs', '--check'], { cwd: new URL('.', root) })
+})
+
 test('npm pack ships the installable plugin without archives, tests or credentials', async () => {
   const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
     cwd: new URL('.', root),
@@ -24,6 +28,8 @@ test('npm pack ships the installable plugin without archives, tests or credentia
     'src/plugin/ports.mjs',
     'src/plugin/redact.mjs',
     'src/client/client.js',
+    'src/client/endpoint.mjs',
+    'src/client/build-endpoint.mjs',
   ]) {
     assert.ok(files.includes(required), `pack must include ${required}`)
   }

@@ -109,7 +109,7 @@ export function verifyRequestedCollection(xml, context = {}) {
   const basePath = typeof context.basePath === 'string' && context.basePath.length > 0 ? context.basePath : '/';
   // The response must stay within the base path; a descendant of the
   // requested resource is not a proof of it.
-  const expectedPath = basePath.endsWith('/') ? basePath : `${basePath}/`;
+  const expectedPath = canonicalPathname(basePath.endsWith('/') ? basePath : `${basePath}/`);
   const requestedPath = typeof context.requestedPath === 'string' ? context.requestedPath : undefined;
   const absoluteRequested = requestedPath === undefined
     ? undefined

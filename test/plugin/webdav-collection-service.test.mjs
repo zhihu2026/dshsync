@@ -38,6 +38,7 @@ function fakeVault(responses) {
         return {
           baseUrl,
           basePath: new URL(baseUrl).pathname,
+          urlFor(path) { return `${baseUrl}/${encodeURIComponent(path.slice(1))}` },
           async mkcol(path) {
             calls.push({ kind: 'MKCOL', path, baseUrl })
             const next = responses.shift()
@@ -219,4 +220,28 @@ test('the expected destination may match the saved binding exactly', async () =>
   const result = await service.provisionWebDavCollection({ collection: COLLECTION, expectedUrl: CHILD_ENDPOINT })
   assert.equal(result.collectionUrl, CHILD_ENDPOINT)
   assert.equal(result.created, true)
+})
+
+
+test('provisioning refuses a transport whose concrete URL differs from the saved child', async () => {
+  const writes = []
+  const vault = { module: { createWebDavTransport() {
+    return {
+      urlFor: () => 'http://192.168.1.10:8080/owned/sibling',
+      async mkcol(path) { writes.push(path); return { status: 201 } },
+      async propfind() { throw new Error('must not probe') },
+    }
+  } } }
+  const { service } = await harness({ vault })
+  await assert.rejects(() => service.provisionWebDavCollection({ expectedUrl: CHILD_ENDPOINT }), error => error.code === 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+  assert.deepEqual(writes, [])
+})
+
+test('an explicitly malformed expected destination is rejected before constructing a transport', async () => {
+  for (const expectedUrl of ['', null, 42]) {
+    const vault = fakeVault([{ status: 201 }, { status: 207, bytes: COLLECTION_BODY }])
+    const { service } = await harness({ vault })
+    await assert.rejects(() => service.provisionWebDavCollection({ expectedUrl }), error => error.code === 'DSHSYNC_INVALID_WEBDAV_URL')
+    assert.deepEqual(vault.calls, [])
+  }
 })

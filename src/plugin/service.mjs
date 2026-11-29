@@ -12,8 +12,8 @@ import { open, readFile, writeFile, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { firstSeedOf } from './first-seed.mjs'
-import { plainHttpPolicy, normalizePlainHttpEndpoint } from './insecure-http.mjs'
-import { normalizeCollectionName, resolveCollection, splitCollectionUrl } from './webdav-collection.mjs'
+import { plainHttpPolicy, normalizePlainHttpEndpoint, normalizePlainHttpEndpoints } from './insecure-http.mjs'
+import { canonicalEndpoint, normalizeCollectionName, resolveCollection, splitCollectionUrl } from './webdav-collection.mjs'
 import { provisionCollection } from './webdav-provision.mjs'
 import { projectForAction, redactText, sanitizeValue } from './redact.mjs'
 import { normalizeApprovedSourceRoots } from './sources.mjs'
@@ -1112,7 +1112,8 @@ export class DshSyncService extends ServiceBase {
       if (input.mode !== undefined) validateMode(input.mode)
       const patch = { ...input }
       if (input.allowPlainHttpEndpoints !== undefined) {
-        const next = Array.isArray(input.allowPlainHttpEndpoints) ? input.allowPlainHttpEndpoints : []
+        const next = normalizePlainHttpEndpoints(input.allowPlainHttpEndpoints)
+        patch.allowPlainHttpEndpoints = next
         let webdav = null
         try { webdav = (await this.secrets.describe()).webdav } catch { webdav = null }
         if (webdav?.configured === true && webdav.allowInsecureHttp === true) {
@@ -1282,20 +1283,19 @@ export class DshSyncService extends ServiceBase {
     return await this.run('saveWebDav', async () => {
       let before = null
       try { before = await this.secrets.describe() } catch { before = null }
-      // The named collection is the last segment of the effective base URL.
-      // With an explicit collection the base URL is a server root and the
-      // segment is appended; without one the caller's URL is stored exactly
-      // as sent, so existing callers keep working unchanged.
-      let effective = input?.baseUrl
+      let effective
       let collection = null
-      if (input?.collection !== undefined && input?.collection !== null && input?.collection !== '') {
-        try {
+      try {
+        if (input?.collection !== undefined && input?.collection !== null && input?.collection !== '') {
           const resolved = resolveCollection({ baseUrl: input?.baseUrl, collection: input.collection })
           effective = resolved.baseUrl
           collection = resolved.collection
-        } catch (error) {
-          throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The WebDAV address is not usable', {})
+        } else {
+          effective = canonicalEndpoint(input?.baseUrl)
+          if (new URL(effective).pathname !== '/') splitCollectionUrl(effective)
         }
+      } catch (error) {
+        throw new RemoteError(error?.code ?? 'DSHSYNC_INVALID_WEBDAV_URL', error instanceof Error ? error.message : 'The WebDAV address is not usable', {})
       }
       const policy = plainHttpPolicy(effective, this.settings.get().allowPlainHttpEndpoints)
       if (policy.code !== undefined) {
@@ -1303,8 +1303,10 @@ export class DshSyncService extends ServiceBase {
       }
       const connection = await this.secrets.saveWebDav({ ...input, baseUrl: effective, allowInsecureHttp: policy.allowInsecureHttp })
       const old = before?.webdav
+      let oldEndpoint = old?.baseUrl
+      try { oldEndpoint = canonicalEndpoint(oldEndpoint) } catch { /* Invalid legacy bindings are treated as changed. */ }
       const changed = old?.configured === true
-        && (old.baseUrl !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
+        && (oldEndpoint !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
       if (changed) await this.invalidateBindingState()
       else this.settingsEpoch += 1
       this.stateEpoch += 1
@@ -1366,7 +1368,10 @@ export class DshSyncService extends ServiceBase {
       }
       // The caller may assert the canonical destination it expects, so a page
       // working from a stale view cannot provision a changed saved binding.
-      if (typeof input.expectedUrl === 'string' && input.expectedUrl.length > 0) {
+      if (input.expectedUrl !== undefined) {
+        if (typeof input.expectedUrl !== 'string' || input.expectedUrl.length === 0) {
+          throw new RemoteError('DSHSYNC_INVALID_WEBDAV_URL', 'The expected destination must be a non-empty URL', {})
+        }
         let expected
         try {
           expected = splitCollectionUrl(input.expectedUrl)
@@ -1405,6 +1410,16 @@ export class DshSyncService extends ServiceBase {
         })
       } catch (error) {
         throw new RemoteError('DSHSYNC_WEBDAV_UNAVAILABLE', error instanceof Error ? error.message : 'The WebDAV connection could not be opened', {})
+      }
+      let target
+      try {
+        if (typeof transport.urlFor !== 'function') throw new Error('The WebDAV transport cannot verify its destination')
+        target = transport.urlFor(`/${saved.collection}`)
+      } catch (error) {
+        throw new RemoteError('DSHSYNC_WEBDAV_UNAVAILABLE', error instanceof Error ? error.message : 'The WebDAV target could not be verified', {})
+      }
+      if (target !== saved.collectionUrl) {
+        throw new RemoteError('DSHSYNC_WEBDAV_COLLECTION_MISMATCH', 'The WebDAV transport target differs from the saved connection', {})
       }
       let outcome
       try {

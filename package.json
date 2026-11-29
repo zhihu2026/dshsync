@@ -25,6 +25,7 @@
     "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.4 <=0.2.2-rc.5"
   },
   "scripts": {
+    "build:client": "node src/client/build-endpoint.mjs",
     "test": "node --test 'test/plugin/*.test.mjs'",
     "pack:check": "npm pack --dry-run --json --ignore-scripts"
   },

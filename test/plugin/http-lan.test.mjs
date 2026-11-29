@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
+import { writeFile } from 'node:fs/promises'
 import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createDesktopFacts, createMemoryCredentials, tempDir, createFakeCoordinator } from './helpers.mjs'
 
-const { normalizePlainHttpEndpoint, isPrivateLanEndpoint, requiresPlainHttpPermission } = await import('../../src/plugin/insecure-http.mjs')
+const { normalizePlainHttpEndpoint, isPrivateLanEndpoint, requiresPlainHttpPermission, plainHttpPolicy } = await import('../../src/plugin/insecure-http.mjs')
 
 test('private-LAN HTTP endpoints are canonicalized while public/unsafe shapes are refused', () => {
   for (const value of ['http://192.168.1.200:8080/', 'http://192.168.1.200:8080/dav', 'http://10.0.0.5:8080/a/b/', 'http://172.16.4.9:81/x']) {
@@ -135,4 +136,31 @@ test('public HTTP is refused and an in-use endpoint permission cannot be revoked
   await service.forgetWebDav()
   const removed = await service.updateSettings({ allowPlainHttpEndpoints: ['http://192.168.1.201:8080'] })
   assert.deepEqual(removed.settings.allowPlainHttpEndpoints, ['http://192.168.1.201:8080'])
+})
+
+
+test('legacy lowercase escapes match only the same canonical LAN endpoint and credential binding', async () => {
+  const lower = 'http://192.168.1.10:8080/Owned/dsh%e5%a4%87%e4%bb%bd'
+  const canonical = 'http://192.168.1.10:8080/Owned/dsh%E5%A4%87%E4%BB%BD'
+  assert.equal(normalizePlainHttpEndpoint(lower), canonical)
+  assert.equal(plainHttpPolicy(canonical, [lower]).allowInsecureHttp, true)
+  assert.equal(plainHttpPolicy(canonical.replace('/Owned/', '/owned/'), [lower]).allowInsecureHttp, false)
+  assert.equal(plainHttpPolicy(canonical.replace('/Owned/', '/Owne%64/'), [lower]).allowInsecureHttp, false)
+
+  const dir = await tempDir()
+  const file = join(dir, 'settings.json')
+  await writeFile(file, JSON.stringify({ version: 1, allowPlainHttpEndpoints: [lower] }))
+  const settings = createLocalSettings({ file })
+  await settings.load()
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [canonical])
+  const credentials = createMemoryCredentials()
+  const fakePassword = 'fixture' + '-password'
+  credentials.records.set('dshsync/webdav', { kind: 'grant', payload: { baseUrl: lower, username: 'owner', password: fakePassword, vaultId: 'default' } })
+  const secrets = createSecretStore({ credentials })
+  const saved = await secrets.saveWebDav({ baseUrl: canonical, username: 'owner' })
+  assert.equal(saved.baseUrl, canonical)
+  assert.equal(saved.password, fakePassword)
+  assert.equal((await secrets.readWebDav()).baseUrl, canonical)
+  assert.equal(credentials.records.get('dshsync/webdav').payload.baseUrl, lower, 'the legacy coordinator identity remains stable')
+  await assert.rejects(() => secrets.saveWebDav({ baseUrl: canonical.replace('/Owned/', '/owned/'), username: 'owner' }), error => error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED')
 })
