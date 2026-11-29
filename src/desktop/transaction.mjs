@@ -359,31 +359,55 @@ function lockfileCommentTokens(text) {
   return tokens.sort((left, right) => left.offset - right.offset)
 }
 
-function validateLockfileYamlNode(node, baseDir, stack = new Set()) {
-  if (node === null || node === undefined) return false
-  if (isAlias(node)) return false
-  if (isScalar(node)) return true
-  if (isSeq(node)) {
-    if (stack.has(node)) return false
-    stack.add(node)
-    const ok = node.items.every((item) => validateLockfileYamlNode(item, baseDir, stack))
-    stack.delete(node)
-    return ok
+/**
+ * Build the typed lockfile tree directly from the parsed YAML nodes. No
+ * object conversion happens, so nothing can merge or drop a key: every
+ * mapping key is kept exactly as the parser read it. Only the shapes genuine
+ * pnpm output uses are supported; aliases, explicit tags, merge keys,
+ * non-string keys and schema directives are refused.
+ */
+function lockfileTreeFromYaml(node, baseDir, stack = new Set()) {
+  if (node === null || node === undefined) return undefined
+  if (isAlias(node)) return undefined
+  if (isScalar(node)) {
+    if (node.tag !== undefined && node.tag !== null) return undefined
+    const value = node.value
+    if (value === null) return { kind: 'scalar', type: 'null', value: null }
+    if (typeof value === 'string') return { kind: 'scalar', type: 'string', value: normalizeLockfileFileReferences(value, baseDir) }
+    if (typeof value === 'number') return { kind: 'scalar', type: 'number', value }
+    if (typeof value === 'boolean') return { kind: 'scalar', type: 'boolean', value }
+    return undefined
   }
-  if (isMap(node)) {
-    if (stack.has(node)) return false
+  if (isSeq(node)) {
+    if (stack.has(node)) return undefined
     stack.add(node)
-    const keys = new Set()
-    for (const pair of node.items) {
-      if (!isScalar(pair.key) || typeof pair.key.value !== 'string') { stack.delete(node); return false }
-      const key = normalizeLockfileFileReferences(pair.key.value, baseDir)
-      if (keys.has(key) || !validateLockfileYamlNode(pair.value, baseDir, stack)) { stack.delete(node); return false }
-      keys.add(key)
+    const items = []
+    for (const item of node.items) {
+      const child = lockfileTreeFromYaml(item, baseDir, stack)
+      if (child === undefined) { stack.delete(node); return undefined }
+      items.push(child)
     }
     stack.delete(node)
-    return true
+    return { kind: 'seq', items }
   }
-  return false
+  if (isMap(node)) {
+    if (stack.has(node)) return undefined
+    stack.add(node)
+    const children = new Map()
+    for (const pair of node.items) {
+      if (!isScalar(pair.key) || typeof pair.key.value !== 'string') { stack.delete(node); return undefined }
+      if (pair.key.tag !== undefined && pair.key.tag !== null) { stack.delete(node); return undefined }
+      if (pair.key.value === '<<') { stack.delete(node); return undefined }
+      const key = normalizeLockfileFileReferences(pair.key.value, baseDir)
+      if (children.has(key)) { stack.delete(node); return undefined }
+      const child = lockfileTreeFromYaml(pair.value, baseDir, stack)
+      if (child === undefined) { stack.delete(node); return undefined }
+      children.set(key, child)
+    }
+    stack.delete(node)
+    return { kind: 'map', children }
+  }
+  return undefined
 }
 
 function parseLockfileEvidence(text, baseDir) {
@@ -395,18 +419,11 @@ function parseLockfileEvidence(text, baseDir) {
     document = documents[0]
   } catch { return undefined }
   if (document.errors.length > 0 || document.warnings.length > 0) return undefined
-  // Validate the supported lockfile model on parsed nodes, before object
-  // conversion can collapse typed keys (for example boolean `true` and the
-  // genuine quoted package name 'true') into one JavaScript property.
-  let valid = false
-  try { valid = validateLockfileYamlNode(document.contents, baseDir) } catch { return undefined }
-  if (!valid) return undefined
-  let value
-  try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
-  // Genuine pnpm output contains no aliases; a cycle or an unsupported alias
-  // is rejected instead of being walked recursively.
+  // Genuine pnpm output carries no schema directive; one would change how
+  // the document is interpreted, so it is refused instead of reinterpreted.
+  if (document.directives?.yaml?.explicit === true) return undefined
   let tree
-  try { tree = lockfileNode(value, baseDir) } catch { return undefined }
+  try { tree = lockfileTreeFromYaml(document.contents, baseDir) } catch { return undefined }
   const comments = lockfileCommentTokens(text)
   if (tree === undefined || comments === undefined) return undefined
   return { tree, comments }
@@ -427,40 +444,6 @@ function stripLockfileComments(text) {
   return stripped
 }
 
-
-function lockfileNode(value, baseDir, stack = new WeakSet()) {
-  if (Array.isArray(value)) {
-    if (stack.has(value)) return undefined
-    stack.add(value)
-    const items = []
-    for (const item of value) {
-      const node = lockfileNode(item, baseDir, stack)
-      if (node === undefined) { stack.delete(value); return undefined }
-      items.push(node)
-    }
-    stack.delete(value)
-    return { kind: 'seq', items }
-  }
-  if (isPlainObject(value)) {
-    if (stack.has(value)) return undefined
-    stack.add(value)
-    const children = new Map()
-    for (const [key, child] of Object.entries(value)) {
-      const normalized = normalizeLockfileFileReferences(key, baseDir)
-      if (children.has(normalized)) { stack.delete(value); return undefined }
-      const node = lockfileNode(child, baseDir, stack)
-      if (node === undefined) { stack.delete(value); return undefined }
-      children.set(normalized, node)
-    }
-    stack.delete(value)
-    return { kind: 'map', children }
-  }
-  if (value === null) return { kind: 'scalar', type: 'null', value: null }
-  if (typeof value === 'string') return { kind: 'scalar', type: 'string', value: normalizeLockfileFileReferences(value, baseDir) }
-  if (typeof value === 'number') return { kind: 'scalar', type: 'number', value }
-  if (typeof value === 'boolean') return { kind: 'scalar', type: 'boolean', value }
-  return undefined
-}
 
 function lockfileTreesMatch(left, right) {
   if (left.kind !== right.kind) return false

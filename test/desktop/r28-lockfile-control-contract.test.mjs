@@ -159,6 +159,8 @@ test('an approved dependency transition compares parsed inline comments and type
   const numericKey = quotedNumber.replace("'1':", '1:')
   assert.equal(desktopLockfileMatches(quotedNumber, quotedNumber, options), true)
   assert.equal(desktopLockfileMatches(numericKey, quotedNumber, options), false)
+  const mergeKey = `${lockfileText}\nsettings:\n  !!str <<: {autoInstallPeers: true}\n  autoInstallPeers: false\n`
+  assert.equal(desktopLockfileMatches(mergeKey, mergeKey, options), false)
 })
 
 test('a malformed lockfile never matches, not even against itself', () => {
