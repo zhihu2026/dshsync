@@ -141,6 +141,16 @@ test('an approved dependency transition compares parsed inline comments and type
   assert.equal(desktopLockfileMatches(changedSequence, typedSequence, options), false)
   const unresolved = `${lockfileText}\nindependent: *unresolved\n`
   assert.equal(desktopLockfileMatches(unresolved, lockfileText, options), false)
+  const recursive = `${lockfileText}\nindependent: &self [*self]\n`
+  assert.equal(desktopLockfileMatches(recursive, recursive, options), false)
+  const commentFileReference = lockfileText.replace(
+    "lockfileVersion: '9.0'\n",
+    "lockfileVersion: '9.0' # file:archives/../note\n",
+  )
+  const normalizedCommentFileReference = commentFileReference.replace(
+    '# file:archives/../note', '# file:/note',
+  )
+  assert.equal(desktopLockfileMatches(normalizedCommentFileReference, commentFileReference, options), false)
 })
 
 test('a malformed lockfile never matches, not even against itself', () => {

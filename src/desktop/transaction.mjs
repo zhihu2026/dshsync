@@ -370,7 +370,10 @@ function parseLockfileEvidence(text, baseDir) {
   if (document.errors.length > 0 || document.warnings.length > 0) return undefined
   let value
   try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
-  const tree = lockfileNode(value, baseDir)
+  // Genuine pnpm output contains no aliases; a cycle or an unsupported alias
+  // is rejected instead of being walked recursively.
+  let tree
+  try { tree = lockfileNode(value, baseDir) } catch { return undefined }
   const comments = lockfileCommentTokens(text)
   if (tree === undefined || comments === undefined) return undefined
   return { tree, comments }
@@ -392,19 +395,31 @@ function stripLockfileComments(text) {
 }
 
 
-function lockfileNode(value, baseDir) {
+function lockfileNode(value, baseDir, stack = new WeakSet()) {
   if (Array.isArray(value)) {
-    return { kind: 'seq', items: value.map((item) => lockfileNode(item, baseDir)) }
+    if (stack.has(value)) return undefined
+    stack.add(value)
+    const items = []
+    for (const item of value) {
+      const node = lockfileNode(item, baseDir, stack)
+      if (node === undefined) { stack.delete(value); return undefined }
+      items.push(node)
+    }
+    stack.delete(value)
+    return { kind: 'seq', items }
   }
   if (isPlainObject(value)) {
+    if (stack.has(value)) return undefined
+    stack.add(value)
     const children = new Map()
     for (const [key, child] of Object.entries(value)) {
       const normalized = normalizeLockfileFileReferences(key, baseDir)
-      if (children.has(normalized)) return undefined
-      const node = lockfileNode(child, baseDir)
-      if (node === undefined) return undefined
+      if (children.has(normalized)) { stack.delete(value); return undefined }
+      const node = lockfileNode(child, baseDir, stack)
+      if (node === undefined) { stack.delete(value); return undefined }
       children.set(normalized, node)
     }
+    stack.delete(value)
     return { kind: 'map', children }
   }
   if (value === null) return { kind: 'scalar', type: 'null', value: null }
@@ -3257,18 +3272,14 @@ export function createDesktopTransaction(options = {}) {
     return states
   }
 
-  function lockfileBytesMatch(actual, expected, baseDir) {
-    if (typeof actual !== 'string' || typeof expected !== 'string') return false
-    return normalizeLockfileFileReferences(actual, baseDir) === normalizeLockfileFileReferences(expected, baseDir)
-  }
-
   function lockfileContentMatches(actual, expected, baseDir) {
     if (typeof actual !== 'string' || typeof expected !== 'string') return false
-    if (lockfileBytesMatch(actual, expected, baseDir)) return true
+    // Raw equality first: nothing may be normalized across commented text,
+    // because a comment could hide a file: reference change.
+    if (actual === expected) return true
     if (actual.replaceAll('\r\n', '\n') === expected.replaceAll('\r\n', '\n')) return false
-    // A Host that rewrites the lockfile may reorder an already approved
-    // dependency map. Only an approved state gets this tolerance, and every
-    // comment plus the typed YAML meaning must still be identical.
+    // Structural tolerance is already limited to comment-free images; the same
+    // typed comparison also carries approved file-reference normalization.
     return lockfileEvidenceMatches(actual, expected, { actualBaseDir: baseDir, expectedBaseDir: baseDir })
   }
 
