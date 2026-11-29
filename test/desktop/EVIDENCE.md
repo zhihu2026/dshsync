@@ -1507,6 +1507,10 @@ error: "EACCES: permission denied, mkdtemp '.../home/state/stage/dshsync-stage-4
 # fail 1
 ```
 
+A parent that exists and is usable keeps its own mode: preparing it never
+widens or narrows a directory the caller owns, and the throwaway copy
+inside it is created privately by `mkdtemp`.
+
 ### The online case runs against an isolated package manager
 
 The online case builds its own environment instead of inheriting the host's:
@@ -1532,8 +1536,8 @@ may skip the online case, and it reports itself when it does.
 
 ```
 node --test test/desktop/r33-stage-root.test.mjs
-# tests 8
-# pass 8
+# tests 9
+# pass 9
 # fail 0
 # skipped 0
 ```

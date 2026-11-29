@@ -157,6 +157,24 @@ test('an existing read-only stage parent fails the install without touching the 
   assert.deepEqual(await readdir(fixture.stageRoot), [])
 })
 
+test('an existing stage parent keeps its own mode', async () => {
+  const fixture = await makeFixture({
+    packages: { [ARCHIFY]: { name: ARCHIFY, version: ARCHIFY_VERSION, bundle: true } },
+  })
+  // The caller owns the stage parent; preparing it must not change the mode
+  // of a directory that already exists.
+  const stateDir = join(fixture.root, 'home', 'state')
+  await mkdir(stateDir, { recursive: true })
+  fixture.stageRoot = join(stateDir, 'stage')
+  await mkdir(fixture.stageRoot, { recursive: true })
+  await chmod(fixture.stageRoot, 0o755)
+  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const applied = await tx.apply(await archifyRequest(fixture, 'archify-existing-stage-mode'))
+  assert.equal(applied.status, 'committed', JSON.stringify(applied))
+  assert.equal((await stat(fixture.stageRoot)).mode & 0o777, 0o755)
+  assert.deepEqual(await readdir(fixture.stageRoot), [])
+})
+
 const bundledRuntime = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies'
 const bundledNode = join(bundledRuntime, 'node/bin/node')
 const bundledPnpm = join(bundledRuntime, 'pnpm/bin/pnpm.cjs')
