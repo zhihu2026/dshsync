@@ -119,6 +119,7 @@ test('repair rejects wrong passphrase, missing peers and version mismatch before
 test('capture omissions preserve remote items instead of deleting them', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
+  world.desktops[DEVICE_B].removeItem('file:instruction/agents-home/AGENTS.md');
   world.desktops[DEVICE_B].setOmissions([{ category: 'instruction', scope: 'agents-home', path: 'AGENTS.md', reason: 'file-too-large' }]);
   const remoteBefore = await world.readRemoteItems(DEVICE_A);
   const filesBefore = world.server.filePaths().slice();

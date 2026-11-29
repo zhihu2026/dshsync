@@ -8,7 +8,13 @@ import {
   DEFAULT_SETTINGS,
 } from './settings.mjs';
 import { createInitialState, normalizeState } from './state.mjs';
-import { OMISSION_SUBJECT, normalizeOmissions, omissionCovers } from './omissions.mjs';
+import {
+  OMISSION_SUBJECT,
+  isKnownOmissionSubject,
+  normalizeOmissions,
+  omissionCovers,
+  publicScope,
+} from './omissions.mjs';
 import {
   confirmationTagOf,
   headGenerationOf,
@@ -561,6 +567,17 @@ export function createSyncEngine(ports = {}) {
     return result;
   }
 
+  /**
+   * The nested snapshot is a copy of the capture. Its omissions may still
+   * carry the Host identifiers the capture reported, so they are replaced
+   * with the sanitized records the sync works with.
+   */
+  function sanitizedSnapshot(snapshot) {
+    if (snapshot === null || typeof snapshot !== 'object') return snapshot ?? null;
+    if (!Array.isArray(snapshot.omissions)) return snapshot;
+    return { ...snapshot, omissions: normalizeOmissions(snapshot.omissions) };
+  }
+
   async function captureLocal() {
     const capture = await desktop.capture({ categories: null });
     if (!isPlainObject(capture) || !Array.isArray(capture.items)) {
@@ -575,7 +592,7 @@ export function createSyncEngine(ports = {}) {
       omissions: normalizeOmissions(Array.isArray(capture.omissions) ? capture.omissions : []),
       absentKeys: Array.isArray(capture.absentKeys) ? capture.absentKeys : null,
       source: capture.source ?? capture.snapshot?.source ?? null,
-      snapshot: capture.snapshot ?? null,
+      snapshot: sanitizedSnapshot(capture.snapshot),
       blobs: capture.blobs instanceof Map ? capture.blobs : null,
       coverage: capture.coverage ?? capture.approvedSourceRoots ?? capture.rootApprovals ?? null,
     };
@@ -1137,23 +1154,31 @@ export function createSyncEngine(ports = {}) {
    * its bundle order membership; a configuration field hides configurations
    * only. Anything unknown hides everything.
    */
-  function omissionCoversItem(omission, item, items = []) {
+  function omissionCoversItem(omission, item, items = [], local = new Map()) {
     if (!omission || typeof omission !== 'object') return true;
     const subject = omission.subject ?? OMISSION_SUBJECT.GLOBAL;
     if (subject === OMISSION_SUBJECT.GLOBAL) return true;
     if (subject === OMISSION_SUBJECT.NONE) return false;
+    // An unknown classification hides everything, before any filtering: a
+    // record the sync does not understand must never narrow itself.
+    if (!isKnownOmissionSubject(subject)) return true;
     if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
       && omission.category.length > 0
       && plan.itemCategory(item) !== omission.category) return false;
-    return omissionCovers(omission, item, items);
+    return omissionCovers(omission, item, items, local);
+  }
+
+  function localIndex(capture) {
+    return new Map((capture.items ?? []).map((item) => [item.key, item]));
   }
 
   function omissionThreatenedKeys(capture, items) {
     if (capture.omissions.length === 0) return [];
+    const local = localIndex(capture);
     const threatened = [];
     for (const item of items ?? []) {
       for (const omission of capture.omissions) {
-        if (omissionCoversItem(omission, item, items)) {
+        if (omissionCoversItem(omission, item, items, local)) {
           threatened.push(item.key);
           break;
         }
@@ -1181,7 +1206,7 @@ export function createSyncEngine(ports = {}) {
           && plan.itemCategory(affected) !== omission.category
           && (affected.after ?? affected.before)?.category !== omission.category) continue;
         const item = affected.after ?? affected.before;
-        if (item && omissionCoversItem(omission, item, items)) {
+        if (item && omissionCoversItem(omission, item, items, localIndex(capture))) {
           covered.push(affected.key);
           break;
         }
@@ -1311,7 +1336,7 @@ export function createSyncEngine(ports = {}) {
           keys: threatened,
           omissions: local.omissions.map((entry) => ({
             category: entry.category ?? null,
-            scope: entry.scope ?? null,
+            scope: publicScope(entry),
             reason: entry.reason ?? null,
             subject: entry.subject ?? null,
           })),

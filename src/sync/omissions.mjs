@@ -1,25 +1,30 @@
 /**
  * Capture omissions and the keys they are able to obscure.
  *
- * An omission says that one observation is missing. What it can hide depends
- * on what the missing observation was:
+ * The capture states what an omission is about and which identity it carries:
+ * the canonical plugin name, the slot, the stable row id and the
+ * configuration field. The sync never reconstructs that identity from a reason
+ * string — an omission it does not understand hides everything.
  *
  * - a global or truncated capture hides everything;
- * - a device-local, secret or protected field hides nothing: it is not
+ * - device-local, secret and protected omissions hide nothing: they are not
  *   evidence that an item is missing;
  * - a file omission hides files under one root;
  * - a package observation failure hides that package — matched by its exact
  *   canonical name or its exact slot — the rows and configurations of that
  *   plugin, and its membership in the bundle order;
- * - a row uncertainty hides that row's membership and enablement — matched by
- *   the exact stable row id when the Host knows it, otherwise by the exact
- *   plugin name — the configurations of that row, and its membership in the
- *   enabled row order;
+ * - a row uncertainty hides that row — matched by the exact stable row id
+ *   when the Host knows it, and by the exact plugin name only when it does
+ *   not — the configurations of that row, and its membership in the enabled
+ *   row order;
  * - a configuration field uncertainty hides the configurations of that plugin
  *   only; it never hides the enablement row.
- *
- * Anything the sync does not recognize fails closed and hides everything.
  */
+
+/** Whether a stated subject is one the sync understands. */
+export function isKnownOmissionSubject(value) {
+  return typeof value === 'string' && SUBJECTS.has(value);
+}
 
 /** What an omission is about, and therefore what it can hide. */
 export const OMISSION_SUBJECT = Object.freeze({
@@ -30,6 +35,8 @@ export const OMISSION_SUBJECT = Object.freeze({
   ROW: 'row',
   CONFIG: 'config',
 });
+
+const SUBJECTS = new Set(Object.values(OMISSION_SUBJECT));
 
 const GLOBAL_REASONS = new Set(['omissions-truncated', 'work-limit', 'private-boundary-unavailable']);
 
@@ -43,20 +50,10 @@ const NEVER_COVER_REASONS = new Set([
   'self-package',
 ]);
 
+const FILE_CATEGORIES = new Set(['skill', 'instruction']);
+
 const ROW_REASONS = new Set([
   'row-id-unresolved',
-  'row-name-mismatch',
-  'slot-conflict',
-  'row-not-managed',
-  'conditional-enablement',
-]);
-
-/**
- * The row reasons whose path is the stable row id. `row-id-unresolved` is
- * deliberately absent: M4 puts the Host entry id there, which is not a row id
- * and must never be matched against a snapshot key.
- */
-const STABLE_ROW_ID_REASONS = new Set([
   'row-name-mismatch',
   'slot-conflict',
   'row-not-managed',
@@ -72,125 +69,169 @@ const CONFIG_REASONS = new Set([
   'unrepresentable-field',
 ]);
 
-const FILE_CATEGORIES = new Set(['skill', 'instruction']);
+/**
+ * The reasons whose path is the stable row id. `row-id-unresolved` is
+ * deliberately absent: M4 puts the Host entry id there, which is not a row
+ * id and must never be matched against a snapshot key.
+ */
+const STABLE_ROW_ID_REASONS = new Set([
+  'row-name-mismatch',
+  'slot-conflict',
+  'row-not-managed',
+  'conditional-enablement',
+]);
 
-/** The plugin a row or config key belongs to, or null for every other key. */
-export function rowPluginName(key) {
-  if (typeof key !== 'string') return null;
-  if (key.startsWith('plugin-row:')) {
-    const rest = key.slice('plugin-row:'.length);
-    const separator = rest.indexOf('#');
-    if (separator <= 0 || separator === rest.length - 1) return null;
-    return rest.slice(separator + 1);
-  }
-  if (key.startsWith('plugin-config:')) {
-    const rest = key.slice('plugin-config:'.length);
+/**
+ * A plugin identity: the shape M4's `isPackageName` accepts. Only such a
+ * value may appear in the public diagnostics.
+ */
+const PACKAGE_IDENTITY = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+const PACKAGE_IDENTITY_MAX_LENGTH = 214;
+
+/**
+ * The plugin key contract of M4: `plugin-row:<encoded-id>#<plugin>` and
+ * `plugin-config:<encoded-id>#<plugin>#<field>`. The plugin name ends at the
+ * second delimiter, so a configuration field may itself contain `#`. This
+ * mirrors the parser M4 restores with; the two must agree.
+ */
+export function parsePluginKey(key) {
+  const configPrefix = 'plugin-config:';
+  const rowPrefix = 'plugin-row:';
+  if (typeof key !== 'string') return undefined;
+  const decodeId = (value) => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return undefined;
+    }
+  };
+  if (key.startsWith(configPrefix)) {
+    const rest = key.slice(configPrefix.length);
     const first = rest.indexOf('#');
-    if (first <= 0) return null;
-    const last = rest.lastIndexOf('#');
-    return last > first ? rest.slice(first + 1, last) : rest.slice(first + 1);
+    const second = rest.indexOf('#', first + 1);
+    if (first <= 0 || second <= first + 1 || second === rest.length - 1) return undefined;
+    const id = decodeId(rest.slice(0, first));
+    const plugin = rest.slice(first + 1, second);
+    const field = rest.slice(second + 1);
+    if (id === undefined || plugin.length === 0 || field.length === 0) return undefined;
+    return { kind: 'config', id, plugin, field };
   }
-  return null;
-}
-
-/** The stable row id a row or config key carries, decoded. */
-export function rowItemId(key) {
-  if (typeof key !== 'string') return null;
-  const prefix = key.startsWith('plugin-row:')
-    ? 'plugin-row:'
-    : key.startsWith('plugin-config:')
-      ? 'plugin-config:'
-      : null;
-  if (prefix === null) return null;
-  const rest = key.slice(prefix.length);
-  const separator = rest.indexOf('#');
-  if (separator <= 0) return null;
-  try {
-    return decodeURIComponent(rest.slice(0, separator));
-  } catch {
-    return null;
+  if (key.startsWith(rowPrefix)) {
+    const rest = key.slice(rowPrefix.length);
+    const separator = rest.indexOf('#');
+    if (separator <= 0 || separator === rest.length - 1) return undefined;
+    const id = decodeId(rest.slice(0, separator));
+    const plugin = rest.slice(separator + 1);
+    if (id === undefined || plugin.length === 0) return undefined;
+    return { kind: 'row', id, plugin };
   }
+  return undefined;
 }
 
-function explicitSubject(record) {
-  const kind = record?.scopeKind ?? record?.subject;
-  if (typeof kind !== 'string') return null;
-  if (kind === 'row') return OMISSION_SUBJECT.ROW;
-  if (kind === 'config') return OMISSION_SUBJECT.CONFIG;
-  if (kind === 'package') return OMISSION_SUBJECT.PACKAGE;
-  if (kind === 'file') return OMISSION_SUBJECT.FILE;
-  if (kind === 'global') return OMISSION_SUBJECT.GLOBAL;
-  if (kind === 'none') return OMISSION_SUBJECT.NONE;
-  return null;
+/** Whether a value may be shown as a plugin identity in the diagnostics. */
+export function isPluginIdentity(value) {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= PACKAGE_IDENTITY_MAX_LENGTH
+    && PACKAGE_IDENTITY.test(value);
 }
 
-function classify({ category, reason, explicit }) {
-  if (explicit !== null) return explicit;
-  if (category === 'global' || GLOBAL_REASONS.has(reason)) return OMISSION_SUBJECT.GLOBAL;
-  if (NEVER_COVER_REASONS.has(reason)) return OMISSION_SUBJECT.NONE;
-  if (category !== null && FILE_CATEGORIES.has(category)) return OMISSION_SUBJECT.FILE;
-  if (ROW_REASONS.has(reason)) return OMISSION_SUBJECT.ROW;
-  if (CONFIG_REASONS.has(reason)) return OMISSION_SUBJECT.CONFIG;
-  if (category === 'plugin') return OMISSION_SUBJECT.PACKAGE;
-  return OMISSION_SUBJECT.GLOBAL;
+function baseOmission(subject, category, reason) {
+  return {
+    subject,
+    category,
+    reason,
+    name: null,
+    slot: null,
+    rowId: null,
+    field: null,
+    filePath: null,
+    scope: null,
+    explicit: false,
+  };
 }
 
 /**
- * One omission in the shape the sync matches against. Host identifiers that
- * the sync cannot vouch for never enter this record: the public diagnostics
- * are built from it.
+ * One omission in the shape the sync matches against. The identity the
+ * capture states is kept as it is; the public diagnostics are derived from it
+ * and never from a Host identifier.
  */
 export function normalizeOmission(record) {
   if (record === null || typeof record !== 'object') {
-    return {
-      category: null,
-      scope: null,
-      reason: null,
-      subject: OMISSION_SUBJECT.GLOBAL,
-      filePath: null,
-      rowId: null,
-      field: null,
-      explicit: false,
-    };
+    return baseOmission(OMISSION_SUBJECT.GLOBAL, null, null);
   }
-  if (typeof record.subject === 'string') {
-    return {
-      category: typeof record.category === 'string' ? record.category : null,
-      scope: typeof record.scope === 'string' ? record.scope : null,
-      reason: typeof record.reason === 'string' ? record.reason : null,
-      subject: record.subject,
-      filePath: typeof record.filePath === 'string' ? record.filePath : null,
-      rowId: typeof record.rowId === 'string' ? record.rowId : null,
-      field: typeof record.field === 'string' ? record.field : null,
-      explicit: true,
-    };
-  }
-  const reason = typeof record.reason === 'string' ? record.reason : null;
   const category = typeof record.category === 'string' ? record.category : null;
-  const scope = typeof record.scope === 'string' && record.scope.length > 0
+  const reason = typeof record.reason === 'string' ? record.reason : null;
+
+  // A global sentinel is authoritative: no narrower rule may follow it.
+  if (category === 'global' || GLOBAL_REASONS.has(reason)) {
+    return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+  }
+  // These are never evidence that an item is missing.
+  if (NEVER_COVER_REASONS.has(reason)) {
+    return { ...baseOmission(OMISSION_SUBJECT.NONE, category, reason), explicit: true };
+  }
+
+  const stated = typeof record.subject === 'string'
+    ? record.subject
+    : (typeof record.scopeKind === 'string' ? record.scopeKind : null);
+  if (stated !== null) {
+    // A classification the sync does not know hides everything.
+    if (!SUBJECTS.has(stated)) {
+      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+    }
+    return statedOmission(record, stated, category, reason);
+  }
+
+  // A legacy record without a stated subject: the subject follows the reason
+  // and the identity comes from the scope and the path the record states.
+  if (category !== null && FILE_CATEGORIES.has(category)) {
+    return statedOmission(record, OMISSION_SUBJECT.FILE, category, reason);
+  }
+  if (ROW_REASONS.has(reason)) {
+    return statedOmission(record, OMISSION_SUBJECT.ROW, category, reason);
+  }
+  if (CONFIG_REASONS.has(reason)) {
+    return statedOmission(record, OMISSION_SUBJECT.CONFIG, category, reason);
+  }
+  if (category === 'plugin') {
+    return statedOmission(record, OMISSION_SUBJECT.PACKAGE, category, reason);
+  }
+  return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+}
+
+/**
+ * One omission with the identity the record states. Only a valid plugin
+ * identity may stand in for the name: a Host identifier that is not one is
+ * dropped instead of published.
+ */
+function statedOmission(record, subject, category, reason) {
+  // Only a valid plugin identity may stand in for the name: a Host
+  // identifier that is not one is dropped instead of published.
+  const name = isPluginIdentity(record.scope)
     ? record.scope
-    : typeof record.name === 'string' && record.name.length > 0
-      ? record.name
-      : null;
+    : (isPluginIdentity(record.name) ? record.name : null);
+  const slot = isPluginIdentity(record.slot) ? record.slot : null;
   const path = typeof record.path === 'string' && record.path.length > 0 ? record.path : null;
-  const explicit = explicitSubject(record);
-  const subject = classify({ category, reason, explicit });
-  const rowId = typeof record.rowId === 'string' && record.rowId.length > 0
-    ? record.rowId
-    : subject === OMISSION_SUBJECT.ROW && reason !== null && STABLE_ROW_ID_REASONS.has(reason)
-      ? path
-      : null;
+  const statedRowId = typeof record.rowId === 'string' && record.rowId.length > 0 ? record.rowId : null;
+  const statedField = typeof record.field === 'string' && record.field.length > 0 ? record.field : null;
+  // The path is the stable row id only for the reasons whose path M4 fills
+  // with it; `row-id-unresolved` carries a Host entry id there instead.
+  const rowId = subject === OMISSION_SUBJECT.ROW
+    ? (statedRowId ?? (path !== null && reason !== null && STABLE_ROW_ID_REASONS.has(reason) ? path : null))
+    : null;
+  const field = subject === OMISSION_SUBJECT.CONFIG ? (statedField ?? path) : null;
   return {
-    category,
-    scope,
-    reason,
     subject,
-    filePath: subject === OMISSION_SUBJECT.FILE ? path : null,
+    category,
+    reason,
+    name,
+    slot,
     rowId,
-    field: subject === OMISSION_SUBJECT.CONFIG
-      ? (typeof record.field === 'string' && record.field.length > 0 ? record.field : path)
-      : null,
-    explicit: explicit !== null,
+    field,
+    filePath: subject === OMISSION_SUBJECT.FILE && typeof record.path === 'string' ? record.path : null,
+    scope: subject === OMISSION_SUBJECT.FILE && typeof record.scope === 'string' ? record.scope : null,
+    explicit: typeof record.subject === 'string' || typeof record.scopeKind === 'string',
   };
 }
 
@@ -199,30 +240,29 @@ export function normalizeOmission(record) {
  * same identity hide the same keys, so only one of them has to be kept.
  */
 export function coverageKey(omission) {
-  const scope = omission.scope ?? '';
   switch (omission.subject) {
     case OMISSION_SUBJECT.GLOBAL:
-      return `global\u0000${omission.reason ?? ''}`;
+      return `global ${omission.reason ?? ''}`;
     case OMISSION_SUBJECT.NONE:
-      return `none\u0000${scope}\u0000${omission.reason ?? ''}`;
+      return `none ${omission.name ?? ''} ${omission.rowId ?? ''} ${omission.reason ?? ''}`;
     case OMISSION_SUBJECT.FILE:
-      return `file\u0000${scope}\u0000${omission.filePath ?? ''}`;
+      return `file ${omission.scope ?? ''} ${omission.filePath ?? ''}`;
     case OMISSION_SUBJECT.PACKAGE:
-      return `package\u0000${scope}`;
+      return `package ${omission.name ?? ''} ${omission.slot ?? ''}`;
     case OMISSION_SUBJECT.ROW:
-      return `row\u0000${scope}\u0000${omission.rowId ?? ''}`;
+      return `row ${omission.name ?? ''} ${omission.rowId ?? ''}`;
     case OMISSION_SUBJECT.CONFIG:
-      return `config\u0000${scope}\u0000${omission.field ?? ''}`;
+      return `config ${omission.name ?? ''} ${omission.field ?? ''}`;
     default:
-      return `unknown\u0000${omission.reason ?? ''}`;
+      return `unknown ${omission.reason ?? ''}`;
   }
 }
 
 /**
  * Normalize capture omissions and carry every coverage exactly once. A global
  * sentinel is never merged away, distinct row ids and configuration fields
- * stay distinct, and an explicitly classified record wins over the legacy
- * record that describes the same coverage.
+ * stay distinct, and an explicitly stated record wins over the legacy record
+ * that describes the same coverage.
  */
 export function normalizeOmissions(records) {
   const merged = [];
@@ -241,6 +281,28 @@ export function normalizeOmissions(records) {
   return merged;
 }
 
+/** The plugin identity a public diagnostic may show, or null. */
+export function publicScope(omission) {
+  if (omission === null || typeof omission !== 'object') return null;
+  if (omission.subject === OMISSION_SUBJECT.FILE) {
+    return typeof omission.scope === 'string' && omission.scope !== '$' ? omission.scope : null;
+  }
+  if (isPluginIdentity(omission.name)) return omission.name;
+  if (isPluginIdentity(omission.slot)) return omission.slot;
+  return null;
+}
+
+/**
+ * True when the local capture holds the very same item: the same key with the
+ * same fingerprint. An observation is verified exactly when capture could
+ * read it, whatever an omission says about its siblings.
+ */
+function verified(item, local) {
+  if (!(local instanceof Map)) return false;
+  const present = local.get(item?.key);
+  return present !== undefined && present?.fingerprint === item?.fingerprint;
+}
+
 function fileCovers(omission, item) {
   if (item?.kind !== 'file') return false;
   const root = item.value?.root;
@@ -252,54 +314,102 @@ function fileCovers(omission, item) {
   return omission.scope === root || omission.scope === '$' || omission.scope === null;
 }
 
-function packageCovers(omission, item, items) {
-  const scope = omission.scope;
-  if (scope === null || scope === '$') return true;
-  const key = typeof item?.key === 'string' ? item.key : '';
-  if (item?.kind === 'plugin' && key.startsWith('plugin:')) {
-    return item.value?.name === scope || item.value?.slot === scope;
-  }
-  if (item?.kind === 'order' && key === 'order:bundles') {
-    const members = Array.isArray(item.value) ? item.value : [];
-    return members.some((member) => {
-      if (member === scope) return true;
+/**
+ * The members of an order the omission can be about: the row id it names, a
+ * member whose companion row carries the exact plugin name, or — for the
+ * bundle order — the slot or canonical name of the package that failed.
+ */
+function attributableMembers(omission, item, items) {
+  const members = Array.isArray(item.value) ? item.value : [];
+  if (omission.subject === OMISSION_SUBJECT.PACKAGE) {
+    const { name, slot } = omission;
+    return members.filter((member) => {
+      if (name === null && slot === null) return true;
+      if (name !== null && member === name) return true;
+      if (slot !== null && member === slot) return true;
       const packaged = items.find((entry) => entry?.key === `plugin:${member}`);
-      return packaged?.value?.name === scope;
+      if (packaged === undefined) return false;
+      return (name !== null && packaged.value?.name === name)
+        || (slot !== null && packaged.value?.slot === slot);
     });
   }
-  if (item?.kind === 'setting' && (key.startsWith('plugin-row:') || key.startsWith('plugin-config:'))) {
-    return rowPluginName(key) === scope;
+  if (omission.rowId !== null) return members.filter((member) => member === omission.rowId);
+  if (omission.name === null) return members;
+  return members.filter((member) => items.some((entry) => {
+    const parsed = parsePluginKey(entry?.key);
+    return parsed !== undefined && parsed.kind === 'row' && parsed.id === member && parsed.plugin === omission.name;
+  }));
+}
+
+/**
+ * An order is uncertain only when a member the omission is about is missing
+ * from the order the capture read: a member the local order still holds kept
+ * its place.
+ */
+function orderThreatened(omission, item, items, local) {
+  const present = local instanceof Map ? local.get(item?.key) : undefined;
+  const kept = new Set(Array.isArray(present?.value) ? present.value : []);
+  return attributableMembers(omission, item, items).some((member) => !kept.has(member));
+}
+
+function packageCovers(omission, item, items, local) {
+  const key = typeof item?.key === 'string' ? item.key : '';
+  if (item?.kind === 'order' && key === 'order:bundles') return orderThreatened(omission, item, items, local);
+  if (verified(item, local)) return false;
+  const name = omission.name;
+  const slot = omission.slot;
+  // The capture could not identify the failed slot: fail closed.
+  if (name === null && slot === null) return true;
+  if (item?.kind === 'plugin' && key.startsWith('plugin:')) {
+    if (name !== null && item.value?.name === name) return true;
+    if (slot !== null && item.value?.slot === slot) return true;
+    return false;
+  }
+  if (item?.kind === 'setting') {
+    const parsed = parsePluginKey(key);
+    if (parsed === undefined) return false;
+    return name !== null && parsed.plugin === name;
   }
   return false;
 }
 
-function rowCovers(omission, item) {
+function rowCovers(omission, item, items, local) {
   const key = typeof item?.key === 'string' ? item.key : '';
-  const scope = omission.scope;
-  const known = scope !== null && scope !== '$';
-  if (item?.kind === 'setting' && (key.startsWith('plugin-row:') || key.startsWith('plugin-config:'))) {
-    if (omission.rowId !== null && rowItemId(key) === omission.rowId) return true;
-    if (known && rowPluginName(key) === scope) return true;
-    return omission.rowId === null && !known;
-  }
-  if (item?.kind === 'order' && key === 'order:rows') {
-    if (omission.rowId === null) return false;
-    const members = Array.isArray(item.value) ? item.value : [];
-    return members.includes(omission.rowId);
+  if (item?.kind === 'order' && key === 'order:rows') return orderThreatened(omission, item, items, local);
+  if (item?.kind === 'setting') {
+    const parsed = parsePluginKey(key);
+    if (parsed === undefined) return false;
+    // A conflicted stable id cannot be represented, so its row stays
+    // threatened even if a copy exists; without an id the exact plugin name
+    // applies, and a row the capture read is observed.
+    if (omission.rowId !== null) return parsed.id === omission.rowId;
+    if (verified(item, local)) return false;
+    if (omission.name === null) return true;
+    return parsed.plugin === omission.name;
   }
   return false;
 }
 
 function configCovers(omission, item) {
-  const key = typeof item?.key === 'string' ? item.key : '';
-  if (item?.kind !== 'setting' || !key.startsWith('plugin-config:')) return false;
-  const scope = omission.scope;
-  if (scope === null || scope === '$') return true;
-  return rowPluginName(key) === scope;
+  if (item?.kind !== 'setting') return false;
+  const parsed = parsePluginKey(typeof item?.key === 'string' ? item.key : '');
+  if (parsed === undefined || parsed.kind !== 'config') return false;
+  if (omission.name === null) return true;
+  return parsed.plugin === omission.name;
 }
 
-/** Whether a normalized omission can hide the given item. */
-export function omissionCovers(omission, item, items = []) {
+/**
+ * Whether a normalized omission can hide the given item.
+ *
+ * Uncertain coverage is a predicate on the observed local inventory: an
+ * omission threatens an item only when it is in the omission's scope **and**
+ * the local capture does not already hold the identical item. A row or
+ * configuration the capture read is observed, and an enabled order whose
+ * members are all present locally kept its membership. What the capture does
+ * not hold stays threatened: an absent row or configuration, a lost order
+ * member, and a stable-ID conflict the capture could not represent.
+ */
+export function omissionCovers(omission, item, items = [], local = new Map()) {
   if (omission === null || typeof omission !== 'object') return true;
   switch (omission.subject) {
     case OMISSION_SUBJECT.GLOBAL:
@@ -307,14 +417,70 @@ export function omissionCovers(omission, item, items = []) {
     case OMISSION_SUBJECT.NONE:
       return false;
     case OMISSION_SUBJECT.FILE:
-      return fileCovers(omission, item);
+      return fileCovers(omission, item) && !verified(item, local);
     case OMISSION_SUBJECT.PACKAGE:
-      return packageCovers(omission, item, items);
+      return packageCovers(omission, item, items, local);
     case OMISSION_SUBJECT.ROW:
-      return rowCovers(omission, item);
+      return rowCovers(omission, item, items, local);
     case OMISSION_SUBJECT.CONFIG:
-      return configCovers(omission, item);
+      return configCovers(omission, item) && !verified(item, local);
     default:
       return true;
   }
+}
+
+const ARCHIVE_CATEGORIES = new Set(['plugin', 'skill', 'instruction', 'global']);
+const SAFE_SCOPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_SERIALIZED_TEXT = 256;
+const MAX_SERIALIZED_PATH = 1024;
+
+/** A relative omission path: no absolute form, no URI, no traversal. */
+function serializablePath(omission) {
+  const candidate = omission.filePath ?? omission.rowId ?? omission.field;
+  if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > MAX_SERIALIZED_PATH) {
+    return null;
+  }
+  if (candidate.startsWith('/') || candidate.startsWith('\\\\')) return null;
+  if (/^[A-Za-z]:/.test(candidate)) return null;
+  if (candidate.includes('\\') || candidate.includes('://')) return null;
+  if (candidate.split('/').some((segment) => segment === '..' || segment === '.')) return null;
+  return candidate;
+}
+
+/** A serializable identity: a root name, a valid plugin identity or `$`. */
+function serializableScope(omission) {
+  if (omission.subject === OMISSION_SUBJECT.FILE) {
+    return typeof omission.scope === 'string' && SAFE_SCOPE.test(omission.scope) ? omission.scope : null;
+  }
+  if (omission.category === 'global') return '$';
+  if (isPluginIdentity(omission.name)) return omission.name;
+  if (isPluginIdentity(omission.slot)) return omission.slot;
+  return null;
+}
+
+/**
+ * The one archive-safe projection of an omission. The serialized format is
+ * fixed — category, scope, path, reason — and it never carries the internal
+ * subject/slot identity or a Host identifier: an unknown category, an invalid
+ * identity, an absolute or URI path are dropped instead of published.
+ */
+export function archiveOmission(record) {
+  const omission = normalizeOmission(record);
+  const category = omission.category;
+  if (typeof category !== 'string' || !ARCHIVE_CATEGORIES.has(category)) return null;
+  const reason = typeof omission.reason === 'string' ? omission.reason : null;
+  if (reason === null || reason.length === 0 || reason.length > MAX_SERIALIZED_TEXT) return null;
+  const scope = serializableScope(omission);
+  if (scope === null) return null;
+  const result = { category, scope, reason };
+  const path = serializablePath(omission);
+  if (path !== null) result.path = path;
+  return result;
+}
+
+/** The archive-safe projection of a list of omissions. */
+export function archiveOmissions(records) {
+  return (Array.isArray(records) ? records : [])
+    .map((record) => archiveOmission(record))
+    .filter((entry) => entry !== null);
 }

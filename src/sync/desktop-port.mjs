@@ -11,10 +11,40 @@ import { normalizeOmissions } from './omissions.mjs';
 function rowCoverageOmissions(records) {
   return normalizeOmissions((Array.isArray(records) ? records : []).map((record) => ({
     category: 'plugin',
-    scope: typeof record?.name === 'string' && record.name.length > 0 ? record.name : null,
+    subject: 'row',
+    scope: typeof record?.name === 'string' && record.name.length > 0 ? record.name : '$',
+    ...(typeof record?.slot === 'string' && record.slot.length > 0 ? { slot: record.slot } : {}),
     reason: typeof record?.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
-    scopeKind: 'row',
   })));
+}
+
+/**
+ * The raw Host record of a contribution row whose id could not be resolved.
+ * The boundary converts it into the row coverage it describes; the Host
+ * identifiers it carries do not travel further.
+ */
+function isRawHostRow(record) {
+  return record !== null
+    && typeof record === 'object'
+    && record.category === undefined
+    && record.subject === undefined
+    && record.scopeKind === undefined
+    && typeof record.entryId === 'string';
+}
+
+/** Every omission the boundary hands over is a record the sync understands. */
+function boundaryOmissions(records) {
+  return normalizeOmissions((Array.isArray(records) ? records : []).map((record) => (
+    isRawHostRow(record)
+      ? {
+        category: 'plugin',
+        subject: 'row',
+        scope: typeof record.name === 'string' && record.name.length > 0 ? record.name : '$',
+        ...(typeof record.slot === 'string' && record.slot.length > 0 ? { slot: record.slot } : {}),
+        reason: typeof record.reason === 'string' && record.reason.length > 0 ? record.reason : 'row-id-unresolved',
+      }
+      : record
+  )));
 }
 
 function clone(value) {
@@ -231,13 +261,15 @@ export function buildDesktopPort(options = {}) {
     return {
       items: snapshot.items,
       dshVersion: snapshot.source?.dshVersion ?? dshVersion,
-      omissions: normalizeOmissions([
+      omissions: boundaryOmissions([
         ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
         ...(Array.isArray(extraOmissions) ? extraOmissions : []),
       ]),
       absentKeys: null,
       source: snapshot.source,
-      snapshot,
+      snapshot: snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.omissions)
+        ? { ...snapshot, omissions: normalizeOmissions(snapshot.omissions) }
+        : snapshot,
       blobs: snapshot.blobs instanceof Map ? snapshot.blobs : new Map(),
       coverage: {
         sourceRoots: extraCapture.approvedSourceRoots ?? extraCapture.rootApprovals ?? null,

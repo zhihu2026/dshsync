@@ -295,3 +295,36 @@ test('a valid import returns only a preview and never writes the target profile'
 
   assert.deepEqual(await readTarget(target.profileDir, target.files), before);
 });
+
+test('a local backup archive keeps the serialized omission format only', async (t) => {
+  const fixture = await profileFixture(t);
+  const { service } = await makeBackups(t);
+  const version = await service.captureAndBackup({
+    profileDir: fixture.profileDir,
+    dshHome: fixture.dshHome,
+    agentsHome: fixture.agentsHome,
+    pluginConfigs: [{
+      id: 'row-secret',
+      name: '@acme/secret-plugin',
+      config: { apiKey: CANARY.apiKey, login: CANARY.login },
+    }],
+  });
+
+  const raw = await readFile(version.path);
+  const entries = readZip(unseal(raw, PASSPHRASE));
+  const manifest = JSON.parse(
+    Buffer.from(entries.find((entry) => entry.path === 'snapshot.json').data).toString('utf8'),
+  );
+  assert.ok(manifest.omissions.length > 0);
+  for (const omission of manifest.omissions) {
+    assert.equal(Object.keys(omission).every((key) => ['category', 'scope', 'path', 'reason'].includes(key)), true, JSON.stringify(omission));
+    assert.equal(Object.hasOwn(omission, 'subject'), false, JSON.stringify(omission));
+    assert.equal(Object.hasOwn(omission, 'slot'), false, JSON.stringify(omission));
+  }
+  const text = JSON.stringify(manifest.omissions);
+  assert.equal(text.includes('"subject"'), false, text);
+  assert.equal(text.includes('"slot"'), false, text);
+  assert.equal(text.includes(fixture.dshHome), false);
+  assert.equal(text.includes(fixture.profileDir), false);
+  assert.deepEqual(scanLatin1(raw, CANARY_VALUES), []);
+});

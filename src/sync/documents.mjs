@@ -1,4 +1,5 @@
 import { SyncError } from './errors.mjs';
+import { archiveOmissions } from './omissions.mjs';
 import { sha256Hex } from './observation.mjs';
 
 function missing(code, message, details) {
@@ -52,7 +53,7 @@ export function createSnapshotDocumentCodec({ snapshotEntries, snapshotFromEntri
     }
 
     const effectiveSource = source ?? previous?.source ?? { kind: 'dshsync' };
-    const omissions = previous?.omissions ?? [];
+    const omissions = archiveOmissions(previous?.omissions ?? []);
     const fileItems = items.filter((item) => item.kind === 'file');
     let totalFileBytes = 0;
     for (const item of fileItems) totalFileBytes += blobs.get(item.value.contentDigest)?.length ?? 0;

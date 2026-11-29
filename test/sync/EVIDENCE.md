@@ -1464,3 +1464,130 @@ RED 症状与 reviewer 的复现一致：稳定行冲突的预览返回 `ready`�
 - 全量 `node --test test/*/*.test.mjs`：**1223 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
 
 第二轮没有改动 `src/snapshot/capture.mjs`，因此固定 pin 的 M4 仍然逐字节覆盖 capture 行为，无需改动 pin 接线；所有新行为都在 `src/sync/**` 内，隔离套件直接覆盖。
+
+### 第三轮：reviewer-b round 1 —— capture 给出可信身份，同步层不再用字符串猜
+
+reviewer-b 在 `75ff338` 上给出 2 个 P1 与 3 个 P2，结论是"任务 2 仍不完整：两个真实的 capture 丢失场景仍然成功发布了远端删除"。架构问题被点名：**按字符串推断覆盖范围会丢掉 capture 掌握的可信身份**。本轮把身份放回 capture。
+
+#### capture 侧（`src/snapshot/capture.mjs`，本任务范围内）
+
+每条 omission 现在写成 `{category, subject, scope, path?, slot?, reason}`，形状仍在归档契约允许的键里（备份侧的 `OMISSION_KEYS` 相应多出 `subject` 与 `slot`）：
+
+| 主题 | 身份 | 例子 |
+| --- | --- | --- |
+| `package` | `scope` = **声明的规范名**，`slot` = 槽位 | `installed-metadata-mismatch`、`content-fingerprint-mismatch`、版本/来源校验失败 |
+| `row` | `scope` = 规范名，`path` = **稳定行 id**（Host 知道时） | `slot-conflict`、`row-name-mismatch`、`row-not-managed`、`conditional-enablement` |
+| `row` | `scope` = 规范名，`slot` = 槽位（Host 不知道 id 时） | `row-id-unresolved` |
+| `config` | `scope` = 规范名，`path` = 配置字段路径 | `invalid-value`、`unknown-field`、`unrepresentable-field` |
+| `none` | `scope` = 规范名，`path` = 行 id | `row-excluded`、`protected-field`、`secret-field`、`device-local-field` |
+
+Host 的原始记录（`entryId`、`name`）**不再进入 omission**：P1-1 里那条被观察到的不一致名字（`@fixture/conflicting-name`）不再成为覆盖范围的身份，身份是声明的规范名 `@tt-a1i/archify-dsh` 与槽位 `archify-registry-alias`。`scope` 只接受合法插件标识；没有名字时写 `$`，绝不写 Host 的 entry id。
+
+#### 同步层侧（`src/sync/omissions.mjs`）
+
+- **一处键解析**：`parsePluginKey` 与 M4 restore 的分隔符一致，插件名在**第二个** `#` 之前结束，因此配置字段本身可以包含 `#`（`plugin-config:row%23hash#@fixture/hash-config#a#b`）。
+- **稳定 id 独占**：知道 id 时只匹配那一行，不因名字相同而牵连同插件的其它行；不知道 id 时才按精确插件名匹配。
+- **顺序成员资格**：没有 id 时，`order:rows` 的成员通过同插件的行记录解析，无关插件的行不受影响。
+- **global 优先**：global 哨兵先于任何更窄的规则；不认识的主题（`scopeKind:'future-kind'`）按 `global` 处理（fail closed）。
+- **诊断**：公开的 `scope` 只接受合法插件标识；嵌套的 `capture.snapshot.omissions` 在边界被换成净化后的副本。
+
+#### 精确 RED（被评审的 `75ff338` 跑新用例）
+
+**14 失败 / 12 通过**：
+
+```text
+not ok 18 - a package whose installed name disagrees with the declared source keeps its trusted identity
+not ok 19 - the alias package and its bundle order survive a package observation failure
+not ok 20 - a portable field containing # is fenced when its capture fails
+not ok 21 - a legacy stable row id matches that row exclusively
+not ok 23 - a row without an id covers its own rows and their enabled order membership
+not ok 24 - a row without an id leaves the rows of other plugins alone
+not ok 25 - a global sentinel and an unknown classification both fail closed
+not ok 26 - the nested capture copy keeps no Host identifier
+# tests 26 / # pass 12 / # fail 14
+```
+
+两个 P1 的 RED 症状与 reviewer 的复现一致：alias 场景被遮住的是错误的名字而不是 alias package 与 `order:bundles`；`a#b` 字段的 `plugin-config:row%23hash#@fixture/hash-config#a#b` 完全没有被遮住。
+
+修复后 **26/26**；两条 P1 都带**加密共享基线的 apply 前后检查**：预览被 `local-capture-incomplete` 挡住，apply 不成功，远端 head 的 generation/指针不变，解密后的远端快照仍然保有 alias package、bundle order 与那个 `a#b` 字段。
+
+#### 固定 pin 套件
+
+`test/sync/harness.sh` 现在与 `src/plan` 的做法一致：有 `src/snapshot` 时用分支里**正在评审的那份 capture**，没有时才回退到 M4 的固定 pin（`33d717e`）。隔离套件因此直接覆盖本轮的 capture，而不是旧的 pin。
+
+#### 归档契约的一处配套改动
+
+capture 的 omission 形状仍在归档契约允许的键里，只是多出 `subject`（主题）与 `slot`（槽位）两个键。备份侧校验快照元数据的 `src/backup/shape.mjs` 因此把这两个键加进允许列表并检查它们的长度上限（`src/backup/**` 不在本任务的范围内，这是一处必要的配套改动，已向 tower 报备）。
+
+#### 第三轮最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**26/26**。
+- `node --test test/sync/*.test.mjs`：**129/129，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs`：**234/234**。
+- 隔离套件 `test/sync/harness.sh`：**357/357，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1233 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+#### 归档/文档序列化边界（tower 指示）
+
+本地备份归档保持既有四键格式：`src/backup/service.mjs` 在 `snapshotEntries` 与严格元数据校验之前把 capture 的 omission 投影成 `{category, scope, path?, reason}`，内部 `subject`/`slot` 只留在同步运行时；`src/backup/shape.mjs` 回到 base（未放宽允许列表）。WebDAV 文档编码 `src/sync/documents.mjs` 同样只序列化这四个键，并丢弃绝对路径/URL 形式的 `path`。
+
+RED：在 `ee71300`（投影之前）跑新用例 —— 本地备份因 `omission-keys` 被拒、发布文档保留了内部身份与 `/Users/private/...` 私有路径；2 失败。GREEN：投影后 **2/2**。
+
+`src/backup/shape.mjs` 已回到 main 的版本（未放宽允许列表），严格分类器仍然只接受四个序列化键。`test/sync/harness.sh` 在分支自带 `src/snapshot` 时使用它，但显式 `M4_SHA` 诊断覆盖仍然优先。
+
+#### 第三轮最终结果（提交 `9fdddb7`）
+
+- `node --test test/sync/row-coverage.test.mjs`：**27/27**。
+- `node --test test/sync/*.test.mjs`：**130/130，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs`：**235/235**。
+- 隔离套件 `test/sync/harness.sh`（分支 `src/snapshot`，M5 `03c6fb5`，M10 `f727960`）：**358/358，0 跳过**。
+- 全量 `node --test test/*/*.test.mjs`：**1235 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+
+### 第四轮：reviewer-c round 1 —— 不确定覆盖是"本机观测 vs 基线/远端"的判定，不是同名键的自动围栏
+
+reviewer-c 在 `ea2c992` 上给出 2 个 P1 与 2 个 P2：publisher 明明完整观测了自己 head 里的行，却仍被同名的未解析兄弟行挡住；带 `name` 的未知分类可以绕过 global 围栏并发布删除；WebDAV 能把旧 Host URI 与 Windows 绝对路径写进新修订；harness 在默认路径下仍然要求旧的 M4 仓库存在。
+
+#### 1. 覆盖判定改为对本机观测的判定（`src/sync/omissions.mjs` + `src/sync/engine.mjs`）
+
+不再"同名即围栏"，而是**本机是否已经观测到同一项**：
+
+- 本机 capture 里有同 key 且同 fingerprint 的项 → 已观测，不威胁；
+- 本机没有的行/配置 → 仍然威胁；
+- 顺序项：只有**本机顺序里丢失的成员**才让它受威胁（成员还在 → 成员资格没丢）；
+- **稳定 id 冲突**仍然围栏它那一行（capture 无法表示它），global 围栏不变。
+
+因此"publisher 观测到的兄弟行 + 未解析的无 id 兄弟"不再挡住自己 head 的预览，而"行确实缺失""顺序确实丢了成员"仍然挡住。
+
+#### 2. 未验证的 normalized 快路径已移除
+
+`normalizeOmission` 不再因为"带 `subject` 与 `name`"就整体信任一条记录：主题先过白名单校验，**再**做 category 过滤；不认识的主题一律按 global 处理。身份（name/slot）必须通过合法插件标识校验，`file://…` 之类的 URI 会被丢弃而不是发布。
+
+#### 3. 一处归档安全的投影（`archiveOmission`）
+
+旧记录与新记录共用**同一个**投影：序列化格式固定为 `category`/`scope`/`path`/`reason`，内部 `subject`/`slot` 不进入归档；不合法的 category、无效身份、绝对路径、Windows 盘符/UNC 与 URI 一律丢弃，相对路径保留。本地备份写入（`src/backup/service.mjs`）与 WebDAV 文档编码（`src/sync/documents.mjs`）都用它。
+
+#### 4. harness 的仓库选择
+
+默认路径使用分支自带的 `src/snapshot` 时**不再**要求旧的 M4 仓库存在；只有真正要归档 M4 pin 时才检查该提交。显式 `M4_SHA` 诊断覆盖仍然优先。
+
+#### 精确 RED
+
+新增 6 条用例（publisher 观测兄弟行、无 id 兄弟、未知命名分类、伪造身份、旧 head 重新发布、丢失成员）在 `ea2c992` 上：
+
+- publisher 观测兄弟行：**被挡住**（`blocked / local-capture-incomplete`，键为 `plugin-row:archify-observed#@tt-a1i/archify-dsh` 与 `order:rows`）→ 修复后 `ready`；
+- 未知命名分类：**preview `ready` 且 plan 含 `delete-remote`** → 修复后 `blocked`，apply 不成功，远端 head 不变，解密后 instruction 仍在；
+- 旧 head 重新发布：**修订里保留了完整 URI 与 Windows 路径** → 修复后两者都不出现，相对路径 `alpha/SKILL.md` 保留。
+
+修复后 `test/sync/row-coverage.test.mjs` **33/33**。
+
+#### 第四轮最终结果
+
+- `node --test test/sync/row-coverage.test.mjs`：**33/33**。
+- `node --test test/sync/*.test.mjs`：**136/136，0 跳过**。
+- `node --test test/snapshot/*.test.mjs test/backup/*.test.mjs test/desktop/*.test.mjs`：**741/741**。
+- 隔离套件 `test/sync/harness.sh`（默认，分支 capture）：**364/364，0 跳过**；没有兄弟 `wt-4` 时同样 **364/364**（旧的"M4 pinned commit unavailable"退出码 2 已消失）。
+- 诊断覆盖 `M4_SHA=33d717e`：仍选中旧 capture，并按预期在两条 alias 回归上失败（362 通过 / 2 失败），证明覆盖有效。
+- 全量 `node --test test/*/*.test.mjs`：**1241 通过 / 0 失败 / 3 跳过**（跳过的 3 条是需要真实 Apache mod_dav 的既有用例）。
+- 上述数字均在最终提交 `d6fe022` 上复跑确认。
+
+两条既有回归（`coordination.test.mjs` 的 follower 用例、`review-r1.test.mjs` 的"capture omission 保留远端项"用例）此前依赖"同名 omission 一定挡住"的旧语义，已改为表示**本机确实缺少**该项，语义与新判定一致。

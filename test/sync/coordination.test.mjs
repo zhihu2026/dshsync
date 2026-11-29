@@ -165,6 +165,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
   seedAlphaDesktop(world);
   await bootstrap(world);
   const betaOmissions = world.desktops[DEVICE_B];
+  betaOmissions.removeItem('plugin-config:row-1#alpha#color');
   betaOmissions.setOmissions([{ category: 'plugin', scope: 'alpha', reason: 'row-id-unresolved' }]);
   world.server.requests.length = 0;
   const captureBlocked = await world.engines[DEVICE_B].preview({});
@@ -175,6 +176,7 @@ test('follower only pulls, keeps replaced copies, and never publishes', { skip: 
     [],
   );
   betaOmissions.setOmissions([]);
+  betaOmissions.setItem(settingItem('plugin-config:row-1#alpha#color', 'blue'));
 
   const alpha = world.desktops[DEVICE_A];
   alpha.setItem(settingItem('plugin-config:row-1#alpha#color', 'green'));
