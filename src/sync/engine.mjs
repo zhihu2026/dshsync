@@ -1483,6 +1483,16 @@ export function createSyncEngine(ports = {}) {
           state,
         });
         lastPreview = observation;
+        const gate = freshApprovalOf(state);
+        if (gate && options.automatic !== true
+          && (prepared.plan.status === 'ready' || prepared.plan.status === 'noop')) {
+          state.freshApproval = {
+            ...gate,
+            previewedRevision: observation.planRevision,
+            previewedAt: nowIso(now),
+          };
+          await writeState(state);
+        }
         trail('preview', prepared.plan.status, describePlanBlock(prepared.plan)?.code ?? null);
         return previewResult('preview', prepared.plan, observation, prepared);
       } catch (error) {
@@ -1505,6 +1515,23 @@ export function createSyncEngine(ports = {}) {
         const settings = normalizeSettings(state.settings);
         const pending = activeOperation(state);
         if (pending) return operationFence(pending, 'apply');
+        const gate = freshApprovalOf(state);
+        if (gate) {
+          if (options.automatic === true) {
+            return {
+              status: 'stale-preview',
+              operation: 'apply',
+              code: 'fresh-approval-required',
+              message: '待重新预览的发布只能由用户显式确认；自动同步继续等待。',
+            };
+          }
+          if (typeof gate.previewedRevision !== 'string' || gate.previewedRevision.length === 0
+            || options.revision !== gate.previewedRevision) {
+            return staleResult('apply', 'fresh-approval-required', {
+              message: '请先重新预览，再显式应用新生成的计划。',
+            });
+          }
+        }
         const saved = lastPreview;
         if (!saved) return staleResult('apply', 'preview-missing');
         if (typeof options.revision !== 'string' || options.revision.length === 0) {
@@ -1690,7 +1717,7 @@ export function createSyncEngine(ports = {}) {
           return staleResult('apply', 'plan-changed');
         }
 
-        return await executePlan({
+        const result = await executePlan({
           operation: 'apply',
           state,
           settings,
@@ -1703,6 +1730,11 @@ export function createSyncEngine(ports = {}) {
           authority,
           choices: [...savedChoices, ...extraChoices],
         });
+        if (state.freshApproval && (result.status === 'applied' || result.status === 'noop')) {
+          state.freshApproval = null;
+          await writeState(state);
+        }
+        return result;
       } catch (error) {
         return fault('apply', error);
       }
@@ -1999,11 +2031,32 @@ export function createSyncEngine(ports = {}) {
         }
       }
 
-      const reconciled = await reconcilePublish({ published, attemptedRevisionId, context });
+      const reconciled = await reconcilePublish({ published, attemptedRevisionId, context, op });
       if (reconciled.status === 'conflict-remote') {
         state.operation = null;
         await writeState(state);
         return staleResult(operation, 'remote-changed', { planRevision: planObject.revision });
+      }
+      if (reconciled.status === 'unresolved') {
+        // The publication happened but cannot be tied to this call, and the
+        // local effect is provably absent. End read-only: never assign
+        // op.committed, never run the writer, and keep the local approval
+        // consumed by a fresh preview.
+        state.operation = null;
+        state.pending = null;
+        lastPreview = null;
+        armFreshApproval(state, op);
+        const result = {
+          status: 'stale-preview',
+          operation,
+          code: 'publication-unresolved',
+          message: '这次发布的服务器结果无法与本次调用关联；服务器修订可用，本机未修改。请重新预览后再同步。',
+          reconciled: 'unresolved',
+          planRevision: planObject.revision,
+        };
+        recordResult(state, result);
+        await writeState(state);
+        return result;
       }
       if (reconciled.status === 'unknown') {
         op.phase = 'remote-pending';
@@ -2260,50 +2313,107 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * Whether a genuinely unknown conditional write may be finished without a
-   * correlation identity.
+   * The fresh local before-image and Desktop observation of a publication
+   * that never received a success identity.
    *
-   * The record never received the identity of a successful write, so the
-   * pointer cannot be tied to the commit by identity. The publication can
-   * only be accounted for when the local effect provably did not apply - the
-   * fresh raw and semantic before-images are still the approved ones, and one
-   * Desktop observation shows neither an active journal nor a completed
-   * record that names this call - and the remote candidate revision is
-   * readable and decryptable. The identity is never reconstructed from the
-   * revision.
+   * A missing identity means the pointer cannot be tied to the commit, so the
+   * publication is only accounted for when the local effect provably did not
+   * apply: the fresh raw and semantic before-images are still the approved
+   * ones, and one Desktop observation shows neither an active journal nor a
+   * completed record that names this call.
+   *
+   * The result keeps "provably unchanged" apart from "evidence unavailable
+   * right now", so a temporary read failure is never mistaken for a rejected
+   * representation.
    */
-  async function unknownPublishMaySettle(op) {
+  async function publicationBeforeImageEvidence(op) {
     if (!isRemoteOnlyPublish(op)) {
       let localNow;
-      try { localNow = await captureLocal(); } catch { return false; }
-      if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) return false;
+      try { localNow = await captureLocal(); } catch { return { state: 'unavailable', reason: 'local-capture-unavailable' }; }
+      if (!localNow || fullSnapshotDigest(localNow) !== op.approvedSnapshotDigest) {
+        return { state: 'changed', reason: 'local-before-image-changed' };
+      }
       if (typeof op.approvedTransactionDigest === 'string' && op.approvedTransactionDigest.length > 0) {
         let rawNow;
-        try { rawNow = await desktop.localDigest(); } catch { return false; }
-        if (rawNow !== op.approvedTransactionDigest) return false;
+        try { rawNow = await desktop.localDigest(); } catch { return { state: 'unavailable', reason: 'local-digest-unavailable' }; }
+        if (rawNow !== op.approvedTransactionDigest) {
+          return { state: 'changed', reason: 'local-before-image-changed' };
+        }
       }
     }
     if (typeof desktop.status === 'function') {
       let status;
-      try { status = await desktop.status(); } catch { return false; }
-      if (!statusWithoutActiveTransaction(status)) return false;
-      if (statusShowsThisCallCommitted(status, op)) return false;
+      try { status = await desktop.status(); } catch { return { state: 'unavailable', reason: 'desktop-status-unavailable' }; }
+      if (!statusWithoutActiveTransaction(status)) return { state: 'effect-possible', reason: 'desktop-transaction-active' };
+      if (statusShowsThisCallCommitted(status, op)) return { state: 'effect-possible', reason: 'desktop-record-names-call' };
     }
-    return true;
+    return { state: 'unchanged' };
   }
 
   /**
-   * Whether the candidate revision is readable and decryptable.
+   * Whether the candidate revision is readable and decryptable right now.
    */
-  async function revisionDecrypts(revisionId) {
+  async function revisionEvidence(revisionId) {
     try {
       const revision = await store.readRevision(revisionId);
       const entries = await snapshots.unpack(revision.bytes, await resolvePassphrase());
       const document = await documents.decode(entries);
-      return Array.isArray(document.items);
+      if (!Array.isArray(document.items)) return { state: 'unavailable', reason: 'revision-undecodable' };
+      return { state: 'readable' };
     } catch {
-      return false;
+      return { state: 'unavailable', reason: 'revision-unavailable' };
     }
+  }
+
+  /**
+   * The one conservative decision for a publication without a success
+   * identity. The immediate read back and the restarted recovery both use it;
+   * a caller never invents its own fallback.
+   *
+   * - `remote-only`: a remote-only publication whose local state is proven
+   *   unchanged and whose candidate revision is readable. It may settle
+   *   read-only.
+   * - `mixed-unchanged`: a publication with a local write whose local state is
+   *   proven unchanged. It may only end in the read-only re-preview terminal;
+   *   it never authorizes the local writer.
+   * - `pending`: the evidence is unavailable or says a local effect may
+   *   exist. The record keeps its fence and its original reason, and the
+   *   decision is retried on a later read.
+   */
+  async function classifyUncorrelatedPublication(op, revisionId) {
+    const local = await publicationBeforeImageEvidence(op);
+    if (local.state !== 'unchanged') return { kind: 'pending', reason: local.reason };
+    const revision = await revisionEvidence(revisionId);
+    if (revision.state !== 'readable') return { kind: 'pending', reason: revision.reason };
+    return { kind: isRemoteOnlyPublish(op) ? 'remote-only' : 'mixed-unchanged' };
+  }
+
+  /**
+   * The persisted fresh-approval gate.
+   *
+   * A mixed publication that cannot be correlated with its response is
+   * neither a success nor a failure: the remote candidate is available and
+   * the local state is unchanged. The record closes read-only, but the next
+   * local write must come from a newly generated explicit preview and
+   * approval. Automatic ticks and follower pulls may preview but must not
+   * consume this state.
+   */
+  function freshApprovalOf(state) {
+    const gate = state?.freshApproval;
+    return gate && typeof gate === 'object' && !Array.isArray(gate) ? gate : null;
+  }
+
+  function armFreshApproval(state, op) {
+    state.freshApproval = {
+      scope: 'apply',
+      reason: 'publication-unresolved',
+      at: nowIso(now),
+      operationId: typeof op?.id === 'string' ? op.id : null,
+      planRevision: typeof op?.planRevision === 'string' ? op.planRevision : null,
+      targetRevision: typeof op?.target?.revisionId === 'string' ? op.target.revisionId : null,
+      previewedRevision: null,
+      previewedAt: null,
+    };
   }
 
   /**
@@ -2692,7 +2802,7 @@ export function createSyncEngine(ports = {}) {
     };
   }
 
-  async function reconcilePublish({ published, attemptedRevisionId, context }) {
+  async function reconcilePublish({ published, attemptedRevisionId, context, op }) {
     const status = published?.status;
     const revisionId = published?.revisionId ?? attemptedRevisionId;
     if (status === 'applied' || status === 'unchanged') {
@@ -2757,12 +2867,18 @@ export function createSyncEngine(ports = {}) {
       return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
     }
     if (current.head?.revision === revisionId) {
-      try {
-        await store.readRevision(revisionId);
-      } catch (error) {
-        return { status: 'unknown', reason: 'revision-verification-failed' };
+      // The same conservative boundary as the restarted recovery: without a
+      // success identity the candidate revision alone never proves this
+      // publication, so a mixed operation may not run its local writer.
+      const verdict = await classifyUncorrelatedPublication(op, revisionId);
+      if (verdict.kind === 'mixed-unchanged') {
+        return { status: 'unresolved', revisionId, reason: 'publication-unresolved' };
       }
-      return { status: 'committed', head: current.head, validator: current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null, rawDigest: current.raw ? sha256Hex(Buffer.from(current.raw)) : null, revisionId, recovery: 'head-verified' };
+      if (verdict.kind !== 'remote-only') {
+        return { status: 'unknown', reason: verdict.reason ?? 'evidence-unavailable' };
+      }
+      const observed = headObservation(current);
+      return { status: 'committed', head: current.head, validator: observed.validator, rawDigest: observed.rawDigest, revisionId, recovery: 'head-verified' };
     }
     const currentValidator = current.token ?? current.revisionToken ?? current.validator ?? current.etag ?? null;
     if (currentValidator === context.remote.validator) {
@@ -2792,6 +2908,15 @@ export function createSyncEngine(ports = {}) {
       const state = await readState();
       const pending = activeOperation(state);
       if (pending) return operationFence(pending, 'auto');
+      if (freshApprovalOf(state)) {
+        return {
+          status: 'stale-preview',
+          operation: 'auto',
+          code: 'fresh-approval-required',
+          message: '上一次发布待重新预览，自动同步继续等待用户确认。',
+          changed: { local: 0, remote: 0 },
+        };
+      }
       const settings = normalizeSettings(state.settings);
       if (!settings.follow || settings.intervalMinutes === 0) {
         return { status: 'noop', operation: 'auto', code: 'schedule-disabled', changed: { local: 0, remote: 0 } };
@@ -2802,6 +2927,7 @@ export function createSyncEngine(ports = {}) {
         categories: options.categories ?? settings.categories,
         choices: [],
         firstJoinAuthority: 'server',
+        automatic: true,
       });
       if (!['ready', 'noop'].includes(previewed.status) || previewed.confirmation?.required) lastPreview = savedPreview;
       const note = (result) => exclusive(async () => {
@@ -2839,6 +2965,7 @@ export function createSyncEngine(ports = {}) {
         revision: previewed.observation.planRevision,
         choices: [],
         seed: false,
+        automatic: true,
       });
       if (applied.status !== 'applied' && applied.status !== 'noop') return note(applied);
       if (applied.status === 'noop' && savedPreview && applied.headGeneration === savedPreview.headGeneration) {
@@ -2855,6 +2982,14 @@ export function createSyncEngine(ports = {}) {
       const state = await readState();
       const pendingOperation = activeOperation(state);
       if (pendingOperation) return operationFence(pendingOperation, 'followOnce');
+      if (freshApprovalOf(state)) {
+        return {
+          status: 'stale-preview',
+          operation: 'follow',
+          code: 'fresh-approval-required',
+          message: '上一次发布待重新预览，跟随暂不应用。',
+        };
+      }
       try {
         const settings = normalizeSettings(state.settings);
         const categories = options.categories ?? settings.categories;
@@ -5000,32 +5135,66 @@ export function createSyncEngine(ports = {}) {
               digest: recorded.validator,
             });
             const strategy = op.publishStrategy ?? null;
-            const uncorrelated = identity === null
-              && op.reason !== 'head-representation-changed'
-              && await unknownPublishMaySettle(op)
-              && await revisionDecrypts(targetRevision);
-            if (uncorrelated && !isRemoteOnlyPublish(op)) {
-              // A mixed operation would need the local writer under an
-              // approval nobody can correlate with the publication. The
-              // record is finished with a bounded audit instead: the remote
-              // revision is available, the local state is provably unchanged,
-              // and a fresh preview is the user-approved path.
-              state.operation = null;
-              state.pending = null;
-              lastPreview = null;
-              const result = {
-                status: 'stale-preview',
-                operation: 'recover',
-                code: 'publication-unresolved',
-                message: '这次发布的服务器结果无法与本次调用关联；服务器修订可用，本机未修改。请重新预览后再同步。',
-                reconciled: 'unresolved',
-              };
-              recordResult(state, result);
-              await writeState(state);
-              return result;
-            }
-            const unknownOutcome = uncorrelated;
-            if (identity === null ? !unknownOutcome : !publishObservationMatches(identity, headRead, strategy)) {
+            if (identity === null) {
+              if (op.reason === 'head-representation-changed') {
+                // An older record that already refused this representation
+                // keeps its fence; it is never re-adopted.
+                state.operation = op;
+                await writeState(state);
+                return {
+                  status: 'pending',
+                  operation: 'recover',
+                  code: 'head-representation-changed',
+                  message: '服务器指针不再代表本次提交，保留待核对记录；本机未做修改。',
+                  pending: sanitizePending(op),
+                  transaction: { state: 'unknown', reason: 'head-representation-changed', restartRequired: false },
+                };
+              }
+              const verdict = await classifyUncorrelatedPublication(op, targetRevision);
+              if (verdict.kind === 'mixed-unchanged') {
+                // A mixed operation would need the local writer under an
+                // approval nobody can correlate with the publication. The
+                // record is finished with a bounded audit instead: the remote
+                // revision is available, the local state is provably
+                // unchanged, and the gate keeps the next write on a fresh,
+                // explicit preview.
+                state.operation = null;
+                state.pending = null;
+                lastPreview = null;
+                armFreshApproval(state, op);
+                const result = {
+                  status: 'stale-preview',
+                  operation: 'recover',
+                  code: 'publication-unresolved',
+                  message: '这次发布的服务器结果无法与本次调用关联；服务器修订可用，本机未修改。请重新预览后再同步。',
+                  reconciled: 'unresolved',
+                };
+                recordResult(state, result);
+                await writeState(state);
+                return result;
+              }
+              if (verdict.kind !== 'remote-only') {
+                // Evidence is unavailable or a local effect may exist. Keep
+                // the fence and the original reason: a temporary read failure
+                // is not a rejected representation, and a later read can
+                // still decide.
+                op.phase = 'remote-pending';
+                if (typeof op.reason !== 'string' || op.reason.length === 0) op.reason = verdict.reason;
+                state.operation = op;
+                await writeState(state);
+                return {
+                  status: 'pending',
+                  operation: 'recover',
+                  code: 'publication-evidence-unavailable',
+                  message: '这次发布的结果仍无法核对（证据暂不可用）；已保留原记录，稍后可重试。',
+                  reason: verdict.reason,
+                  pending: sanitizePending(op),
+                  transaction: { state: 'unknown', reason: verdict.reason, restartRequired: false },
+                };
+              }
+              // remote-only: the candidate is readable and the local state is
+              // proven unchanged; fall through and adopt it read-only.
+            } else if (!publishObservationMatches(identity, headRead, strategy)) {
               op.phase = 'remote-pending';
               op.reason = 'head-representation-changed';
               state.operation = op;

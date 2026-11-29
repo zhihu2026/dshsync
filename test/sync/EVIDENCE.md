@@ -1159,3 +1159,33 @@ reviewer-v 的聚焦脚本 `/tmp/dshsync-m6-review-v.d0sqnn/focused/test/sync/in
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`，含 m35 新增 6 条）：**305/305，0 跳过**。
 - `git diff --check` 干净。
+
+## R37（reviewer-w r1：即时回读、定时入口与可重试证据）证据
+
+reviewer-w 针对 tip `c0d5092` 报告三个 P1：即时 `reconcilePublish` 在无成功身份时仅凭候选修订可读就认领并放行旧 writer；重启终态清围栏后 `automaticTick` 可自行 preview+apply；候选修订体临时 503 会把未知发布永久改写成 `head-representation-changed`。
+
+### 精确 RED 与计数对齐
+
+- 精确 `56665cc` 引擎 + R36 的最终 m35（`git show c0d5092:test/sync/m35-unknown-outcome.harness.mjs`）：**7 通过 / 10 失败**，与 reviewer-w 报告一致。此前 R36 记录的 8 条行为失败之外，另 2 条是修复终态 `state.supersededPublication` 审计字段在该 tip 上不存在；两个计数现已对齐。
+- 同一 `56665cc` 引擎跑 R37 新 m35（23 条）：**7 通过 / 16 失败**，新增 6 条（两种写模式 × 即时同修订修复、候选 503 后重读、重启+定时门）全部失败。
+- reviewer-w 的独立探针 `/tmp/dshsync-m6-review-w.yRok2r/tip/test/sync/independent-w.mjs`（真实 M4/M13、强 ETag 与真实 DAV 锁）：在该 tip 上 **0/5**，修复后 **5/5**。日志中的现场值：即时场景 `publication-unresolved/stale-preview`、writer 0、本地文件不变、base/undo 不变；503 场景 outage=`publication-evidence-unavailable`、记录 reason 前后都是 `reconcile-read-failed`、恢复后 `publication-unresolved`；定时场景 tick=`fresh-approval-required`、DAV 写入 0。
+
+### 修复
+
+1. **一个保守边界，而不是各处回退**：新增 `classifyUncorrelatedPublication(op, revisionId)`，即时 `reconcilePublish` 与重启 `recover` 都调用它。它复用同一组证明：新鲜 raw+语义 before-image、一次 Desktop 观察（无活动 journal、无指名本次调用的完成记录）、候选修订可读可解包可解码。结果为 `remote-only`（纯远端正例，只读结案）、`mixed-unchanged`（混合，只读 re-preview 终态）、`pending`（证据不可用或可能有本机效果）。混合终态在两条路径上都不写 `op.committed`、不调用 writer、不发布。
+2. **持久的新批准门**：混合终态把有界 `state.freshApproval`（scope/reason/旧操作与目标修订/`previewedRevision`）写进 state，跨重建保留。`automaticTick` 与 `followOnce` 在门下返回 `stale-preview/fresh-approval-required`，零 writer、零 DAV 写入；显式 `apply` 在门下若没有新 preview（或带 `automatic`）也拒绝。显式 `preview()` 仍可读，并把新生成的 plan revision 记到门上；只有显式 `apply()` 用该 revision 成功（`applied`/`noop`）才清门。M7 门面无需新 UI API——`automatic` 只是 `automaticTick` 内部传入的私有选项。
+3. **可重试证据与已拒绝表示分开**：`publicationBeforeImageEvidence` / `revisionEvidence` 保留“暂不可用”的原因；`recover` 在证据不可用或可能有本机效果时保持 pending 并**保留原 reason**（例如 `reconcile-read-failed`），返回 `publication-evidence-unavailable`，不再改写成 `head-representation-changed`。只有真正观察到与发布身份不符的表示（带成功身份或已记录的 committed 观察）才进入该硬拒绝；旧的已拒绝记录仍保留围栏。
+4. **保留**：已知成功身份的正常发布、恢复、撤销/恢复路径、纯远端 `applied`、修复接管的 raw/语义门、`state.supersededPublication` 审计均不变。
+
+### 新增用例（`test/sync/m35-unknown-outcome.harness.mjs`，两种写模式）
+
+- 即时 `apply` 的同一调用内发生同修订修复：`stale-preview/publication-unresolved`、零 writer、本机字节/base/undo 不变、修复指针原样保留、修复后零额外 DAV 写入、门已置位。
+- 候选修订体先 503 后恢复：首次恢复 `pending/publication-evidence-unavailable` 且原 reason 与 WAL 保留；恢复可读后 `publication-unresolved` 只读终态；随后显式 preview+apply 成功并清门。
+- 重启后连续两次 `automaticTick`、一次 `followOnce` 与无新 preview 的 `apply` 都被 `fresh-approval-required` 拒绝（零 writer、零 DAV、文件不变）；显式 preview+apply 成功后门清除，后续 tick 恢复正常。
+- 既有 17 条继续覆盖重启丢回执、纯远端、同修订修复、漂移拒绝、修复接管与审计保留。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`，含 m35 新增 6 条）：**311/311，0 跳过**。
+- `git diff --check` 干净。

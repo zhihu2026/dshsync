@@ -123,6 +123,7 @@ for (const transport of ['etag', 'lock']) {
         assert.equal(recovered.status, 'applied', JSON.stringify(recovered));
         assert.equal(after.baseRevisionId, exact.head.revision);
         assert.equal(f.calls(), 0, 'a remote-only publish needs no local writer');
+        assert.equal(after.freshApproval, undefined, 'a read-only settlement arms no gate');
       } else {
         // A mixed operation must not replay its local effect under an
         // approval that cannot be correlated with the publication. The
@@ -136,10 +137,13 @@ for (const transport of ['etag', 'lock']) {
         assert.equal(after.pending, null);
         assert.equal(after.baseRevisionId, f.before.baseRevisionId, 'the base is left where it was');
         assert.deepEqual(after.undo, f.before.undo, 'the undo record is left as it was');
+        assert.equal(after.freshApproval?.reason, 'publication-unresolved', 'the gate survives the reconstruction');
         const appliedAgain = await f.applyPull(await reopen(f));
         assert.match(appliedAgain.status, /^(applied|noop)$/, JSON.stringify(appliedAgain));
         assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
-        assert.equal((await f.state.read()).baseRevisionId, exact.head.revision);
+        const final = await f.state.read();
+        assert.equal(final.baseRevisionId, exact.head.revision);
+        assert.equal(final.freshApproval, null, 'an explicit matching approval clears the gate');
       }
     });
   }
@@ -195,6 +199,7 @@ for (const transport of ['etag', 'lock']) {
     assert.equal(after.operation, null);
     assert.equal(recovered.status, 'stale-preview', JSON.stringify(recovered));
     assert.equal(recovered.code, 'publication-unresolved');
+    assert.equal(after.freshApproval?.reason, 'publication-unresolved');
   });
 
   for (const drift of ['raw', 'semantic']) {
@@ -414,3 +419,157 @@ test('a healthy legitimate descendant still settles at the published revision', 
   assert.equal(davWrites(f.world), davBefore);
   assert.equal((await f.actual.readHead()).head.revision, descendant.revision);
 });
+
+for (const transport of ['etag', 'lock']) {
+  test(`${transport}: an immediate reconcile after a same-revision repair never consumes the uncorrelated approval`, async (t) => {
+    const f = await prepare(t, transport, false);
+    let originalHead = null;
+    let repairedHead = null;
+    let davAfterRepair = null;
+    const store = {
+      ...f.actual,
+      async publish(options) {
+        let dispatched = 0;
+        f.world.server.faults.onRequest = ({ method, path }) => {
+          if (path !== f.filePath) return undefined;
+          if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+          if (method === 'GET' && dispatched) return { status: 503 };
+          return undefined;
+        };
+        let unknown;
+        try { unknown = await f.actual.publish(options); }
+        finally { f.world.server.faults.onRequest = null; }
+        assert.equal(dispatched, 1);
+        assert.equal(unknown.status, 'unknown');
+        originalHead = await f.actual.readHead();
+        assert.equal(originalHead.head.revision, unknown.revisionId);
+        // Before this call's next read back, another device repairs the
+        // pointer into a new root that carries the same revision.
+        f.world.server.seedFile(f.filePath, Buffer.from('{"truncated":'));
+        const repairStore = f.world.stores[A];
+        const invalid = (await repairStore.readHead()).invalid;
+        assert.ok(invalid);
+        const attempt = repairStore.prepareHeadRepair({
+          kind: 'invalid-head', invalid,
+          newHead: { format: 'dshsync.head/1', revision: unknown.revisionId, parent: null, deviceId: A, createdAt: f.world.clock().toISOString() },
+        });
+        assert.match((await repairStore.repairHead({ attempt })).status, /^(applied|exact-landed)$/);
+        repairedHead = await f.actual.readHead();
+        davAfterRepair = davWrites(f.world);
+        return unknown;
+      },
+    };
+    const result = await f.applyPull(await reopen(f, store));
+    const after = await f.state.read();
+    assert.ok(originalHead && repairedHead);
+    assert.notEqual(repairedHead.head.generation, originalHead.head.generation);
+    assert.notDeepEqual(repairedHead.raw, originalHead.raw);
+    assert.equal(result.status, 'stale-preview', JSON.stringify(result));
+    assert.equal(result.code, 'publication-unresolved');
+    assert.equal(f.calls(), 0, 'the local writer never runs under the uncorrelated approval');
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    assert.equal(after.baseRevisionId, f.before.baseRevisionId);
+    assert.deepEqual(after.undo, f.before.undo);
+    assert.equal(after.operation, null);
+    assert.equal(after.freshApproval?.reason, 'publication-unresolved');
+    assert.equal(davWrites(f.world), davAfterRepair, 'no surprise remote mutation after the repair');
+    assert.deepEqual(await f.actual.readHead(), repairedHead, 'the repaired pointer is left as it is');
+  });
+
+  test(`${transport}: a temporarily unreadable candidate stays retryable and a clean read finishes read-only`, async (t) => {
+    const f = await prepare(t, transport, false);
+    const engine = await reopen(f);
+    let dispatched = 0;
+    f.world.server.faults.onRequest = ({ method, path }) => {
+      if (path !== f.filePath) return undefined;
+      if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+      if (method === 'GET' && dispatched) return { status: 503 };
+      return undefined;
+    };
+    assert.equal((await f.applyPull(engine)).status, 'unknown');
+    f.world.server.faults.onRequest = null;
+    assert.equal(dispatched, 1);
+    const before = await f.state.read();
+    const revision = before.operation.target.revisionId;
+    assert.equal(before.operation.reason, 'reconcile-read-failed');
+    const davBefore = davWrites(f.world);
+    let revisionReads = 0;
+    f.world.server.faults.onRequest = ({ method, path }) => {
+      if (method === 'GET' && path.endsWith(`/revisions/${revision}.seal`)) {
+        revisionReads += 1;
+        return { status: 503 };
+      }
+      return undefined;
+    };
+    let unavailable;
+    try { unavailable = await (await reopen(f)).recover(); }
+    finally { f.world.server.faults.onRequest = null; }
+    assert.ok(revisionReads > 0);
+    const held = await f.state.read();
+    assert.equal(unavailable.code, 'publication-evidence-unavailable', JSON.stringify(unavailable));
+    assert.equal(unavailable.status, 'pending');
+    assert.equal(held.operation.reason, 'reconcile-read-failed', 'a temporary outage never becomes a rejected representation');
+    assert.equal(held.operation.publishIdentity, undefined, 'the original record keeps no invented identity');
+    assert.equal(held.baseRevisionId, f.before.baseRevisionId);
+    assert.equal(f.calls(), 0);
+    assert.equal(davWrites(f.world), davBefore);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+
+    const resumed = await (await reopen(f)).recover();
+    const after = await f.state.read();
+    assert.equal(resumed.status, 'stale-preview', JSON.stringify(resumed));
+    assert.equal(resumed.code, 'publication-unresolved');
+    assert.equal(after.operation, null);
+    assert.equal(after.freshApproval?.reason, 'publication-unresolved');
+    assert.equal(f.calls(), 0);
+    assert.equal(davWrites(f.world), davBefore);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+
+    const applied = await f.applyPull(await reopen(f));
+    assert.match(applied.status, /^(applied|noop)$/, JSON.stringify(applied));
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+    assert.equal((await f.state.read()).freshApproval, null);
+  });
+
+  test(`${transport}: a restarted coordinator keeps the unresolved publication gated against scheduled ticks`, async (t) => {
+    const f = await prepare(t, transport, false);
+    const first = await reopen(f);
+    await first.configure({ mode: 'bidirectional', follow: true, intervalMinutes: 3 });
+    let dispatched = 0;
+    f.world.server.faults.onRequest = ({ method, path }) => {
+      if (path !== f.filePath) return undefined;
+      if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+      if (method === 'GET' && dispatched) return { status: 503 };
+      return undefined;
+    };
+    assert.equal((await f.applyPull(first)).status, 'unknown');
+    f.world.server.faults.onRequest = null;
+    assert.equal(dispatched, 1);
+
+    const next = await reopen(f);
+    assert.equal((await next.recover()).code, 'publication-unresolved');
+    const davBefore = davWrites(f.world);
+    for (let index = 0; index < 2; index += 1) {
+      const tick = await (await reopen(f)).automaticTick();
+      assert.equal(tick.status, 'stale-preview', JSON.stringify(tick));
+      assert.equal(tick.code, 'fresh-approval-required');
+    }
+    const followed = await (await reopen(f)).followOnce();
+    assert.equal(followed.status, 'stale-preview', JSON.stringify(followed));
+    assert.equal(followed.code, 'fresh-approval-required');
+    const early = await (await reopen(f)).apply({ revision: 'without-a-new-preview', confirmFirstPull: true });
+    assert.equal(early.status, 'stale-preview', JSON.stringify(early));
+    assert.equal(early.code, 'fresh-approval-required');
+    assert.equal(f.calls(), 0, 'no scheduled path consumes the gate');
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    assert.equal(davWrites(f.world), davBefore, 'the scheduler writes nothing remote either');
+    assert.equal((await f.state.read()).freshApproval?.reason, 'publication-unresolved');
+
+    const applied = await f.applyPull(await reopen(f));
+    assert.match(applied.status, /^(applied|noop)$/, JSON.stringify(applied));
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+    assert.equal((await f.state.read()).freshApproval, null);
+    const later = await (await reopen(f)).automaticTick();
+    assert.notEqual(later.code, 'fresh-approval-required', JSON.stringify(later));
+  });
+}
