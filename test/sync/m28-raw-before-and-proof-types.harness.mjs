@@ -363,15 +363,30 @@ test('a legacy replay whose reply is lost settles through the modern ordinary pr
 /**
  * Real applied-state drift for the ordinary proof.
  *
- * The pinned Desktop decides its ordinary proof by re-reading the approved
- * control files and the applied portable files. A raw mode change that keeps
- * the file's normalised mode class is invisible to the coordinator's snapshot,
- * so only the Desktop's own re-check can catch it. A Desktop that does not
- * perform that re-check is skipped: the case becomes meaningful on the pin
- * that implements it.
+ * The Desktop decides its ordinary proof by re-reading the approved control
+ * files and the applied portable files. A raw mode change that keeps the
+ * file's normalised mode class is invisible to the coordinator's snapshot, so
+ * only the Desktop's own re-check can catch it.
+ *
+ * By default the re-check is required: after the drift the proof must be
+ * unverified and the coordinator must keep the record pending. The legacy
+ * comparison against a Desktop that predates the re-check stays behind an
+ * explicit switch:
+ *
+ * ```bash
+ * MATRIX_EXPECT=legacy node --test test/sync/m28-raw-before-and-proof-types.harness.mjs
+ * ```
  */
 function writes(world) {
   return world.requestCounts(['PUT', 'DELETE', 'MKCOL', 'LOCK', 'UNLOCK', 'MOVE']);
+}
+
+/**
+ * Whether this run only compares against a Desktop that predates the
+ * ordinary proof contract. The default requires the contract.
+ */
+function legacyExpectation() {
+  return process.env.MATRIX_EXPECT === 'legacy';
 }
 
 async function committedLostReply(t) {
@@ -416,8 +431,9 @@ async function driftStaysPending(t, pickTarget) {
   const mode = (await stat(target)).mode & 0o777;
   await chmod(target, mode === 0o644 ? 0o600 : 0o644);
   const drifted = await bound.port.status();
-  if (drifted.lastCommitted?.proof?.verificationState === 'verified') {
-    t.skip('the pinned Desktop does not re-check the applied mode yet');
+  if (legacyExpectation()) {
+    // The legacy comparison: report what the pinned Desktop decided.
+    t.skip(`legacy diagnostic: the pinned Desktop reports ${drifted.lastCommitted?.proof?.verificationState ?? 'no proof'} after the drift`);
     return;
   }
   assert.equal(drifted.lastCommitted.proof.verificationState, 'unverified',

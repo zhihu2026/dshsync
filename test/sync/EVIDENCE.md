@@ -858,3 +858,30 @@ fixture 让一次普通拉取的真实 writer 从未运行（返回 `unknown`）
 **合并后必须收紧**：M13 正式合并 pin 到位后，这两条用例应改为强制断言（去掉探测跳过），否则新 pin 若回归「不再复核已应用模式」会被跳过掩盖。这一点同时写进本轮 interim 报告。
 
 实测：`46d99e9` pin 下 m28 21/21；隔离套件与直接套件结果见本轮报告。
+
+## R29 收尾（默认 pin 切到 M13 正式合并提交；权限漂移用例改为强制）
+
+M13 的正式合并提交 `5c240a448aa38faf7875ebe215086426f143f5b9` 已在 main；M6 已 rebase 到 main（`3c946e2`）。
+
+### harness 默认 pin
+
+`test/sync/harness.sh` 的默认 Desktop pin 由冻结候选 `7b8ffec` 改为 **`5c240a448aa38faf7875ebe215086426f143f5b9`**（main 上的 M13 正式合并）。该合并提交自带 `src/desktop`（含新 vendored YAML 读取器）与 `test/desktop/helpers.mjs`，因此默认 `M5_REPO` 改为从**本仓库**取（`$ROOT`），不再硬依赖一次性的 `wt-13` 工作树存在；`M5_WORKTREE` 与 `M5_SHA` 仍可覆盖，用于对其他候选做诊断。
+
+### 权限漂移用例改为强制
+
+两条真实端口用例（portable 文件 `chmod`、control 锁文件 `chmod`）不再「探测后跳过」：
+
+- 默认：漂移后 proof **必须**变为 `unverified`，协调器必须保持 pending、不重新发布、不重放 writer、不调用带身份的恢复；healthy 正例必须结案为 `desktop-commit-proof-verified`。Desktop 若不做已应用状态复核，用例直接失败。
+- 旧 Desktop 对照放到显式诊断开关下，消息写明该 pin 实际报告的状态：
+
+```bash
+MATRIX_EXPECT=legacy node --test test/sync/m28-raw-before-and-proof-types.harness.mjs
+```
+
+实测：合并 pin 下 m28 + m25 共 29 例 → 27 通过、2 条按上述诊断开关显式跳过（消息为 `legacy diagnostic: the pinned Desktop reports unverified after the drift`），0 失败。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并提交 `5c240a4`）：**261/261，0 跳过**（两条权限漂移用例真实执行并通过）。
+- `git diff --check main...HEAD` 干净；工作树干净。

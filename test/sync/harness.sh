@@ -9,13 +9,18 @@ HARNESS="$(mktemp -d "$ROOT_TARGET/run.XXXXXX")"
 
 mkdir -p "$HARNESS/src" "$HARNESS/test"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
-M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-13}"
+M5_REPO="${M5_WORKTREE:-$ROOT}"
 M4_SHA_EXPECTED="${M4_SHA:-33d717e}"
 # The Desktop pin that issues the ordinary committed proof. The matrix in
 # test/sync/m25-m13-integration.harness.mjs requires that proof, so a
 # regression in the Desktop side fails the suite instead of silently turning
 # every ordinary scenario into a pending one.
-M5_SHA_EXPECTED="${M5_SHA:-7b8ffec68874176ce056360e96072ee9e42d4f03}"
+#
+# The pin is M13 as merged into main, taken from this repository: the merged
+# commit carries src/desktop and test/desktop/helpers.mjs, so the harness no
+# longer depends on a disposable M13 worktree being present. M5_WORKTREE and
+# M5_SHA still override it for diagnosis against another candidate.
+M5_SHA_EXPECTED="${M5_SHA:-5c240a448aa38faf7875ebe215086426f143f5b9}"
 M10_SHA_EXPECTED="${M10_SHA:-f727960}"
 if ! git -C "$M4_REPO" cat-file -e "$M4_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M4 pinned commit unavailable: $M4_SHA_EXPECTED" >&2; exit 2; fi
 if ! git -C "$M5_REPO" cat-file -e "$M5_SHA_EXPECTED^{commit}" 2>/dev/null; then echo "M5 pinned commit unavailable: $M5_SHA_EXPECTED" >&2; exit 2; fi
@@ -31,7 +36,7 @@ else
 fi
 git -C "$ROOT" archive "$M10_SHA_EXPECTED" src/vault | tar -x -C "$HARNESS"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
-M5_REPO="${M5_WORKTREE:-$SIBLINGS/wt-13}"
+M5_REPO="${M5_WORKTREE:-$ROOT}"
 git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
 git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mjs | tar -x -C "$HARNESS"
 
