@@ -85,10 +85,16 @@ export function changedEntries(before, after) {
 function serializeLockfile(dependencies) {
   const lines = ['lockfileVersion: \'9.0\'', 'importers:', '  .:', '    dependencies:']
   for (const entry of dependencies) {
-    lines.push(`      ${entry.name}:`, `        specifier: ${entry.specifier}`, `        version: ${entry.version}`)
+    // pnpm quotes a scoped name: a plain YAML scalar cannot start with `@`.
+    const key = entry.name.startsWith('@') ? `'${entry.name}'` : entry.name
+    lines.push(`      ${key}:`, `        specifier: ${entry.specifier}`, `        version: ${entry.version}`)
   }
   lines.push('packages: {}', '')
   return lines.join('\n')
+}
+
+function unquoteLockKey(text) {
+  return text.length > 1 && text.startsWith("'") && text.endsWith("'") ? text.slice(1, -1) : text
 }
 
 function parseLockfile(text) {
@@ -99,7 +105,7 @@ function parseLockfile(text) {
     if (/^ {4}dependencies:$/.test(line)) { inDependencies = true; continue }
     if (inDependencies && /^ {6}[^ ].*:$/.test(line)) {
       if (current !== undefined) dependencies.push(current)
-      current = { name: line.trim().slice(0, -1) }
+      current = { name: unquoteLockKey(line.trim().slice(0, -1)) }
       continue
     }
     if (inDependencies && current !== undefined && /^ {8}(specifier|version): /.test(line)) {

@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { applyBuildApprovals } from './yaml.mjs'
 import { verifyStagedPackage } from './provenance.mjs'
-import { optionalLstat, optionalText, withStageDirectory } from './util.mjs'
+import { optionalLstat, optionalText, withStageDirectory, ensureStageRoot } from './util.mjs'
 
 function cleanEnvironment() {
   const environment = { ...process.env }
@@ -164,6 +164,17 @@ export async function stageInstall({
   const currentWorkspace = baseWorkspaceProvided ? baseWorkspaceText : await optionalText(join(profileDir, 'pnpm-workspace.yaml'))
   if (currentManifest === undefined) {
     return { ok: false, code: 'profile-missing', message: 'the Desktop profile has no package.json; open DeepSeek Harness once to initialize it' }
+  }
+  // The staging parent is dedicated to the throwaway copies and may not
+  // exist yet. An unusable parent is a typed staging failure: the profile
+  // stays untouched and the caller never sees an escaping filesystem error.
+  try {
+    await ensureStageRoot(stageRoot)
+  } catch (error) {
+    return {
+      ok: false, code: 'install-failed', detail: 'stage-unavailable',
+      message: `the staging area is unavailable: ${String(error.message ?? error)}`,
+    }
   }
   return await withStageDirectory(stageRoot, async (stageDir) => {
     const stagedManifest = JSON.parse(manifestText)
