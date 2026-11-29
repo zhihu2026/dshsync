@@ -7,9 +7,9 @@
  * string — an omission it does not understand hides everything.
  *
  * - a global or truncated capture hides everything;
- * - device-local, secret and protected omissions hide nothing: they are not
- *   evidence that an item is missing;
- * - a file omission hides files under one root;
+ * - valid device-local, secret and protected exclusions hide nothing: they
+ *   are not evidence that an item is missing;
+ * - a file omission hides a path or an entire root;
  * - a package observation failure hides that package — matched by its exact
  *   canonical name or its exact slot — the rows and configurations of that
  *   plugin, and its membership in the bundle order;
@@ -20,6 +20,8 @@
  * - a configuration field uncertainty hides the configurations of that plugin
  *   only; it never hides the enablement row.
  */
+
+import { assertSafeRelativePath } from '../snapshot/canonical.mjs';
 
 /** Whether a stated subject is one the sync understands. */
 export function isKnownOmissionSubject(value) {
@@ -51,6 +53,7 @@ const NEVER_COVER_REASONS = new Set([
 ]);
 
 const FILE_CATEGORIES = new Set(['skill', 'instruction']);
+const OMISSION_CATEGORIES = new Set(['plugin', 'skill', 'instruction', 'global']);
 
 const ROW_REASONS = new Set([
   'row-id-unresolved',
@@ -162,6 +165,44 @@ export function normalizeOmission(record) {
   }
   const category = typeof record.category === 'string' ? record.category : null;
   const reason = typeof record.reason === 'string' ? record.reason : null;
+  if ((record.category != null && typeof record.category !== 'string')
+    || (category !== null && !OMISSION_CATEGORIES.has(category))
+    || (category !== 'plugin' && NEVER_COVER_REASONS.has(reason))
+    || (FILE_CATEGORIES.has(category) && (ROW_REASONS.has(reason) || CONFIG_REASONS.has(reason)))) {
+    return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+  }
+
+  // Explicit classification is resolved before exclusions or category
+  // narrowing. Malformed, unknown and contradictory statements fail closed.
+  const hasSubject = Object.hasOwn(record, 'subject');
+  const hasScopeKind = Object.hasOwn(record, 'scopeKind');
+  const subjectValue = hasSubject ? record.subject : null;
+  const scopeKindValue = hasScopeKind ? record.scopeKind : null;
+  if ((hasSubject && typeof subjectValue !== 'string') || (hasScopeKind && typeof scopeKindValue !== 'string')) {
+    return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+  }
+  if (hasSubject && hasScopeKind && subjectValue !== scopeKindValue) {
+    return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+  }
+  const stated = hasSubject ? subjectValue : (hasScopeKind ? scopeKindValue : null);
+  if (stated !== null) {
+    if (stated === OMISSION_SUBJECT.GLOBAL || !SUBJECTS.has(stated)) {
+      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+    }
+    if (NEVER_COVER_REASONS.has(reason) !== (stated === OMISSION_SUBJECT.NONE)) {
+      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+    }
+    if (category !== null && category !== 'global'
+      && ((stated === OMISSION_SUBJECT.FILE && !FILE_CATEGORIES.has(category))
+        || ([OMISSION_SUBJECT.PACKAGE, OMISSION_SUBJECT.ROW, OMISSION_SUBJECT.CONFIG].includes(stated)
+          && category !== 'plugin'))) {
+      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+    }
+    if ((ROW_REASONS.has(reason) && stated !== OMISSION_SUBJECT.ROW)
+      || (CONFIG_REASONS.has(reason) && stated !== OMISSION_SUBJECT.CONFIG)) {
+      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+    }
+  }
 
   // A global sentinel is authoritative: no narrower rule may follow it.
   if (category === 'global' || GLOBAL_REASONS.has(reason)) {
@@ -169,19 +210,10 @@ export function normalizeOmission(record) {
   }
   // These are never evidence that an item is missing.
   if (NEVER_COVER_REASONS.has(reason)) {
-    return { ...baseOmission(OMISSION_SUBJECT.NONE, category, reason), explicit: true };
+    return { ...baseOmission(OMISSION_SUBJECT.NONE, category, reason), explicit: stated !== null };
   }
 
-  const stated = typeof record.subject === 'string'
-    ? record.subject
-    : (typeof record.scopeKind === 'string' ? record.scopeKind : null);
-  if (stated !== null) {
-    // A classification the sync does not know hides everything.
-    if (!SUBJECTS.has(stated)) {
-      return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
-    }
-    return statedOmission(record, stated, category, reason);
-  }
+  if (stated !== null) return statedOmission(record, stated, category, reason);
 
   // A legacy record without a stated subject: the subject follows the reason
   // and the identity comes from the scope and the path the record states.
@@ -198,6 +230,23 @@ export function normalizeOmission(record) {
     return statedOmission(record, OMISSION_SUBJECT.PACKAGE, category, reason);
   }
   return baseOmission(OMISSION_SUBJECT.GLOBAL, category, reason);
+}
+
+function safeRelativePath(value) {
+  try {
+    return assertSafeRelativePath(value);
+  } catch {
+    return null;
+  }
+}
+
+function fileOmissionPath(record) {
+  const path = record.path;
+  const filePath = record.filePath;
+  if (path != null && filePath != null && path !== filePath) return null;
+  const candidate = filePath ?? path;
+  if (candidate === '$') return null;
+  return safeRelativePath(candidate);
 }
 
 /**
@@ -229,7 +278,7 @@ function statedOmission(record, subject, category, reason) {
     slot,
     rowId,
     field,
-    filePath: subject === OMISSION_SUBJECT.FILE && typeof record.path === 'string' ? record.path : null,
+    filePath: subject === OMISSION_SUBJECT.FILE ? fileOmissionPath(record) : null,
     scope: subject === OMISSION_SUBJECT.FILE && typeof record.scope === 'string' ? record.scope : null,
     explicit: typeof record.subject === 'string' || typeof record.scopeKind === 'string',
   };
@@ -429,7 +478,6 @@ export function omissionCovers(omission, item, items = [], local = new Map()) {
   }
 }
 
-const ARCHIVE_CATEGORIES = new Set(['plugin', 'skill', 'instruction', 'global']);
 const SAFE_SCOPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_SERIALIZED_TEXT = 256;
 const MAX_SERIALIZED_PATH = 1024;
@@ -440,11 +488,7 @@ function serializablePath(omission) {
   if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > MAX_SERIALIZED_PATH) {
     return null;
   }
-  if (candidate.startsWith('/') || candidate.startsWith('\\\\')) return null;
-  if (/^[A-Za-z]:/.test(candidate)) return null;
-  if (candidate.includes('\\') || candidate.includes('://')) return null;
-  if (candidate.split('/').some((segment) => segment === '..' || segment === '.')) return null;
-  return candidate;
+  return safeRelativePath(candidate);
 }
 
 /** A serializable identity: a root name, a valid plugin identity or `$`. */
@@ -467,7 +511,7 @@ function serializableScope(omission) {
 export function archiveOmission(record) {
   const omission = normalizeOmission(record);
   const category = omission.category;
-  if (typeof category !== 'string' || !ARCHIVE_CATEGORIES.has(category)) return null;
+  if (typeof category !== 'string' || !OMISSION_CATEGORIES.has(category)) return null;
   const reason = typeof omission.reason === 'string' ? omission.reason : null;
   if (reason === null || reason.length === 0 || reason.length > MAX_SERIALIZED_TEXT) return null;
   const scope = serializableScope(omission);

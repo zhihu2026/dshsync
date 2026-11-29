@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { snapshotEntries } from '../../src/snapshot/index.mjs';
+import { captureSnapshot, snapshotEntries, snapshotFromEntries } from '../../src/snapshot/index.mjs';
 import {
   createZip,
   packSnapshot,
@@ -327,4 +327,91 @@ test('a local backup archive keeps the serialized omission format only', async (
   assert.equal(text.includes(fixture.dshHome), false);
   assert.equal(text.includes(fixture.profileDir), false);
   assert.deepEqual(scanLatin1(raw, CANARY_VALUES), []);
+});
+
+test('a backup with captured plugin omissions opens in both archive readers', async (t) => {
+  const fixture = await profileFixture(t);
+  const { service } = await makeBackups(t);
+  const version = await service.captureAndBackup({
+    profileDir: fixture.profileDir,
+    dshHome: fixture.dshHome,
+    agentsHome: fixture.agentsHome,
+    pluginConfigs: [{ id: 'row-secret', name: '@acme/secret-plugin', config: { apiKey: CANARY.apiKey } }],
+  });
+  const raw = await readFile(version.path);
+  const entries = readZip(unseal(raw, PASSPHRASE));
+  const manifest = JSON.parse(Buffer.from(entries.find((entry) => entry.path === 'snapshot.json').data).toString('utf8'));
+  assert.ok(manifest.omissions.length > 0);
+  for (const omission of manifest.omissions) {
+    assert.equal(Object.keys(omission).every((key) => ['category', 'scope', 'path', 'reason'].includes(key)), true);
+    assert.equal(Object.hasOwn(omission, 'subject'), false);
+    assert.equal(Object.hasOwn(omission, 'slot'), false);
+  }
+  const decoded = await snapshotFromEntries(entries);
+  const opened = await service.openVersion(version.id);
+  const imported = await validateBackupImport(raw, { passphrase: PASSPHRASE, dshVersion: DSH_VERSION });
+  assert.equal(imported.ok, true);
+  assert.deepEqual(opened.snapshot.items, decoded.items);
+  assert.deepEqual(imported.preview.snapshot.items, decoded.items);
+});
+
+
+test('round 5: a nameless captured row can be removed from the archive without invalidating its stats', async (t) => {
+  const fixture = await profileFixture(t);
+  const { service } = await makeBackups(t);
+  const options = {
+    profileDir: fixture.profileDir,
+    dshHome: fixture.dshHome,
+    agentsHome: fixture.agentsHome,
+    inventory: {
+      plugins: [], bundleOrder: [], rowOrder: [], rows: [],
+      rowOmissions: [{ entryId: 'synthetic-unknown-entry', reason: 'row-id-unresolved' }],
+    },
+  };
+  const captured = await captureSnapshot({ ...options, dshVersion: DSH_VERSION });
+  assert.ok(captured.omissions.some((omission) => omission.subject === 'row' && omission.scope === '$'));
+  assert.ok(captured.items.some((item) => item.key === 'file:instruction/agents-home/AGENTS.md'));
+  const version = await service.captureAndBackup(options);
+  const raw = await readFile(version.path);
+  const entries = readZip(unseal(raw, PASSPHRASE));
+  const legacyReader = await snapshotFromEntries(entries);
+  const opened = await service.openVersion(version.id);
+  const imported = await validateBackupImport(raw, { passphrase: PASSPHRASE, dshVersion: DSH_VERSION });
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  assert.deepEqual(opened.snapshot.items, legacyReader.items);
+  assert.deepEqual(imported.preview.snapshot.items, legacyReader.items);
+  assert.ok(legacyReader.omissions.length < captured.omissions.length);
+  assert.equal(legacyReader.stats.omissionCount, legacyReader.omissions.length);
+  assert.equal(JSON.stringify(legacyReader.omissions).includes('synthetic-unknown-entry'), false);
+});
+
+test('round 5: a fresh backup removes unsafe captured filenames but retains a safe relative path', async (t) => {
+  const fixture = await profileFixture(t);
+  const { service } = await makeBackups(t);
+  await writeText(join(fixture.agentsHome, 'skills', 'file:'), 'unsafe\n');
+  await writeText(join(fixture.agentsHome, 'skills', '~synthetic-profile'), 'unsafe\n');
+  await writeText(join(fixture.agentsHome, 'skills', 'alpha', 'bad:name.md'), 'unsafe\n');
+  await writeText(join(fixture.agentsHome, 'skills', 'alpha', 'large.md'), 'x'.repeat(300));
+  const options = {
+    profileDir: fixture.profileDir,
+    dshHome: fixture.dshHome,
+    agentsHome: fixture.agentsHome,
+    limits: { maxFileBytes: 128 },
+  };
+  const captured = await captureSnapshot({ ...options, dshVersion: DSH_VERSION });
+  for (const path of ['file:', '~synthetic-profile', 'alpha/bad:name.md']) {
+    assert.ok(captured.omissions.some((omission) => omission.path === path && omission.reason === 'unsafe-path'), path);
+  }
+  assert.ok(captured.omissions.some((omission) => omission.path === 'alpha/large.md' && omission.reason === 'file-too-large'));
+  const version = await service.captureAndBackup(options);
+  const raw = await readFile(version.path);
+  const entries = readZip(unseal(raw, PASSPHRASE));
+  const opened = await service.openVersion(version.id);
+  const imported = await validateBackupImport(raw, { passphrase: PASSPHRASE, dshVersion: DSH_VERSION });
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  const omissions = (await snapshotFromEntries(entries)).omissions;
+  const text = JSON.stringify(omissions);
+  for (const path of ['file:', '~synthetic-profile', 'alpha/bad:name.md']) assert.equal(text.includes(path), false, text);
+  assert.ok(omissions.some((omission) => omission.path === 'alpha/large.md'), text);
+  assert.equal(opened.snapshot.stats.omissionCount, omissions.length);
 });

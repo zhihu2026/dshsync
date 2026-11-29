@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakeDesktop } from './helpers/fake-desktop.mjs';
@@ -471,6 +471,7 @@ async function makeCaptureProfile(t, options = {}) {
   const dshHome = join(home, 'dsh');
   const agentsHome = join(home, 'agents');
   const profileDir = join(dshHome, 'profiles', 'desktop');
+  await mkdir(profileDir, { recursive: true });
   await mkdir(agentsHome, { recursive: true });
   for (const pkg of options.packages ?? []) {
     const dir = join(profileDir, 'node_modules', ...pkg.name.split('/'));
@@ -513,6 +514,7 @@ function portFor(options = {}) {
     release: { expected: { version: '0.2.2-rc.5' } },
     approvals: { builds: [] },
     policy: options.policy,
+    capture: options.capture,
     transaction: {
       apply: async () => ({ status: 'committed', transactionId: 'tx-row-coverage' }),
       localDigest: async () => 'sha256:row-coverage',
@@ -1015,4 +1017,235 @@ test('a legacy head never republishes a Host URI or an absolute path', { skip: S
   assert.equal(publishedText.includes('synthetic-home'), false, publishedText);
   assert.equal(publishedText.includes('C:'), false, publishedText);
   assert.equal(publishedText.includes('alpha/SKILL.md'), true, publishedText);
+});
+
+for (const [name, classification] of [
+  ['global', { subject: 'global' }],
+  ['unknown subject', { subject: 'future-kind' }],
+  ['non-string subject', { subject: 5 }],
+  ['null subject', { subject: null }],
+  ['unknown scopeKind alongside known subject', { subject: 'row', scopeKind: 'future-kind' }],
+  ['conflicting known classifications', { subject: 'row', scopeKind: 'package' }],
+  ['global scopeKind alongside none', { subject: 'none', scopeKind: 'global' }],
+  ['row conflicting with an exclusion reason', { subject: 'row' }],
+  ['none conflicting with a missing row reason', { subject: 'none', reason: 'row-id-unresolved' }],
+  ['row conflicting with a skill category', { subject: 'row', category: 'skill', reason: 'file-too-large' }],
+  ['file conflicting with a plugin category', { subject: 'file', category: 'plugin', reason: 'file-too-large' }],
+  ['row conflicting with a config reason', { subject: 'row', reason: 'invalid-value' }],
+  ['config conflicting with a row reason', { subject: 'config', reason: 'slot-conflict' }],
+  ['unknown category with an explicit exclusion', { subject: 'none', category: 'future-category' }],
+  ['unknown legacy category with an exclusion', { category: 'future-category' }],
+  ['null category with an explicit exclusion', { subject: 'none', category: null }],
+  ['missing legacy category with an exclusion', { category: undefined }],
+  ['skill category with a plugin exclusion', { subject: 'none', category: 'skill' }],
+  ['instruction category with a legacy plugin exclusion', { category: 'instruction' }],
+  ['legacy skill category conflicting with a row reason', { category: 'skill', reason: 'row-id-unresolved' }],
+  ['legacy instruction category conflicting with a config reason', { category: 'instruction', reason: 'invalid-value' }],
+]) {
+  test(`round 5: ${name} cannot publish deletion`, { skip: SKIP }, async (t) => {
+    const world = await makeWorld(t);
+    const instruction = await seedLeader(world);
+    const before = await world.stores[DEVICE_A].readHead();
+    const state = await world.stateOf(DEVICE_A);
+    assert.equal(state.baseRevisionId, before.head.revision);
+    const beforeCiphertext = (await world.stores[DEVICE_A].readRevision(before.head.revision)).bytes;
+    const beforeRemote = await world.readRemoteItems();
+    assert.ok(beforeRemote.items.some((item) => item.key === instruction.item.key));
+    world.desktops[DEVICE_A].removeItem(instruction.item.key);
+    world.desktops[DEVICE_A].setOmissions([
+      { category: 'plugin', scope: ARCHIFY, reason: 'secret-field', ...classification },
+    ]);
+
+    const preview = await world.engines[DEVICE_A].preview({});
+    const result = await world.engines[DEVICE_A].syncNow({});
+    const after = await world.stores[DEVICE_A].readHead();
+    const afterCiphertext = (await world.stores[DEVICE_A].readRevision(after.head.revision)).bytes;
+    const afterRemote = await world.readRemoteItems();
+    assert.deepEqual(after.head, before.head, JSON.stringify({
+      preview: preview.status,
+      actions: preview.plan?.items?.map(({ key, action }) => ({ key, action })),
+      result: result.status,
+    }));
+    assert.deepEqual(afterCiphertext, beforeCiphertext);
+    assert.deepEqual(afterRemote.items, beforeRemote.items);
+    assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+    assert.equal(preview.code, 'local-capture-incomplete');
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+  });
+}
+
+test('round 5: a real Desktop capture permits an edited sibling of an oversized file', { skip: SKIP }, async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const alphaDir = join(profile.agentsHome, 'skills', 'alpha');
+  const betaDir = join(profile.agentsHome, 'skills', 'beta');
+  await mkdir(alphaDir, { recursive: true });
+  await mkdir(betaDir, { recursive: true });
+  await writeFile(join(alphaDir, 'SKILL.md'), 'a'.repeat(300));
+  await writeFile(join(betaDir, 'SKILL.md'), 'beta original\n');
+  const inventory = { plugins: [], bundleOrder: [], rowOrder: [], rows: [], rowOmissions: [] };
+  const port = portFor({ ...profile, inventory, capture: { limits: { maxFileBytes: 128 } } });
+  const world = await makeWorld(t, { desktopA: port });
+  const first = await port.capture();
+  assert.ok(first.omissions.some((omission) => omission.reason === 'file-too-large' && omission.filePath === 'alpha/SKILL.md'));
+  assert.ok(first.items.some((item) => item.key === 'file:skill/agents-home/beta/SKILL.md'));
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const head = await world.stores[DEVICE_A].readHead();
+  assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, head.head.revision);
+
+  await writeFile(join(betaDir, 'SKILL.md'), 'beta independently edited\n');
+  const preview = await world.engines[DEVICE_A].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  assert.equal(preview.plan.items.find((entry) => entry.key === 'file:skill/agents-home/beta/SKILL.md')?.action, 'push');
+  const result = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  const remote = await world.readRemoteItems();
+  const beta = remote.items.find((item) => item.key === 'file:skill/agents-home/beta/SKILL.md');
+  assert.equal(remote.snapshot.blobs.get(beta.value.contentDigest).toString(), 'beta independently edited\n');
+});
+
+test('round 5: a real Desktop capture fences an unavailable whole skill root', { skip: SKIP }, async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const skills = join(profile.agentsHome, 'skills');
+  await mkdir(join(skills, 'beta'), { recursive: true });
+  await writeFile(join(skills, 'beta', 'SKILL.md'), 'beta original\n');
+  const inventory = { plugins: [], bundleOrder: [], rowOrder: [], rows: [], rowOmissions: [] };
+  const port = portFor({ ...profile, inventory });
+  const world = await makeWorld(t, { desktopA: port });
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const before = await world.stores[DEVICE_A].readHead();
+  assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, before.head.revision);
+  await rename(skills, join(profile.agentsHome, 'previous-skills'));
+  const outside = join(profile.dshHome, 'outside-skills');
+  await mkdir(outside);
+  await symlink(outside, skills);
+  const captured = await snapshotApi.captureSnapshot({ ...profile, dshVersion: '0.2.2-rc.5', inventory });
+  assert.ok(captured.omissions.some((omission) => omission.scope === 'agents-home' && omission.path === '$'), JSON.stringify(captured.omissions));
+  const preview = await world.engines[DEVICE_A].preview({});
+  const result = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(preview.status, 'blocked', JSON.stringify(preview));
+  assert.equal(preview.code, 'local-capture-incomplete');
+  assert.equal(result.status, 'blocked', JSON.stringify(result));
+  assert.deepEqual((await world.stores[DEVICE_A].readHead()).head, before.head);
+  assert.ok((await world.readRemoteItems()).items.some((item) => item.key === 'file:skill/agents-home/beta/SKILL.md'));
+});
+
+test('round 5: a pre-existing encrypted legacy head is redacted when republished', { skip: SKIP }, async (t) => {
+  const world = await makeWorld(t);
+  const instruction = fileItem('instruction', 'agents-home', 'AGENTS.md', 'original\n');
+  const publisher = world.desktops[DEVICE_A];
+  publisher.setItem(instruction.item, instruction.blob);
+  const captured = await publisher.capture();
+  const unsafe = [
+    'file:/synthetic_PRIVATE_PATH/file.md',
+    '~/.synthetic_profile/file.md',
+    'file:///synthetic_PRIVATE_PATH/file.md',
+    'C:\\Users\\synthetic_PRIVATE_PATH\\file.md',
+    '\\\\synthetic_PRIVATE_PATH\\file.md',
+    'folder/bad:name.md',
+    'folder/trailing. ',
+  ];
+  const omissions = [...unsafe, 'alpha/SKILL.md'].map((path) => ({
+    category: 'skill', scope: 'agents-home', path, reason: 'file-too-large',
+  }));
+  const legacySnapshot = {
+    schema: 'dshsync/snapshot@1', source: captured.source, items: captured.items,
+    omissions, blobs: captured.blobs,
+  };
+  const legacyBytes = SNAPSHOT_PORT.pack(snapshotApi.snapshotEntries(legacySnapshot), world.passphrase);
+  await world.stores[DEVICE_A].publish({ sealedBytes: legacyBytes, deviceId: DEVICE_A });
+  const legacyHead = await world.stores[DEVICE_A].readHead();
+  const legacyRead = await world.readRemoteItems();
+  assert.deepEqual(legacyRead.snapshot.omissions, omissions);
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const joined = await world.engines[DEVICE_A].syncNow({ confirmFirstPull: true });
+  assert.ok(['applied', 'noop'].includes(joined.status), JSON.stringify(joined));
+  assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, legacyHead.head.revision);
+
+  const edited = fileItem('instruction', 'agents-home', 'AGENTS.md', 'edited after legacy revision\n');
+  publisher.setItem(edited.item, edited.blob);
+  const result = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  const remote = await world.readRemoteItems();
+  assert.notEqual(remote.head.revision, legacyHead.head.revision);
+  const paths = remote.snapshot.omissions.map((omission) => omission.path).filter(Boolean);
+  assert.deepEqual(paths, ['alpha/SKILL.md']);
+  assert.equal(remote.snapshot.blobs.get(edited.item.value.contentDigest).toString(), 'edited after legacy revision\n');
+});
+
+
+for (const [name, omission] of [
+  ['legacy', { category: 'plugin', scope: ARCHIFY, reason: 'secret-field' }],
+  ['typed', { category: 'plugin', subject: 'none', scope: ARCHIFY, reason: 'secret-field' }],
+]) {
+  test(`round 5: a valid ${name} secret exclusion does not fence an unrelated change`, { skip: SKIP }, async (t) => {
+    const world = await makeWorld(t);
+    await seedLeader(world);
+    world.desktops[DEVICE_A].setOmissions([omission]);
+    const edited = fileItem('instruction', 'agents-home', 'AGENTS.md', 'independent instruction edit\n');
+    world.desktops[DEVICE_A].setItem(edited.item, edited.blob);
+    const preview = await world.engines[DEVICE_A].preview({});
+    assert.equal(preview.status, 'ready', JSON.stringify(preview));
+    const result = await world.engines[DEVICE_A].syncNow({});
+    assert.equal(result.status, 'applied', JSON.stringify(result));
+    const remote = await world.readRemoteItems();
+    assert.equal(remote.snapshot.blobs.get(edited.item.value.contentDigest).toString(), 'independent instruction edit\n');
+  });
+}
+
+for (const [name, details] of [
+  ['invalid relative file path', { path: '../private' }],
+  ['contradictory file paths', { path: 'alpha/SKILL.md', filePath: 'beta/SKILL.md' }],
+]) {
+  test(`round 5: ${name} cannot narrow a file omission to miss remote data`, { skip: SKIP }, async (t) => {
+    const world = await makeWorld(t);
+    const skill = fileItem('skill', 'agents-home', 'gamma/SKILL.md', 'shared skill\n');
+    world.desktops[DEVICE_A].setItem(skill.item, skill.blob);
+    await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+    const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+    assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+    const before = await world.stores[DEVICE_A].readHead();
+    assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, before.head.revision);
+    world.desktops[DEVICE_A].removeItem(skill.item.key);
+    world.desktops[DEVICE_A].setOmissions([
+      { category: 'skill', subject: 'file', scope: 'agents-home', reason: 'file-too-large', ...details },
+    ]);
+    const result = await world.engines[DEVICE_A].syncNow({});
+    assert.equal(result.status, 'blocked', JSON.stringify(result));
+    assert.equal(result.code, 'local-capture-incomplete');
+    assert.deepEqual((await world.stores[DEVICE_A].readHead()).head, before.head);
+    assert.ok((await world.readRemoteItems()).items.some((item) => item.key === skill.item.key));
+  });
+}
+
+
+test('round 5: an unavailable skill root does not fence an observed instruction edit', { skip: SKIP }, async (t) => {
+  const profile = await makeCaptureProfile(t);
+  const instruction = join(profile.agentsHome, 'AGENTS.md');
+  await writeFile(instruction, 'original instruction\n');
+  const inventory = { plugins: [], bundleOrder: [], rowOrder: [], rows: [], rowOmissions: [] };
+  const port = portFor({ ...profile, inventory });
+  const world = await makeWorld(t, { desktopA: port });
+  await world.engines[DEVICE_A].configure({ mode: 'bidirectional' });
+  const seeded = await world.engines[DEVICE_A].syncNow({ seed: true });
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded));
+  const before = await world.stores[DEVICE_A].readHead();
+  assert.equal((await world.stateOf(DEVICE_A)).baseRevisionId, before.head.revision);
+  const outside = join(profile.dshHome, 'outside-skills');
+  await mkdir(outside);
+  await symlink(outside, join(profile.agentsHome, 'skills'));
+  await writeFile(instruction, 'edited instruction\n');
+  const captured = await snapshotApi.captureSnapshot({ ...profile, dshVersion: '0.2.2-rc.5', inventory });
+  assert.ok(captured.omissions.some((omission) => omission.category === 'skill'
+    && omission.scope === 'agents-home' && omission.path === '$'));
+  const preview = await world.engines[DEVICE_A].preview({});
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const result = await world.engines[DEVICE_A].syncNow({});
+  assert.equal(result.status, 'applied', JSON.stringify(result));
+  const remote = await world.readRemoteItems();
+  const item = remote.items.find((entry) => entry.key === 'file:instruction/agents-home/AGENTS.md');
+  assert.equal(remote.snapshot.blobs.get(item.value.contentDigest).toString(), 'edited instruction\n');
 });

@@ -1591,3 +1591,25 @@ reviewer-c 在 `ea2c992` 上给出 2 个 P1 与 2 个 P2：publisher 明明完�
 - 上述数字均在最终提交 `d6fe022` 上复跑确认。
 
 两条既有回归（`coordination.test.mjs` 的 follower 用例、`review-r1.test.mjs` 的"capture omission 保留远端项"用例）此前依赖"同名 omission 一定挡住"的旧语义，已改为表示**本机确实缺少**该项，语义与新判定一致。
+
+
+### Fifth review: classification, file coverage, and archive projection
+
+Reviewer-d's four findings were reproduced using synthetic fixtures. The reviewed source was extracted from `78097a81a253cdd291b9268874e0648f156de722` to a disposable directory and run with the new regression tests: **19 failed / 3 passed**. In particular, the verified bidirectional publisher's preview offered `delete-remote`, `syncNow()` applied it, and the remote head advanced. The same reviewed source blocked the real M4/Desktop sibling edit, rejected the nameless-row backup with `INVALID_SNAPSHOT / stats-mismatch`, and retained unsafe paths in a republished encrypted legacy manifest.
+
+The classifier now validates explicit subjects, scope kinds, recognized categories, and known incompatible reasons before an exclusion can suppress coverage. Unknown or contradictory classifications fail closed. A legacy or typed, correctly classified secret exclusion still permits an unrelated edit. Real publisher tests compare the head, ciphertext and decrypted items after `syncNow()`.
+
+For file omissions, the same validated relative path survives both Desktop-port and engine normalization. `$`, invalid paths, and conflicting path representations retain whole-root coverage. A real inaccessible skill root blocks deletion of a previously published skill while allowing an independent instruction edit in the same home.
+
+Before backup metadata validation, the writer recomputes `stats.omissionCount` from the projected omissions. A captured nameless row can therefore be redacted without invalidating the archive; both the M4 snapshot reader and strict backup reader open it. The archive still uses only `category`, `scope`, optional `path`, and `reason`; `src/backup/shape.mjs` and `src/snapshot/archive.mjs` remain identical to base.
+
+Archive omission paths use M4's `assertSafeRelativePath` rules for both fresh backups and WebDAV republishing. This also removes row/config omission path text that is not a safe relative path, a conservative change to diagnostic metadata; runtime row/config coverage remains unchanged. The legacy replay seals a manifest with unsafe paths using `snapshotEntries` directly, confirms the pre-existing decrypted manifest, publishes an instruction edit, and checks that URI, home-relative, absolute, UNC, nested-colon and ambiguous trailing paths are gone while `alpha/SKILL.md` remains. The fresh backup test also creates filesystem names rejected by capture and verifies that they do not enter the encrypted manifest.
+
+All fixtures use temporary profiles and loopback DAV. No existing Desktop, user profile, external WebDAV, Docker or credential was used.
+
+Verification on the finished source:
+
+- `node --test --test-reporter=spec test/*/*.test.mjs`: **1,273 passed / 0 failed / 3 skipped**. The skipped tests are the pre-existing stock Apache mod_dav cases.
+- `bash test/sync/harness.sh`: **393 passed / 0 failed / 0 skipped**. This uses the branch snapshot, M5 `03c6fb5a5bb7f79b4f1d9bc0a2be184c15ddc833`, and M10 `f727960`.
+- `M4_WORKTREE="$PWD" M4_SHA=33d717e bash test/sync/harness.sh`: **391 passed / 2 failed / 0 skipped**. This explicit historical override selects the older capture and fails the two previously known alias cases: `a package whose installed name disagrees with the declared source keeps its trusted identity` and `the alias package and its bundle order survive a package observation failure`. It is a diagnostic of the old pin, not the default harness.
+- `git diff --check`: clean. The exact commit is supplied in the tower completion report because embedding a commit's own hash in its contents would change that hash.
