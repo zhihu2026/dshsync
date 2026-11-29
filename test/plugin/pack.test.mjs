@@ -37,6 +37,41 @@ test('npm pack ships the installable plugin without archives, tests or credentia
   }
 })
 
+test('the pack carries the runtime modules, the native helper and the vendored parser', async () => {
+  const output = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+    cwd: new URL('.', root),
+    encoding: 'utf8',
+  })
+  const [report] = JSON.parse(output)
+  const files = new Map(report.files.map(file => [file.path, file]))
+  // Every module the plugin loads by URL must ship: a change to the `files`
+  // allowlist would otherwise break the package only at runtime.
+  for (const required of [
+    'src/desktop/index.mjs',
+    'src/snapshot/index.mjs',
+    'src/vault/index.mjs',
+    'src/backup/index.mjs',
+    'src/sync/index.mjs',
+    'src/plugin/coordinator.mjs',
+  ]) {
+    assert.ok(files.has(required), `pack must include ${required}`)
+  }
+  // The native helper is a committed executable; the package must keep its
+  // mode, or it cannot run on the target machine.
+  const helper = files.get('src/snapshot/native/anchor-read')
+  assert.ok(helper !== undefined, 'pack must include the native helper')
+  assert.equal(helper.mode, 0o755, 'the native helper must stay executable in the package')
+  assert.ok(files.has('src/snapshot/native/BUILD.sha256'), 'pack must include the native helper hashes')
+  // The vendored YAML parser ships with its licence and notice.
+  for (const required of [
+    'src/desktop/vendor/yaml/dist/index.js',
+    'src/desktop/vendor/yaml/LICENSE',
+    'src/desktop/vendor/yaml/NOTICE.md',
+  ]) {
+    assert.ok(files.has(required), `pack must include ${required}`)
+  }
+})
+
 test('ignore rules keep archives and local secrets out of git', async () => {
   const ignore = await readFile(new URL('.gitignore', root), 'utf8')
   for (const pattern of ['node_modules/', '*.tgz', '.env', '.credentials.yaml']) {
