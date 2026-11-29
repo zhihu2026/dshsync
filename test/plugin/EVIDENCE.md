@@ -2006,3 +2006,80 @@ the parent and siblings are never addressed.
 No Docker WebDAV, no user window, no credential and no persistent test service
 was involved; the fixture is an in-process ephemeral HTTP server closed with
 the test. No other M7 review gating was changed.
+
+
+## 41. Reviewer-i reconciliation and stock Apache Unicode redirects
+
+Reviewer-i's three findings were addressed by `38887c7`. The current
+`contract-ui` tests now check the Host's observation validity after returned
+stale Restore and successful Repair, and inspect Pair's page state immediately
+without adding an independent Refresh. Replaying five current cases against
+`38887c7^` produced **five assertion failures**: stale Restore, pending Apply,
+Repair, unconfirmed Pair, and passphrase change. The same cases pass on the
+current implementation; pending recovery, same-binding receipts, degraded
+validity, and explicit rejoin confirmation remain covered by the suite.
+
+The mounted WebDAV fixture now requires the saved Basic credentials. It proves
+that a non-owner is rejected before any network request, and checks the exact
+request paths and depth. Replaying the real mount with the pre-`dcd391c`
+`index.mjs` reproduces `DSHSYNC_WEBDAV_UNAVAILABLE`; replaying the pre-`4cc2c37`
+provisioner reproduces HTTP 301 rejection.
+
+A disposable **stock Apache 2.4.67** revealed one further defect. Apache's
+same-origin `Location` for `dsh备份` writes percent escapes in lowercase, while
+the requested URL uses uppercase escapes. Raw pathname comparison at `4cc2c37`
+misclassified the identical path as unsafe. Two new tests against that code
+failed with `DSHSYNC_WEBDAV_UNSAFE_REDIRECT` for MKCOL 201 then PROPFIND 301,
+and for MKCOL 301. The implementation now normalizes only the hex case in
+percent-encoded bytes and trailing slashes before comparing the path; it never
+decodes a path or follows a redirect. Both cases pass. Separate live loopback
+canaries prove that another origin or path, ordinary path-letter case changes,
+userinfo, a query, a fragment, a missing `Location`, and a PROPFIND redirect to
+another origin remain refused without sending the saved credentials to the
+other server. Mutating the comparison to fold ordinary letters, or removing the
+userinfo check, makes the respective test fail.
+
+A normal npm tarball was extracted into a disposable directory and its actual
+`apply()` mounted with an rc.5/protocol-4-shaped isolated profile, an in-memory
+credential port, and a Typert peer-dependency stub. The real packaged Vault,
+coordinator, service and HTTP transport were used. On the independent stock
+Apache server, an unauthenticated probe returned 401; the owner created
+`/owned/dsh备份` with authenticated MKCOL 201, then PROPFIND 301 and depth-0
+PROPFIND 207 at the same collection's trailing-slash form. Repeating the owner
+action returned MKCOL 301, PROPFIND 301, then PROPFIND 207. A non-owner was
+refused before the network. All logged requests targeted that collection; no
+real Desktop window, real profile, existing Docker instance, or real user
+credential was used. The same disposable Apache also ran the three
+`dav-lock-apache.test.mjs` cases: **3 passed, 0 failed, 0 skipped**. The server
+and temporary fixture were stopped and removed. An earlier single-process
+Apache run timed out in those additional lock tests; the normal multi-process
+fixture completed them.
+
+Final checks on the source state:
+
+- `npm test`: **244 passed, 0 failed**.
+- `node --test 'test/*/*.test.mjs'`: **1468 passed, 0 failed, 3 skipped**;
+  the three stock-Apache cases passed separately against the disposable server
+  above. One overlapping suite run failed the out-of-scope test
+  `vault-store.test.mjs:111` with statuses `["applied","applied"]`; a focused
+  M7 run also reproduced it once. Controlled main and M7 loopback schedules
+  showed that two writers observing the same empty head use `If-None-Match: *`
+  and produce one 201 plus one 412, while a second writer reading the first
+  completed head legitimately uses `If-Match`, returns 204, and makes the first
+  revision its parent. The original test relies on an 80 ms delay and supplies
+  no common expected ETag, so it does not force a shared observation. Its
+  original failing request sequence was not captured. Five subsequent focused
+  runs passed on each branch; this test synchronization issue was filed to the
+  tower, without changing vault publication code.
+- `npm run pack:check` and normal `npm pack` agree on **173 files**, **469087
+  bytes**, and SHA-256
+  `2f83d70ad9a420dd82697f426a02d9e5bc73624fb4666a6dda9a7af8e89643b1`.
+  Every extracted entry matched its tracked worktree bytes; no tests, archives,
+  node_modules or credential files were packed. The native helper remained
+  mode 0755, its committed source/binary hashes passed, and `lipo` reported
+  x86_64 and arm64 slices.
+
+The real packaged rc.5 Desktop mount from earlier evidence is historical. This
+run did not start another actual Desktop application, exercise the final merged
+main tarball in an existing window, or verify Intel execution; those checks
+remain separate from this isolated packaged owner/transport proof.

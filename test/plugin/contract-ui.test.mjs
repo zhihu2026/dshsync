@@ -587,7 +587,7 @@ test('the Follow action immediately disarms the current preview without a separa
   assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
 })
 
-test('a noop Restore consumes the observation and disarms the page; a thrown stale Restore does the same', async () => {
+test('noop and stale Restore outcomes consume the observation and disarm the page', async () => {
   const coordinator = makeCoordinator()
   const { service } = await makeService(coordinator)
   const controller = makeController(service)
@@ -599,6 +599,12 @@ test('a noop Restore consumes the observation and disarms the page; a thrown sta
   const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
   assert.equal(controller.getSnapshot().preview, null, 'a noop Restore still consumes the observation')
   assert.equal(buttons.find(node => node.props.children === 'restore').props.disabled, true)
+
+  await controller.preview({ silent: false })
+  coordinator.state.restore = { status: 'stale-preview' }
+  await controller.restore()
+  assert.equal((await service.status()).preview.valid, false, 'a returned stale Restore invalidates the Host observation')
+  assert.equal(controller.getSnapshot().preview, null)
 
   await controller.preview({ silent: false })
   service.restore = async () => { const error = new Error('stale'); error.code = 'dshsync/stale-preview'; throw error }
@@ -640,6 +646,7 @@ test('a consuming Repair disarms the preview after quarantine', async () => {
   coordinator.state.repairRemote = { status: 'repaired', quarantineId: 'q-1', headGeneration: 'hg-new' }
   await controller.repair()
   await controller.refreshStatus()
+  assert.equal((await service.status()).preview.valid, false, 'Repair consumes the Host observation')
   assert.equal(controller.getSnapshot().preview, null)
   const { Page } = loadPlugin().__test
   const restore = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'restore')
@@ -655,7 +662,6 @@ test('an unconfirmed Pair clears the page and keeps the failure notice', async (
   await controller.preview({ silent: false })
   controller.setDraft('pairWith', 'device-unknown')
   await controller.pairDevice()
-  await controller.refreshStatus()
   assert.equal(controller.getSnapshot().preview, null, 'an unconfirmed Pair can still discard the observation')
   assert.equal(controller.getSnapshot().data.sync.paired, false)
   assert.equal(controller.getSnapshot().notice.kind, 'error')

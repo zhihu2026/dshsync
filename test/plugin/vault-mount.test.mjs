@@ -14,6 +14,9 @@ register('./helpers/typert-protocol-hook.mjs', import.meta.url)
 const COLLECTION = 'dsh备份'
 const ENCODED = encodeURIComponent(COLLECTION)
 const OWNED = '/owned'
+const USERNAME = 'owner'
+const PASSWORD = 'pw-fixture-only'
+const AUTHORIZATION = `Basic ${Buffer.from(`${USERNAME}:${PASSWORD}`).toString('base64')}`
 
 /** The ordinary Apache multistatus for a collection. */
 function collectionBody(href) {
@@ -38,7 +41,13 @@ function collectionBody(href) {
 async function startDav(behaviour) {
   const requests = []
   const server = createServer((req, res) => {
-    requests.push({ method: req.method, url: req.url, depth: req.headers.depth ?? null })
+    const authenticated = req.headers.authorization === AUTHORIZATION
+    requests.push({ method: req.method, url: req.url, depth: req.headers.depth ?? null, authenticated })
+    if (!authenticated) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="fixture"' })
+      res.end()
+      return
+    }
     const answer = behaviour(req) ?? { status: 500 }
     res.writeHead(answer.status, answer.headers ?? {})
     res.end(answer.body ?? '')
@@ -85,6 +94,7 @@ async function mountPlugin() {
   const service = services.get('dshSync')
   return {
     service,
+    ctx,
     root,
     async dispose() { for (const dispose of disposers) await dispose() },
   }
@@ -94,8 +104,8 @@ async function mountPlugin() {
 async function bind(service, origin) {
   await service.saveWebDav({
     baseUrl: `${origin}${OWNED}/${ENCODED}`,
-    username: 'owner',
-    password: 'pw-fixture-only',
+    username: USERNAME,
+    password: PASSWORD,
     vaultId: 'default',
   })
 }
@@ -124,6 +134,19 @@ test('the mounted plugin provisions the backup collection over a real WebDAV req
   assert.ok(probe !== undefined, 'the mounted plugin must verify the collection over the wire')
   assert.equal(probe.depth, '0', 'the verification is a depth-0 probe of the selected child')
   assert.equal(dav.requests.length, 2, 'only the selected collection is touched')
+  assert.ok(dav.requests.every(request => request.authenticated), 'each request uses the saved WebDAV credentials')
+})
+
+test('the mounted plugin rejects a non-owner before provisioning can reach WebDAV', async (t) => {
+  const dav = await startDav(() => ({ status: 201 }))
+  t.after(() => dav.close())
+  const { service, ctx, root, dispose } = await mountPlugin()
+  t.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+  await bind(service, dav.origin)
+  ctx.invocation = { peer: { principal: { kind: 'agent' } } }
+
+  await assert.rejects(() => service.provisionWebDavCollection({}), error => error.code === 'dshsync/owner-only')
+  assert.deepEqual(dav.requests, [])
 })
 
 test('an existing Apache collection answered with a redirect is verified instead of failed', async (t) => {
@@ -148,9 +171,37 @@ test('an existing Apache collection answered with a redirect is verified instead
   assert.equal(result.created, false)
   assert.equal(result.alreadyExisted, true)
   assert.equal(result.collection, COLLECTION)
-  assert.equal(dav.requests.some(request => request.method === 'PROPFIND'), true, 'the collection is proven after the redirect')
-  for (const request of dav.requests) {
-    assert.ok(request.url.startsWith(`${OWNED}/${ENCODED}`), `every request stays on the selected collection, saw ${request.url}`)
+  assert.deepEqual(dav.requests, [
+    { method: 'MKCOL', url: `${OWNED}/${ENCODED}`, depth: null, authenticated: true },
+    { method: 'PROPFIND', url: `${OWNED}/${ENCODED}`, depth: '0', authenticated: true },
+    { method: 'PROPFIND', url: `${OWNED}/${ENCODED}/`, depth: '0', authenticated: true },
+  ], 'the authenticated requests stay on the same collection, including its canonical slash form')
+})
+
+test('Apache redirects with lowercase percent escapes still name the selected Unicode collection', async (t) => {
+  for (const firstStatus of [201, 301]) {
+    await t.test(`MKCOL ${firstStatus}`, async (subtest) => {
+      const canonical = `${OWNED}/${ENCODED.replace(/%[0-9A-F]{2}/gu, triplet => triplet.toLowerCase())}/`
+      const dav = await startDav((req) => {
+        if (req.method === 'MKCOL') return firstStatus === 201 ? { status: 201 } : { status: 301, headers: { Location: canonical } }
+        if (req.method === 'PROPFIND') {
+          if (req.url.endsWith('/')) return { status: 207, headers: { 'Content-Type': 'application/xml; charset=utf-8' }, body: collectionBody(canonical) }
+          return { status: 301, headers: { Location: canonical } }
+        }
+        return { status: 405 }
+      })
+      subtest.after(() => dav.close())
+      const { service, root, dispose } = await mountPlugin()
+      subtest.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+      await bind(service, dav.origin)
+      const result = await service.provisionWebDavCollection({})
+      assert.equal(result.created, firstStatus === 201)
+      assert.deepEqual(dav.requests, [
+        { method: 'MKCOL', url: `${OWNED}/${ENCODED}`, depth: null, authenticated: true },
+        { method: 'PROPFIND', url: `${OWNED}/${ENCODED}`, depth: '0', authenticated: true },
+        { method: 'PROPFIND', url: `${OWNED}/${ENCODED}/`, depth: '0', authenticated: true },
+      ])
+    })
   }
 })
 
@@ -188,6 +239,42 @@ test('a redirect to another server is refused and never followed', async (t) => 
   assert.equal(dav.requests.some(request => request.method === 'PROPFIND'), false, 'an unsafe redirect stops before any verification')
   for (const request of dav.requests) {
     assert.ok(request.url.startsWith(`${OWNED}/${ENCODED}`), `no request leaves the approved collection, saw ${request.url}`)
+  }
+})
+
+test('redirects never send saved WebDAV credentials to another target', async (t) => {
+  const canary = await startDav(() => ({ status: 500 }))
+  t.after(() => canary.close())
+  const cases = [
+    { name: 'different origin', method: 'MKCOL', location: () => `${canary.origin}/stolen/` },
+    { name: 'different path', method: 'MKCOL', location: () => `${OWNED}/sibling/` },
+    { name: 'path letters differ in case', method: 'MKCOL', location: () => `${OWNED}/Dsh${ENCODED.slice(3)}/` },
+    { name: 'credentials in location', method: 'MKCOL', location: origin => `${origin.replace('http://', 'http://other@')}${OWNED}/${ENCODED}/` },
+    { name: 'query in location', method: 'MKCOL', location: () => `${OWNED}/${ENCODED}/?other=1` },
+    { name: 'fragment in location', method: 'MKCOL', location: () => `${OWNED}/${ENCODED}/#other` },
+    { name: 'missing location', method: 'MKCOL', location: () => null },
+    { name: 'verification redirects to another origin', method: 'PROPFIND', location: () => `${canary.origin}/stolen/` },
+  ]
+  for (const entry of cases) {
+    await t.test(entry.name, async (subtest) => {
+      const dav = await startDav((req) => {
+        if (req.method === entry.method) {
+          const location = entry.location(dav.origin)
+          return { status: 301, headers: location === null ? {} : { Location: location } }
+        }
+        if (req.method === 'MKCOL') return { status: 201 }
+        return { status: 500 }
+      })
+      subtest.after(() => dav.close())
+      const { service, root, dispose } = await mountPlugin()
+      subtest.after(async () => { await dispose(); await rm(root, { recursive: true, force: true }) })
+      await bind(service, dav.origin)
+      await assert.rejects(() => service.provisionWebDavCollection({}), error => error.code === 'DSHSYNC_WEBDAV_UNSAFE_REDIRECT')
+      assert.deepEqual(dav.requests.map(({ method, url, authenticated }) => ({ method, url, authenticated })),
+        (entry.method === 'MKCOL' ? ['MKCOL'] : ['MKCOL', 'PROPFIND'])
+          .map(method => ({ method, url: `${OWNED}/${ENCODED}`, authenticated: true })))
+      assert.equal(canary.requests.length, 0)
+    })
   }
 })
 

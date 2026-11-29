@@ -54,10 +54,10 @@ function locationOf(response) {
   return null
 }
 
-/** One path without its trailing slash, so `/a` and `/a/` compare equal. */
-function withoutTrailingSlash(path) {
+/** Normalize only trailing slashes and the hex case of percent-encoded bytes. */
+function canonicalRedirectPath(path) {
   if (typeof path !== 'string') return path
-  const trimmed = path.replace(/\/+$/u, '')
+  const trimmed = path.replace(/\/+$/u, '').replace(/%[0-9a-f]{2}/giu, triplet => triplet.toUpperCase())
   return trimmed === '' ? '/' : trimmed
 }
 
@@ -86,7 +86,7 @@ function redirectStaysOnCollection(location, origin, path) {
   if (target.username !== '' || target.password !== '') return false
   if (target.origin !== origin) return false
   if (target.search !== '' || target.hash !== '') return false
-  return withoutTrailingSlash(target.pathname) === withoutTrailingSlash(path)
+  return canonicalRedirectPath(target.pathname) === canonicalRedirectPath(path)
 }
 
 /**
