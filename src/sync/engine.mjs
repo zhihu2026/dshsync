@@ -1993,6 +1993,7 @@ export function createSyncEngine(ports = {}) {
         const identity = publishIdentityOf(published);
         if (identity !== null) {
           op.publishIdentity = identity;
+          op.publishStrategy = publishStrategy();
           state.operation = op;
           await writeState(state);
         }
@@ -2621,7 +2622,11 @@ export function createSyncEngine(ports = {}) {
         } catch (error) {
           return { status: 'unknown', reason: 'head-read-failed' };
         }
-        if (current.invalid) return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
+        // The pointer became unreadable. The conditional write itself
+        // succeeded, so the candidate and the identity of that write are
+        // evidence: they are kept for the recovery and for the explicit
+        // repair path.
+        if (current.invalid) return { status: 'unknown', reason: 'head-invalid' };
         if (current.head?.revision === revisionId) {
           // The successful response owns this commit's identity. A read back
           // that carries the same revision but a different generation or a
@@ -2629,7 +2634,7 @@ export function createSyncEngine(ports = {}) {
           // a same-revision repair - and must not be stored as this commit's
           // observation, because it would authorize local writes under the
           // old approval.
-          if (!publishIdentityMatches(published, current)) {
+          if (!publishObservationMatches(publishIdentityOf(published), current, publishStrategy())) {
             return { status: 'unknown', reason: 'head-representation-changed' };
           }
           const observed = headObservation(current);
@@ -3798,7 +3803,20 @@ export function createSyncEngine(ports = {}) {
     const head = headRead.head ?? null;
     if (head === null) return notLanded('no-head');
     if (head.revision === candidate) {
-      return { status: 'landed', revision: candidate, generation: head.generation ?? null, evidence: 'current-head' };
+      // The current pointer is the candidate revision, but it may still be a
+      // different representation than the commit this operation made. The
+      // identity of the successful conditional write decides, and the
+      // settlement keeps that identity instead of the pointer's.
+      const identity = op.publishIdentity ?? null;
+      if (identity !== null && !publishObservationMatches(identity, headRead, op.publishStrategy ?? null)) {
+        return { status: 'unknown', reason: 'head-representation-changed' };
+      }
+      return {
+        status: 'landed',
+        revision: candidate,
+        generation: identity?.generation ?? head.generation ?? null,
+        evidence: 'current-head',
+      };
     }
     if (typeof head.parent === 'string' && head.parent === candidate) {
       return { status: 'landed', revision: candidate, generation: null, evidence: 'verified-descendant' };
@@ -3861,51 +3879,48 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * Whether a head observation still represents a stored publish identity.
+   * The write strategy the store actually used, as the Vault reports it.
    *
-   * The validator that belongs to the write strategy in use is the one that
-   * decides: the strong ETag when the pointer is written with one, the
-   * portable digest token when it is written under a lock. A missing
-   * validator cannot confirm the representation, so it fails closed.
+   * The strategy decides which validator owns the pointer, so it is captured
+   * at the successful conditional write and stored with the observation. The
+   * appearance of an ETag never decides it: a lock writer may hand out a
+   * strong ETag that changes with the metadata alone.
    */
-  function storedIdentityMatches(identity, headRead) {
-    if (!identity || typeof identity !== 'object') return true;
-    const head = headRead?.head ?? null;
-    if (!head || typeof head !== 'object') return false;
-    if (head.revision !== identity.revision) return false;
-    if (identity.generation !== null && head.generation !== identity.generation) return false;
-    const strong = identity.etag !== null && !identity.etag.startsWith('W/');
-    if (strong) {
-      if (typeof headRead.etag !== 'string' || headRead.etag !== identity.etag) return false;
-    } else if (identity.digest !== null) {
-      if (typeof headRead.revisionToken !== 'string' || headRead.revisionToken !== identity.digest) return false;
-    } else {
-      return false;
+  function publishStrategy() {
+    try {
+      return typeof store.writeStrategy === 'string' ? store.writeStrategy : null;
+    } catch {
+      return null;
     }
-    if (identity.digest !== null && typeof headRead.revisionToken === 'string'
-      && headRead.revisionToken !== identity.digest) return false;
-    return true;
   }
 
   /**
-   * Whether a head read back is the same representation as the one a
-   * successful conditional write returned.
+   * Whether a head observation still represents a stored publish identity.
    *
-   * A read back that carries the same revision but a different generation
-   * or a different pointer representation is a different representation and
-   * is not this commit.
+   * The validator that belongs to the write strategy decides: in lock mode
+   * the content token of the pointer bytes, in strong ETag mode the strong
+   * ETag itself. The first read back and every recovery path use this one
+   * rule, so a representation that was refused stays refused.
    */
-  function publishIdentityMatches(published, current) {
-    const expected = published?.head ?? null;
-    const observed = current?.head ?? null;
-    if (!expected || !observed) return true;
-    if (expected.generation !== observed.generation) return false;
-    const expectedEtag = typeof published.etag === 'string' ? published.etag : null;
-    const observedEtag = typeof current.etag === 'string' ? current.etag : null;
-    if (expectedEtag !== null && observedEtag !== null && expectedEtag !== observedEtag) return false;
-    const expectedToken = typeof published.revisionToken === 'string' ? published.revisionToken : null;
-    const observedToken = typeof current.revisionToken === 'string' ? current.revisionToken : null;
-    if (expectedToken !== null && observedToken !== null && expectedToken !== observedToken) return false;
+  function publishObservationMatches(identity, current, strategy = null) {
+    if (!identity || typeof identity !== 'object') return true;
+    const head = current?.head ?? null;
+    if (!head || typeof head !== 'object') return false;
+    if (head.revision !== identity.revision) return false;
+    if (identity.generation !== null && head.generation !== identity.generation) return false;
+    if (strategy === 'lock') {
+      if (identity.digest === null) return false;
+      return typeof current.revisionToken === 'string' && current.revisionToken === identity.digest;
+    }
+    if (identity.etag !== null && !identity.etag.startsWith('W/')) {
+      if (typeof current.etag !== 'string' || current.etag !== identity.etag) return false;
+    } else if (identity.digest !== null) {
+      if (typeof current.revisionToken !== 'string' || current.revisionToken !== identity.digest) return false;
+    } else {
+      return false;
+    }
+    if (identity.digest !== null && typeof current.revisionToken === 'string'
+      && current.revisionToken !== identity.digest) return false;
     return true;
   }
 
@@ -4762,9 +4777,15 @@ export function createSyncEngine(ports = {}) {
             return { status: 'unknown', operation: 'recover', code: 'head-read-failed', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'head-read-failed', restartRequired: false } };
           }
           if (headRead.invalid) {
-            state.operation = null;
+            // The pointer is unreadable, but the record still holds the
+            // candidate and the identity of the successful conditional write:
+            // that is evidence of a publication and is kept, so the explicit
+            // repair path can run with it.
+            op.phase = 'remote-pending';
+            op.reason = 'head-invalid';
+            state.operation = op;
             await writeState(state);
-            return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器同步指针无效，需要显式修复。' };
+            return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器同步指针无效，需要显式修复。', pending: sanitizePending(op) };
           }
           const targetRevision = op.target?.revisionId ?? null;
           if (op.kind === 'repairRemote' && targetRevision) {
@@ -4803,13 +4824,27 @@ export function createSyncEngine(ports = {}) {
           }
           if (targetRevision && headRead.head?.revision === targetRevision) {
             // The pointer carries the target revision, but it may no longer
-            // represent the commit this operation made. The identity the
-            // successful response returned is stored in the record, and only
-            // a matching observation may be adopted - the raw digest is
-            // filled from that very observation. A representation that was
-            // already refused stays refused: no local write runs under it.
+            // represent the commit this operation made. The record either
+            // holds the identity of a successful conditional write, or the
+            // full observation of a completed commit; only a matching
+            // observation may be adopted, and the raw digest is filled from
+            // that very observation. A record that has neither - an older
+            // record that already refused this representation - keeps its
+            // fence: no local write runs under it.
             const stored = op.publishIdentity ?? null;
-            if (stored !== null && !storedIdentityMatches(stored, headRead)) {
+            const recorded = op.committed && op.committed.revision === targetRevision
+              && typeof op.committed.generation === 'string' && op.committed.generation.length > 0
+              && typeof op.committed.validator === 'string' && op.committed.validator.length > 0
+              ? op.committed
+              : null;
+            const identity = stored ?? (recorded === null ? null : {
+              revision: recorded.revision,
+              generation: recorded.generation,
+              etag: null,
+              digest: recorded.validator,
+            });
+            const strategy = op.publishStrategy ?? null;
+            if (identity === null || !publishObservationMatches(identity, headRead, strategy)) {
               op.phase = 'remote-pending';
               op.reason = 'head-representation-changed';
               state.operation = op;
@@ -4826,9 +4861,9 @@ export function createSyncEngine(ports = {}) {
             const observed = headObservation(headRead);
             op.phase = 'remote-committed';
             op.committed = {
-              generation: observed.generation,
+              generation: identity.generation ?? observed.generation,
               revision: targetRevision,
-              validator: observed.validator,
+              validator: recorded !== null ? recorded.validator : observed.validator,
               rawDigest: observed.rawDigest,
             };
             op.reason = 'verified-applied';

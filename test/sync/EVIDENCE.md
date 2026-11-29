@@ -1054,3 +1054,39 @@ reviewer-t 的 round-1 评审针对 tip `b779343`，一条 P1：用真实 Vault 
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**282/282，0 跳过**。
 - `git diff --check main...HEAD` 干净。
+
+## R34（reviewer-u r1：持久证据与分类）证据
+
+reviewer-u 的 round-1 评审针对 tip `c121ff0`。用评审自己的真实磁盘 WAL 矩阵 `/tmp/dshsync-m6-review-u.Sjl5rz/tip/test/sync/independent-u-wal.mjs`（强 ETag 与真实 Vault DAV 锁两种合同，旧记录由精确父 `b779343` 的引擎生成）在本仓库环境复跑：精确父提交 `c121ff0` 上 **15 条中 9 条失败**（与评审记录的 6 通过 / 9 失败一致），修复后 **15/15 通过**。
+
+同时新增 `test/sync/m34-publish-evidence.harness.mjs`（6 条）：精确父提交 `c121ff0` 上 **6 条全部失败**，修复后 **6/6 通过**。
+
+### P1.1 旧 WAL 重放已被拒绝的混合写入
+
+旧记录只有候选与空 `committed`、并已明确拒绝过该表示，没有存下成功身份。修复：采纳候选修订需要**存下的成功身份**或**完整的 committed 观察**，两者皆无就保留围栏 —— 不认领、不重放本机写入。带完整 committed 观察的真旧记录仍按原路径只读结案。
+
+### P1.2 截断读回抹掉刚保存的候选
+
+成功 CAS 之后，畸形或不可读的指针读回不再清除 WAL：`reconcilePublish` 的 `current.invalid` 改为保持待核对（候选与身份留在记录里），恢复路径的 `headRead.invalid` 同样保留记录而不是清空。精确恢复原指针后记录仍能结案一次（本机效果一次、零 DAV 写入）。
+
+### P1.3 DAV 锁恢复按 ETag 外观猜写入模式
+
+修复：成功 CAS 时捕获 Vault 实际使用的 `store.writeStrategy` 并随观察持久化（`op.publishStrategy`）；**首次回读与所有恢复路径共用同一条匹配规则** `publishObservationMatches` —— **lock 模式**比较指针字节的内容 token（服务器顺带给出的强 ETag 只随元数据变化时不再误判），**strong 模式**按合同精确比较强 ETag。ETag 的外观不再用于猜模式；未改 Vault。
+
+### P2 纯发布结案绕开成功发布身份
+
+`classifyRemoteCommit` 的「当前指针正是候选修订」分支现在先按存下的成功身份核对指针，不符即保持待核对；相符时结案使用**原来的** generation，而不是替代指针的 generation。带完整 committed 观察的旧记录仍按原身份结案。
+
+### 保留的真回归
+
+- 健康的混合发布仍一次写入结案（强 ETag 与 DAV lock 两种合同）。
+- 被修复的同修订指针在两种合同下都跨两次重启被拒绝：零 writer、零 DAV 写入，本机文件/基线/撤销不变，WAL 保留候选与身份。
+- 精确恢复原指针后结案一次（本机效果一次、零 DAV 写入）。
+- 带完整 committed 观察的老记录仍在合法后继下只读结案（基线停在原发布修订、当前指针保留、零 DAV 写入）。
+- 恢复期间出现畸形观察时，已发布候选仍在记录里。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**288/288，0 跳过**。
+- `git diff --check main...HEAD` 干净。
