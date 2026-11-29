@@ -1489,6 +1489,55 @@ The fixture's lockfile serializer now quotes a scoped package name the way
 pnpm does (`'@tt-a1i/archify-dsh':`); a plain YAML scalar cannot start with
 `@`, so the unquoted form made the lockfile evidence unparseable.
 
+### An existing stage parent that cannot hold the copy
+
+Preparing the root and allocating the throwaway copy are one boundary. A
+stage parent that exists but cannot hold a child (mode `0500` for its owner)
+made `mkdir({recursive:true})` succeed and `mkdtemp` fail with `EACCES`,
+which escaped `apply` as an untyped error. The preparation boundary now
+covers the child allocation as well, so the refusal is typed and the
+existing parent keeps its own mode.
+
+RED against the base implementation:
+
+```
+error: "EACCES: permission denied, mkdtemp '.../home/state/stage/dshsync-stage-4lV2Hx'"
+# tests 8
+# pass 7
+# fail 1
+```
+
+### The online case runs against an isolated package manager
+
+The online case builds its own environment instead of inheriting the host's:
+the public registry is pinned, the home, the store, the cache and every
+config directory live inside the fixture, and no credential is passed on.
+The effective configuration is probed with the bundled pnpm itself.
+
+The old environment (`{...process.env, HOME: root, CI: 'true'}`) followed
+the host's registry and store:
+
+```
+OLD env registry : http://127.0.0.1:9/loopback-registry/
+OLD env store    : <fixture>/outside/host-store/v11
+NEW env registry : https://registry.npmjs.org/
+NEW env store    : <fixture>/pnpm/store/v11
+```
+
+A reference install that fails for any reason other than an unreachable
+registry is an acceptance failure, not a skip; only a connectivity failure
+may skip the online case, and it reports itself when it does.
+
+### Final result
+
+```
+node --test test/desktop/r33-stage-root.test.mjs
+# tests 8
+# pass 8
+# fail 0
+# skipped 0
+```
+
 ## Known limits
 
 - Offline writes require the packaged app to be fully quit; the live adapter is

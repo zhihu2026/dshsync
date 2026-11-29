@@ -5,7 +5,8 @@
 // install instead of failing with an untyped filesystem error.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as snapshot from '../../src/snapshot/index.mjs';
 import { buildDesktopPort } from '../../src/sync/desktop-port.mjs';
@@ -21,7 +22,7 @@ const ARCHIFY_VERSION = '1.1.0';
  * The follower runs against the real Desktop transaction and the real M4
  * projection, with a dedicated stage parent that does not exist yet.
  */
-async function followerFixture(t) {
+async function followerFixture(t, options = {}) {
   const fixture = await makeFixture({
     packages: { [ARCHIFY]: { name: ARCHIFY, version: ARCHIFY_VERSION, bundle: true } },
   });
@@ -39,6 +40,12 @@ async function followerFixture(t) {
   const stateDir = join(fixture.root, 'home', 'state');
   await mkdir(stateDir, { recursive: true });
   fixture.stageRoot = join(stateDir, 'stage');
+  if (options.stageRootMode !== undefined) {
+    // An existing stage parent that cannot hold the throwaway copy.
+    await mkdir(fixture.stageRoot, { recursive: true });
+    await chmod(fixture.stageRoot, options.stageRootMode);
+    t.after(() => chmod(fixture.stageRoot, 0o700).catch(() => undefined));
+  }
   const captureSnapshot = snapshot.captureSnapshot;
   const captureFor = async () => {
     const inventory = await host.inventory();
@@ -84,11 +91,8 @@ async function joinAsFollower(world) {
   assert.equal(joined.status, 'applied', JSON.stringify(joined));
 }
 
-test('a follower installs the exact registry package into a stage parent that does not exist yet', async (t) => {
-  const { fixture, port } = await followerFixture(t);
-  const world = await setupWorld(t, { desktopB: port });
-  await joinAsFollower(world);
-  // The leader adds the exact registry package and publishes it.
+/** The leader adds the exact registry package and publishes it. */
+async function publishArchify(world, fixture) {
   const fingerprint = await fixture.packageFingerprint(ARCHIFY, ARCHIFY_VERSION);
   // The published image carries exactly the value the local capture
   // produces for the installed package, so the follower's post-apply image
@@ -109,6 +113,13 @@ test('a follower installs the exact registry package into a stage parent that do
   });
   const published = await world.engines[A].syncNow();
   assert.equal(published.status, 'applied', JSON.stringify(published));
+}
+
+test('a follower installs the exact registry package into a stage parent that does not exist yet', async (t) => {
+  const { fixture, port } = await followerFixture(t);
+  const world = await setupWorld(t, { desktopB: port });
+  await joinAsFollower(world);
+  await publishArchify(world, fixture);
   // The follower applies the server's image: the exact registry install.
   const followed = await world.engines[B].followOnce();
   assert.notEqual(followed.code, 'unexpected', JSON.stringify(followed));
@@ -119,5 +130,26 @@ test('a follower installs the exact registry package into a stage parent that do
   // The dedicated stage parent was created privately and left empty.
   const info = await stat(fixture.stageRoot);
   assert.equal(info.mode & 0o777, 0o700);
+  assert.deepEqual(await readdir(fixture.stageRoot), []);
+});
+
+test('a follower reports a typed refusal when the stage parent cannot hold the copy', async (t) => {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    return t.skip('a root ignores the directory mode; the refusal needs an ordinary user');
+  }
+  const { fixture, port } = await followerFixture(t, { stageRootMode: 0o500 });
+  const world = await setupWorld(t, { desktopB: port });
+  await joinAsFollower(world);
+  await publishArchify(world, fixture);
+  const followed = await world.engines[B].followOnce();
+  // The refusal is typed: the staging failure reaches the follower as the
+  // Desktop's own code, never as an untyped filesystem error.
+  assert.notEqual(followed.code, 'unexpected', JSON.stringify(followed));
+  assert.equal(followed.pending?.reason, 'install-failed', JSON.stringify(followed));
+  assert.equal(followed.transaction?.reason, 'install-failed', JSON.stringify(followed));
+  // The profile is untouched: the package was never installed.
+  assert.equal(existsSync(join(fixture.profileDir, 'node_modules', ARCHIFY)), false);
+  // The existing parent keeps its own mode and holds no leftover copy.
+  assert.equal((await stat(fixture.stageRoot)).mode & 0o777, 0o500);
   assert.deepEqual(await readdir(fixture.stageRoot), []);
 });

@@ -86,13 +86,30 @@ export async function ensureStageRoot(stageRoot) {
   return stageRoot
 }
 
-export async function withStageDirectory(stageRoot, operation, prefix = 'dshsync-stage-') {
+/**
+ * Prepare one throwaway staging directory.
+ *
+ * Preparing the root and allocating the child belong to the same boundary:
+ * a root that cannot hold a child fails here, before any staging work
+ * starts. The caller owns the returned directory and removes it with
+ * `removeStageDirectory`.
+ */
+export async function prepareStageDirectory(stageRoot, prefix = 'dshsync-stage-') {
   await ensureStageRoot(stageRoot)
-  const directory = await mkdtemp(join(stageRoot, prefix))
+  return await mkdtemp(join(stageRoot, prefix))
+}
+
+/** Remove a prepared staging directory; the root itself stays in place. */
+export async function removeStageDirectory(directory) {
+  await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+}
+
+export async function withStageDirectory(stageRoot, operation, prefix = 'dshsync-stage-') {
+  const directory = await prepareStageDirectory(stageRoot, prefix)
   try {
     return await operation(directory)
   } finally {
-    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    await removeStageDirectory(directory)
   }
 }
 

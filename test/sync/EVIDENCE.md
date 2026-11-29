@@ -1316,3 +1316,17 @@ reviewer-z 针对 tip `58835bc` 报告一个 P1：第一次未知混合发布建
 - `node --test test/desktop/*.test.mjs`：**503/503，0 失败**（含新增 6 条）。
 - 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到 `b983e02`）：**330/330，0 跳过**（新增 m36 跟随端 1 条）。
 - 跟随端 GREEN：`followOnce()` 返回 `applied`，profile 内 `@tt-a1i/archify-dsh` 为 `1.1.0`，stage 父目录以 0700 私有创建且为空。
+
+### 跟随端的类型化拒绝（stage 父目录不可写）
+
+stage 父目录已存在但无法容纳一次性副本（属主 mode `0500`）时，`mkdir({recursive:true})` 成功而 `mkdtemp` 抛 `EACCES`；旧实现里该异常逃出 `apply`，跟随端只能看到 `unexpected`。
+
+准备 stage 父目录与分配一次性副本现在同属一个错误边界，拒绝因此是类型化的：
+
+- 修复前（基线实现）：`"reason":"unexpected"`，`pending.transaction.reason` 同为 `unexpected`。
+- 修复后：`"reason":"install-failed"`，`pending.transaction.reason` 同为 `install-failed`；profile 未被写入（`node_modules/@tt-a1i/archify-dsh` 不存在）；既有 stage 父目录保持 `0500` 且没有残留副本。
+
+### 最终结果
+
+- `node --test test/desktop/*.test.mjs`：**506/506，0 失败**（含 r33 新增 2 条）。
+- 隔离套件 `test/sync/harness.sh`（Desktop pin 抬到本次修复提交）：**331/331，0 跳过**（m36 新增 1 条）。
