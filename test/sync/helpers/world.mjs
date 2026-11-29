@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { startLoopbackDav } from './loopback-dav.mjs';
+import { startLockDav } from '../../vault/helpers/lock-dav.mjs';
 import { createWebDavTransport, createVaultStore, createPeerRegistry, packSnapshot, unpackSnapshot } from '../../../src/vault/index.mjs';
 import {
   buildPlan,
@@ -49,7 +50,12 @@ export function fixedClock() {
 }
 
 export async function setupWorld(t, options = {}) {
-  const server = await startLoopbackDav(options.serverOptions ?? {});
+  // The transport contract under test: the loopback server speaks the strong
+  // ETag contract, the Vault's own lock server the DAV lock contract.
+  const serverOptions = options.serverOptions ?? {};
+  const server = serverOptions.lockDav === true
+    ? await startLockDav(serverOptions)
+    : await startLoopbackDav(serverOptions);
   t.after(() => server.close());
   const passphrase = options.passphrase ?? 'correct horse battery staple 9f3a';
   const vaultId = options.vaultId ?? 'vault-sync-a';

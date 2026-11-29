@@ -1986,6 +1986,18 @@ export function createSyncEngine(ports = {}) {
         return fault(operation, error, { plan: sanitizePlan(planObject), planRevision: planObject.revision });
       }
 
+      // The successful response owns this commit's identity. Persist it
+      // before the read back: a pointer that no longer represents it must be
+      // refused later, not adopted by a rebuilt coordinator.
+      if (published?.status === 'applied' || published?.status === 'unchanged') {
+        const identity = publishIdentityOf(published);
+        if (identity !== null) {
+          op.publishIdentity = identity;
+          state.operation = op;
+          await writeState(state);
+        }
+      }
+
       const reconciled = await reconcilePublish({ published, attemptedRevisionId, context });
       if (reconciled.status === 'conflict-remote') {
         state.operation = null;
@@ -3826,14 +3838,62 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * The identity a successful conditional write returned.
+   *
+   * The response owns this commit's representation: the revision it wrote,
+   * the generation it generated, and the validator that belongs to the write
+   * strategy in use - the strong ETag of the head pointer, and the portable
+   * digest token the Vault returns for it. It is persisted before the first
+   * read back, so a pointer that no longer represents it can be refused
+   * later instead of being adopted.
+   */
+  function publishIdentityOf(published) {
+    if (!published || typeof published !== 'object') return null;
+    const revision = typeof published.revisionId === 'string' ? published.revisionId
+      : (typeof published.head?.revision === 'string' ? published.head.revision : null);
+    if (revision === null) return null;
+    return {
+      revision,
+      generation: typeof published.head?.generation === 'string' ? published.head.generation : null,
+      etag: typeof published.etag === 'string' ? published.etag : null,
+      digest: typeof published.revisionToken === 'string' ? published.revisionToken : null,
+    };
+  }
+
+  /**
+   * Whether a head observation still represents a stored publish identity.
+   *
+   * The validator that belongs to the write strategy in use is the one that
+   * decides: the strong ETag when the pointer is written with one, the
+   * portable digest token when it is written under a lock. A missing
+   * validator cannot confirm the representation, so it fails closed.
+   */
+  function storedIdentityMatches(identity, headRead) {
+    if (!identity || typeof identity !== 'object') return true;
+    const head = headRead?.head ?? null;
+    if (!head || typeof head !== 'object') return false;
+    if (head.revision !== identity.revision) return false;
+    if (identity.generation !== null && head.generation !== identity.generation) return false;
+    const strong = identity.etag !== null && !identity.etag.startsWith('W/');
+    if (strong) {
+      if (typeof headRead.etag !== 'string' || headRead.etag !== identity.etag) return false;
+    } else if (identity.digest !== null) {
+      if (typeof headRead.revisionToken !== 'string' || headRead.revisionToken !== identity.digest) return false;
+    } else {
+      return false;
+    }
+    if (identity.digest !== null && typeof headRead.revisionToken === 'string'
+      && headRead.revisionToken !== identity.digest) return false;
+    return true;
+  }
+
+  /**
    * Whether a head read back is the same representation as the one a
    * successful conditional write returned.
    *
-   * The successful response owns this commit's identity: the generation it
-   * generated, the strong ETag of the head pointer and the portable digest
-   * token the Vault returns for it. A read back that carries the same
-   * revision but a different generation or a different pointer
-   * representation is a different representation and is not this commit.
+   * A read back that carries the same revision but a different generation
+   * or a different pointer representation is a different representation and
+   * is not this commit.
    */
   function publishIdentityMatches(published, current) {
     const expected = published?.head ?? null;
@@ -4742,6 +4802,27 @@ export function createSyncEngine(ports = {}) {
             }
           }
           if (targetRevision && headRead.head?.revision === targetRevision) {
+            // The pointer carries the target revision, but it may no longer
+            // represent the commit this operation made. The identity the
+            // successful response returned is stored in the record, and only
+            // a matching observation may be adopted - the raw digest is
+            // filled from that very observation. A representation that was
+            // already refused stays refused: no local write runs under it.
+            const stored = op.publishIdentity ?? null;
+            if (stored !== null && !storedIdentityMatches(stored, headRead)) {
+              op.phase = 'remote-pending';
+              op.reason = 'head-representation-changed';
+              state.operation = op;
+              await writeState(state);
+              return {
+                status: 'pending',
+                operation: 'recover',
+                code: 'head-representation-changed',
+                message: '服务器指针不再代表本次提交，保留待核对记录；本机未做修改。',
+                pending: sanitizePending(op),
+                transaction: { state: 'unknown', reason: 'head-representation-changed', restartRequired: false },
+              };
+            }
             const observed = headObservation(headRead);
             op.phase = 'remote-committed';
             op.committed = {

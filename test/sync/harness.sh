@@ -34,7 +34,7 @@ if [ -d "$ROOT/src/plan" ]; then
 else
   cp -R "$SIBLINGS/wt-3/src/plan" "$HARNESS/src/plan"
 fi
-git -C "$ROOT" archive "$M10_SHA_EXPECTED" src/vault | tar -x -C "$HARNESS"
+git -C "$ROOT" archive "$M10_SHA_EXPECTED" src/vault test/vault | tar -x -C "$HARNESS"
 M4_REPO="${M4_WORKTREE:-$SIBLINGS/wt-4}"
 M5_REPO="${M5_WORKTREE:-$ROOT}"
 git -C "$M4_REPO" archive "$M4_SHA_EXPECTED" src/snapshot | tar -x -C "$HARNESS"
@@ -43,4 +43,4 @@ git -C "$M5_REPO" archive "$M5_SHA_EXPECTED" src/desktop test/desktop/helpers.mj
 
 echo "harness: $HARNESS"
 cd "$HARNESS"
-node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs
+node --test test/sync/*.test.mjs test/sync/reviewer-c-probes.harness.mjs test/sync/review-m4-m5-effects.harness.mjs test/sync/m12-receipt.harness.mjs test/sync/m13-preflight.harness.mjs test/sync/m14-recovery.harness.mjs test/sync/m15-scope.harness.mjs test/sync/m16-recovery.harness.mjs test/sync/m17-identity.harness.mjs test/sync/reviewer-l-ordinary.mjs test/sync/m18-passphrase-bytes.harness.mjs test/sync/m19-recovery-proofs.harness.mjs test/sync/m20-recovery-gates.harness.mjs test/sync/m21-ancestry-and-activation.harness.mjs test/sync/m22-attempt-identity.harness.mjs test/sync/m23-ownership-states.harness.mjs test/sync/m24-local-digest-proof.harness.mjs test/sync/m25-m13-integration.harness.mjs test/sync/m27-prebound-fallback.harness.mjs test/sync/m28-raw-before-and-proof-types.harness.mjs test/sync/m30-recovery-guards.harness.mjs test/sync/m31-settlement-boundary.harness.mjs test/sync/m32-completion-evidence.harness.mjs test/sync/m33-publish-identity.harness.mjs

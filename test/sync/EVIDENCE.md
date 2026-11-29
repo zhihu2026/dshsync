@@ -1026,3 +1026,31 @@ reviewer-s 的 round-1 评审针对 tip `6b1c489`。用评审自己的独立脚�
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**278/278，0 跳过**。
 - `git diff --check main...HEAD` 干净。
+
+## R33（reviewer-t r1：成功 CAS 的身份必须在 WAL 边界持久化）证据
+
+reviewer-t 的 round-1 评审针对 tip `b779343`，一条 P1：用真实 Vault 的 repair 把同一修订设为不同 generation、摘要与原始字节的新根后，**首次** apply 正确保留 `remote-pending/head-representation-changed`（`op.committed` 为空、Desktop writer 0 次）；但用同一 WAL **重建协调器**再 `recover()` 时，恢复只按修订号匹配就把刚被拒绝的修复表示存成 `op.committed`，随后再次调用真实 writer → `applied/local-resumed`，本机文件被覆盖、共同基线推进、撤销开放、WAL 清除。
+
+用评审自己的独立脚本 `/tmp/dshsync-m6-review-t.ho2yLf/tip/test/sync/independent-t-dav.mjs`（强 ETag 与真实 Vault DAV 锁两种传输合同）在本仓库环境复跑：精确父提交 `b779343` 上 **4 条中 2 条失败**（两种合同各一条「恢复拒绝被修复的指针」；两条健康混合通过），修复后 **4/4 通过**。
+
+同时新增 `test/sync/m33-publish-identity.harness.mjs`（4 条）：精确父提交 `b779343` 上 **4 条中 2 条失败**，修复后 **4/4 通过**。
+
+### 修复（WAL 边界）
+
+- **成功 CAS 回复的身份在回读之前持久化**：新增 `publishIdentityOf(published)`，记录成功回复的 revision、generation、head 指针的 ETag 与 Vault 的便携摘要 token；条件写成功后就写进 WAL（`op.publishIdentity`），**早于**第一次回读。
+- **回读必须与该身份一致**：新增 `storedIdentityMatches(identity, headRead)` —— 修订号相同、generation 相同，并按**写入模式**核对校验值：强 ETag 模式比强 ETag，锁模式比便携摘要 token；缺失校验值无法确认即 fail closed。
+- **恢复按存下来的身份认领**：`recover()` 采纳同一候选修订前先比对存下来的身份；不符就保持围栏（`remote-pending` / `head-representation-changed`），不重新分类为已批准的指针，不重启过期的本机写入；重复重启仍然拒绝。只有匹配的观察才会被采纳，并由**那份**观察填入 committed 的 raw 摘要。
+- 完整的老版本完成记录、已批准的普通混合发布、合法推进的指针仍按原路径只读结案；错误口令与 peer 围栏不变。
+
+### 两种传输合同的真实端口回归（m33）
+
+隔离套件现在把 M10 的 `test/vault` 一并归档，`test/sync/helpers/world.mjs` 可按需启动 Vault 自己的锁服务器，因此两种写入合同都在真实端口上跑：
+
+- **强 ETag** 与 **DAV lock**：健康混合发布仍一次写入结案（基线推进到已发布修订、撤销开放、一次 writer、零 DAV 修改、随后 recover 为 nothing-to-recover）；
+- 两种合同下，被修复的同修订指针都**跨重启**被拒绝：首次 apply 保留 `remote-pending/head-representation-changed`、writer 0 次、本机文件/基线/撤销不变；重建协调器的 `recover()` 再次拒绝（零 DAV 写入、指针保持原样、writer 0 次、WAL 仍在）；**第二次重启**依旧拒绝。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**282/282，0 跳过**。
+- `git diff --check main...HEAD` 干净。
