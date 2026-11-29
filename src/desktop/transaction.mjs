@@ -299,10 +299,13 @@ function ordinaryExpectedControlFiles(request, plan) {
     }
     expected['cordis.patch.yml'] = [expected['cordis.patch.yml'], patchText]
   }
-  if (expected['pnpm-lock.yaml'] !== undefined) {
+  if (expected['pnpm-lock.yaml'] !== undefined && (plan.installPlans.length > 0 || plan.removePlans.length > 0)) {
     const dependencies = parseDesktopLockfile(expected['pnpm-lock.yaml'])
     for (const action of plan.installPlans) {
-      dependencies[action.slot ?? action.name] = { specifier: action.version, version: action.version }
+      const slot = action.slot ?? action.name
+      const planned = plan.actionPlans.find((candidate) => (candidate.slot ?? candidate.name) === slot)
+      const source = action.source?.kind === 'git' ? planned?.installSpec : action.version
+      dependencies[slot] = { specifier: source ?? action.version, version: action.version }
     }
     for (const action of plan.removePlans) delete dependencies[action.slot ?? action.name]
     expected['pnpm-lock.yaml'] = serializeDesktopLockfile(dependencies)
@@ -328,7 +331,7 @@ function parseDesktopLockfile(text) {
   return dependencies
 }
 
-function desktopLockfileMatches(actualText, expectedText) {
+function desktopLockfileMatches(actualText, expectedText, allowedDependencySpecs = {}) {
   const actual = parseDesktopLockfile(actualText)
   const expected = parseDesktopLockfile(expectedText)
   const actualNames = Object.keys(actual).sort()
@@ -337,8 +340,23 @@ function desktopLockfileMatches(actualText, expectedText) {
   for (const name of expectedNames) {
     if (!Object.hasOwn(actual, name)) return false
     if (actual[name].version !== expected[name].version) return false
+    const allowed = allowedDependencySpecs[name]
+    if (Array.isArray(allowed) ? !allowed.includes(actual[name].specifier) : actual[name].specifier !== expected[name].specifier) return false
   }
-  return true
+  return desktopLockfileMetadata(actualText) === desktopLockfileMetadata(expectedText)
+}
+
+function desktopLockfileMetadata(text) {
+  const lines = []
+  let inDependencies = false
+  for (const line of text.split('\n')) {
+    if (/^ {4}dependencies:$/.test(line)) { inDependencies = true; continue }
+    if (inDependencies && /^ {6}[^ ].*:$/.test(line)) continue
+    if (inDependencies && /^ {8}(specifier|version): /.test(line)) continue
+    if (inDependencies && (/^packages:/.test(line) || /^\S/.test(line))) inDependencies = false
+    lines.push(line)
+  }
+  return lines.join('\n')
 }
 
 function serializeDesktopLockfile(dependencies) {
@@ -355,7 +373,7 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
     if (name === 'package.json') continue
     const expectedValue = expectedFiles[name]
     if (name === 'pnpm-lock.yaml' && typeof expectedValue === 'string' && typeof actualFiles[name] === 'string') {
-      if (!desktopLockfileMatches(actualFiles[name], expectedValue)) return false
+      if (!desktopLockfileMatches(actualFiles[name], expectedValue, allowedDependencySpecs)) return false
       continue
     }
     if (Array.isArray(expectedValue) ? !expectedValue.includes(actualFiles[name]) : actualFiles[name] !== expectedValue) return false
@@ -1415,6 +1433,17 @@ function strictDeferredJournal(journal) {
 }
 
 function ordinaryContinuityRefusal(journal) {
+  const markedOrdinary = journal?.ordinaryProofProtocol !== undefined || journal?.ordinaryPlanBinding !== undefined
+  if (markedOrdinary && (journal.receiptBinding !== undefined || journal.receiptApproval !== undefined
+    || journal.receiptReplay !== undefined || journal.effects?.deferredPlan !== undefined)) {
+    return {
+      ok: false,
+      status: 'needs-attention',
+      code: 'operation-record-invalid',
+      message: 'the pending transaction mixes ordinary and deferred evidence; its journal and current files were preserved',
+      transaction: journalIdentity(journal),
+    }
+  }
   if (strictDeferredJournal(journal)) return undefined
   if (ordinaryPlanContinuous(journal)) return undefined
   return {
@@ -4121,9 +4150,16 @@ export function createDesktopTransaction(options = {}) {
   async function status() {
     const { journal, invalid } = await readJournal(profileDir)
     const committed = await readRecord(profileDir, 'committed')
-    const receipt = committedReceipt(committed)
+    const mixedCommitted = isPlainObject(committed)
+      && (committed.ordinaryProofProtocol !== undefined || committed.ordinaryProofBinding !== undefined)
+      && (committed.reason === 'row-not-yet-addressable'
+        || committed.receiptBinding !== undefined || committed.receiptApproval !== undefined
+        || committed.receiptReplay !== undefined || committed.effects?.deferredPlan !== undefined)
+    const receipt = mixedCommitted ? undefined : committedReceipt(committed)
     const undoRecord = await readRecord(profileDir, 'undo')
-    const ordinaryProof = receipt === undefined ? await ordinaryCommittedProof(profileDir, committed) : undefined
+    const ordinaryProof = mixedCommitted
+      ? { verificationState: 'unverified' }
+      : (receipt === undefined ? await ordinaryCommittedProof(profileDir, committed) : undefined)
     return {
       transaction: journal === null
         ? null
