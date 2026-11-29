@@ -2162,3 +2162,70 @@ Final integrated checks after the redirect and receipt fixes: `npm test` passed
 the separate disposable Apache run above. The integrated base `33b8030` does
 not include M17's deterministic fixture change; the previously reported
 80 ms concurrency test was included without exclusion and passed in this run.
+
+
+## 43. Endpoint review: consent after save and redaction-safe retry
+
+The independent review targeted `9120984` and found two native-page issues.
+New tests use the actual registered `settings.plugins.tab`, the real owner
+service and projected RPC envelopes. Before the fix, both changed Save and
+Connect-and-create left first-pull consent unset after Preview because the
+page dereferenced `remote.invalid` when `remote` was null. The same two cases
+were replayed against `9120984` with real server-backed sync engines, a sealed
+snapshot, a fake Desktop and loopback WebDAV: both were RED at consent. The
+current implementation handles null and unavailable remote/observation/
+confirmation values consistently; both actions now reach native Preview,
+first-pull Switch and Apply without Refresh, and the follower's actual blob is
+verified. A nonexistent or null remote invalidity does not show repair controls.
+
+The second RED reproduced a folder name containing the synthetic fixture
+password and a loopback hostname matching a synthetic password. An additional
+synthetic hostname case used a test-only transport mapped to loopback. The Host
+correctly redacted its response, but the page compared that presentation
+string with the captured real destination and never issued MKCOL. The owner service now returns only a
+non-secret `bindingChanged` boolean computed from its unredacted local state;
+the page uses that boolean for receipt reconciliation, retains the captured
+owner-entered canonical destination locally, and sends that destination as an
+assertion to the owner. The owner checks it against the current saved binding
+and the transport URL before any request. Host-to-page responses and
+diagnostics remain redacted. Distinct bindings that happen to have identical
+redacted presentation clear old receipts, while a same-binding save retains
+them. Masked status fields are not copied into editable credentials: the owner
+must re-enter the affected address, folder, username or vault identifier.
+
+A 403 leaves the committed connection and the owner's local draft available;
+the native notice states that the connection was saved and the folder action
+failed. A subsequent Create succeeds without Refresh. If the saved binding
+changes before retry or between Save and Create, the owner rejects the stale
+assertion without a WebDAV request. A controlled credential-read barrier also
+exposed a race where a concurrent save could commit before an old MKCOL began.
+Save, forget and provisioning now share the existing owner serialization queue;
+the test verifies the old request precedes the new commit, or is rejected.
+
+A masked pre-existing LAN approval cannot be round-tripped as an endpoint
+identity. The page now submits one owner-entered canonical address for
+incremental approval or revocation; the owner updates the real local list,
+retains other approvals and refuses revocation of an active connection. A
+masked list row is not used as an identity; the owner can enter the exact
+address to remove its approval. Approval changes disarm an old preview even
+when a subsequent silent preview fails. Tests cover masked hostname approval,
+403/retry, removing a different approval, refusing a missing or active one,
+removing the entered approval after forgetting the connection, and recovering
+when another owner action revokes a previously approved address.
+
+Scoped `npm test` passed **299/299**. The actual npm archive was extracted and
+27 registered-slot/owner regression cases passed, including both real
+server-backed first pulls. Normal `npm pack` and `npm run pack:check` matched:
+**176 files, 479776 bytes**, SHA-256
+`59b3526cead4ebcc9ddf8924c43ae147ee33ed9569c87092f9302dc14c34165c`.
+Every archived file matched the worktree bytes; tests, credentials, archives
+and node_modules were absent. The native helper stayed 0755, both recorded
+hashes passed, and lipo reported x86_64 and arm64. This used temporary
+fixtures and a stub Host, not an installed GUI or actual user profile.
+
+Final `node --test 'test/*/*.test.mjs'` ran **1597 tests: 1594 passed,
+0 failed, 3 skipped**. The known M17 timing-sensitive fixture was included and
+passed on base `33b8030`. Against a disposable stock Apache instance, the
+three environment-gated DAV tests passed separately (3/3), and the same
+extracted package created and verified its Unicode collection twice. No live
+Desktop, user profile, Docker WebDAV service or actual credential was used.

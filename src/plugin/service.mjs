@@ -1111,8 +1111,24 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'settings input must be an object', {})
       if (input.mode !== undefined) validateMode(input.mode)
       const patch = { ...input }
-      if (input.allowPlainHttpEndpoints !== undefined) {
-        const next = normalizePlainHttpEndpoints(input.allowPlainHttpEndpoints)
+      if (input.approvePlainHttpEndpoint !== undefined || input.revokePlainHttpEndpoint !== undefined) {
+        if (input.allowPlainHttpEndpoints !== undefined || (input.approvePlainHttpEndpoint !== undefined && input.revokePlainHttpEndpoint !== undefined)) {
+          throw new RemoteError('DSHSYNC_INVALID_SETTINGS', 'Change one endpoint or replace the list, not both', {})
+        }
+        const approving = input.approvePlainHttpEndpoint !== undefined
+        const endpoint = normalizePlainHttpEndpoint(approving ? input.approvePlainHttpEndpoint : input.revokePlainHttpEndpoint)
+        const current = this.settings.get().allowPlainHttpEndpoints
+        if (!approving && !current.includes(endpoint)) {
+          throw new RemoteError('DSHSYNC_INSECURE_HTTP_NOT_FOUND', 'The entered endpoint is not in the approval list', {})
+        }
+        patch.allowPlainHttpEndpoints = approving
+          ? (current.includes(endpoint) ? current : [...current, endpoint])
+          : current.filter(entry => entry !== endpoint)
+        delete patch.approvePlainHttpEndpoint
+        delete patch.revokePlainHttpEndpoint
+      }
+      if (patch.allowPlainHttpEndpoints !== undefined) {
+        const next = normalizePlainHttpEndpoints(patch.allowPlainHttpEndpoints)
         patch.allowPlainHttpEndpoints = next
         let webdav = null
         try { webdav = (await this.secrets.describe()).webdav } catch { webdav = null }
@@ -1280,7 +1296,7 @@ export class DshSyncService extends ServiceBase {
 
   async saveWebDav(input) {
     this.owner()
-    return await this.run('saveWebDav', async () => {
+    return await this.serialize(() => this.run('saveWebDav', async () => {
       let before = null
       try { before = await this.secrets.describe() } catch { before = null }
       let effective
@@ -1305,8 +1321,8 @@ export class DshSyncService extends ServiceBase {
       const old = before?.webdav
       let oldEndpoint = old?.baseUrl
       try { oldEndpoint = canonicalEndpoint(oldEndpoint) } catch { /* Invalid legacy bindings are treated as changed. */ }
-      const changed = old?.configured === true
-        && (oldEndpoint !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default'))
+      const changed = old?.configured !== true
+        || oldEndpoint !== connection.baseUrl || old.username !== connection.username || (old.vaultId ?? 'default') !== (connection.vaultId ?? 'default')
       if (changed) await this.invalidateBindingState()
       else this.settingsEpoch += 1
       this.stateEpoch += 1
@@ -1316,19 +1332,20 @@ export class DshSyncService extends ServiceBase {
         username: connection.username,
         vaultId: connection.vaultId,
         namespace: connection.namespace,
+        bindingChanged: changed,
         ...(collection === null ? {} : { collection }),
         ...(connection.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
       }
-    }, [input?.password])
+    }, [input?.password]))
   }
 
   async forgetWebDav() {
     this.owner()
-    return await this.run('forgetWebDav', async () => {
+    return await this.serialize(() => this.run('forgetWebDav', async () => {
       await this.secrets.forgetWebDav()
       await this.invalidateBindingState()
       return await this.secrets.describe()
-    })
+    }))
   }
 
   /**
@@ -1348,7 +1365,7 @@ export class DshSyncService extends ServiceBase {
    */
   async provisionWebDavCollection(input) {
     this.owner()
-    return await this.run('provisionWebDavCollection', async () => {
+    return await this.serialize(() => this.run('provisionWebDavCollection', async () => {
       if (this.vaultModule?.available !== true) {
         throw new RemoteError('DSHSYNC_WEBDAV_UNAVAILABLE', 'The WebDAV library is not installed', {})
       }
@@ -1434,7 +1451,7 @@ export class DshSyncService extends ServiceBase {
         created: outcome.created === true,
         alreadyExisted: outcome.alreadyExisted === true,
       }
-    })
+    }))
   }
 }
 

@@ -159,6 +159,7 @@ window.__ModuleLoader__.load({
       allowPrivateEndpoint: '允许此局域网明文地址',
       allowedPrivateEndpoints: '已允许的明文局域网地址',
       removeEndpoint: '移除允许',
+      removeTypedEndpoint: '移除输入地址的允许',
       endpointAllowed: '此明文局域网地址已在本机允许。',
       passwordSaved: '已保存；留空表示沿用，输入新值替换。',
       passphraseSaved: '已保存；留空表示沿用，输入新值替换。',
@@ -280,6 +281,8 @@ window.__ModuleLoader__.load({
       noticeOk: '已完成：{message}',
       noticeError: '失败：{message}',
       noticeConnectionSavedCreateFailed: '连接已保存，但服务器文件夹创建或验证失败：{message}。请检查后重试“创建此文件夹”。',
+      noticeLanAllowed: '已允许此局域网地址。',
+      noticeLanRemoved: '已移除该局域网地址的允许。',
       noticePending: '已提交，等待确认：{message}',
       noticeUnknown: '结果未知：{message}',
       noticeStale: '预览已过期，请重新预览。',
@@ -329,6 +332,7 @@ window.__ModuleLoader__.load({
       allowPrivateEndpoint: 'Allow this LAN plain-HTTP endpoint',
       allowedPrivateEndpoints: 'Allowed plain-HTTP LAN endpoints',
       removeEndpoint: 'Remove permission',
+      removeTypedEndpoint: 'Remove permission for entered address',
       endpointAllowed: 'This plain-HTTP LAN endpoint is approved on this device.',
       passwordSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
       passphraseSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
@@ -450,6 +454,8 @@ window.__ModuleLoader__.load({
       noticeOk: 'Done: {message}',
       noticeError: 'Failed: {message}',
       noticeConnectionSavedCreateFailed: 'Connection saved, but the server folder could not be created or verified: {message}. Check the error and retry Create this folder.',
+      noticeLanAllowed: 'The LAN endpoint is allowed on this device.',
+      noticeLanRemoved: 'The LAN endpoint permission was removed.',
       noticePending: 'Submitted, awaiting confirmation: {message}',
       noticeUnknown: 'Outcome unknown: {message}',
       noticeStale: 'Preview is stale; run Preview again.',
@@ -560,6 +566,8 @@ window.__ModuleLoader__.load({
         error: null,
         busy: null,
         notice: null,
+        approvedEndpoint: null,
+        maskedConnectionFields: [],
         drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupImportPath: '' },
         backup: null,
         backupPreview: null,
@@ -579,16 +587,21 @@ window.__ModuleLoader__.load({
       function seedDrafts(data) {
         const webdav = data?.secrets?.webdav
         if (webdav?.configured === true && state.drafts.baseUrl === '' && state.drafts.username === '') {
-          // The stored base URL is the effective one, so it already names the
-          // collection. The collection draft is taken from it, otherwise
-          // re-saving would append the default name a second time.
+          const masked = value => typeof value === 'string' && value.includes('[redacted]')
+          const maskedBase = masked(webdav.baseUrl)
+          const maskedConnectionFields = [
+            ...(maskedBase ? ['baseUrl', 'collection'] : []),
+            ...(masked(webdav.username) ? ['username'] : []),
+            ...(masked(webdav.vaultId) ? ['vaultId'] : []),
+          ]
           publish({
+            maskedConnectionFields,
             drafts: {
               ...state.drafts,
-              baseUrl: webdav.baseUrl ?? '',
-              username: webdav.username ?? '',
-              vaultId: webdav.vaultId ?? 'default',
-              collection: collectionNameOf(webdav.baseUrl) ?? state.drafts.collection,
+              baseUrl: maskedBase ? '' : (webdav.baseUrl ?? ''),
+              username: masked(webdav.username) ? '' : (webdav.username ?? ''),
+              vaultId: masked(webdav.vaultId) ? '' : (webdav.vaultId ?? 'default'),
+              collection: maskedBase ? '' : (collectionNameOf(webdav.baseUrl) ?? state.drafts.collection),
             },
           })
         }
@@ -617,14 +630,15 @@ window.__ModuleLoader__.load({
 
       function repairConsentKeyOf(data = state.data) {
         const remote = data?.sync?.remote
-        if (remote === undefined || remote.invalid === undefined) return null
-        const tag = remote.invalid.confirmationTag ?? remote.confirmationTag
+        const invalid = remote?.invalid
+        if (invalid === null || typeof invalid !== 'object' || Array.isArray(invalid)) return null
+        const tag = invalid.confirmationTag ?? remote.confirmationTag
         if (typeof remote.headGeneration !== 'string' || typeof tag !== 'string') return null
         return JSON.stringify({
           deviceId: data?.sync?.deviceId ?? null,
           headGeneration: remote.headGeneration,
           confirmationTag: tag,
-          reason: remote.invalid.reason ?? null,
+          reason: invalid.reason ?? null,
         })
       }
 
@@ -678,13 +692,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function reconcileSavedConnection(saved) {
+      function reconcileSavedConnection(saved, drafts, expected) {
         const data = state.data
-        const old = data?.secrets?.webdav
-        let oldUrl = old?.baseUrl
-        try { oldUrl = endpoint.canonicalEndpoint(oldUrl) } catch { /* Invalid legacy bindings are treated as changed. */ }
-        const bindingChanged = old?.configured === true
-          && (oldUrl !== saved.baseUrl || old.username !== saved.username || (old.vaultId ?? 'default') !== (saved.vaultId ?? 'default'))
+        const bindingChanged = saved.bindingChanged !== false
         if (data !== null) {
           const next = bindingChanged ? clearReceipts(data) : data
           const sync = bindingChanged && next.sync != null
@@ -698,7 +708,9 @@ window.__ModuleLoader__.load({
           } })
         }
         publish({
-          drafts: { ...state.drafts, baseUrl: saved.baseUrl, collection: saved.collection ?? collectionNameOf(saved.baseUrl) ?? state.drafts.collection, password: '' },
+          drafts: { ...state.drafts, baseUrl: expected ?? drafts.baseUrl, collection: collectionNameOf(expected) ?? drafts.collection, username: drafts.username, vaultId: drafts.vaultId, password: '' },
+          approvedEndpoint: saved.allowInsecureHttp === true ? plainHttpEndpointOf(expected) : null,
+          maskedConnectionFields: [],
           ...(bindingChanged ? { collection: null } : {}),
         })
         clearPreviewConsent()
@@ -724,11 +736,11 @@ window.__ModuleLoader__.load({
 
       function bindingOf() {
         const observation = state.preview?.observation
-        if (observation !== undefined && typeof observation.headGeneration === 'string' && typeof observation.confirmationTag === 'string') {
+        if (typeof observation?.headGeneration === 'string' && typeof observation?.confirmationTag === 'string') {
           return { expectedHeadGeneration: observation.headGeneration, confirmationTag: observation.confirmationTag }
         }
         const confirmation = state.preview?.confirmation
-        if (confirmation !== undefined && typeof confirmation.headGeneration === 'string' && typeof confirmation.tag === 'string') {
+        if (typeof confirmation?.headGeneration === 'string' && typeof confirmation?.tag === 'string') {
           return { expectedHeadGeneration: confirmation.headGeneration, confirmationTag: confirmation.tag }
         }
         return null
@@ -736,8 +748,9 @@ window.__ModuleLoader__.load({
 
       function repairBindingOf() {
         const remote = state.data?.sync?.remote
-        if (remote === undefined || remote.invalid === undefined) return null
-        const tag = remote.invalid.confirmationTag ?? remote.confirmationTag
+        const invalid = remote?.invalid
+        if (invalid === null || typeof invalid !== 'object' || Array.isArray(invalid)) return null
+        const tag = invalid.confirmationTag ?? remote.confirmationTag
         if (typeof remote.headGeneration === 'string' && typeof tag === 'string') {
           return { expectedHeadGeneration: remote.headGeneration, confirmationTag: tag }
         }
@@ -751,7 +764,7 @@ window.__ModuleLoader__.load({
           return () => { listeners.delete(listener) }
         },
         setDraft(field, value) {
-          publish({ drafts: { ...state.drafts, [field]: value } })
+          publish({ drafts: { ...state.drafts, [field]: value }, maskedConnectionFields: state.maskedConnectionFields.filter(entry => entry !== field) })
         },
         setSeed(value) {
           if (state.consentKey === null) return
@@ -774,6 +787,16 @@ window.__ModuleLoader__.load({
           try {
             await operation()
           } catch (error) {
+            if ((key === 'saveConnection' || key === 'connectAndProvision') && error?.code === 'DSHSYNC_INSECURE_HTTP_NOT_ALLOWED') {
+              const stale = state.approvedEndpoint ?? plainHttpEndpointOf(effectiveDestination(state) ?? '')
+              const data = state.data
+              const current = data?.settings?.allowPlainHttpEndpoints
+              const settings = Array.isArray(current) ? {
+                ...data.settings,
+                allowPlainHttpEndpoints: current.filter(entry => typeof entry !== 'string' || entry.includes('[redacted]') || plainHttpEndpointOf(entry) !== stale),
+              } : data?.settings
+              publish({ approvedEndpoint: null, ...(data !== null && settings !== undefined ? { data: { ...data, settings } } : {}) })
+            }
             publish({ notice: { kind: 'error', code: 'noticeError', params: { message: error?.message ?? String(error) }, message: error?.message ?? String(error) } })
           } finally {
             publish({ busy: null })
@@ -830,14 +853,17 @@ window.__ModuleLoader__.load({
 
         async saveConnection() {
           await controller.run('saveConnection', async () => {
+            if (state.maskedConnectionFields.length > 0) throw new Error(`Re-enter ${state.maskedConnectionFields.join(', ')} before saving the connection`)
+            const drafts = { ...state.drafts }
+            const expected = effectiveDestination({ drafts })
             const result = await call('saveWebDav', {
-              baseUrl: state.drafts.baseUrl,
-              collection: state.drafts.collection === '' ? undefined : state.drafts.collection,
-              username: state.drafts.username,
-              password: state.drafts.password,
-              vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
+              baseUrl: drafts.baseUrl,
+              collection: drafts.collection === '' ? undefined : drafts.collection,
+              username: drafts.username,
+              password: drafts.password,
+              vaultId: drafts.vaultId.trim() === '' ? 'default' : drafts.vaultId.trim(),
             })
-            reconcileSavedConnection(result)
+            reconcileSavedConnection(result, drafts, expected)
             publish({ notice: { kind: 'ok', message: 'WebDAV connection saved' } })
           })
         },
@@ -850,20 +876,22 @@ window.__ModuleLoader__.load({
          */
         async connectAndProvision() {
           await controller.run('connectAndProvision', async () => {
-            const expected = effectiveDestination(state)
-            const submittedPassword = state.drafts.password
+            if (state.maskedConnectionFields.length > 0) throw new Error(`Re-enter ${state.maskedConnectionFields.join(', ')} before saving the connection`)
+            const drafts = { ...state.drafts }
+            const expected = effectiveDestination({ drafts })
+            const submittedPassword = drafts.password
             const saved = await call('saveWebDav', {
-              baseUrl: state.drafts.baseUrl,
-              collection: state.drafts.collection === '' ? undefined : state.drafts.collection,
-              username: state.drafts.username,
+              baseUrl: drafts.baseUrl,
+              collection: drafts.collection === '' ? undefined : drafts.collection,
+              username: drafts.username,
               password: submittedPassword,
-              vaultId: state.drafts.vaultId.trim() === '' ? 'default' : state.drafts.vaultId.trim(),
+              vaultId: drafts.vaultId.trim() === '' ? 'default' : drafts.vaultId.trim(),
             })
-            reconcileSavedConnection(saved)
+            reconcileSavedConnection(saved, drafts, expected)
             try {
-              if (expected === null || expected !== saved.baseUrl) throw new Error('The saved destination differs from the displayed destination')
+              if (expected === null) throw new Error('Enter a valid server address and folder before creating it')
               const result = await call('provisionWebDavCollection', {
-                collection: saved.collection ?? undefined,
+                collection: collectionNameOf(expected) ?? undefined,
                 expectedUrl: expected,
               })
               publish({
@@ -899,6 +927,7 @@ window.__ModuleLoader__.load({
         async forgetConnection() {
           await controller.run('forgetConnection', async () => {
             const result = await call('forgetWebDav')
+            publish({ maskedConnectionFields: [], approvedEndpoint: null })
             const data = state.data
             if (data !== null) {
               publish({ data: { ...clearReceipts(data), secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
@@ -1310,32 +1339,37 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: 'Enter a private-LAN http:// IPv4 address before approving it' } })
               return
             }
-            const current = state.data?.settings?.allowPlainHttpEndpoints ?? []
-            if (current.some(entry => plainHttpEndpointOf(entry) === endpoint)) {
+            if (state.approvedEndpoint === endpoint) {
               publish({ notice: { kind: 'ok', message: 'This endpoint is already allowed on this device' } })
               return
             }
-            const result = await call('updateSettings', { allowPlainHttpEndpoints: [...current, endpoint] })
+            const result = await call('updateSettings', { approvePlainHttpEndpoint: endpoint })
             const data = state.data
             if (data !== null) {
-              const settings = result?.settings ?? { ...data.settings, allowPlainHttpEndpoints: [...current, endpoint] }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              const settings = result?.settings ?? data.settings
+              publish({ data: { ...data, settings, mode: settings.mode }, approvedEndpoint: endpoint })
+            } else {
+              publish({ approvedEndpoint: endpoint })
             }
-            await controller.preview({ silent: true })
+            clearPreviewConsent()
+            publish({ notice: { kind: 'ok', code: 'noticeLanAllowed', params: {}, message: 'The LAN endpoint is allowed on this device' } })
+            try { await controller.preview({ silent: true }) } catch { /* The permission remains saved. */ }
           })
         },
 
         async removePlainHttpEndpoint(endpoint) {
           await controller.run('removePlainHttpEndpoint', async () => {
-            const current = state.data?.settings?.allowPlainHttpEndpoints ?? []
-            const next = current.filter(entry => entry !== endpoint)
-            const result = await call('updateSettings', { allowPlainHttpEndpoints: next })
+            const canonical = typeof endpoint === 'string' && !endpoint.includes('[redacted]') ? plainHttpEndpointOf(endpoint) : null
+            if (canonical === null) throw new Error('A masked endpoint cannot be removed from this view')
+            const result = await call('updateSettings', { revokePlainHttpEndpoint: canonical })
             const data = state.data
             if (data !== null) {
-              const settings = result?.settings ?? { ...data.settings, allowPlainHttpEndpoints: next }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              const settings = result?.settings ?? data.settings
+              publish({ data: { ...data, settings, mode: settings.mode }, ...(state.approvedEndpoint === canonical ? { approvedEndpoint: null } : {}) })
             }
-            await controller.preview({ silent: true })
+            clearPreviewConsent()
+            publish({ notice: { kind: 'ok', code: 'noticeLanRemoved', params: {}, message: 'The LAN endpoint permission was removed' } })
+            try { await controller.preview({ silent: true }) } catch { /* The permission remains removed. */ }
           })
         },
 
@@ -1549,7 +1583,9 @@ window.__ModuleLoader__.load({
         const passphrase = data?.secrets?.passphrase
         const allowedPlain = data?.settings?.allowPlainHttpEndpoints ?? []
         const draftPlain = plainHttpEndpointOf(effectiveDestination(snapshot) ?? '')
-        const needsPlainApproval = draftPlain !== null && !allowedPlain.some(entry => plainHttpEndpointOf(entry) === draftPlain)
+        const knownApproval = draftPlain !== null && (snapshot.approvedEndpoint === draftPlain
+          || allowedPlain.some(entry => typeof entry === 'string' && !entry.includes('[redacted]') && plainHttpEndpointOf(entry) === draftPlain))
+        const needsPlainApproval = draftPlain !== null && !knownApproval
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('connHeading')),
           h('p', { className: 'dshsync-hint' }, t('connIntro')),
@@ -1608,9 +1644,18 @@ window.__ModuleLoader__.load({
                     h(Button, {
                       size: 'sm',
                       variant: 'outline',
-                      disabled: webdav?.configured === true && plainHttpEndpointOf(webdav.baseUrl) === plainHttpEndpointOf(entry),
+                      disabled: typeof entry !== 'string' || entry.includes('[redacted]') || (webdav?.configured === true
+                        && ((snapshot.approvedEndpoint !== null && snapshot.approvedEndpoint === plainHttpEndpointOf(entry))
+                          || (typeof webdav.baseUrl === 'string' && !webdav.baseUrl.includes('[redacted]') && plainHttpEndpointOf(webdav.baseUrl) === plainHttpEndpointOf(entry)))),
                       onClick: () => { void controller.removePlainHttpEndpoint(entry) },
                     }, t('removeEndpoint')))))),
+            draftPlain !== null && allowedPlain.some(entry => typeof entry === 'string' && entry.includes('[redacted]'))
+              ? h(Button, {
+                variant: 'outline',
+                disabled: webdav?.configured === true && webdav.allowInsecureHttp === true && snapshot.approvedEndpoint === draftPlain,
+                onClick: () => { void controller.removePlainHttpEndpoint(draftPlain) },
+              }, t('removeTypedEndpoint'))
+              : null,
             needsPlainApproval
               ? h('div', { className: 'dshsync-row' },
                 h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
@@ -1834,7 +1879,7 @@ window.__ModuleLoader__.load({
           h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')),
           h(Button, { variant: 'outline', disabled: !recoverAvailable, onClick: () => { void controller.recover() } }, t('recover')))
 
-        const repairPanel = invalid === undefined ? null : h('div', { className: 'dshsync-section' },
+        const repairPanel = invalid === null || typeof invalid !== 'object' || Array.isArray(invalid) ? null : h('div', { className: 'dshsync-section' },
           h('p', { className: 'dshsync-hint' }, t('repairHint')),
           h('div', { className: 'dshsync-row' },
             h(Switch, { checked: snapshot.repairConfirmed, label: t('repairConfirm'), onChange: value => controller.setRepairConfirmed(value) }),

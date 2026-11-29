@@ -606,9 +606,7 @@ test('the plain-HTTP approval covers the effective child of a private-LAN root',
   await controller.approvePlainHttpEndpoint()
   const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined, 'the approval must reach the owner')
-  assert.deepEqual(approved[1].allowPlainHttpEndpoints, [
-    'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD',
-  ])
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
 })
 
 test('the plain-HTTP approval of a saved child URL is the child, not the root', async () => {
@@ -620,9 +618,7 @@ test('the plain-HTTP approval of a saved child URL is the child, not the root', 
   await controller.approvePlainHttpEndpoint()
   const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined)
-  assert.deepEqual(approved[1].allowPlainHttpEndpoints, [
-    'http://192.168.1.200:8080/owned/dsh%E5%A4%87%E4%BB%BD',
-  ])
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/owned/dsh%E5%A4%87%E4%BB%BD')
 })
 
 test('the user root plus a Unicode folder approves, saves and provisions one child', async () => {
@@ -636,7 +632,7 @@ test('the user root plus a Unicode folder approves, saves and provisions one chi
   await controller.approvePlainHttpEndpoint()
   const approved = calls.find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined)
-  assert.deepEqual(approved[1].allowPlainHttpEndpoints, ['http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD'])
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
 
   await controller.connectAndProvision()
   const saved = calls.find(([method]) => method === 'saveWebDav')

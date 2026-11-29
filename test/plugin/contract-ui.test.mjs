@@ -1,14 +1,20 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { createServer } from 'node:http'
-import { createWebDavTransport } from '../../src/vault/index.mjs'
+import { createServer, request } from 'node:http'
+import { createWebDavTransport, createVaultStore, createPeerRegistry } from '../../src/vault/index.mjs'
+import { createSyncEngine } from '../../src/sync/engine.mjs'
+import { setupWorld, DEVICE_A, DEVICE_B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from '../sync/helpers/world.mjs'
+import { fileItem } from '../sync/helpers/items.mjs'
 import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
 import { createDesktopFacts, createMemoryCredentials, tempDir } from './helpers.mjs'
 
 const registered = []
+const serviceDirs = []
+after(async () => { await Promise.all(serviceDirs.map(dir => rm(dir, { recursive: true, force: true }))) })
 globalThis.window = { __ModuleLoader__: { load(definition) { registered.push(definition) } } }
 await import('../../src/client/client.js?test=contract')
 
@@ -137,10 +143,12 @@ function makeCoordinator() {
 
 async function makeService(coordinator, options = {}) {
   const dir = await tempDir()
+  serviceDirs.push(dir)
   const settings = createLocalSettings({ file: join(dir, 'settings.json') })
   await settings.load()
-  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
-  const service = new DshSyncService({ get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+  const secrets = createSecretStore({ credentials: options.credentials ?? createMemoryCredentials() })
+  const ctx = { invocation: { peer: { principal: { kind: 'owner' } } }, get: () => undefined, logger: options.logger ?? { info() {}, warn() {}, error() {} } }
+  const service = new DshSyncService(ctx, {
     settings, secrets, desktop: createDesktopFacts(),
     coordinator: { available: true, reason: null, coordinator },
     ...(options.vaultModule === undefined ? {} : { vaultModule: options.vaultModule }),
@@ -155,6 +163,62 @@ function makeController(service) {
     call: async (method, args) => (NO_INPUT.has(method) ? service[method]() : service[method](args)),
   })
   return controller
+}
+
+function makeRegisteredSlot(service, options = {}) {
+  let registration
+  let dictionary = {}
+  const outbound = []
+  const t = key => dictionary[key] ?? key
+  const plugin = loadPlugin()
+  plugin.apply({
+    connection: { rpc: { async call(_path, route, payload) {
+      const method = route.replace(/^dshSync\//u, '')
+      let response
+      try {
+        const input = payload?.args?.input
+        await options.beforeRpc?.(method, input)
+        const value = input === undefined ? await service[method]() : await service[method](input)
+        response = { ok: true, value }
+      } catch (error) {
+        response = { ok: false, error: { code: error.code, message: error.message, details: error.details } }
+      }
+      outbound.push({ method, response })
+      return response
+    } } },
+    locale: { bind: () => t, register(_name, dictionaries) { dictionary = dictionaries.en } },
+    effect(factory) { factory() },
+    slots: {
+      inject(name, factory) { assert.equal(name, 'settings.plugins.tab'); factory() },
+      register(options, Page) { registration = { options, Page } },
+    },
+  })
+  assert.equal(registration.options.id, 'dshsync')
+  const controller = registration.options.inject().controller
+  const nodes = () => collect(registration.Page({ t, controller }))
+  return { controller, nodes, outbound, t }
+}
+
+function nativeInput(slot, key, value) {
+  const input = slot.nodes().find(node => node.type === 'Input' && node.props['aria-label'] === slot.t(key))
+  assert.ok(input, `registered slot has ${key} input`)
+  input.props.onChange({ target: { value } })
+}
+
+async function nativeClick(slot, key) {
+  const button = slot.nodes().find(node => node.type === 'Button' && node.props.children === slot.t(key))
+  assert.ok(button, `registered slot has ${key} button`)
+  assert.notEqual(button.props.disabled, true, `${key} is enabled`)
+  await new Promise((resolve, reject) => {
+    let busy = false
+    const timer = setTimeout(() => { unsubscribe(); reject(new Error(`${key} did not finish`)) }, 5000)
+    const unsubscribe = slot.controller.subscribe(() => {
+      const active = slot.controller.getSnapshot().busy
+      if (active !== null) busy = true
+      else if (busy) { clearTimeout(timer); unsubscribe(); resolve() }
+    })
+    button.props.onClick()
+  })
 }
 
 test('the native page confirms existing-server adoption through the real projection', async () => {
@@ -866,4 +930,541 @@ test('the native page provisions the exact explicit or full-URL child', async (t
       assert.ok(requests.every(request => request.authenticated))
     })
   }
+})
+
+
+test('registered slot previews and applies first-pull consent after either changed connection action', async (t) => {
+  for (const action of ['saveConnection', 'connectAndProvision']) {
+    await t.test(action, async (subtest) => {
+      const dav = createServer((req, res) => {
+        if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+        res.writeHead(207, { 'Content-Type': 'application/xml' })
+        res.end('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/next/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>')
+      })
+      await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+      subtest.after(() => new Promise(resolve => dav.close(resolve)))
+      const origin = `http://127.0.0.1:${dav.address().port}`
+      const coordinator = makeCoordinator()
+      const { service } = await makeService(coordinator, { vaultModule: { available: true, module: { createWebDavTransport } } })
+      await service.saveWebDav({ baseUrl: 'https://old.example.test/previous', username: 'owner', password: 'old-fixture-value' })
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      nativeInput(slot, 'baseUrl', `${origin}/owned`)
+      nativeInput(slot, 'collection', 'next')
+      nativeInput(slot, 'username', 'owner')
+      nativeInput(slot, 'password', 'new-fixture-value')
+      await nativeClick(slot, action)
+      assert.equal(slot.controller.getSnapshot().data.sync.remote, null)
+      await nativeClick(slot, 'preview')
+      const preview = slot.controller.getSnapshot()
+      assert.equal(preview.preview.plan.status, 'ready')
+      assert.notEqual(preview.consentKey, null, 'the new preview has a usable consent binding')
+      assert.notEqual(preview.notice?.kind, 'error')
+      assert.equal(slot.controller.repairBindingOf(), null)
+      const firstPull = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+      assert.ok(firstPull)
+      firstPull.props.onChange(true)
+      await nativeClick(slot, 'apply')
+      const applied = coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)
+      assert.equal(applied[1].revision, 'rev-adopt')
+      assert.equal(applied[1].confirmFirstPull, true)
+      assert.equal(applied[1].seed, false)
+    })
+  }
+})
+
+test('registered slot handles absent or null remote and preview bindings', async (t) => {
+  for (const remote of [undefined, null, { invalid: null }, { invalid: undefined }]) {
+    await t.test(JSON.stringify(remote) ?? 'undefined', async () => {
+      const coordinator = makeCoordinator()
+      coordinator.state.status = coordinatorStatus({ remote })
+      const { service } = await makeService(coordinator)
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      await nativeClick(slot, 'preview')
+      assert.notEqual(slot.controller.getSnapshot().consentKey, null)
+      assert.equal(slot.controller.repairBindingOf(), null)
+      slot.controller.setRepairConfirmed(true)
+      assert.equal(slot.controller.getSnapshot().repairConfirmed, false)
+      assert.equal(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('repair')), false)
+    })
+  }
+  const coordinator = makeCoordinator()
+  coordinator.state.preview = { ...coordinator.state.preview, observation: null, confirmation: null }
+  const { service } = await makeService(coordinator)
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  await nativeClick(slot, 'preview')
+  assert.equal(slot.controller.bindingOf(), null)
+})
+
+
+test('registered slot keeps owner-entered destinations usable when Host responses redact a secret overlap', async (t) => {
+  for (const entry of [
+    { name: 'folder', password: 'synthetic', collection: ['folder', 'synthetic'].join('-') },
+    { name: 'host', password: '127.0.0.1', collection: 'folder-safe' },
+  ]) {
+    await t.test(entry.name, async (subtest) => {
+      const requests = []
+      let forbidden = true
+      const authorization = `Basic ${Buffer.from(`owner:${entry.password}`).toString('base64')}`
+      const dav = createServer((req, res) => {
+        requests.push({ method: req.method, url: req.url, authenticated: req.headers.authorization === authorization })
+        if (req.headers.authorization !== authorization) { res.writeHead(401); res.end(); return }
+        if (req.method === 'MKCOL' && forbidden) { res.writeHead(403); res.end(); return }
+        if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return }
+        res.writeHead(207, { 'Content-Type': 'application/xml' })
+        res.end(`<D:multistatus xmlns:D="DAV:"><D:response><D:href>${req.url}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+      })
+      await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+      subtest.after(() => new Promise(resolve => dav.close(resolve)))
+      const origin = `http://127.0.0.1:${dav.address().port}`
+      const target = `${origin}/owned/${entry.collection}`
+      const diagnostics = []
+      const logger = { info(...args) { diagnostics.push(args) }, warn(...args) { diagnostics.push(args) }, error(...args) { diagnostics.push(args) } }
+      const coordinator = makeCoordinator()
+      const { service, secrets } = await makeService(coordinator, { logger, vaultModule: { available: true, module: { createWebDavTransport } } })
+      await service.saveWebDav({ baseUrl: 'https://old.example.test/previous', username: 'owner', password: 'old-drbffvvf-tfazbh' })
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      nativeInput(slot, 'baseUrl', `${origin}/owned`)
+      nativeInput(slot, 'collection', entry.collection)
+      nativeInput(slot, 'username', 'owner')
+      nativeInput(slot, 'password', entry.password)
+      await nativeClick(slot, 'connectAndProvision')
+      assert.deepEqual(requests, [{ method: 'MKCOL', url: `/owned/${entry.collection}`, authenticated: true }])
+      assert.equal((await secrets.readWebDav()).baseUrl, target, 'the exact binding persisted locally')
+      assert.equal(slot.controller.getSnapshot().drafts.baseUrl, target, 'the user-entered destination stays available for retry')
+      assert.equal(slot.controller.getSnapshot().drafts.collection, entry.collection)
+      assert.equal(slot.controller.getSnapshot().drafts.password, '')
+      const notice = slot.nodes().find(node => node.type === 'div' && node.props['data-kind'] === 'error')
+      assert.ok(notice)
+      assert.match(notice.props.children, /Connection saved.*folder/i)
+      assert.equal(notice.props.children.includes(entry.password), false)
+      assert.ok(slot.outbound.find(item => item.method === 'saveWebDav').response.value.baseUrl.includes('[redacted]'))
+      assert.equal(JSON.stringify(slot.outbound).includes(entry.password), false, 'Host-to-page responses do not expose the secret')
+      assert.equal(JSON.stringify(diagnostics).includes(entry.password), false)
+
+      forbidden = false
+      await nativeClick(slot, 'provisionCollection')
+      assert.deepEqual(requests.map(item => item.method), ['MKCOL', 'MKCOL', 'PROPFIND'])
+      assert.ok(requests.every(item => item.url === `/owned/${entry.collection}` && item.authenticated))
+      assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+      assert.equal((await secrets.readWebDav()).baseUrl, target)
+
+      await service.saveWebDav({ baseUrl: `${origin}/different`, username: 'owner', password: ['next', 'example'].join('-') })
+      const before = requests.length
+      await nativeClick(slot, 'provisionCollection')
+      assert.equal(requests.length, before, 'a stale displayed destination sends no request')
+      assert.equal(slot.outbound.at(-1).response.error.code, 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+      assert.equal(JSON.stringify(slot.outbound).includes(entry.password), false)
+      assert.equal(JSON.stringify(diagnostics).includes(entry.password), false)
+    })
+  }
+})
+
+
+test('owner reports binding changes even when redacted destination strings look identical', async () => {
+  const firstSecret = 'synthetic'
+  const nextSecret = ['second', 'fixture'].join('-')
+  const { service } = await makeService(makeCoordinator())
+  const first = await service.saveWebDav({ baseUrl: `https://dav.example.test/${firstSecret}`, username: 'owner', password: firstSecret })
+  const second = await service.saveWebDav({ baseUrl: `https://dav.example.test/${nextSecret}`, username: 'owner', password: nextSecret })
+  assert.equal(first.baseUrl, second.baseUrl, 'both destinations have the same redacted presentation')
+  assert.equal(second.bindingChanged, true)
+  const unchanged = await service.saveWebDav({ baseUrl: `https://dav.example.test/${nextSecret}`, username: 'owner' })
+  assert.equal(unchanged.bindingChanged, false)
+  assert.equal(JSON.stringify([first, second, unchanged]).includes(firstSecret), false)
+  assert.equal(JSON.stringify([first, second, unchanged]).includes(nextSecret), false)
+})
+
+
+test('registered slot clears receipts for different bindings with identical redacted presentation', async () => {
+  const firstSecret = 'synthetic'
+  const nextSecret = ['second', 'fixture'].join('-')
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'old-undo', restoreAvailable: true, restoreRevision: 'old-restore' })
+  const { service, settings } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: `https://dav.example.test/${firstSecret}`, username: 'owner', password: firstSecret })
+  await settings.setUndoRevision('old-undo')
+  await settings.recordLastRestore({ status: 'restored', revision: 'old-revision', restoreRevision: 'old-restore' })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  const before = slot.controller.getSnapshot().data.secrets.webdav.baseUrl
+  nativeInput(slot, 'baseUrl', `https://dav.example.test/${nextSecret}`)
+  nativeInput(slot, 'collection', nextSecret)
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', nextSecret)
+  await nativeClick(slot, 'saveConnection')
+  const after = slot.controller.getSnapshot()
+  assert.equal(after.data.secrets.webdav.baseUrl, before, 'the presentation strings are identical after redaction')
+  assert.equal(slot.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value.bindingChanged, true)
+  assert.equal(after.data.undoRevision, null)
+  assert.equal(after.data.sync.undoAvailable, false)
+  assert.equal(after.data.sync.restoreAvailable, false)
+  assert.equal(after.data.sync.remote, null)
+  await nativeClick(slot, 'preview')
+  const firstPull = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+  assert.ok(firstPull)
+  firstPull.props.onChange(true)
+  await nativeClick(slot, 'apply')
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)[1].confirmFirstPull, true)
+  assert.equal(JSON.stringify(slot.outbound).includes(firstSecret), false)
+  assert.equal(JSON.stringify(slot.outbound).includes(nextSecret), false)
+})
+
+
+test('registered slot preserves same-binding receipts when endpoint text is redacted', async () => {
+  const secret = 'synthetic'
+  const destination = `https://dav.example.test/${secret}`
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'current-undo', restoreAvailable: true, restoreRevision: 'current-restore' })
+  const { service, settings } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: destination, username: 'owner', password: secret })
+  await settings.setUndoRevision('current-undo')
+  await settings.recordLastRestore({ status: 'restored', revision: 'current-revision', restoreRevision: 'current-restore' })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  nativeInput(slot, 'baseUrl', destination)
+  nativeInput(slot, 'collection', secret)
+  nativeInput(slot, 'username', 'owner')
+  await nativeClick(slot, 'saveConnection')
+  const snapshot = slot.controller.getSnapshot()
+  assert.equal(slot.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value.bindingChanged, false)
+  assert.equal(snapshot.data.undoRevision, 'current-undo')
+  assert.equal(snapshot.data.sync.undoAvailable, true)
+  assert.equal(snapshot.data.sync.restoreAvailable, true)
+  assert.equal(snapshot.data.lastRestore.restoreRevision, 'current-restore')
+  assert.equal(snapshot.preview, null)
+  assert.equal(snapshot.drafts.baseUrl, destination)
+  assert.equal(JSON.stringify(slot.outbound).includes(secret), false)
+})
+
+
+test('a redacted existing LAN approval remains usable without sending presentation text back to the owner', async () => {
+  const host = '192.168.42.15'
+  const target = `http://${host}:8080/owned/folder`
+  const other = 'http://192.168.42.16:8080/other'
+  let forbidden = true
+  const requests = []
+  const vaultModule = { available: true, module: { createWebDavTransport(options) {
+    return {
+      origin: `http://${host}:8080`, basePath: '/owned/',
+      urlFor(path) { return `${options.baseUrl}/${encodeURIComponent(path.slice(1))}` },
+      async mkcol(path) { requests.push(['MKCOL', path]); return { status: forbidden ? 403 : 201 } },
+      async propfind(path, depth) {
+        requests.push(['PROPFIND', path, depth])
+        return { status: 207, bytes: Buffer.from('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>') }
+      },
+    }
+  } } }
+  const { service, settings, secrets } = await makeService(makeCoordinator(), { vaultModule })
+  await settings.update({ allowPlainHttpEndpoints: [target, other] })
+  await service.savePassphrase({ passphrase: host })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  assert.ok(slot.controller.getSnapshot().data.settings.allowPlainHttpEndpoints[0].includes('[redacted]'))
+  nativeInput(slot, 'baseUrl', `http://${host}:8080/owned`)
+  nativeInput(slot, 'collection', 'folder')
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', host)
+  await nativeClick(slot, 'allowPrivateEndpoint')
+  assert.notEqual(slot.controller.getSnapshot().notice?.kind, 'error')
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [target, other])
+  assert.equal(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')), false)
+  await nativeClick(slot, 'connectAndProvision')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  assert.deepEqual(requests, [['MKCOL', '/folder']])
+  assert.equal((await secrets.readWebDav()).baseUrl, target)
+  forbidden = false
+  await nativeClick(slot, 'provisionCollection')
+  assert.deepEqual(requests, [['MKCOL', '/folder'], ['MKCOL', '/folder'], ['PROPFIND', '/folder', '0']])
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  await assert.rejects(() => service.updateSettings({ revokePlainHttpEndpoint: target }), error => error.code === 'DSHSYNC_INSECURE_HTTP_IN_USE')
+  await slot.controller.removePlainHttpEndpoint(other)
+  assert.notEqual(slot.controller.getSnapshot().notice?.kind, 'error')
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [target])
+  await assert.rejects(() => service.updateSettings({ revokePlainHttpEndpoint: other }), error => error.code === 'DSHSYNC_INSECURE_HTTP_NOT_FOUND')
+  await nativeClick(slot, 'forgetConnection')
+  await nativeClick(slot, 'removeTypedEndpoint')
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [])
+  assert.equal(JSON.stringify(slot.outbound).includes(host), false)
+})
+
+
+test('registered slot never reuses a masked username as owner-entered input', async () => {
+  const secret = 'synthetic'
+  const { service, secrets } = await makeService(makeCoordinator())
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/owned/folder', username: secret, password: secret })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  assert.equal(slot.controller.getSnapshot().data.secrets.webdav.username, '[redacted]')
+  assert.equal(slot.controller.getSnapshot().drafts.username, '', 'masked presentation is not an editable credential binding')
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  assert.equal((await secrets.readWebDav()).username, secret)
+  await nativeClick(slot, 'forgetConnection')
+  assert.deepEqual(slot.controller.getSnapshot().maskedConnectionFields, [])
+  assert.equal(JSON.stringify(slot.outbound).includes(secret), false)
+})
+
+
+test('registered slot requires owner input for masked endpoint, folder and vault identifier', async () => {
+  const secret = 'synthetic'
+  const target = `https://dav.example.test/folder-${secret}`
+  const { service, secrets } = await makeService(makeCoordinator())
+  await service.saveWebDav({ baseUrl: target, username: 'owner', password: secret, vaultId: secret })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  assert.deepEqual(slot.controller.getSnapshot().maskedConnectionFields, ['baseUrl', 'collection', 'vaultId'])
+  nativeInput(slot, 'baseUrl', target)
+  nativeInput(slot, 'collection', `folder-${secret}`)
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  assert.equal(slot.outbound.some(item => item.method === 'saveWebDav'), false)
+  nativeInput(slot, 'vaultId', secret)
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.equal(slot.outbound.filter(item => item.method === 'saveWebDav').at(-1).response.value.bindingChanged, false)
+  assert.equal((await secrets.readWebDav()).baseUrl, target)
+  assert.equal((await secrets.readWebDav()).vaultId, secret)
+  assert.equal(JSON.stringify(slot.outbound).includes(secret), false)
+})
+
+
+test('owner rejects a changed binding between native Save and Create before any request', async (t) => {
+  const requests = []
+  const dav = createServer((req, res) => { requests.push(req.url); res.writeHead(201); res.end() })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const origin = `http://127.0.0.1:${dav.address().port}`
+  const { service, secrets } = await makeService(makeCoordinator(), { vaultModule: { available: true, module: { createWebDavTransport } } })
+  let swapped = false
+  const slot = makeRegisteredSlot(service, { async beforeRpc(method) {
+    if (method === 'provisionWebDavCollection' && !swapped) {
+      swapped = true
+      await service.saveWebDav({ baseUrl: `${origin}/different`, username: 'owner', password: ['next', 'example'].join('-') })
+    }
+  } })
+  await slot.controller.load()
+  nativeInput(slot, 'baseUrl', `${origin}/owned`)
+  nativeInput(slot, 'collection', 'folder')
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', 'synthetic')
+  await nativeClick(slot, 'connectAndProvision')
+  assert.equal(swapped, true)
+  assert.deepEqual(requests, [])
+  assert.equal((await secrets.readWebDav()).baseUrl, `${origin}/different`)
+  assert.equal(slot.controller.getSnapshot().drafts.baseUrl, `${origin}/owned/folder`)
+  assert.equal(slot.outbound.filter(item => item.method === 'provisionWebDavCollection').at(-1).response.error.code, 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  assert.equal(JSON.stringify(slot.outbound).includes('synthetic'), false)
+})
+
+
+test('concurrent save cannot make an in-flight owner provisioning request stale', async (t) => {
+  const events = []
+  const dav = createServer((req, res) => { events.push(`request:${req.url}`); res.writeHead(403); res.end() })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const origin = `http://127.0.0.1:${dav.address().port}`
+  const memory = createMemoryCredentials()
+  let armed = false
+  let reads = 0
+  let notifyRead
+  let releaseRead
+  const captured = new Promise(resolve => { notifyRead = resolve })
+  const gate = new Promise(resolve => { releaseRead = resolve })
+  t.after(() => releaseRead())
+  const credentials = {
+    ...memory,
+    async readRecord(key) {
+      const record = await memory.readRecord(key)
+      if (armed && key === 'dshsync/webdav' && ++reads === 2) {
+        notifyRead()
+        await gate
+      }
+      return record
+    },
+    async modifyRecord(key, mutate) {
+      const result = await memory.modifyRecord(key, mutate)
+      if (armed && key === 'dshsync/webdav') events.push('new-binding-committed')
+      return result
+    },
+  }
+  const { service } = await makeService(makeCoordinator(), { credentials, vaultModule: { available: true, module: { createWebDavTransport } } })
+  await service.saveWebDav({ baseUrl: `${origin}/old`, username: 'owner', password: ['old', 'example'].join('-') })
+  armed = true
+  const provisioning = service.provisionWebDavCollection({ expectedUrl: `${origin}/old` }).catch(error => error)
+  let timer
+  try {
+    await Promise.race([captured, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('owner read was not observed')), 5000) })])
+  } finally { clearTimeout(timer) }
+  const saving = service.saveWebDav({ baseUrl: `${origin}/new`, username: 'owner', password: ['new', 'example'].join('-') })
+  await new Promise(resolve => setImmediate(resolve))
+  releaseRead()
+  const [outcome] = await Promise.all([provisioning, saving])
+  const request = events.indexOf('request:/old')
+  const committed = events.indexOf('new-binding-committed')
+  assert.notEqual(committed, -1)
+  if (request === -1) assert.equal(outcome.code, 'DSHSYNC_WEBDAV_COLLECTION_MISMATCH')
+  else assert.ok(request < committed, `the old request must precede the new binding commit: ${events.join(', ')}`)
+})
+
+
+test('registered slot applies a real server-backed first pull after changing the connection', async (t) => {
+  for (const action of ['saveConnection', 'connectAndProvision']) {
+    await t.test(action, async (subtest) => {
+      const world = await setupWorld(subtest)
+      world.server.seedCollection('/shared')
+      const proxy = createServer((req, res) => {
+        if (req.method === 'PROPFIND' && req.url === '/shared') {
+          res.writeHead(301, { Location: '/shared/' }); res.end(); return
+        }
+        const upstream = request(new URL(req.url, world.server.url), { method: req.method, headers: req.headers }, response => {
+          res.writeHead(response.statusCode, response.headers); response.pipe(res)
+        })
+        upstream.on('error', error => res.destroy(error))
+        req.pipe(upstream)
+      })
+      await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
+      subtest.after(() => new Promise(resolve => proxy.close(resolve)))
+      const origin = `http://127.0.0.1:${proxy.address().port}`
+      const transport = createWebDavTransport({ baseUrl: `${origin}/shared` })
+      const stores = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createVaultStore({ transport, vaultId: world.vaultId, deviceId })]))
+      const peers = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createPeerRegistry({ store: stores[deviceId], passphrase: world.passphrase, pairedDeviceIds: world.paired })]))
+      for (const deviceId of [DEVICE_A, DEVICE_B]) {
+        await peers[deviceId].register({ identity: { deviceId }, version: 1, dshVersion: '0.2.2-rc.5', displayName: deviceId })
+      }
+      const engine = deviceId => createSyncEngine({
+        plan: PLAN_PORT, store: stores[deviceId], peers: peers[deviceId], snapshots: SNAPSHOT_PORT,
+        documents: DOCUMENTS_PORT, desktop: world.desktops[deviceId], stateStore: world.states[deviceId],
+        deviceId, vaultId: world.vaultId, dshVersion: '0.2.2-rc.5', passphraseProvider: async () => world.passphrase,
+        peerRecordVersion: 1, now: world.clock,
+      })
+      const first = engine(DEVICE_A)
+      const second = engine(DEVICE_B)
+      const file = fileItem('instruction', 'agents-home', 'AGENTS.md', 'isolated native first pull\n')
+      world.desktops[DEVICE_A].setItem(file.item, file.blob)
+      await first.configure({ mode: 'bidirectional' })
+      assert.equal((await first.syncNow({ seed: true })).status, 'applied')
+      const { service } = await makeService(second, { vaultModule: { available: true, module: { createWebDavTransport } } })
+      await service.saveWebDav({ baseUrl: 'https://old.example.test/previous', username: 'owner', password: 'old-vlvwlcm-dlvb' })
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      nativeInput(slot, 'baseUrl', origin)
+      nativeInput(slot, 'collection', 'shared')
+      nativeInput(slot, 'username', 'owner')
+      nativeInput(slot, 'password', 'fixture-new-value')
+      await nativeClick(slot, action)
+      assert.equal(slot.controller.getSnapshot().data.sync.remote, null)
+      await nativeClick(slot, 'preview')
+      assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
+      assert.notEqual(slot.controller.getSnapshot().consentKey, null)
+      const consent = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+      assert.ok(consent)
+      consent.props.onChange(true)
+      await nativeClick(slot, 'apply')
+      const capture = world.desktops[DEVICE_B].capture()
+      assert.ok(capture.items.some(item => item.key === file.item.key))
+      assert.deepEqual(capture.blobs.get(file.item.value.contentDigest), file.blob)
+      assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+    })
+  }
+})
+
+
+test('committed LAN approval changes disarm an old preview when the follow-up preview fails', async (t) => {
+  const target = 'http://192.168.42.18:8080/owned/folder'
+  for (const operation of ['approve', 'revoke']) {
+    await t.test(operation, async () => {
+      const coordinator = makeCoordinator()
+      const { service, settings } = await makeService(coordinator)
+      if (operation === 'revoke') await settings.update({ allowPlainHttpEndpoints: [target] })
+      const slot = makeRegisteredSlot(service)
+      await slot.controller.load()
+      assert.ok(slot.controller.getSnapshot().preview)
+      coordinator.preview = async () => { throw new Error('preview unavailable') }
+      if (operation === 'approve') {
+        nativeInput(slot, 'baseUrl', 'http://192.168.42.18:8080/owned')
+        nativeInput(slot, 'collection', 'folder')
+        await nativeClick(slot, 'allowPrivateEndpoint')
+        assert.deepEqual(settings.get().allowPlainHttpEndpoints, [target])
+      } else {
+        await slot.controller.removePlainHttpEndpoint(target)
+        assert.deepEqual(settings.get().allowPlainHttpEndpoints, [])
+      }
+      assert.equal(slot.controller.getSnapshot().preview, null)
+      assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+    })
+  }
+})
+
+
+test('an owner-side revoked LAN approval can be reapproved after a rejected save', async () => {
+  const target = 'http://192.168.42.19:8080/owned/folder'
+  const { service, settings } = await makeService(makeCoordinator())
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  nativeInput(slot, 'baseUrl', 'http://192.168.42.19:8080/owned')
+  nativeInput(slot, 'collection', 'folder')
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', 'fixture-value')
+  await nativeClick(slot, 'allowPrivateEndpoint')
+  assert.equal(slot.controller.getSnapshot().approvedEndpoint, target)
+  await service.updateSettings({ revokePlainHttpEndpoint: target })
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  assert.equal(slot.controller.getSnapshot().approvedEndpoint, null)
+  assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('allowPrivateEndpoint')))
+  await nativeClick(slot, 'allowPrivateEndpoint')
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [target])
+})
+
+
+test('registered slot retries when a secret overlaps a hostname', async (t) => {
+  const secret = 'synthetic'
+  const hostname = `${secret}.example.test`
+  const target = `https://${hostname}/owned/folder`
+  const requests = []
+  let forbidden = true
+  const authorization = `Basic ${Buffer.from(`owner:${secret}`).toString('base64')}`
+  const dav = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, authenticated: req.headers.authorization === authorization })
+    if (req.headers.authorization !== authorization) { res.writeHead(401); res.end(); return }
+    if (req.method === 'MKCOL') { res.writeHead(forbidden ? 403 : 201); res.end(); return }
+    res.writeHead(207, { 'Content-Type': 'application/xml' })
+    res.end('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/owned/folder/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>')
+  })
+  await new Promise(resolve => dav.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => dav.close(resolve)))
+  const localOrigin = `http://127.0.0.1:${dav.address().port}`
+  const vaultModule = { available: true, module: { createWebDavTransport(options) {
+    const local = createWebDavTransport({ ...options, baseUrl: `${localOrigin}/owned` })
+    return { ...local, origin: `https://${hostname}`, urlFor: path => `https://${hostname}/owned/${encodeURIComponent(path.slice(1))}` }
+  } } }
+  const diagnostics = []
+  const logger = { info(...args) { diagnostics.push(args) }, warn(...args) { diagnostics.push(args) }, error(...args) { diagnostics.push(args) } }
+  const { service, secrets } = await makeService(makeCoordinator(), { vaultModule, logger })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  nativeInput(slot, 'baseUrl', `https://${hostname}/owned`)
+  nativeInput(slot, 'collection', 'folder')
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', secret)
+  await nativeClick(slot, 'connectAndProvision')
+  assert.deepEqual(requests, [{ method: 'MKCOL', url: '/owned/folder', authenticated: true }])
+  assert.equal((await secrets.readWebDav()).baseUrl, target)
+  assert.equal(slot.controller.getSnapshot().drafts.baseUrl, target)
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'error')
+  const notice = slot.nodes().find(node => node.type === 'div' && node.props['data-kind'] === 'error')
+  assert.match(notice.props.children, /Connection saved.*folder/i)
+  assert.equal(notice.props.children.includes(secret), false)
+  assert.ok(slot.outbound.find(item => item.method === 'saveWebDav').response.value.baseUrl.includes('[redacted]'))
+  forbidden = false
+  await nativeClick(slot, 'provisionCollection')
+  assert.deepEqual(requests.map(item => item.method), ['MKCOL', 'MKCOL', 'PROPFIND'])
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.equal(JSON.stringify(slot.outbound).includes(secret), false)
+  assert.equal(JSON.stringify(diagnostics).includes(secret), false)
 })

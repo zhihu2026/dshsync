@@ -339,7 +339,7 @@ export function projectForAction(action, value, secrets = []) {
     case 'forgetWebDav': return projectSecrets(value, secrets)
     case 'saveWebDav': return {
       configured: true,
-      ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'collection', 'allowInsecureHttp'], secrets, 1),
+      ...pickKeys(value, ['baseUrl', 'username', 'vaultId', 'namespace', 'collection', 'allowInsecureHttp', 'bindingChanged'], secrets, 1),
     }
     case 'provisionWebDavCollection': return {
       configured: true,
