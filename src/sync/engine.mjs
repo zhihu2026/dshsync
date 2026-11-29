@@ -2206,19 +2206,22 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
-   * Whether a local completion proof may be consumed, and the observation it
-   * is based on.
+   * Whether a Desktop status may be used to settle a local effect.
    *
-   * The local bytes belong to this call only when the Desktop holds no
-   * transaction of its own: an active journal - even one that belongs to
-   * another call - may have written them, and an unreadable status proves
-   * nothing. This is the same observation the stable recovery path uses, so
-   * no path can consume an ordinary proof or a strict deferred receipt
-   * across an active or unobservable Desktop transaction.
+   * The status object that carries the proof or the receipt is also the only
+   * observation of the Desktop's own transactions: an active journal - even
+   * one that belongs to another call - may have written the local bytes, and
+   * an invalid or unreadable journal proves nothing. The rule is checked on
+   * that very object, so no transaction can appear between the check and the
+   * read of the proof.
    */
-  async function localProofGuard(op) {
-    const ownership = await desktopOwnership(op);
-    return { consumable: ownership.state === 'absent', status: ownership.status, ownership };
+  function statusWithoutActiveTransaction(status) {
+    if (!status || typeof status !== 'object') return false;
+    if (status.invalidJournal === true) return false;
+    const journal = status.transaction ?? null;
+    if (!journal || typeof journal !== 'object') return true;
+    // A journal that is already committed is not waiting for anything.
+    return journal.state === 'committed';
   }
 
   /**
@@ -3778,6 +3781,45 @@ export function createSyncEngine(ports = {}) {
   }
 
   /**
+   * Whether the current pointer still allows a settlement that executes
+   * nothing locally.
+   *
+   * A mixed operation published a revision and recorded the full observation
+   * of that commit: revision, generation, validator and raw digest. While the
+   * current pointer is that candidate, it must still represent it - a
+   * pointer that carries the same revision but a different generation,
+   * validator or raw bytes is a different representation and fails closed. A
+   * pointer that legitimately advanced keeps its own safe determination (a
+   * verified descendant or a verified committed ancestor), and an unknown one
+   * fails closed. A revision that merely decrypts proves nothing about the
+   * pointer, so it is never a substitute for this check.
+   */
+  async function remoteEvidenceAllowsSettlement(op, recoveryHead) {
+    const candidate = op.target?.revisionId ?? null;
+    // An operation that published nothing has no pointer to represent.
+    if (candidate === null) return { ok: true, code: null };
+    const head = recoveryHead?.head ?? null;
+    if (head === null) return { ok: false, code: 'recovery-head-changed' };
+    if (head.revision === candidate) {
+      const committed = op.committed ?? null;
+      if (committed && typeof committed.revision === 'string'
+        && committed.generation !== null && committed.generation !== undefined
+        && committed.validator !== null && committed.validator !== undefined
+        && committed.rawDigest !== null && committed.rawDigest !== undefined
+        && !sameHeadObservation(committed, headObservation(recoveryHead))) {
+        return { ok: false, code: 'recovery-head-representation-changed' };
+      }
+      return { ok: true, code: null };
+    }
+    // The pointer is elsewhere: only evidence that it legitimately advanced
+    // may settle this operation.
+    if (typeof head.parent === 'string' && head.parent === candidate) return { ok: true, code: null };
+    const ancestry = await committedAncestorOf(candidate, recoveryHead);
+    if (ancestry.status === 'ancestor') return { ok: true, code: null };
+    return { ok: false, code: 'recovery-head-changed' };
+  }
+
+  /**
    * Whether the target revision is a committed ancestor of the current head.
    *
    * The search starts at the head this call just read and follows the
@@ -3960,6 +4002,12 @@ export function createSyncEngine(ports = {}) {
     if (desktopStatus.invalidJournal === true) {
       return { ok: false, code: 'desktop-journal-unreadable', landed: true };
     }
+    // The same observation that carries the proof also carries the Desktop's
+    // own transactions. An active journal may have written the local bytes,
+    // so no proof and no receipt may be consumed across it.
+    if (!statusWithoutActiveTransaction(desktopStatus)) {
+      return { ok: false, code: 'desktop-transaction-unverified', landed: true };
+    }
     const receipt = desktopStatus.lastCommitted?.receipt ?? null;
     const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
     const receiptProof = await verifyReceiptProof(op, desktopStatus);
@@ -4133,14 +4181,7 @@ export function createSyncEngine(ports = {}) {
     if (typeof desktop.status === 'function') {
       let status;
       try { status = await desktop.status(); } catch { return null; }
-      if (!status || typeof status !== 'object') return null;
-      if (status.invalidJournal === true) return null;
-      const journal = status.transaction ?? null;
-      if (journal) {
-        const bound = typeof op.desktopTransactionId === 'string' && op.desktopTransactionId.length > 0;
-        if (!bound) return null;
-        if (typeof journal.id === 'string' && journal.id === op.desktopTransactionId) return null;
-      }
+      if (!statusWithoutActiveTransaction(status)) return null;
     } else if (typeof desktop.recover === 'function') {
       return null;
     }
@@ -4156,6 +4197,9 @@ export function createSyncEngine(ports = {}) {
    * this operation, and the live control image must match its raw after-state.
    */
   async function verifyReceiptProof(op, desktopStatus) {
+    if (!statusWithoutActiveTransaction(desktopStatus)) {
+      return { ok: false, code: 'desktop-transaction-unverified' };
+    }
     const last = desktopStatus?.lastCommitted;
     const receipt = last?.receipt;
     const digest = /^sha256:[a-f0-9]{64}$/;
@@ -4308,11 +4352,12 @@ export function createSyncEngine(ports = {}) {
           // agree on the version, it settles read-only under the same rules
           // every other settlement uses. Nothing is replayed and nothing is
           // published.
-          const guard = await localProofGuard(op);
-          if (guard.consumable) {
-            const landedReadOnly = await completeWhenLocallyLanded(state, op, guard.status);
-            if (landedReadOnly) return landedReadOnly;
+          const remote = await remoteEvidenceAllowsSettlement(op, recoveryHead);
+          if (!remote.ok) {
+            return { status: 'blocked', operation: 'recover', code: remote.code, message: '已提交/已观察的服务器指针在恢复前被其他设备改变，需重新预览。', pending: sanitizePending(op) };
           }
+          const landedReadOnly = await completeWhenLocallyLanded(state, op);
+          if (landedReadOnly) return landedReadOnly;
           return { status: 'blocked', operation: 'recover', code: 'recovery-peer-changed', message: '设备版本在失败后变化，拒绝自动应用。', pending: sanitizePending(op) };
         }
         let localIdentityNow = null;
@@ -4353,16 +4398,15 @@ export function createSyncEngine(ports = {}) {
                 transaction: { state: 'unknown', reason: 'remote-commit-unverified', restartRequired: false },
               };
             }
-            // The same observation the stable path uses rules out an active
-            // or unobservable Desktop transaction before any local
-            // completion is consumed here.
-            const guard = await localProofGuard(op);
-            if (guard.consumable) {
-              const landedLocally = await completeWhenLocallyLanded(state, op, guard.status);
+            // The settlement boundary rules out an active or unobservable
+            // Desktop transaction on the very observation that carries the
+            // proof, so this path cannot cross a journal either.
+            {
+              const landedLocally = await completeWhenLocallyLanded(state, op);
               if (landedLocally) return landedLocally;
               const settled = await settleNeverApplied(state, op);
               if (settled) return settled;
-              const proof = await verifyLandedProof(state, op, guard.status);
+              const proof = await verifyLandedProof(state, op);
               if (proof.ok) {
                 const headForBase = {
                   revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,

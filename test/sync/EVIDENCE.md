@@ -946,3 +946,41 @@ peer 指纹围栏防的是「对着已经变化的 peer 重放计划」。本机
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**267/267，0 跳过**。
 - `git diff --check main...HEAD` 干净。
+
+## R31（reviewer-r r1 的两条 P1：只读结案的远端证据门 + 结案边界的活动日志门）证据
+
+reviewer-r 的 round-1 评审针对 tip `0d0bd57`。用评审自己的独立脚本 `/tmp/dshsync-m6-review-r.1795938506/tip/test/sync/independent-r.mjs` 在本仓库环境复跑：精确父提交 `0d0bd57` 上 **4 条中 2 条失败**（正是两条 P1；健康混合正例与错误口令对照通过），修复后 **4/4 通过**。
+
+同时新增 `test/sync/m31-settlement-boundary.harness.mjs`（4 条）：精确父提交 `0d0bd57` 上 **4 条中 2 条失败**，修复后 **4/4 通过**。
+
+### P1.1 双端版本对齐后的只读结案绕过混合发布的已提交指针校验
+
+混合操作发布了修订并记录了该次提交的**完整观察**（revision、generation、validator、raw digest）。只把 DAV 的当前指针换成同修订号、不同 generation/ETag/原始字节的有效指针后：旧版本控制组返回 `recovery-head-representation-changed`（WAL、base、undo 保持），双端登记同一版本后同一指针却让 `recover()` 返回 `applied/desktop-commit-proof-verified`，推进基线、开放撤销并清 WAL —— 推进后的分支在 `targetLanded` 的完整校验之前返回。
+
+修复（`src/sync/engine.mjs` 新增 `remoteEvidenceAllowsSettlement(op, recoveryHead)`）：peer 对齐后的只读结案**先跑正常的远端证据门**，用的是恢复中已经读到的那份认证观察（不重新读指针）——
+
+- 当前指针正是本次发布的候选修订时，持久记录的 generation、validator、原始摘要必须**完全一致**；表示变了 → `recovery-head-representation-changed`，fail closed；
+- 指针确实前进时，只认已支持的合法推进证据（已验证的直接后继 `head.parent === candidate`，或已验证的已提交祖先 `committedAncestorOf`）；
+- 其余（未知、无法判定）→ `recovery-head-changed`，fail closed。
+
+**可解密的不可变修订体不再代替指针校验**：`verifyLandedProof` 读回修订体只说明那一版内容可读，不说明当前指针代表什么。
+
+### P1.2 稳定指针路径消费了与活动 Desktop 日志同一次读取返回的普通证明
+
+暂扣本次 writer 请求后，稳定指针恢复的**第一次** `desktop.status()` 观察干净（无活动日志、无普通证明）；在交回该观察之前提交原请求并留下一笔无关的 `restart-pending` 事务。**第二次**实际状态同时返回该活动日志与原事务的 verified 普通证明。稳定分支调用不带观察参数的 `completeWhenLocallyLanded`，读到这第二份状态，却在检查其中的 journal 前消费证明 → `applied/desktop-commit-proof-verified`、推进基线、开放撤销并清 WAL。
+
+修复：把活动日志门禁从各个调用点移到**消费凭据的那一处** —— 新增共享的 `statusWithoutActiveTransaction(status)`，`verifyLandedProof`、`verifyReceiptProof` 与 `settleNeverApplied` 都用它。检查与读取用的是**同一份 status 对象**，中间没有第二次 status 读取，因此在两次读取之间出现的事务无法溜过去。稳定指针、推进后的指针、以及 guarded recovery 之后的回执读取都因此遵守同一条规则。
+
+同时按塔台要求把 R30 引入的调用点旁路 `localProofGuard` 去掉：R30 的「推进指针不越过活动日志」现在由结案边界本身保证，不再有第二个只挡某个调用点的旁路。
+
+### 保留的正例
+
+- 健康的混合发布在双端对齐后仍**只读结案**（`desktop-commit-proof-verified`，基线推进到已发布修订，撤销开放，不重新发布、不重放 writer）—— m31 第 1 条；
+- 错误快照口令在双端对齐后仍**不能**结案混合操作（blocked，状态逐字节不变）—— m31 第 3 条；
+- R30 的两个正例仍在 `test/sync/m30-recovery-guards.harness.mjs`：双端对齐后的普通拉取只读结案、**健康的推进指针**仍结案已落地效果。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`）：**271/271，0 跳过**。
+- `git diff --check main...HEAD` 干净。
