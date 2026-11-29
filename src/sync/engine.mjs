@@ -2772,16 +2772,16 @@ export function createSyncEngine(ports = {}) {
     const status = result?.status;
     const transaction = transactionFromResult(result);
     const preDigest = localDigest(planObject, context.local);
-    const refusalNamesPendingJournal = replayPhase !== null
-      && status === 'rejected'
-      && (result?.code === 'transaction-pending'
-        || (Array.isArray(result?.refusals) && result.refusals.some((entry) => entry?.reason === 'transaction-pending')));
-    if (refusalNamesPendingJournal) {
-      // The read-only pre-check cannot see a journal that appears before the
-      // writer takes its lock. The refusal proves only that this replay did
-      // not write: the earlier attempt is still unverified, so its durable
-      // record and its original uncertainty must survive.
-      const reason = typeof op.reason === 'string' && op.reason.length > 0 ? op.reason : 'apply-outcome-unknown';
+    const replayRefusal = replayPhase !== null && status === 'rejected';
+    const refusalCode = typeof result?.code === 'string' ? result.code : null;
+    const replayAbsenceProven = new Set(['plan-mismatch', 'local-changed-after-approval']).has(refusalCode);
+    if (replayRefusal && !replayAbsenceProven) {
+      // A replay refusal only proves that this new call did not write. Lock
+      // contention, a pending journal, and every other unclassified refusal
+      // provide no proof about the earlier attempt, so retain its WAL and
+      // original uncertainty. Only the explicit before-image drift refusals
+      // below may take the clean reset path.
+      const reason = typeof op.reason === 'string' && op.reason.length > 0 ? op.reason : (refusalCode ?? 'apply-outcome-unknown');
       const preservedPhase = ['remote-committed', 'local-pending', 'local-unknown'].includes(replayPhase)
         ? replayPhase
         : 'local-unknown';
@@ -2791,7 +2791,7 @@ export function createSyncEngine(ports = {}) {
       return {
         status: 'unknown',
         code: 'desktop-transaction-unverified',
-        message: '本机事务日志仍需核对，无法确认本次写入是否已提交，保持待核对。',
+        message: '本机写入被拒绝，但无法证明上一次写入未发生，保持待核对记录。',
         pending: sanitizePending(op),
         transaction: op.transaction,
         refusals: sanitizeRefusals(result?.refusals),
