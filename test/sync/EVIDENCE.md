@@ -1189,3 +1189,38 @@ reviewer-w 针对 tip `c0d5092` 报告三个 P1：即时 `reconcilePublish` 在�
 - 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`，含 m35 新增 6 条）：**311/311，0 跳过**。
 - `git diff --check` 干净。
+
+## R38（reviewer-x r1：截断回读、M7 冲突批准、noop/迁移消费、只读预览）证据
+
+reviewer-x 针对 tip `c1a3738` 报告 2 个 P1 与 2 个 P2：丢回执后的第一次回读若遇到截断指针会被当成 `failed/head-invalid` 清掉 WAL，之后定时任务未经批准写入；M7 的正常冲突预览无法解除新批准门；成功的显式 `noop` 不清门；只读 `preview()` 会改写 `coordinator.json`。
+
+### 精确 RED
+
+- 精确 `c1a3738` 引擎 + R38 新 m35（33 条）：**25 通过 / 8 失败**——失败恰为 4 个新场景 × 2 种写模式：截断首次回读、门后冲突选择、显式 noop 清门、只读预览不改状态文件。定时/跟随/错 revision 的审计用例在父版本已通过。
+- reviewer-x 的真实 M7 探针 `/tmp/dshsync-m6-review-x.ntTn5P/tip/test/sync/independent-x.mjs`（真实 M7 `service.preview/apply/pollOnce`、强 ETag 与 DAV lock）：评审记录 **4/12**，修复后 **12/12**。
+
+### 修复
+
+1. **一次畸形回读不是「从未发布」**：`reconcilePublish` 的 unknown 分支遇到 `current.invalid` 不再返回 `failed`，改为 `unknown/head-invalid`；`executePlan` 保留候选、WAL 与原 reason。后续真实读取进入同一只读 re-preview 判定，指针仍无效时由显式修复按既有 raw/语义前像校验接管。
+2. **门禁授权只在进程内**：持久 `state.freshApproval` 只保留唯一 `id` 与待确认边界；显式 `preview()` 不写 `coordinator.json`，把 gate id、新 plan revision 与本次输入（mode/categories/choices/authority）记在内存。`ready`、`noop` 与 `conflict` 预览都可授权；M7 冲突选择仍在 `apply` 提交，由既有重算与 `choice-set-mismatch` 拒绝缺失、过期或不完整选择。
+3. **原子消费**：门只在成功结果（`applied`、`noop`，含迁移）与完成/base/undo 的同一次 `writeState` 中清除；不再有第二次落盘，也不会在早返回路径（noop/迁移）漏清。`apply` 同时校验 gate id、revision 与 preview 输入，`automaticTick`/`followOnce` 继续等待。
+4. **审计**：`automaticTick`、`followOnce`、错误 revision 的 owner `apply` 均不消费门，状态文件与远端/本机目标保持不变；随后同一进程内的显式正确 `apply` 成功清门。
+
+### 新增用例（`test/sync/m35-unknown-outcome.harness.mjs`，两种写模式）
+
+- 首次回读截断：WAL 与候选保留（reason `head-invalid`），零 writer；指针恢复后 `recover()` 只读终态，`automaticTick()` 返回 `fresh-approval-required`，DAV 零写入。
+- 门后冲突预览：缺失/错误选择被拒绝且门保留；完整显式选择成功应用并清门。
+- 显式 `noop`：成功后门清除，后续 tick 不再被门拒绝。
+- 只读预览：`coordinator.json` 字节不变，零 writer、零 DAV。
+- 审计：定时、跟随、错误 revision 都不消费门。
+
+### 真实 M7 定向
+
+用 reviewer-x 的 M7 服务树（真实 `src/plugin/service.mjs` 与其 Vault）替换为本引擎后单独运行 `node --test test/sync/independent-x.mjs`：**12/12**，覆盖 ready 预览经定时/跟随/错 revision 拒绝后正确应用、无门禁冲突、门后冲突选择、显式 noop 清门、预览不改状态文件、截断回读保留发布。该 M7 视图不在默认隔离套件内，按塔台要求单独运行；默认 harness（M10 pin `f727960`）仍覆盖同一引擎的新 m35 场景。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 33 条）：**321/321，0 跳过**。
+- 真实 M7 定向：**12/12**。
+- `git diff --check` 干净。

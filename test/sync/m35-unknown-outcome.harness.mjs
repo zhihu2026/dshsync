@@ -573,3 +573,153 @@ for (const transport of ['etag', 'lock']) {
     assert.notEqual(later.code, 'fresh-approval-required', JSON.stringify(later));
   });
 }
+
+async function leaveFreshApprovalGate(f) {
+  const engine = await reopen(f);
+  let dispatched = 0;
+  f.world.server.faults.onRequest = ({ method, path }) => {
+    if (path !== f.filePath) return undefined;
+    if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+    if (method === 'GET' && dispatched) return { status: 503 };
+    return undefined;
+  };
+  assert.equal((await f.applyPull(engine)).status, 'unknown');
+  f.world.server.faults.onRequest = null;
+  assert.equal(dispatched, 1);
+  const recovered = await (await reopen(f)).recover();
+  assert.equal(recovered.code, 'publication-unresolved', JSON.stringify(recovered));
+  assert.equal((await f.state.read()).freshApproval?.reason, 'publication-unresolved');
+}
+
+for (const transport of ['etag', 'lock']) {
+  test(`${transport}: a truncated in-call read back keeps the uncorrelated publication for a later read`, async (t) => {
+    const f = await prepare(t, transport, false);
+    let normalFile = null;
+    let invalidSeen = false;
+    let candidate = null;
+    const store = {
+      ...f.actual,
+      async publish(options) {
+        let dispatched = 0;
+        f.world.server.faults.onRequest = ({ method, path }) => {
+          if (path !== f.filePath) return undefined;
+          if (method === 'PUT') { dispatched += 1; return { dropAfter: true }; }
+          if (method === 'GET' && dispatched) return { status: 503 };
+          return undefined;
+        };
+        let unknown;
+        try { unknown = await f.actual.publish(options); }
+        finally { f.world.server.faults.onRequest = null; }
+        assert.equal(dispatched, 1);
+        assert.equal(unknown.status, 'unknown');
+        candidate = unknown.revisionId;
+        normalFile = f.world.server.files.get(f.filePath);
+        f.world.server.seedFile(f.filePath, Buffer.from('{"truncated":'));
+        return unknown;
+      },
+      async readHead(...args) {
+        const read = await f.actual.readHead(...args);
+        if (normalFile && !invalidSeen) {
+          assert.equal(read.invalid?.reason, 'invalid-json');
+          invalidSeen = true;
+          f.world.server.files.set(f.filePath, normalFile);
+        }
+        return read;
+      },
+    };
+    const applied = await f.applyPull(await reopen(f, store));
+    assert.equal(invalidSeen, true);
+    assert.equal(applied.status, 'unknown', JSON.stringify(applied));
+    const held = await f.state.read();
+    assert.ok(held.operation, 'a malformed read is not proof that nothing happened');
+    assert.equal(held.operation.reason, 'head-invalid');
+    assert.equal(held.operation.target.revisionId, candidate);
+    assert.equal(f.calls(), 0);
+
+    const next = await reopen(f);
+    const davBefore = davWrites(f.world);
+    const recovery = await next.recover();
+    assert.equal(recovery.code, 'publication-unresolved', JSON.stringify(recovery));
+    const tick = await next.automaticTick();
+    assert.equal(tick.code, 'fresh-approval-required', JSON.stringify(tick));
+    assert.equal(f.calls(), 0);
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n');
+    assert.equal(davWrites(f.world), davBefore);
+  });
+
+  test(`${transport}: a conflict preview after the gate accepts complete explicit choices only`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    await writeFile(f.pullFile, 'different local edit\n');
+    const engine = await reopen(f);
+    const preview = await engine.preview();
+    assert.equal(preview.status, 'conflict', JSON.stringify(preview));
+    assert.equal(preview.plan.conflicts.length, 1);
+    const conflictKey = preview.plan.conflicts[0].key;
+    const missing = await engine.apply({ revision: preview.observation.planRevision, choices: [], confirmFirstPull: true });
+    assert.equal(missing.status, 'conflict', JSON.stringify(missing));
+    assert.equal(missing.code, 'unresolved-conflict');
+    const incomplete = await engine.apply({ revision: preview.observation.planRevision, choices: [], confirmFirstPull: true });
+    assert.equal(incomplete.code, 'unresolved-conflict');
+    const wrongKey = await engine.apply({ revision: preview.observation.planRevision, choices: [{ key: 'not-a-conflict', choice: 'remote' }], confirmFirstPull: true });
+    assert.equal(wrongKey.code, 'choice-set-mismatch', JSON.stringify(wrongKey));
+    assert.equal(f.calls(), 0);
+    assert.ok((await f.state.read()).freshApproval, 'a refused choice set leaves the gate in place');
+    const applied = await engine.apply({
+      revision: preview.observation.planRevision,
+      choices: [{ key: conflictKey, choice: 'remote' }],
+      confirmFirstPull: true,
+    });
+    assert.equal(applied.status, 'applied', JSON.stringify(applied));
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+    assert.equal((await f.state.read()).freshApproval, null);
+  });
+
+  test(`${transport}: an explicit matching noop consumes the gate in the same write`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    await writeFile(f.pullFile, 'pull server edit\n');
+    const engine = await reopen(f);
+    const preview = await engine.preview();
+    assert.equal(preview.status, 'noop', JSON.stringify(preview));
+    const applied = await engine.apply({ revision: preview.observation.planRevision, choices: [], confirmFirstPull: true });
+    assert.equal(applied.status, 'noop', JSON.stringify(applied));
+    assert.equal((await f.state.read()).freshApproval, null);
+    const tick = await engine.automaticTick();
+    assert.notEqual(tick.code, 'fresh-approval-required', JSON.stringify(tick));
+  });
+
+  test(`${transport}: a read-only preview leaves the coordinator state file byte-for-byte intact`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const statePath = join(f.directory, 'coordinator.json');
+    const before = await readFile(statePath, 'utf8');
+    const davBefore = davWrites(f.world);
+    const engine = await reopen(f);
+    const preview = await engine.preview();
+    assert.equal(preview.status, 'ready', JSON.stringify(preview));
+    assert.equal(f.calls(), 0);
+    assert.equal(davWrites(f.world), davBefore);
+    assert.equal(await readFile(statePath, 'utf8'), before, 'preview must not rewrite the state file');
+  });
+
+  test(`${transport}: scheduler, follower and a wrong revision never consume the gate`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const davBefore = davWrites(f.world);
+    const engine = await reopen(f);
+    const preview = await engine.preview();
+    assert.equal(preview.status, 'ready', JSON.stringify(preview));
+    const gateBefore = (await f.state.read()).freshApproval;
+    assert.equal((await engine.automaticTick()).code, 'fresh-approval-required');
+    assert.equal((await engine.followOnce()).code, 'fresh-approval-required');
+    const wrong = await engine.apply({ revision: 'wrong-revision', choices: [] });
+    assert.equal(wrong.code, 'fresh-approval-required', JSON.stringify(wrong));
+    assert.deepEqual((await f.state.read()).freshApproval, gateBefore);
+    assert.equal(f.calls(), 0);
+    assert.equal(davWrites(f.world), davBefore);
+    const applied = await engine.apply({ revision: preview.observation.planRevision, choices: [] });
+    assert.equal(applied.status, 'applied', JSON.stringify(applied));
+    assert.equal((await f.state.read()).freshApproval, null);
+  });
+}

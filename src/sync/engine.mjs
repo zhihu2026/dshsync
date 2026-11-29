@@ -1484,14 +1484,26 @@ export function createSyncEngine(ports = {}) {
         });
         lastPreview = observation;
         const gate = freshApprovalOf(state);
-        if (gate && options.automatic !== true
-          && (prepared.plan.status === 'ready' || prepared.plan.status === 'noop')) {
-          state.freshApproval = {
-            ...gate,
-            previewedRevision: observation.planRevision,
-            previewedAt: nowIso(now),
-          };
-          await writeState(state);
+        if (!gate) {
+          freshApprovalAuthorization = null;
+        } else if (options.automatic !== true) {
+          // Preview is read-only: the authorization lives in this process,
+          // bound to this gate's unique id, the exact plan revision and the
+          // preview inputs. A conflict preview is a valid fresh approval; the
+          // choices arrive at apply time and the existing recomputation
+          // validates the complete set.
+          const fresh = ['ready', 'noop', 'conflict'].includes(prepared.plan.status);
+          freshApprovalAuthorization = fresh
+            ? {
+              gateId: typeof gate.id === 'string' ? gate.id : null,
+              planRevision: observation.planRevision,
+              mode,
+              categories: Array.isArray(categories) ? [...categories] : categories,
+              choices: (choices ?? []).map((entry) => ({ ...entry })),
+              authority,
+              at: nowIso(now),
+            }
+            : null;
         }
         trail('preview', prepared.plan.status, describePlanBlock(prepared.plan)?.code ?? null);
         return previewResult('preview', prepared.plan, observation, prepared);
@@ -1516,6 +1528,7 @@ export function createSyncEngine(ports = {}) {
         const pending = activeOperation(state);
         if (pending) return operationFence(pending, 'apply');
         const gate = freshApprovalOf(state);
+        let consumeFreshApproval = false;
         if (gate) {
           if (options.automatic === true) {
             return {
@@ -1525,12 +1538,18 @@ export function createSyncEngine(ports = {}) {
               message: '待重新预览的发布只能由用户显式确认；自动同步继续等待。',
             };
           }
-          if (typeof gate.previewedRevision !== 'string' || gate.previewedRevision.length === 0
-            || options.revision !== gate.previewedRevision) {
+          const authorization = freshApprovalAuthorization;
+          if (authorization === null
+            || typeof gate.id !== 'string' || gate.id.length === 0
+            || authorization.gateId !== gate.id
+            || authorization.planRevision !== options.revision
+            || lastPreview === null
+            || lastPreview.planRevision !== options.revision) {
             return staleResult('apply', 'fresh-approval-required', {
               message: '请先重新预览，再显式应用新生成的计划。',
             });
           }
+          consumeFreshApproval = true;
         }
         const saved = lastPreview;
         if (!saved) return staleResult('apply', 'preview-missing');
@@ -1545,6 +1564,23 @@ export function createSyncEngine(ports = {}) {
         const savedChoices = saved.choices ?? [];
         const authority = saved.firstJoinAuthority ?? firstJoinAuthority;
         const migration = saved.migration ?? null;
+        if (consumeFreshApproval) {
+          // The authorization is scoped to the preview inputs that generated
+          // it; a different mode, category set, choice set or authority is a
+          // different approval.
+          const authorization = freshApprovalAuthorization;
+          const scoped = authorization !== null
+            && authorization.mode === mode
+            && JSON.stringify(authorization.categories ?? null) === JSON.stringify(categories ?? null)
+            && JSON.stringify(authorization.choices ?? []) === JSON.stringify(savedChoices)
+            && authorization.authority === authority;
+          if (!scoped) {
+            freshApprovalAuthorization = null;
+            return staleResult('apply', 'fresh-approval-required', {
+              message: '预览输入已变化，请重新预览后再应用。',
+            });
+          }
+        }
 
         const prepared = await prepare({ mode, categories, choices: savedChoices, firstJoinAuthority: authority, state, bind: true });
         if (prepared.blocked) {
@@ -1620,7 +1656,7 @@ export function createSyncEngine(ports = {}) {
           }
           const migrationBlocked = await desktopEffectGuard();
           if (migrationBlocked) return { ...migrationBlocked, operation: 'apply' };
-          return await executePlan({
+          const migrationResult = await executePlan({
             operation: 'apply',
             state,
             settings,
@@ -1633,7 +1669,12 @@ export function createSyncEngine(ports = {}) {
             authority,
             choices: savedChoices,
             forceRemotePublish: true,
+            consumeFreshApproval,
           });
+          if (consumeFreshApproval && (migrationResult.status === 'applied' || migrationResult.status === 'noop')) {
+            freshApprovalAuthorization = null;
+          }
+          return migrationResult;
         }
         if (!confirmed) {
           return {
@@ -1664,6 +1705,10 @@ export function createSyncEngine(ports = {}) {
           if (released.size > 0) state.fieldOverrides = (state.fieldOverrides ?? []).filter((entry) => !released.has(entry.key));
           state.settings = settings;
           lastPreview = null;
+          if (consumeFreshApproval) {
+            state.freshApproval = null;
+            freshApprovalAuthorization = null;
+          }
           const result = {
             status: 'noop',
             operation: 'apply',
@@ -1729,10 +1774,10 @@ export function createSyncEngine(ports = {}) {
           categories,
           authority,
           choices: [...savedChoices, ...extraChoices],
+          consumeFreshApproval,
         });
-        if (state.freshApproval && (result.status === 'applied' || result.status === 'noop')) {
-          state.freshApproval = null;
-          await writeState(state);
+        if (consumeFreshApproval && (result.status === 'applied' || result.status === 'noop')) {
+          freshApprovalAuthorization = null;
         }
         return result;
       } catch (error) {
@@ -1741,7 +1786,7 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
-  async function executePlan({ operation, state, settings, planObject, context, saved, passphrase, mode, categories, authority, choices, forceRemotePublish = false }) {
+  async function executePlan({ operation, state, settings, planObject, context, saved, passphrase, mode, categories, authority, choices, forceRemotePublish = false, consumeFreshApproval = false }) {
     const localActions = localActionsOf(planObject);
     const replacement = replacementOf(planObject, localActions);
     const remoteMutations = planObject.items.filter((entry) => REMOTE_MUTATING.has(entry.action));
@@ -2209,6 +2254,9 @@ export function createSyncEngine(ports = {}) {
       transaction: localApplied.transaction ?? null,
       plan: sanitizePlan(planObject),
     };
+    // A confirmed explicit approval consumes the gate in the same durable
+    // write that records the completion, base and undo.
+    if (consumeFreshApproval) state.freshApproval = null;
     recordResult(state, result);
     await writeState(state);
     return result;
@@ -2397,7 +2445,16 @@ export function createSyncEngine(ports = {}) {
    * local write must come from a newly generated explicit preview and
    * approval. Automatic ticks and follower pulls may preview but must not
    * consume this state.
+   *
+   * The durable marker only says that a fresh approval is required. The
+   * authorization itself is the preview generated in this process: preview is
+   * read-only and must not rewrite coordinator.json, so its evidence lives in
+   * memory and is bound to this gate's unique id and to the exact preview
+   * inputs. A rebuilt coordinator starts without it and asks for a new
+   * preview.
    */
+  let freshApprovalAuthorization = null;
+
   function freshApprovalOf(state) {
     const gate = state?.freshApproval;
     return gate && typeof gate === 'object' && !Array.isArray(gate) ? gate : null;
@@ -2405,14 +2462,13 @@ export function createSyncEngine(ports = {}) {
 
   function armFreshApproval(state, op) {
     state.freshApproval = {
+      id: `gate-${randomUUID()}`,
       scope: 'apply',
       reason: 'publication-unresolved',
       at: nowIso(now),
       operationId: typeof op?.id === 'string' ? op.id : null,
       planRevision: typeof op?.planRevision === 'string' ? op.planRevision : null,
       targetRevision: typeof op?.target?.revisionId === 'string' ? op.target.revisionId : null,
-      previewedRevision: null,
-      previewedAt: null,
     };
   }
 
@@ -2864,7 +2920,10 @@ export function createSyncEngine(ports = {}) {
       return { status: 'unknown', reason: 'reconcile-read-failed' };
     }
     if (current.invalid) {
-      return { status: 'failed', error: new SyncError('head-invalid', '服务器同步指针在提交后变为无效。') };
+      // A malformed read back is not proof that the publication never
+      // happened. Keep the candidate and the record so a later read - or an
+      // explicit repair with its own validation - can decide.
+      return { status: 'unknown', reason: 'head-invalid' };
     }
     if (current.head?.revision === revisionId) {
       // The same conservative boundary as the restarted recovery: without a
