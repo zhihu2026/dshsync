@@ -41,11 +41,13 @@ const lockfileText = [
 
 const lockPath = (fixture) => join(fixture.profileDir, 'pnpm-lock.yaml')
 
-test('a file reference to the same target matches in relative and absolute form', () => {
+test('a file reference to the same target matches in relative and absolute form only for an approved transition', () => {
   const relative = 'packages:\n\n  dsh-new-bundle@file:./new-2.0.0.tgz:\n    resolution: {tarball: file:./new-2.0.0.tgz}\n'
   const absolute = relative.replaceAll('file:./new-2.0.0.tgz', 'file:/profile/new-2.0.0.tgz')
   assert.equal(desktopLockfileMatches(relative, absolute, { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }), true)
-  assert.equal(desktopLockfileMatches(relative, absolute, { actualBaseDir: '/profile', expectedBaseDir: '/profile' }), true)
+  // Without an approved dependency transition the lockfile bytes decide.
+  assert.equal(desktopLockfileMatches(relative, absolute, { actualBaseDir: '/profile', expectedBaseDir: '/profile' }), false)
+  assert.equal(desktopLockfileMatches(relative, relative, { actualBaseDir: '/profile', expectedBaseDir: '/profile' }), true)
 })
 
 test('without an approved dependency transition the lockfile bytes must be identical', () => {
@@ -65,6 +67,42 @@ test('an approved dependency transition compares the lockfile by its YAML path',
   assert.equal(desktopLockfileMatches(swapped, lockfileText, { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }), false)
   const moved = lockfileText.replace('  autoInstallPeers: false\n', '').replace('  .:\n', '  .:\n    autoInstallPeers: false\n')
   assert.equal(desktopLockfileMatches(moved, lockfileText, { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }), false)
+})
+
+test('a pnpm peer dependency sequence is a genuine lockfile shape', () => {
+  const peer = [
+    "lockfileVersion: '9.0'",
+    '',
+    'settings:',
+    '  autoInstallPeers: false',
+    '',
+    'snapshots:',
+    '',
+    '  peer-top@1.0.0(peer-provider@1.0.0):',
+    '    dependencies:',
+    '      peer-alias: peer-consumer@1.0.0(peer-provider@1.0.0)',
+    '    transitivePeerDependencies:',
+    '      - peer-provider',
+    '',
+  ].join('\n')
+  const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
+  assert.equal(desktopLockfileMatches(peer, peer, options), true)
+  const other = peer.replace('      - peer-provider', '      - other-provider')
+  assert.equal(desktopLockfileMatches(other, peer, options), false)
+  // The same sequence under another snapshot is a different association.
+  const moved = peer.replace('    transitivePeerDependencies:\n      - peer-provider\n', '').replace(
+    '  peer-consumer@1.0.0(peer-provider@1.0.0):\n',
+    '  peer-consumer@1.0.0(peer-provider@1.0.0):\n    transitivePeerDependencies:\n      - peer-provider\n',
+  )
+  assert.notEqual(moved, peer)
+  assert.equal(desktopLockfileMatches(moved, peer, options), false)
+})
+
+test('a malformed lockfile never matches, not even against itself', () => {
+  const malformed = lockfileText.replace('  autoInstallPeers: false', '   autoInstallPeers: false')
+  const options = { actualBaseDir: '/profile', expectedBaseDir: '/profile', dependencyTransitionApproved: true }
+  assert.equal(desktopLockfileMatches(malformed, lockfileText, options), false)
+  assert.equal(desktopLockfileMatches(malformed, malformed, options), false)
 })
 
 async function installRequest(fixture, revision) {
