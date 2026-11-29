@@ -1253,3 +1253,37 @@ reviewer-y 针对 tip `95a2729` 报告一个 P1：门的授权校验包含分类
 - 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 37 条）：**325/325，0 跳过**。
 - 真实 M7 定向：reviewer-y `independent-y.mjs` **4/4**，reviewer-x `independent-x.mjs` **12/12**。
 - `git diff --check` 干净。
+
+## R40（reviewer-z r1：连续未知发布不得缩小审批门的分类范围）证据
+
+reviewer-z 针对 tip `58835bc` 报告一个 P1：第一次未知混合发布建立 `freshApproval.categories=['instruction']`；用户只批准技能分类做了一次混合应用，该次 CAS 也丢回执；重启恢复时 `armFreshApproval` 无条件重写门，范围变成 `['skill']`；再重启即可用技能批准清门，随后普通的 `pollOnce()` 在未批准指令的情况下真实写入 `AGENTS.md`。即时与重启两个未知终态都走同一个赋值函数，都会缩小旧范围。
+
+### 精确 RED
+
+- 精确 `58835bc` 引擎 + R40 新 m35（41 条）：**37 通过 / 4 失败**——失败恰为 2 个新场景 × 2 种写模式：第二次未知混合发布不得缩小门范围、无分类证据的历史门使新门保持全量。
+- reviewer-z 的真实 M7 脚本 `/tmp/dshsync-m6-review-z.uFnKgn/m7/test/sync/independent-z.mjs`：评审记录 **0/2**，修复后 **2/2**。
+- reviewer-z 的精确 M10/公开 facade 脚本 `/tmp/dshsync-m6-review-z.uFnKgn/pinned/test/sync/independent-z-m10.mjs`：评审记录 **0/2**，修复后 **2/2**。
+- reviewer-x 的 R38 脚本仍 **12/12**、reviewer-y 的 R39 脚本仍 **4/4**（无回归）。
+
+### 修复
+
+`armFreshApproval` 建立新门时：
+
+1. 读取旧门仍需要的分类（`requiredFreshApprovalCategories`，历史无证据/格式异常按全量 `instruction/plugin/skill` 保守回退）；
+2. 取新操作受影响分类（`relevantFreshApprovalCategories`，取不到时全量）；
+3. **两者取并集并排序**写入新门，因此范围只能累积、不能缩小；
+4. 轮换新 `id` 并清空进程内 `freshApprovalAuthorization`，旧授权不可能用于新门。
+
+即时 `executePlan` 终态与重启 `recover` 终态共用这一个函数，重复的部分批准与多次重启都遵守同一累积规则；已知的全范围显式成功仍在完成/base/undo 的同一次落盘中原子清门。
+
+### 新增用例（`test/sync/m35-unknown-outcome.harness.mjs`，两种写模式）
+
+- 第一次未知混合发布后门为 `['instruction']`；制造技能双向分歧并让技能混合发布也丢回执；恢复后新门 id 轮换、分类为 `['instruction','skill']`。技能分类的显式应用可以成功（writer 1 次），但指令文件保持 `shared base`、门保留；重建后的 `automaticTick`/`followOnce` 仍拒绝；最后一次全范围批准成功并把指令拉取为 `pull server edit` 后才清门。
+- 旧门缺少 `categories` 时，新的技能未知发布得到全量 `['instruction','plugin','skill']` 门；技能批准不能清门，定时仍拒绝。
+
+### 最终结果
+
+- 直接套件 `node --test test/sync/*.test.mjs`：**103/103，0 跳过**。
+- 隔离套件（默认 pin = M13 正式合并 `5c240a4`，M10 `f727960`，m35 共 41 条）：**329/329，0 跳过**。
+- 真实 M7 定向：reviewer-z `independent-z.mjs` **2/2**、`independent-z-m10.mjs` **2/2**、reviewer-y **4/4**、reviewer-x **12/12**。
+- `git diff --check` 干净。

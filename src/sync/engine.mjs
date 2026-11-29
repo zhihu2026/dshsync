@@ -2511,6 +2511,16 @@ export function createSyncEngine(ports = {}) {
   }
 
   function armFreshApproval(state, op) {
+    // A new gate can never shrink the outstanding scope: every category an
+    // earlier gate still requires stays required, and a historical gate
+    // without scope evidence is conservatively full. The new operation's own
+    // affected categories are added on top.
+    const previous = freshApprovalOf(state);
+    const carried = previous === null ? [] : requiredFreshApprovalCategories(previous);
+    const affected = relevantFreshApprovalCategories(op) ?? [...FULL_CATEGORIES];
+    const categories = [...new Set([...carried, ...affected])]
+      .filter((category) => FULL_CATEGORIES.includes(category))
+      .sort();
     state.freshApproval = {
       id: `gate-${randomUUID()}`,
       scope: 'apply',
@@ -2519,8 +2529,11 @@ export function createSyncEngine(ports = {}) {
       operationId: typeof op?.id === 'string' ? op.id : null,
       planRevision: typeof op?.planRevision === 'string' ? op.planRevision : null,
       targetRevision: typeof op?.target?.revisionId === 'string' ? op.target.revisionId : null,
-      categories: relevantFreshApprovalCategories(op),
+      categories,
     };
+    // A preview authorization belongs to the gate it was generated under; the
+    // rotated gate id means it can never be reused for this one.
+    freshApprovalAuthorization = null;
   }
 
   /**

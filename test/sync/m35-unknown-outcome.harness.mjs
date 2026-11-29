@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createSyncEngine } from '../../src/sync/engine.mjs';
 import { createVaultStore } from '../../src/vault/index.mjs';
@@ -776,5 +776,101 @@ for (const transport of ['etag', 'lock']) {
     assert.match(full.status, /^(applied|noop)$/, JSON.stringify(full));
     assert.equal((await f.state.read()).freshApproval, null);
     assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+  });
+}
+
+async function publishSkillDivergence(f) {
+  const skillDir = join(f.files.agentsHome, 'skills');
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, 'workstation.md'), '# Workstation skill\n');
+  const prior = await f.world.readRemoteItems() ?? await f.port.capture();
+  const { item, blob } = fileItem('skill', 'agents-home', 'server.md', '# Server skill\n');
+  const blobs = new Map(prior.snapshot?.blobs ?? prior.blobs);
+  blobs.set(item.value.contentDigest, blob);
+  assert.equal((await f.world.publishDirect({ items: [...prior.items, item], blobs })).status, 'applied');
+}
+
+async function loseNextMixedReply(f, engine, preview) {
+  let lost = 0;
+  f.world.server.faults.onRequest = ({ method, path }) => {
+    if (path !== f.filePath) return undefined;
+    if (method === 'PUT') { lost += 1; return { dropAfter: true }; }
+    if (method === 'GET' && lost > 0) return { status: 503 };
+    return undefined;
+  };
+  let outcome;
+  try {
+    outcome = await engine.apply({ revision: preview.observation.planRevision, choices: [], confirmFirstPull: true });
+  } finally {
+    f.world.server.faults.onRequest = null;
+  }
+  assert.equal(lost, 1);
+  return outcome;
+}
+
+for (const transport of ['etag', 'lock']) {
+  test(`${transport}: a second uncorrelated mixed publish cannot shrink the gate scope`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const firstGate = (await f.state.read()).freshApproval;
+    assert.deepEqual(firstGate.categories, ['instruction']);
+
+    await publishSkillDivergence(f);
+    const second = await reopen(f);
+    const skillPreview = await second.preview({ categories: ['skill'] });
+    assert.equal(skillPreview.status, 'ready', JSON.stringify(skillPreview));
+    assert.deepEqual(skillPreview.observation.categories, ['skill']);
+    assert.equal(skillPreview.plan.summary.pull, 1);
+    assert.equal(skillPreview.plan.summary.push, 1);
+    assert.equal((await loseNextMixedReply(f, second, skillPreview)).status, 'unknown');
+    assert.equal(f.calls(), 0);
+    assert.equal((await (await reopen(f)).recover()).code, 'publication-unresolved');
+    const secondGate = (await f.state.read()).freshApproval;
+    assert.notEqual(secondGate.id, firstGate.id, 'the gate identity rotates');
+    assert.deepEqual(secondGate.categories, ['instruction', 'skill'], 'the new gate unions the old unapproved scope');
+
+    // A fresh skills-only approval may apply its own scope, but it cannot
+    // consume the instruction scope the older gate still required.
+    const third = await reopen(f);
+    const approved = await third.preview({ categories: ['skill'] });
+    assert.equal(approved.status, 'ready', JSON.stringify(approved));
+    const applied = await third.apply({ revision: approved.observation.planRevision, choices: [], confirmFirstPull: true });
+    assert.equal(applied.status, 'applied', JSON.stringify(applied));
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'shared base\n', 'the instruction write stays unapproved');
+    assert.equal(f.calls(), 1, 'only the approved skill writer ran');
+    assert.ok((await f.state.read()).freshApproval, 'the gate keeps the instruction scope');
+    assert.equal((await (await reopen(f)).automaticTick()).code, 'fresh-approval-required');
+    assert.equal((await (await reopen(f)).followOnce()).code, 'fresh-approval-required');
+    assert.equal(f.calls(), 1);
+
+    const full = await f.applyPull(await reopen(f));
+    assert.match(full.status, /^(applied|noop)$/, JSON.stringify(full));
+    assert.equal(await readFile(f.pullFile, 'utf8'), 'pull server edit\n');
+    assert.equal((await f.state.read()).freshApproval, null);
+  });
+
+  test(`${transport}: an older gate without scope evidence makes the new gate full scope`, async (t) => {
+    const f = await prepare(t, transport, false);
+    await leaveFreshApprovalGate(f);
+    const statePath = join(f.directory, 'coordinator.json');
+    const raw = JSON.parse(await readFile(statePath, 'utf8'));
+    raw.freshApproval = { id: raw.freshApproval.id, scope: 'apply', reason: raw.freshApproval.reason };
+    await writeFile(statePath, `${JSON.stringify(raw, null, 2)}\n`);
+
+    await publishSkillDivergence(f);
+    const second = await reopen(f);
+    const skillPreview = await second.preview({ categories: ['skill'] });
+    assert.equal(skillPreview.status, 'ready', JSON.stringify(skillPreview));
+    assert.equal((await loseNextMixedReply(f, second, skillPreview)).status, 'unknown');
+    assert.equal((await (await reopen(f)).recover()).code, 'publication-unresolved');
+    const gate = (await f.state.read()).freshApproval;
+    assert.deepEqual(gate.categories, ['instruction', 'plugin', 'skill'], 'a gate without scope evidence stays conservative');
+    assert.notEqual(gate.id, raw.freshApproval.id);
+
+    const third = await reopen(f);
+    const approved = await third.preview({ categories: ['skill'] });
+    assert.match((await third.apply({ revision: approved.observation.planRevision, choices: [], confirmFirstPull: true })).status, /^(applied|noop)$/);
+    assert.ok((await f.state.read()).freshApproval, 'the full scope is still required');
+    assert.equal((await (await reopen(f)).automaticTick()).code, 'fresh-approval-required');
   });
 }
