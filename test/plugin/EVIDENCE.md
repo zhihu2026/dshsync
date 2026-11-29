@@ -1854,3 +1854,51 @@ disposable merged-M11 cadence proof runs green against the **extracted**
 package.
 
 No integration defect was found, so no product code was changed.
+
+## 38. Exact-tip build for the two-window acceptance
+
+At tip `e60d6b` on merged M6/M13 main `e35cc49f5206e53a3a56b4b5511778006953e019`,
+built with a plain `npm pack` from the worktree commit (no assembler).
+
+**Artifact.** `/Users/orion/Documents/AI项目/同步/.tower/artifacts/dshsync-0.1.0-rc.1-e60d6be.tgz`
+(identical copy inside the worktree at `.artifact-candidates/`, git-ignored via
+`*.tgz`; the `.tower/artifacts/` copy sits outside the worktree so it survives
+worktree cleanup). SHA-256
+`c8cc5bcbf58c975a1f1ab5eadaffd48037cffe53090774c2bfb34019d574d221`,
+467,487 bytes, 173 entries. The filename is distinct from the old rc.1
+artifact; the package's internal version stays the normal `0.1.0-rc.1`.
+
+**Whole suite on the exact source:** `node --test 'test/*/*.test.mjs'` →
+**1444 tests: 1441 pass, 0 fail, 3 skipped**. The 3 skips are the stock-Apache
+env-gated cases (`DSHSYNC_APACHE_DAV_URL`): the mod_dav lock/stale-preview
+case, the damaged referenced-revision repair case, and the weak-ETag CAS case.
+No required case was excluded.
+
+**`npm run pack:check`** → 173 entries, no bundled dependencies.
+
+**Extraction verification on this artifact:** 173 entries; vendor 78
+(`src/desktop/vendor/yaml/` with `LICENSE`, `NOTICE.md`, `dist/index.js`,
+`util.js`, `package.json`, and no new `yaml` dependency); native helper
+`src/snapshot/native/anchor-read` at mode **0755**, universal x86_64+arm64,
+`verify-native.sh` passing (`anchor-read`
+`6d67bc3206e9273e0e17a938848bb72cbb85a5428ad3e9e7c9ce0f185f3f59a5`,
+`anchor_read.c`
+`85b5285d0b6151e8cefbcef0c5c040a306f2f5886813750be1b84b6926cc1c21`); every
+URL-loaded sibling module present; **29** owner routes with
+`provisionWebDavCollection` and all **10** backup routes; the plugin's runtime
+sibling loads resolve from the extracted package (`../backup`, `../vault`
+available, `../sync` coordinator loads positively); the packaged sync approval
+guard green through the real service fixture (sync suite 103, sync harnesses
+205, the unknown-outcome/approval-guard harness 41); no leaked `test/`,
+`.tower/`, `node_modules/`, `*.tgz`, `.env` or `.credentials` entries.
+
+**One packaging assertion added** (nothing else changed):
+`test/plugin/pack.test.mjs` now asserts that the pack keeps every URL-loaded
+runtime module, the native helper's 0755 mode with its `BUILD.sha256`, and the
+vendored parser with its licence and notice. Each would otherwise break the
+package only when it starts. The mode assertion was verified to fail when the
+expected mode is changed.
+
+The real two-window UI acceptance is the tower's and M8's to run on this
+bundle; this mission did not install, mount, launch, quit or restart anything,
+and touched no real profile, credential, Docker or WebDAV service.
