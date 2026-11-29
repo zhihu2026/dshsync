@@ -5546,7 +5546,10 @@ export function createSyncEngine(ports = {}) {
               planObject: { items: op.localActions ?? [], categories: op.categories, excluded: (op.excludedKeys ?? []).map((key) => ({ key })) },
               context: { local },
               expectedAfterDigest: op.expectedAfterDigest,
-              remotePublished: !localOnlyRecovery,
+              // A follower pull has no remote publication of its own. Only
+              // an operation carrying its candidate/committed revision may
+              // classify a local rejection as a remote-committed fence.
+              remotePublished: Boolean(op.target?.revisionId || op.committed?.revision),
               headForBase: {
                 revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null,
                 generation: op.committed?.generation ?? op.remoteBefore?.generation ?? op.approvedHead?.generation ?? null,
