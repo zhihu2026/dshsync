@@ -1,0 +1,19 @@
+{
+  "name": "yaml",
+  "version": "2.9.1",
+  "description": "Vendored copy of the yaml package, used to validate the pnpm lockfile structure.",
+  "license": "ISC",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "node": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./util": "./util.js"
+  },
+  "engines": {
+    "node": ">= 14.6"
+  }
+}

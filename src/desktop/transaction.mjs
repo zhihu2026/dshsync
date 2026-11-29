@@ -1,13 +1,14 @@
 // Desktop profile transactions: preflight, exact staged install, anchored
 // writes, load verification, rollback, durable recovery and local undo.
 import { createHash } from 'node:crypto'
-import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
+import { chmod, cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join, normalize, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
 import { clearStaleDesktopLock, inspectTarget, withProfileLock } from './locks.mjs'
 import { applyManifestText, parseManifest, undoManifestText } from './manifest.mjs'
+import { parseAllDocuments } from './vendor/yaml/dist/index.js'
 import { normalizeSource, verifyPackageAction } from './provenance.mjs'
 import { stageInstall } from './stage.mjs'
 import { verifyReleaseToolchain } from './toolchain.mjs'
@@ -326,128 +327,56 @@ function normalizeLockfileFileReferences(text, baseDir) {
   })
 }
 
-function lockfileIndent(line) {
-  const leading = line.slice(0, line.length - line.trimStart().length)
-  // YAML forbids a tab in the indentation; a tab that counts as one column
-  // would let a malformed document pass as a well-formed one.
-  if (leading.includes('\t')) return undefined
-  return leading.length
-}
-
-function skipLockfileBlank(lines, cursor) {
-  while (cursor.index < lines.length) {
-    const trimmed = lines[cursor.index].trim()
-    if (trimmed === '' || trimmed.startsWith('#')) { cursor.index += 1; continue }
-    return
-  }
-}
-
-function parseLockfileEntry(trimmed) {
-  if (trimmed.endsWith(':')) {
-    const key = trimmed.slice(0, -1).trim()
-    return key === '' ? undefined : { key }
-  }
-  const separator = trimmed.indexOf(': ')
-  if (separator === -1) return undefined
-  const key = trimmed.slice(0, separator).trim()
-  const value = trimmed.slice(separator + 2).trim()
-  if (key === '') return undefined
-  // An empty flow collection is a mapping or a sequence, not a scalar.
-  if (value === '{}') return { key, flow: 'map' }
-  if (value === '[]') return { key, flow: 'seq' }
-  return { key, value }
-}
-
 /**
- * Parse one block mapping whose keys sit at exactly `indent`. A sibling at a
- * different indentation, a duplicate key or an unreadable line makes the
- * document malformed, and a malformed lockfile is never a valid after-image.
- */
-function parseLockfileMapping(lines, cursor, indent, baseDir) {
-  const children = new Map()
-  while (true) {
-    skipLockfileBlank(lines, cursor)
-    if (cursor.index >= lines.length) break
-    const line = lines[cursor.index]
-    const lineIndent = lockfileIndent(line)
-    if (lineIndent === undefined) return undefined
-    if (lineIndent < indent) break
-    if (lineIndent > indent) return undefined
-    const trimmed = line.trim()
-    if (trimmed.startsWith('-')) return undefined
-    const entry = parseLockfileEntry(trimmed)
-    if (entry === undefined) return undefined
-    const key = normalizeLockfileFileReferences(entry.key, baseDir)
-    if (children.has(key)) return undefined
-    cursor.index += 1
-    if (entry.flow === 'map') { children.set(key, { kind: 'map', children: new Map() }); continue }
-    if (entry.flow === 'seq') { children.set(key, { kind: 'seq', items: [] }); continue }
-    if (entry.value !== undefined) {
-      children.set(key, { kind: 'scalar', value: normalizeLockfileFileReferences(entry.value, baseDir) })
-      continue
-    }
-    const child = parseLockfileChild(lines, cursor, indent, baseDir)
-    if (child === undefined) return undefined
-    children.set(key, child)
-  }
-  return { kind: 'map', children }
-}
-
-function parseLockfileChild(lines, cursor, parentIndent, baseDir) {
-  skipLockfileBlank(lines, cursor)
-  if (cursor.index >= lines.length) return { kind: 'map', children: new Map() }
-  const line = lines[cursor.index]
-  const lineIndent = lockfileIndent(line)
-  if (lineIndent === undefined) return undefined
-  const trimmed = line.trim()
-  // A sequence entry needs the YAML indicator "- "; "-name" is a plain scalar.
-  if (trimmed.startsWith('- ')) {
-    const items = []
-    while (true) {
-      skipLockfileBlank(lines, cursor)
-      if (cursor.index >= lines.length) break
-      const itemLine = lines[cursor.index]
-      const itemIndent = lockfileIndent(itemLine)
-      if (itemIndent === undefined) return undefined
-      const itemText = itemLine.trim()
-      if (itemIndent !== lineIndent || !itemText.startsWith('- ')) break
-      const item = itemText.slice(2).trim()
-      // A nested structure inside a sequence is not a shape pnpm writes.
-      if (item === '' || item.includes(': ')) return undefined
-      items.push(normalizeLockfileFileReferences(item, baseDir))
-      cursor.index += 1
-    }
-    return { kind: 'seq', items }
-  }
-  // A block value is either empty or nested deeper than the key that owns it.
-  if (lineIndent <= parentIndent) return { kind: 'map', children: new Map() }
-  return parseLockfileMapping(lines, cursor, lineIndent, baseDir)
-}
-
-/**
- * Parse the pnpm lockfile into its YAML path tree: every mapping key becomes a
- * child of the block that owns it and a sequence becomes the list under its
- * key. The tree keeps the full key/value hierarchy, so a re-ordered map entry
- * keeps its path while an entry that moved to another parent does not.
+ * Parse a pnpm lockfile into the structure the comparison needs. The vendored
+ * `yaml` parser decides what a document means: a tab in the indentation, an
+ * outdented sequence entry, a duplicate key or a second document makes the
+ * document invalid, and an invalid document never matches.
  */
 function parseLockfileTree(text, baseDir) {
-  const lines = text.split('\n')
-  const cursor = { index: 0 }
-  const root = parseLockfileMapping(lines, cursor, 0, baseDir)
-  if (root === undefined) return undefined
-  skipLockfileBlank(lines, cursor)
-  if (cursor.index < lines.length) return undefined
-  return root
+  if (typeof text !== 'string' || text.length === 0) return undefined
+  let documents
+  try {
+    documents = parseAllDocuments(text, { strict: true, uniqueKeys: true })
+  } catch { return undefined }
+  if (documents.length !== 1) return undefined
+  const document = documents[0]
+  if (document.errors.length > 0 || document.warnings.length > 0) return undefined
+  let value
+  try { value = document.toJS({ maxAliasCount: 100 }) } catch { return undefined }
+  return lockfileNode(value, baseDir)
+}
+
+function lockfileNode(value, baseDir) {
+  if (Array.isArray(value)) {
+    return { kind: 'seq', items: value.map((item) => lockfileNode(item, baseDir)) }
+  }
+  if (isPlainObject(value)) {
+    const children = new Map()
+    for (const [key, child] of Object.entries(value)) {
+      const normalized = normalizeLockfileFileReferences(key, baseDir)
+      if (children.has(normalized)) return undefined
+      const node = lockfileNode(child, baseDir)
+      if (node === undefined) return undefined
+      children.set(normalized, node)
+    }
+    return { kind: 'map', children }
+  }
+  if (value === null) return { kind: 'null' }
+  if (typeof value === 'string') return { kind: 'scalar', value: normalizeLockfileFileReferences(value, baseDir) }
+  if (typeof value === 'number' || typeof value === 'boolean') return { kind: 'scalar', value: String(value) }
+  return undefined
 }
 
 function lockfileTreesMatch(left, right) {
   if (left.kind !== right.kind) return false
+  if (left.kind === 'null') return true
   if (left.kind === 'scalar') return left.value === right.value
   if (left.kind === 'seq') {
     if (left.items.length !== right.items.length) return false
-    const items = [...left.items].sort()
-    const others = [...right.items].sort()
-    return items.every((item, index) => item === others[index])
+    const items = [...left.items].sort((a, b) => lockfileNodeKey(a).localeCompare(lockfileNodeKey(b)))
+    const others = [...right.items].sort((a, b) => lockfileNodeKey(a).localeCompare(lockfileNodeKey(b)))
+    return items.every((item, index) => lockfileTreesMatch(item, others[index]))
   }
   if (left.children.size !== right.children.size) return false
   for (const [key, node] of left.children) {
@@ -456,6 +385,13 @@ function lockfileTreesMatch(left, right) {
     if (!lockfileTreesMatch(node, other)) return false
   }
   return true
+}
+
+function lockfileNodeKey(node) {
+  if (node.kind === 'scalar') return node.value
+  if (node.kind === 'null') return 'null'
+  if (node.kind === 'seq') return `seq(${node.items.map(lockfileNodeKey).join(',')})`
+  return `map(${[...node.children.keys()].sort().join(',')})`
 }
 
 /**
@@ -530,10 +466,17 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
   } catch { return false }
 }
 
-function controlModesMatch(actualModes, expectedModes, { allowLockfile = false } = {}) {
-  return PROFILE_FILES.every((name) => allowLockfile && name === 'pnpm-lock.yaml'
-    ? actualModes[name] === undefined || expectedModes[name] === undefined || actualModes[name] === expectedModes[name]
-    : actualModes[name] === expectedModes[name])
+function controlModesMatch(actualModes, expectedModes, { allowLockfile = false, createdLockfileMode } = {}) {
+  return PROFILE_FILES.every((name) => {
+    if (!allowLockfile || name !== 'pnpm-lock.yaml') return actualModes[name] === expectedModes[name]
+    // An existing lockfile keeps its mode; one the transaction created carries
+    // the mode the approved write produced.
+    if (expectedModes[name] === undefined) {
+      if (actualModes[name] === undefined) return true
+      return createdLockfileMode === undefined || actualModes[name] === createdLockfileMode
+    }
+    return actualModes[name] === expectedModes[name]
+  })
 }
 
 function filesDigest(files) {
@@ -2596,6 +2539,7 @@ export function createDesktopTransaction(options = {}) {
       return { ok: false, status: 'rejected', code: 'plan-mismatch', refusals: [refusal('plan-mismatch', 'the local profile changed during staging')], targetUntouched: true }
     }
     if (typeof staging.lockfileText === 'string') plan.stagedLockfileText = staging.lockfileText
+    if (typeof staging.lockfileMode === 'number') plan.stagedLockfileMode = staging.lockfileMode
     const freshInventory = await host.inventory()
     for (const action of request.packages.actions) {
       const fresh = verifyPackageAction(action, { inventory: freshInventory, target: request.target, expectedVersion: request.dshVersion })
@@ -2985,7 +2929,7 @@ export function createDesktopTransaction(options = {}) {
     if (restarted.length > 0) {
       const restartControl = await readStateFiles(profileDir)
       if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
-        || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
+        || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
         return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
       }
       journal.after = { ...(journal.after ?? {}), files: restartControl.files, digest: restartControl.digest, modes: restartControl.modes, inventory: plan.expectedProof }
@@ -3024,7 +2968,7 @@ export function createDesktopTransaction(options = {}) {
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
             if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
-              || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
+              || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
               return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
             }
@@ -3056,7 +3000,7 @@ export function createDesktopTransaction(options = {}) {
     }
     const finalControl = await readStateFiles(profileDir)
     const finalControlMatches = controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
-    const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
+    const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })
     if (!finalControlMatches || !finalModesMatch) {
       failedCompletionVerification(verification, 'control-independent-edit')
       return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected; the Host inverse was not invoked')
@@ -3074,6 +3018,14 @@ export function createDesktopTransaction(options = {}) {
     await deleteJournal(profileDir)
     await clearCommittedBackups(transactionId)
     return { ok: true, status: 'committed', transactionId, verification, application: { application: 'applied' }, evidence }
+  }
+
+  async function holdInverse(journal, message) {
+    await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: message })
+    return {
+      ok: false, status: 'rollback-failed', code: 'control-file-independent-edit', message,
+      previousUsable: false, preserved: true,
+    }
   }
 
   function liveFailure(code, rolled, extra = {}) {
@@ -3101,10 +3053,24 @@ export function createDesktopTransaction(options = {}) {
    * the bytes on disk must still be one of those states.
    */
   function approvedLockfileStates(journal, plan) {
-    const states = [journal.before?.files?.['pnpm-lock.yaml']]
-    if (typeof plan?.stagedLockfileText === 'string') states.push(plan.stagedLockfileText)
+    const states = []
+    const beforeLock = journal.before?.files?.['pnpm-lock.yaml']
+    const beforeMode = journal.before?.modes?.['pnpm-lock.yaml']
+    if (beforeLock !== undefined) {
+      states.push({ bytes: beforeLock, mode: beforeMode })
+    } else {
+      // The lockfile did not exist; its absence is a recorded state too.
+      states.push({ bytes: undefined, mode: undefined })
+    }
+    if (typeof plan?.stagedLockfileText === 'string') {
+      // A lockfile the transaction creates carries the mode the package
+      // manager produced for it; an existing one keeps its recorded mode.
+      states.push({ bytes: plan.stagedLockfileText, mode: beforeMode === undefined ? plan.stagedLockfileMode : undefined })
+    }
     const afterLock = journal.after?.files?.['pnpm-lock.yaml']
-    if (typeof afterLock === 'string') states.push(afterLock)
+    if (typeof afterLock === 'string') {
+      states.push({ bytes: afterLock, mode: journal.after?.modes?.['pnpm-lock.yaml'] })
+    }
     return states
   }
 
@@ -3117,6 +3083,7 @@ export function createDesktopTransaction(options = {}) {
     const effects = journal.effects?.dependencies ?? []
     if (effects.length === 0) return []
     const beforeLock = journal.before?.files?.['pnpm-lock.yaml']
+    const beforeWorkspace = journal.before?.files?.['pnpm-workspace.yaml']
     const beforeManifest = journal.before?.files?.['package.json'] ?? ''
     const steps = []
     let installs = []
@@ -3146,13 +3113,25 @@ export function createDesktopTransaction(options = {}) {
         installPlans: step.installs, removePlans: step.removals, managedNames: [], requestedOrder: null,
       })
       if (manifest.ok === false) continue
-      const staged = await stageInstall({
-        profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
-        installPlans: step.installs, removePlans: step.removals, manifestText: manifest.text,
-        requestedApprovals: step.approvals, baseLockfileText: beforeLock,
-      })
-      if (staged.ok === false || typeof staged.lockfileText !== 'string') continue
-      states.push(staged.lockfileText)
+      let staged
+      try {
+        staged = await stageInstall({
+          profileDir, stageRoot, pnpmPath: release.pnpmPath, runner, fingerprintPackage, timeoutMs,
+          installPlans: step.installs, removePlans: step.removals, manifestText: manifest.text,
+          requestedApprovals: step.approvals,
+          // The stage inputs are the approved before-image, including an
+          // explicit absence: the live profile is never read back here.
+          baseLockfileText: beforeLock, baseLockfileProvided: true,
+          baseWorkspaceText: beforeWorkspace, baseWorkspaceProvided: true,
+        })
+      } catch (error) {
+        return { failed: `the intermediate lockfile evidence could not be staged: ${String(error.message ?? error)}` }
+      }
+      if (staged.ok === false) return { failed: staged.message ?? 'the intermediate lockfile evidence could not be staged' }
+      if (typeof staged.lockfileText !== 'string') continue
+      // Only a lockfile the transaction creates has a known creation mode; an
+      // existing one keeps the mode its before-image recorded.
+      states.push({ bytes: staged.lockfileText, mode: beforeLock === undefined ? staged.lockfileMode : undefined })
     }
     return states
   }
@@ -3171,36 +3150,79 @@ export function createDesktopTransaction(options = {}) {
     let current
     try { current = await readStateFiles(profileDir) } catch { return undefined }
     const currentLock = current.files['pnpm-lock.yaml']
-    const beforeMode = journal.before?.modes?.['pnpm-lock.yaml']
-    if (beforeMode !== undefined && current.modes?.['pnpm-lock.yaml'] !== undefined
-      && current.modes['pnpm-lock.yaml'] !== beforeMode) {
-      return 'the lockfile mode changed outside the approved transaction; the inverse was not invoked'
-    }
+    const currentMode = current.modes?.['pnpm-lock.yaml']
     for (const state of approvedLockfileStates(journal, plan)) {
-      // An absent lockfile is a recorded state too.
-      if (state === undefined) { if (currentLock === undefined) return undefined; continue }
-      if (lockfileBytesMatch(currentLock, state, profileDir)) return undefined
+      if (state.bytes === undefined) { if (currentLock === undefined) return undefined; continue }
+      if (currentLock === undefined) continue
+      if (!lockfileBytesMatch(currentLock, state.bytes, profileDir)) continue
+      // Same bytes, but the permissions have to match the matching image too.
+      if (state.mode !== undefined && currentMode !== state.mode) {
+        return 'the lockfile permissions changed outside the approved transaction; the inverse was not invoked'
+      }
+      return undefined
     }
-    for (const state of await stagedIntermediateLockfiles(journal)) {
-      if (lockfileBytesMatch(currentLock, state, profileDir)) return undefined
+    // Staging the intermediate states runs the package manager; the lockfile
+    // must not have moved while that evidence was prepared.
+    const observed = currentLock
+    const intermediate = await stagedIntermediateLockfiles(journal)
+    if (intermediate.failed !== undefined) {
+      return 'the intermediate lockfile evidence could not be staged; the inverse was not invoked'
+    }
+    for (const state of intermediate) {
+      if (state.bytes === undefined) continue
+      if (!lockfileBytesMatch(observed, state.bytes, profileDir)) continue
+      if (state.mode !== undefined && currentMode !== state.mode) {
+        return 'the lockfile permissions changed outside the approved transaction; the inverse was not invoked'
+      }
+      return undefined
+    }
+    let reread
+    try { reread = await readStateFiles(profileDir) } catch { return undefined }
+    if (reread.files['pnpm-lock.yaml'] !== observed) {
+      return 'the lockfile changed while the rollback evidence was prepared; the inverse was not invoked'
     }
     return 'the lockfile carries an edit the approved transaction did not write; the inverse was not invoked'
   }
 
   async function liveRollback({ journal, plan, beforeInventory, evidence, reason }) {
     const conflict = await independentLockfileEdit(journal, plan)
-    if (conflict !== undefined) {
-      await writeJournal(profileDir, { ...journal, state: 'rollback-failed', rollbackError: conflict })
-      return {
-        ok: false, status: 'rollback-failed', code: 'control-file-independent-edit', message: conflict,
-        previousUsable: false, preserved: true,
-      }
+    if (conflict !== undefined) return await holdInverse(journal, conflict)
+    let approvedStates
+    let approvedControl
+    try {
+      const observed = await readStateFiles(profileDir)
+      approvedControl = { mode: observed.modes?.['pnpm-lock.yaml'] }
+      approvedStates = [
+        ...approvedLockfileStates(journal, plan),
+        ...await stagedIntermediateLockfiles(journal),
+      ]
+    } catch { return await holdInverse(journal, 'the lockfile evidence could not be read before the inverse') }
+    const stillApproved = async () => {
+      try {
+        const current = await readStateFiles(profileDir)
+        const currentLock = current.files['pnpm-lock.yaml']
+        const currentMode = current.modes?.['pnpm-lock.yaml']
+        return approvedStates.some((state) => {
+          if (state.bytes === undefined) return currentLock === undefined
+          if (currentLock === undefined) return false
+          if (!lockfileBytesMatch(currentLock, state.bytes, profileDir)) return false
+          return state.mode === undefined || currentMode === state.mode
+        })
+      } catch { return false }
     }
+    const hold = async () => await holdInverse(journal, 'the lockfile changed before the inverse was invoked')
     const rollbackJournal = { ...journal, state: 'rolling-back', rollbackReason: reason }
     await writeJournal(profileDir, rollbackJournal)
     try {
+      let verifiedBeforeFirstInverse = false
       for (const effect of [...(journal.effects.dependencies ?? [])].reverse()) {
         const slot = effect.slot ?? effect.name
+        if (!verifiedBeforeFirstInverse) {
+          // Re-read after staging and observation, before the first destructive
+          // Host call. Later steps move toward the same approved before-image.
+          if (!(await stillApproved())) return await hold()
+          verifiedBeforeFirstInverse = true
+        }
         let rollbackInventory
         try { rollbackInventory = await host.inventory() } catch { rollbackInventory = undefined }
         const currentIdentity = await diskSlotIdentity(slot, rollbackInventory)
@@ -3317,9 +3339,17 @@ export function createDesktopTransaction(options = {}) {
       const beforeLockfile = journal.before?.files?.['pnpm-lock.yaml']
       const lockfilePath = join(profileDir, 'pnpm-lock.yaml')
       if (typeof beforeLockfile === 'string') {
+        const beforeMode = journal.before?.modes?.['pnpm-lock.yaml'] ?? 0o600
         const currentLockfile = await optionalText(lockfilePath)
-        if (currentLockfile !== beforeLockfile) {
-          await writeFileAtomic(lockfilePath, beforeLockfile, { mode: journal.before?.modes?.['pnpm-lock.yaml'] ?? 0o600 })
+        const currentMode = (await optionalLstat(lockfilePath))?.mode
+        if (currentLockfile !== beforeLockfile || currentMode !== beforeMode) {
+          await writeFileAtomic(lockfilePath, beforeLockfile, { mode: beforeMode })
+          await chmod(lockfilePath, beforeMode)
+        }
+        const restoredText = await optionalText(lockfilePath)
+        const restoredMode = (await optionalLstat(lockfilePath))?.mode & 0o777
+        if (restoredText !== beforeLockfile || restoredMode !== beforeMode) {
+          throw new Error('the restored lockfile does not match the approved before-image')
         }
       } else {
         await rm(lockfilePath, { force: true })
