@@ -2,7 +2,7 @@
 // writes, load verification, rollback, durable recovery and local undo.
 import { createHash } from 'node:crypto'
 import { cp, mkdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, normalize, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { PINNED_RELEASE, TRANSACTION_SCHEMA } from './constants.mjs'
 import { applyPortableWrites, planPortableDeletes, planPortableWrites, portableWriteUnchanged, portableWritesApplied, portableWritesRestored, precheckPortableAfterRestoration, precheckPortableRestoration, restorePortableWrites, restorePortableWritesAfter } from './files.mjs'
@@ -305,30 +305,94 @@ function ordinaryExpectedControlFiles(request, plan) {
   return expected
 }
 
-function normalizeLockfileImporterOrder(text) {
-  const lines = text.replaceAll('\r\n', '\n').split('\n')
-  const boundary = lines.findIndex((line) => /^packages:/.test(line))
-  const end = boundary === -1 ? lines.length : boundary
-  const start = lines.findIndex((line, index) => index < end && /^    dependencies:$/.test(line))
-  if (start === -1) return lines.join('\n')
-  const blocks = []
-  let index = start + 1
-  while (index < end && /^      [^ ].*:$/.test(lines[index])) {
-    const blockStart = index
-    index += 1
-    while (index < end && !/^      [^ ].*:$/.test(lines[index]) && !/^    \S/.test(lines[index])) index += 1
-    blocks.push(lines.slice(blockStart, index))
+function normalizeLockfileFileReferences(text, baseDir) {
+  if (typeof baseDir !== 'string' || baseDir.length === 0) return text
+  const resolveReference = (reference) => {
+    try {
+      const decoded = decodeURIComponent(reference)
+      if (decoded.startsWith('/')) return normalize(decoded)
+      return normalize(resolve(baseDir, decoded))
+    } catch { return reference }
   }
-  blocks.sort((left, right) => left[0].localeCompare(right[0]))
-  return [...lines.slice(0, start + 1), ...blocks.flat(), ...lines.slice(index)].join('\n')
+  return text.replace(/file:[^\s'"]+/g, (match) => {
+    // A lockfile key ends with the YAML separator colon; it is structure, not
+    // part of the referenced path.
+    let reference = match.slice('file:'.length)
+    let separator = ''
+    while (reference.endsWith(':')) { reference = reference.slice(0, -1); separator += ':' }
+    if (reference.length === 0) return match
+    return `file:${resolveReference(reference)}${separator}`
+  })
 }
 
-function desktopLockfileMatches(actualText, expectedText) {
-  return typeof actualText === 'string' && typeof expectedText === 'string'
-    && normalizeLockfileImporterOrder(actualText) === normalizeLockfileImporterOrder(expectedText)
+/**
+ * Parse the pnpm lockfile into its YAML path tree: every mapping key becomes
+ * a child of the block that owns it. The tree keeps the full key/value
+ * hierarchy, so a re-ordered map entry keeps its path while an entry that
+ * moved to another parent does not.
+ */
+function parseLockfileTree(text) {
+  const root = { children: new Map() }
+  const stack = [{ indent: -1, node: root }]
+  for (const line of text.split('\n')) {
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue
+    const indent = line.length - line.trimStart().length
+    while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop()
+    const parent = stack[stack.length - 1].node
+    const trimmed = line.trim()
+    let key
+    let value
+    if (trimmed.endsWith(':')) {
+      key = trimmed.slice(0, -1).trim()
+    } else {
+      const separator = trimmed.indexOf(': ')
+      if (separator === -1) return undefined
+      key = trimmed.slice(0, separator).trim()
+      value = trimmed.slice(separator + 2).trim()
+    }
+    if (key === '' || parent.children.has(key)) return undefined
+    if (value === undefined) {
+      const node = { children: new Map() }
+      parent.children.set(key, node)
+      stack.push({ indent, node })
+    } else {
+      parent.children.set(key, { value })
+    }
+  }
+  return root
 }
 
-function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {} } = {}) {
+function lockfileTreesMatch(left, right) {
+  if (left.children.size !== right.children.size) return false
+  for (const [key, node] of left.children) {
+    const other = right.children.get(key)
+    if (other === undefined) return false
+    if (node.children !== undefined || other.children !== undefined) {
+      if (node.children === undefined || other.children === undefined) return false
+      if (!lockfileTreesMatch(node, other)) return false
+    } else if (node.value !== other.value) return false
+  }
+  return true
+}
+
+/**
+ * Compare the live lockfile with the approved expected lockfile. Without an
+ * approved dependency transition the lockfile bytes must be identical; with
+ * one, the two documents are compared by their full YAML path so pnpm's own
+ * ordering cannot hide an independent association change.
+ */
+export function desktopLockfileMatches(actualText, expectedText, { actualBaseDir, expectedBaseDir, dependencyTransitionApproved = false } = {}) {
+  if (typeof actualText !== 'string' || typeof expectedText !== 'string') return false
+  const actual = normalizeLockfileFileReferences(actualText, actualBaseDir)
+  const expected = normalizeLockfileFileReferences(expectedText, expectedBaseDir)
+  if (!dependencyTransitionApproved) return actual === expected
+  const actualTree = parseLockfileTree(actual)
+  const expectedTree = parseLockfileTree(expected)
+  if (actualTree === undefined || expectedTree === undefined) return false
+  return lockfileTreesMatch(actualTree, expectedTree)
+}
+
+function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {}, controlBaseDir, expectedLockBaseDir, dependencyTransitionApproved = false } = {}) {
   for (const name of PROFILE_FILES) {
     if (name === 'package.json' || name === 'pnpm-lock.yaml') continue
     const expectedValue = expectedFiles[name]
@@ -370,7 +434,10 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
     }
     const expectedLock = expectedFiles['pnpm-lock.yaml']
     if (typeof expectedLock === 'string') {
-      return desktopLockfileMatches(actualFiles['pnpm-lock.yaml'], expectedLock)
+      return desktopLockfileMatches(actualFiles['pnpm-lock.yaml'], expectedLock, {
+        actualBaseDir: controlBaseDir, expectedBaseDir: expectedLockBaseDir,
+        dependencyTransitionApproved,
+      })
     }
     return actualFiles['pnpm-lock.yaml'] === expectedLock
   } catch { return false }
@@ -378,7 +445,7 @@ function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrde
 
 function controlModesMatch(actualModes, expectedModes, { allowLockfile = false } = {}) {
   return PROFILE_FILES.every((name) => allowLockfile && name === 'pnpm-lock.yaml'
-    ? true
+    ? actualModes[name] === undefined || expectedModes[name] === undefined || actualModes[name] === expectedModes[name]
     : actualModes[name] === expectedModes[name])
 }
 
@@ -1414,8 +1481,7 @@ function strictDeferredJournal(journal) {
 
 function ordinaryContinuityRefusal(journal) {
   const markedOrdinary = ordinaryMarked(journal)
-  if (markedOrdinary && (journal.receiptBinding !== undefined || journal.receiptApproval !== undefined
-    || journal.receiptReplay !== undefined || journal.effects?.deferredPlan !== undefined)) {
+  if (markedOrdinary && hasDeferredEvidence(journal)) {
     return {
       ok: false,
       status: 'needs-attention',
@@ -1425,6 +1491,15 @@ function ordinaryContinuityRefusal(journal) {
     }
   }
   if (strictDeferredJournal(journal)) return undefined
+  if (ordinaryMarked(journal) && !ordinaryPlanContinuous(journal)) {
+    return {
+      ok: false,
+      status: 'needs-attention',
+      code: 'operation-record-invalid',
+      message: 'the pending ordinary transaction carries residual proof evidence that does not match its approved plan; its journal and current files were preserved',
+      transaction: journalIdentity(journal),
+    }
+  }
   if (ordinaryPlanContinuous(journal)) return undefined
   return {
     ok: false,
@@ -2822,11 +2897,9 @@ export function createDesktopTransaction(options = {}) {
     }
     if (restarted.length > 0) {
       const restartControl = await readStateFiles(profileDir)
-      if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+      if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
         || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
-        if (plan.installPlans.length > 0 || plan.removePlans.length > 0) return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
-        const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
-        return { ok: false, status: 'failed', code: 'verify-failed', verification: { ok: false, mismatches: [{ code: 'control-independent-edit' }] }, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+        return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
       }
       journal.after = { ...(journal.after ?? {}), files: restartControl.files, digest: restartControl.digest, modes: restartControl.modes, inventory: plan.expectedProof }
       const pending = withOrdinaryPlanBinding({
@@ -2863,12 +2936,10 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
-            if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+            if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
               || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
-              if (plan.installPlans.length > 0 || plan.removePlans.length > 0) return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
-              const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
-              return { ok: false, status: 'failed', code: 'verify-failed', verification: reorderedVerification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+              return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
             }
             journal.after = { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof }
             const completion = await committedCompletionEvidence(profileDir, journal, journal.after.files)
@@ -2897,12 +2968,11 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     const finalControl = await readStateFiles(profileDir)
-    const finalControlMatches = controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan) })
+    const finalControlMatches = controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
     const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
     if (!finalControlMatches || !finalModesMatch) {
       failedCompletionVerification(verification, 'control-independent-edit')
-      const rolled = await liveRollback({ journal, plan, beforeInventory, evidence, reason: 'control-file-independent-edit' })
-      return { ok: false, status: 'failed', code: 'verify-failed', verification, rollback: rolled, targetUntouched: rolled.ok === true, evidence }
+      return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected; the Host inverse was not invoked')
     }
     journal.after = { ...(journal.after ?? {}), files: finalControl.files, digest: finalControl.digest, modes: finalControl.modes, inventory: plan.expectedProof }
     const completion = await committedCompletionEvidence(profileDir, journal, journal.after.files)
@@ -3574,6 +3644,9 @@ export function createDesktopTransaction(options = {}) {
         }
       }
     }
+    // Reject mixed ordinary/deferred evidence before any inventory read or
+    // deferred replay. Recovery must preserve the exact journal bytes when the
+    // durable record is not a coherent operation identity.
     const continuity = ordinaryContinuityRefusal(journal)
     if (continuity !== undefined) return continuity
     let inventory
