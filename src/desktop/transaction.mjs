@@ -414,18 +414,19 @@ function lockfileTreeFromYaml(node, baseDir, stack = new Set()) {
   return undefined
 }
 
-function parseLockfileEvidence(text, baseDir) {
+function parsePlainYamlDocument(text) {
   if (typeof text !== 'string' || text.length === 0) return undefined
-  let document
   try {
-    const documents = parseAllDocuments(text, { strict: true, uniqueKeys: true, keepSourceTokens: true })
-    if (documents.length !== 1) return undefined
-    document = documents[0]
+    const [document, ...rest] = parseAllDocuments(text, { strict: true, uniqueKeys: true, keepSourceTokens: true })
+    if (document === undefined || rest.length > 0 || document.errors.length > 0 || document.warnings.length > 0
+      || document.directives?.yaml?.explicit === true) return undefined
+    return document
   } catch { return undefined }
-  if (document.errors.length > 0 || document.warnings.length > 0) return undefined
-  // Genuine pnpm output carries no schema directive; one would change how
-  // the document is interpreted, so it is refused instead of reinterpreted.
-  if (document.directives?.yaml?.explicit === true) return undefined
+}
+
+function parseLockfileEvidence(text, baseDir) {
+  const document = parsePlainYamlDocument(text)
+  if (document === undefined) return undefined
   let tree
   try { tree = lockfileTreeFromYaml(document.contents, baseDir) } catch { return undefined }
   const comments = lockfileCommentTokens(text)
@@ -502,9 +503,67 @@ export function desktopLockfileMatches(actualText, expectedText, { actualBaseDir
   return lockfileTreesMatch(actual.tree, expected.tree)
 }
 
-function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {}, controlBaseDir, expectedLockBaseDir, dependencyTransitionApproved = false } = {}) {
+function readPlainProfilePatch(text) {
+  const document = parsePlainYamlDocument(text)
+  if (document === undefined || !isSeq(document.contents) || lockfileTreeFromYaml(document.contents) === undefined) return undefined
+  const comments = lockfileCommentTokens(text)
+  if (comments === undefined) return undefined
+  return { rows: document.toJS({ maxAliasCount: 0 }), comments: comments.map(({ source }) => source) }
+}
+
+function hostPatchMatches(actualText, beforeText, changes, unsets) {
+  try {
+    const actual = readPlainProfilePatch(actualText)
+    const expected = readPlainProfilePatch(beforeText)
+    if (actual === undefined || expected === undefined) return false
+    for (const change of changes) {
+      const matches = expected.rows.filter((row) => isPlainObject(row) && row.id === change.id)
+      if (matches.length > 1) return false
+      const [existing] = matches
+      if (existing?.name !== undefined && existing.name !== change.name) return false
+      const row = existing ?? { id: change.id, ...(change.patch === 'create' ? { name: change.name } : {}) }
+      if (existing === undefined) expected.rows.push(row)
+      if (Object.keys(change.config ?? {}).length > 0) {
+        const config = Object.hasOwn(row, 'config') ? row.config : {}
+        if (!isPlainObject(config)) return false
+        const checked = leavesForChangeChecked(change.config, config)
+        if (checked.ok === false) return false
+        row.config = transformRowLeaves(config, checked.leaves, { from: 'before', to: 'after' })
+      }
+      if (change.disabled !== undefined) {
+        if (Object.hasOwn(row, 'disabled') && typeof row.disabled !== 'boolean') return false
+        row.disabled = change.disabled
+      }
+    }
+    for (const unset of unsets) {
+      const rows = expected.rows.filter((row) => isPlainObject(row) && row.id === unset.rowId)
+      const segments = decodeConfigFieldPath(unset.field)
+      if (rows.length > 1 || segments === undefined) return false
+      if (isPlainObject(rows[0]?.config)) deleteAtPath(rows[0].config, segments)
+    }
+    return isDeepStrictEqual(actual, expected)
+  } catch { return false }
+}
+
+function ordinaryControlMatches(actualFiles, request, plan, profileDir) {
+  const expected = ordinaryExpectedControlFiles(request, plan)
+  const expectedPatch = expected['cordis.patch.yml']
+  const actualPatch = actualFiles['cordis.patch.yml']
+  const matchesHostPatch = Array.isArray(expectedPatch) && !expectedPatch.includes(actualPatch)
+    && hostPatchMatches(actualPatch, plan.control.files['cordis.patch.yml'], plan.changes, request.rows.unset ?? [])
+  return controlFilesMatchExpected(actualFiles, expected, {
+    exactBundleOrder: true,
+    allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan),
+    controlBaseDir: profileDir,
+    expectedLockBaseDir: profileDir,
+    dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0,
+    matchesHostPatch,
+  })
+}
+
+function controlFilesMatchExpected(actualFiles, expectedFiles, { exactBundleOrder = false, allowedDependencySpecs = {}, controlBaseDir, expectedLockBaseDir, dependencyTransitionApproved = false, matchesHostPatch = false } = {}) {
   for (const name of PROFILE_FILES) {
-    if (name === 'package.json' || name === 'pnpm-lock.yaml') continue
+    if (name === 'package.json' || name === 'pnpm-lock.yaml' || (name === 'cordis.patch.yml' && matchesHostPatch)) continue
     const expectedValue = expectedFiles[name]
     if (Array.isArray(expectedValue) ? !expectedValue.includes(actualFiles[name]) : actualFiles[name] !== expectedValue) {
       return false
@@ -3197,7 +3256,7 @@ export function createDesktopTransaction(options = {}) {
     }
     if (restarted.length > 0) {
       const restartControl = await readStateFiles(profileDir)
-      if (!controlFilesMatchExpected(restartControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
+      if (!ordinaryControlMatches(restartControl.files, request, plan, profileDir)
         || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
         return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
       }
@@ -3236,7 +3295,7 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
-            if (!controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
+            if (!ordinaryControlMatches(finalControl.files, request, plan, profileDir)
               || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
               return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
@@ -3268,7 +3327,7 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     const finalControl = await readStateFiles(profileDir)
-    const finalControlMatches = controlFilesMatchExpected(finalControl.files, ordinaryExpectedControlFiles(request, plan), { exactBundleOrder: true, allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan), controlBaseDir: profileDir, expectedLockBaseDir: profileDir, dependencyTransitionApproved: plan.installPlans.length > 0 || plan.removePlans.length > 0 })
+    const finalControlMatches = ordinaryControlMatches(finalControl.files, request, plan, profileDir)
     const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })
     if (!finalControlMatches || !finalModesMatch) {
       failedCompletionVerification(verification, 'control-independent-edit')
