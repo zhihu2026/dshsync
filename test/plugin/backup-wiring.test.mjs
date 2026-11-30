@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rm, symlink } from 'node:fs/promises'
 import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
@@ -132,6 +132,30 @@ test('directory, passphrase, settings, list, now, export and import preview stay
   const bad = await service.backupImportPreview({ path: join(backing, 'bad.dshbackup') })
   assert.equal(bad.ok, false)
   assert.equal(bad.code, 'MALFORMED_ARCHIVE')
+})
+
+test('export uses the resolved destination and refuses a duplicate there', async (t) => {
+  const backing = await tempDir()
+  t.after(() => rm(backing, { recursive: true, force: true }))
+  const exportDir = join(backing, 'exports')
+  const child = join(exportDir, 'child')
+  const shortcut = join(backing, 'shortcut')
+  await mkdir(child, { recursive: true })
+  await symlink(child, shortcut)
+
+  const module = fakeBackupModule({ versions: [{ id: 'existing', status: 'ok' }] })
+  const { service, dir } = await harness({ module, directory: backing, passphrase: 'syn-export-fixture-pvjubdbr-5' })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { filename } = await service.backupExport({ id: 'existing', destinationDir: backing })
+  const previousFile = join(backing, filename)
+  await writeFile(previousFile, 'previous export')
+
+  const input = { id: 'existing', destinationDir: `${shortcut}/..` }
+  const exported = await service.backupExport(input)
+  assert.equal(exported.filename, filename)
+  assert.equal(await readFile(join(exportDir, filename), 'utf8'), 'sealed-envelope')
+  assert.equal(await readFile(previousFile, 'utf8'), 'previous export')
+  await assert.rejects(() => service.backupExport(input), { code: 'DSHSYNC_BACKUP_EXPORT_EXISTS' })
 })
 
 test('an unclassified row can be verified on demand without deleting or exporting it first', async () => {

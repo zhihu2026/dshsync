@@ -8,7 +8,7 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
-import { open, readFile, writeFile, stat } from 'node:fs/promises'
+import { open, readFile, realpath, writeFile, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -1044,12 +1044,18 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input) || typeof input.id !== 'string' || typeof input.destinationDir !== 'string' || !isAbsolute(input.destinationDir)) {
         throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'Choose an export version and an absolute destination folder', {})
       }
+      let destinationDir
       let destination
-      try { destination = await stat(input.destinationDir) } catch { throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'The export destination folder is unavailable', {}) }
+      try {
+        destinationDir = await realpath(input.destinationDir)
+        destination = await stat(destinationDir)
+      } catch {
+        throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'The export destination folder is unavailable', {})
+      }
       if (!destination.isDirectory()) throw new RemoteError('DSHSYNC_BACKUP_EXPORT_INVALID', 'The export destination is not a directory', {})
       const exported = await service.exportVersion(input.id)
       const filename = basename(exported.filename)
-      const target = join(input.destinationDir, filename)
+      const target = join(destinationDir, filename)
       try {
         await writeFile(target, exported.bytes, { flag: 'wx', mode: 0o600 })
       } catch (error) {
