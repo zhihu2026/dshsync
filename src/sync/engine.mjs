@@ -440,24 +440,42 @@ export function createSyncEngine(ports = {}) {
     });
   }
 
-  function unsupportedLocalEffect(planObject) {
-    for (const entry of planObject.items) {
-      if (!['delete-local', 'delete-both'].includes(entry.action)) continue;
-      if (entry.kind === 'setting' && entry.key.startsWith('plugin-row:')) {
-        return { key: entry.key, kind: entry.kind, reason: 'row-removal-unsupported' };
-      }
-      if (entry.kind === 'order') return { key: entry.key, kind: entry.kind, reason: 'order-removal-unsupported' };
-    }
-    return null;
+  function isRowDeletion(entry) {
+    return entry.kind === 'setting' && entry.key.startsWith('plugin-row:')
+      && (entry.action === 'delete-local' || entry.action === 'delete-both');
   }
 
-  function unsupportedPlanEffect(planObject) {
-    for (const entry of planObject.items) {
-      if (entry.action !== 'delete-both') continue;
-      if (entry.kind === 'setting' && entry.key.startsWith('plugin-row:')) return { key: entry.key, kind: entry.kind, reason: 'row-removal-unsupported' };
-      if (entry.kind === 'order') return { key: entry.key, kind: entry.kind, reason: 'order-removal-unsupported' };
+  async function checkStructuralDeletes(planObject, local, remote) {
+    if (planObject.status !== 'ready') return null;
+    const order = planObject.items.find((entry) => entry.kind === 'order'
+      && (entry.action === 'delete-local' || entry.action === 'delete-both'));
+    const row = planObject.items.find(isRowDeletion);
+    if (!order && !row) return null;
+    const removingPackage = planObject.items.some((entry) => entry.kind === 'plugin' && entry.previousLocal
+      && (entry.action === 'delete-local' || entry.action === 'delete-both'));
+    if (order || !removingPackage || typeof desktop.preflight !== 'function') {
+      const entry = order ?? row;
+      return {
+        status: 'blocked', code: 'unsupported-effect',
+        message: '该计划包含当前 Desktop 事务无法安全表达的本机行/顺序删除。',
+        effect: { key: entry.key, kind: entry.kind, reason: order ? 'order-removal-unsupported' : 'row-removal-unsupported' },
+      };
     }
-    return null;
+    const actions = localActionsOf(planObject);
+    const checked = await desktop.preflight({
+      planRevision: planObject.revision,
+      approvedSnapshotDigest: fullSnapshotDigest(local),
+      dshVersion: local.dshVersion,
+      actions: actions.map(({ previousLocal, ...action }) => action),
+      affected: affectedSet(actions, local),
+      blobs: remote.snapshot?.blobs ?? null,
+    });
+    if (checked.status === 'ready') return null;
+    return {
+      status: 'blocked', code: checked.code ?? 'desktop-preflight-failed',
+      message: checked.reason ?? 'Desktop 事务无法安全表达本次变更。',
+      effect: checked.effect, refusals: sanitizeRefusals(checked.refusals),
+    };
   }
 
   function validatorTransitionAllowed() {
@@ -1412,17 +1430,8 @@ export function createSyncEngine(ports = {}) {
     }
     const overrides = detectLocalOverrides(state, local, remote);
     const planObject = buildContextPlan({ mode, categories, choices, firstJoinAuthority: authority, local, remote, base, peer, overrides, state });
-    const unsupportedLocal = unsupportedLocalEffect(planObject);
-    if (unsupportedLocal) {
-      return {
-        blocked: {
-          status: 'blocked',
-          code: 'unsupported-effect',
-          message: '该计划包含当前 Desktop 事务无法安全表达的本机行/顺序删除，已在预览阶段拒绝。',
-          effect: unsupportedLocal,
-        },
-      };
-    }
+    const blocked = await checkStructuralDeletes(planObject, local, remote);
+    if (blocked) return { blocked };
     const migration = sourceMigration({ remote, peer, local });
     lastOverrides = overrides;
     return { passphrase, remote, peer, local, base, overrides, plan: planObject, migration };
@@ -1893,17 +1902,6 @@ export function createSyncEngine(ports = {}) {
     const shouldPublish = remoteMutations.length > 0 || forceRemotePublish;
     const existing = activeOperation(state);
     if (existing) return operationFence(existing, operation);
-    const unsupported = unsupportedLocalEffect(planObject) ?? unsupportedPlanEffect(planObject);
-    if (unsupported) {
-      return {
-        status: 'blocked',
-        operation,
-        code: 'unsupported-effect',
-        message: '该计划包含当前 Desktop 事务无法安全表达的本机/远端删除，已在写入前拒绝。',
-        effect: unsupported,
-        planRevision: planObject.revision,
-      };
-    }
 
     const approvedSnapshotDigest = fullSnapshotDigest(context.local);
     const approvedLocalDigest = localDigest(planObject, context.local);
@@ -1924,21 +1922,7 @@ export function createSyncEngine(ports = {}) {
       retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
       blobs: context.remote.snapshot?.blobs ?? null,
     };
-    if (shouldPublish && localActions.length > 0 && typeof desktop.preflight === 'function') {
-      const preflight = await desktop.preflight(desktopRequest);
-      if (preflight.status !== 'ready') {
-        return {
-          status: 'blocked',
-          operation,
-          code: preflight.code ?? 'desktop-preflight-failed',
-          message: preflight.reason ?? 'Desktop 事务无法安全表达本次变更，已在发布前拒绝。',
-          effect: preflight.effect,
-          refusals: sanitizeRefusals(preflight.refusals),
-          planRevision: planObject.revision,
-        };
-      }
-    }
-    if (shouldPublish && localActions.length === 0 && typeof desktop.preflight === 'function') {
+    if ((shouldPublish || planObject.items.some(isRowDeletion)) && typeof desktop.preflight === 'function') {
       const preflight = await desktop.preflight(desktopRequest);
       if (preflight.status !== 'ready') {
         return {
@@ -3655,10 +3639,8 @@ export function createSyncEngine(ports = {}) {
           overrides: [],
         });
         if (planObject.status === 'blocked') return blockedFromPlan('restore', planObject, prepared);
-        const unsupportedRestore = unsupportedLocalEffect(planObject);
-        if (unsupportedRestore) {
-          return { status: 'blocked', operation: 'restore', code: 'unsupported-effect', message: '从服务器恢复包含无法表达的行/顺序删除，已拒绝。', effect: unsupportedRestore };
-        }
+        const blocked = await checkStructuralDeletes(planObject, prepared.local, prepared.remote);
+        if (blocked) return { ...blocked, operation: 'restore' };
         if (planObject.status === 'noop') {
           if (prepared.remote.head) advanceBase(state, prepared.remote.head.revision, planObject.categories ?? categories);
           lastPreview = null;

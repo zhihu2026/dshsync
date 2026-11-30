@@ -524,6 +524,41 @@ test('a scoped follow does not record an unpulled category as common history', {
   assert.equal(instruction?.action, 'pull', JSON.stringify(full.plan.summary));
 });
 
+test('preview and apply let Desktop validate a row deleted by its bundle uninstall', { skip: SKIP }, async (t) => {
+  const world = await setupWorld(t);
+  const row = settingItem('plugin-row:row-1#alpha', { name: 'alpha', disabled: false });
+  world.desktops[DEVICE_A].setItem(row);
+  world.desktops[DEVICE_A].setItem(orderItem('order:rows', ['row-1']));
+  await bootstrap(world);
+  const source = world.desktops[DEVICE_A];
+  source.removeItem('plugin:alpha');
+  source.removeItem(row.key);
+  source.removeItem('plugin-config:row-1#alpha#color');
+  source.setItem(orderItem('order:rows', []));
+  source.setItem(orderItem('order:bundles', []));
+  assert.equal((await world.engines[DEVICE_A].syncNow()).status, 'applied');
+  const destination = world.engines[DEVICE_B];
+  const head = (await world.stores[DEVICE_A].readHead()).head.revision;
+  assert.equal((await destination.preview()).effect?.reason, 'row-removal-unsupported');
+  let allow = false;
+  world.desktops[DEVICE_B].preflight = async ({ actions }) => {
+    assert.deepEqual(actions.filter((action) => action.action === 'delete').map((action) => action.key).sort(),
+      ['plugin-config:row-1#alpha#color', 'plugin-row:row-1#alpha', 'plugin:alpha']);
+    return allow ? { status: 'ready' } : { status: 'rejected', code: 'uninstall-unavailable' };
+  };
+  const blocked = await destination.preview();
+  assert.equal(blocked.code, 'uninstall-unavailable', JSON.stringify(blocked));
+  assert.ok(world.desktops[DEVICE_B].listItems().some((item) => item.key === row.key));
+  allow = true;
+  const preview = await destination.preview();
+  assert.equal(preview.status, 'ready', JSON.stringify(preview));
+  const applied = await destination.apply({ revision: preview.observation.planRevision });
+  assert.equal(applied.status, 'applied', JSON.stringify(applied));
+  assert.deepEqual(applied.changed, { local: 5, remote: 0 });
+  assert.deepEqual(world.desktops[DEVICE_B].listItems(), source.listItems());
+  assert.equal((await world.stores[DEVICE_A].readHead()).head.revision, head);
+});
+
 test('a mixed plan with an unsupported row reorder is refused before publishing', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
