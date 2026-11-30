@@ -533,6 +533,13 @@ window.__ModuleLoader__.load({
       return isOpaqueId(left) && isOpaqueId(right) && left.every((byte, index) => byte === right[index])
     }
 
+    function sameSavedBinding(left, right) {
+      if ((left?.configured === true) !== (right?.configured === true)) return false
+      if (left?.configured !== true) return true
+      if (isOpaqueId(left.bindingId) || isOpaqueId(right.bindingId)) return sameOpaqueId(left.bindingId, right.bindingId)
+      return true
+    }
+
     const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
 
     function rpcCall(ctx, method, args) {
@@ -738,11 +745,14 @@ window.__ModuleLoader__.load({
       function reconcileApprovalUpdate(result, settingsOverride) {
         const data = state.data
         if (data === null) return
-        const settings = settingsOverride ?? result?.settings ?? data.settings
-        const lanApprovals = Array.isArray(result?.status?.lanApprovals) ? result.status.lanApprovals : data.lanApprovals
-        const next = { ...data, settings, mode: settings.mode, lanApprovals }
+        const status = result?.status !== null && typeof result?.status === 'object' ? result.status : null
+        const settings = status?.settings ?? settingsOverride ?? result?.settings ?? data.settings
+        const lanApprovals = Array.isArray(status?.lanApprovals) ? status.lanApprovals : data.lanApprovals
+        const next = { ...data, ...status, settings, mode: settings.mode, lanApprovals }
         publish({ data: next })
-        reconcileAuthority(result?.status ?? next)
+        reconcileAuthority(next)
+        reconcilePreviewValidity(next)
+        reconcileConsent()
       }
 
       function reconcilePreviewValidity(data) {
@@ -761,6 +771,13 @@ window.__ModuleLoader__.load({
         if (validity.valid === true && typeof currentRevision === 'string' && typeof validity.planRevision === 'string' && currentRevision !== validity.planRevision) {
           clearPreviewConsent()
         }
+      }
+
+      function adoptOwnerStatus(data) {
+        publish({ data })
+        reconcileAuthority(data)
+        reconcilePreviewValidity(data)
+        reconcileConsent()
       }
 
       function bindingOf() {
@@ -863,14 +880,40 @@ window.__ModuleLoader__.load({
 
         async preview({ silent = false } = {}) {
           const data = state.data
+          const binding = data?.secrets?.webdav
           const payload = {
             silent,
             categories: data?.settings?.categories ?? { plugins: true, instructions: true, skills: true },
             mode: data?.settings?.mode ?? 'follow-server',
+            ...(isOpaqueId(binding?.bindingId) ? { expectedBindingId: [...binding.bindingId] } : {}),
           }
           if (typeof state.preview?.observation?.planRevision === 'string') payload.planRevision = state.preview.observation.planRevision
           if (typeof state.preview?.observation?.headGeneration === 'string') payload.expectedHeadGeneration = state.preview.observation.headGeneration
-          const result = await call('preview', payload)
+          clearPreviewConsent()
+          const stale = () => {
+            clearPreviewConsent()
+            publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The preview is no longer valid; run Preview again.' } })
+            return null
+          }
+          let result
+          try {
+            result = await call('preview', payload)
+          } catch (error) {
+            if (error?.code !== 'DSHSYNC_RECONNECT_REQUIRED') throw error
+            try {
+              const status = await call('status')
+              if (state.data === data) adoptOwnerStatus(status)
+            } catch { /* The old preview remains disarmed. */ }
+            return stale()
+          }
+          const status = await call('status')
+          if (state.data !== data) return stale()
+          const validBinding = sameSavedBinding(binding, status?.secrets?.webdav)
+          const ownerPreview = status?.preview
+          const revision = result?.observation?.planRevision ?? result?.plan?.revision
+          const validRevision = typeof ownerPreview?.planRevision !== 'string' || typeof revision !== 'string' || ownerPreview.planRevision === revision
+          adoptOwnerStatus(status)
+          if (!validBinding || ownerPreview?.valid === false || ownerPreview?.invalidated === true || !validRevision) return stale()
           publish({ preview: result })
           reconcileConsent()
           return result
@@ -959,7 +1002,9 @@ window.__ModuleLoader__.load({
             publish({ maskedConnectionFields: [], draftBindingId: null, draftApproval: null })
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...clearReceipts(data), lanApprovals: Array.isArray(data.lanApprovals) ? data.lanApprovals.map(approval => ({ ...approval, active: false })) : data.lanApprovals, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              const next = clearReceipts(data)
+              const sync = next.sync == null ? next.sync : { ...next.sync, connected: false, paired: false, remote: null, devices: [], upgradeFirst: null }
+              publish({ data: { ...next, sync, lanApprovals: Array.isArray(next.lanApprovals) ? next.lanApprovals.map(approval => ({ ...approval, active: false })) : next.lanApprovals, secrets: { ...next.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
               clearPreviewConsent()
               reconcileConsent()
             } else {
@@ -1036,6 +1081,7 @@ window.__ModuleLoader__.load({
             const seed = seedRequired && state.seed === true
             const confirmFirstPull = firstPull && state.seed === true
             const applyRevision = state.preview?.observation?.planRevision ?? plan.revision
+            const applyData = state.data
             let result
             try {
               result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull })
@@ -1053,6 +1099,33 @@ window.__ModuleLoader__.load({
               publish({ notice: noticeForStatus(result.status, result) })
               await controller.refreshStatus()
               return
+            }
+            const willAdoptPlan = result?.status !== 'applied' && result?.status !== 'noop' && result?.plan != null
+            if (result?.status === 'applied' || result?.status === 'noop' || willAdoptPlan) {
+              let status
+              try {
+                status = await call('status')
+              } catch {
+                clearPreviewConsent()
+                if (state.data === applyData) publish({ data: clearReceipts(state.data) })
+                publish({ notice: { kind: 'pending', message: 'Sync returned a result, but the current connection status could not be verified; refresh before continuing.' } })
+                return
+              }
+              if (state.data !== applyData) {
+                clearPreviewConsent()
+                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The connection changed; refresh before continuing.' } })
+                return
+              }
+              const validBinding = sameSavedBinding(applyData?.secrets?.webdav, status?.secrets?.webdav)
+              const ownerPreview = status?.preview
+              const revision = result?.observation?.planRevision ?? result?.plan?.revision
+              const validRevision = typeof ownerPreview?.planRevision !== 'string' || typeof revision !== 'string' || ownerPreview.planRevision === revision
+              adoptOwnerStatus(status)
+              if (!validBinding || (willAdoptPlan && (ownerPreview?.valid === false || ownerPreview?.invalidated === true || !validRevision))) {
+                clearPreviewConsent()
+                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The connection or preview changed; run Preview again.' } })
+                return
+              }
             }
             publish({ notice: noticeForStatus(result?.status, result) })
             if (result?.status === 'applied' || result?.status === 'noop') {
@@ -1530,17 +1603,15 @@ window.__ModuleLoader__.load({
               return
             }
             const pairWith = [...new Set([own, ...others])]
+            clearPreviewConsent()
             const result = await call('connect', { pairWith })
             if (result?.paired !== true) {
-              clearPreviewConsent()
               publish({ notice: { kind: 'error', message: result?.code ?? result?.status ?? 'Device pairing was not confirmed' } })
               await controller.refreshStatus()
               return
             }
-            const data = state.data
-            if (data !== null) {
-              publish({ data: { ...data, sync: { ...data.sync, ...result } }, drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
-              clearPreviewConsent()
+            if (state.data !== null) {
+              publish({ drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
               await controller.refreshStatus()
             }
           })

@@ -5,6 +5,9 @@ import { join } from 'node:path'
 import { createServer, request } from 'node:http'
 import { createWebDavTransport, createVaultStore, createPeerRegistry } from '../../src/vault/index.mjs'
 import { createSyncEngine } from '../../src/sync/engine.mjs'
+import { createSyncCoordinator } from '../../src/sync/index.mjs'
+import { createInitialState, createMemoryStateStore } from '../../src/sync/state.mjs'
+import { createSettingsPort } from '../../src/plugin/index.mjs'
 import { setupWorld, DEVICE_A, DEVICE_B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from '../sync/helpers/world.mjs'
 import { fileItem } from '../sync/helpers/items.mjs'
 import { DshSyncService } from '../../src/plugin/service.mjs'
@@ -181,6 +184,7 @@ function makeRegisteredSlot(service, options = {}) {
         const input = payload?.args?.input
         await options.beforeRpc?.(method, input)
         const value = input === undefined ? await service[method]() : await service[method](input)
+        await options.afterRpc?.(method, input, value)
         response = { ok: true, value: options.mapResponse?.(method, value) ?? value }
       } catch (error) {
         response = { ok: false, error: { code: error.code, message: error.message, details: error.details } }
@@ -1904,4 +1908,335 @@ test('older status metadata without row labels cannot authorize removing a diffe
   assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, displayed, other])
   assert.equal(nativeApprovalButton(first, '/C').props.disabled, true, 'missing row labels cannot be paired with an old ID')
   assert.equal(nativeApprovalButton(first, '/B').props.disabled, true)
+})
+
+
+async function seedNativeServer(world, content) {
+  world.server.seedCollection('/shared')
+  const baseUrl = new URL('/shared', world.server.url).href
+  const transport = createWebDavTransport({ baseUrl })
+  const stores = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createVaultStore({ transport, vaultId: world.vaultId, deviceId })]))
+  const peers = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createPeerRegistry({ store: stores[deviceId], passphrase: world.passphrase, pairedDeviceIds: world.paired })]))
+  for (const deviceId of [DEVICE_A, DEVICE_B]) {
+    await peers[deviceId].register({ identity: { deviceId }, version: 1, dshVersion: '0.2.2-rc.5', displayName: deviceId })
+  }
+  const engine = createSyncEngine({
+    plan: PLAN_PORT, store: stores[DEVICE_A], peers: peers[DEVICE_A], snapshots: SNAPSHOT_PORT,
+    documents: DOCUMENTS_PORT, desktop: world.desktops[DEVICE_A], stateStore: world.states[DEVICE_A],
+    deviceId: DEVICE_A, vaultId: world.vaultId, dshVersion: '0.2.2-rc.5', passphraseProvider: async () => world.passphrase,
+    peerRecordVersion: 1, now: world.clock,
+  })
+  const marker = fileItem('instruction', 'agents-home', 'AGENTS.md', content)
+  world.desktops[DEVICE_A].setItem(marker.item, marker.blob)
+  await engine.configure({ mode: 'bidirectional' })
+  const seeded = await engine.syncNow({ seed: true })
+  assert.equal(seeded.status, 'applied', JSON.stringify(seeded))
+  return { baseUrl, marker }
+}
+
+async function makeNativeRealCoordinator(t) {
+  const firstWorld = await setupWorld(t)
+  const secondWorld = await setupWorld(t)
+  const firstServer = await seedNativeServer(firstWorld, 'marker from server A\n')
+  const secondServer = await seedNativeServer(secondWorld, 'marker from server B\n')
+  const { service, settings, secrets, dir } = await makeService(null)
+  const desktop = secondWorld.desktops[DEVICE_B]
+  const coordinator = await createSyncCoordinator({
+    profileDir: dir, stateDir: dir,
+    desktop: { version: '0.2.2-rc.5', hostProtocolVersion: 4 },
+    settings: createSettingsPort(settings),
+    secrets: { passphrase: () => secrets.readPassphrase(), webdav: () => secrets.readWebDav({ preserveStoredBaseUrl: true }) },
+    ports: { state: createMemoryStateStore(createInitialState({ deviceId: DEVICE_B })), desktop },
+  })
+  t.after(() => coordinator.dispose())
+  service.coordinator = { available: true, reason: null, coordinator }
+  await service.savePassphrase({ passphrase: firstWorld.passphrase })
+  await service.saveWebDav({ baseUrl: firstServer.baseUrl, username: 'owner', password: 'synthetic-fixture', vaultId: firstWorld.vaultId })
+  const paired = await service.connect({ pairWith: [DEVICE_A, DEVICE_B] })
+  assert.equal(paired.paired, true)
+  return { service, coordinator, desktop, firstWorld, secondWorld, firstServer, secondServer }
+}
+
+function nativeSavedConnectionBanner(slot) {
+  return slot.nodes().find(node => node.type === 'p' && typeof node.props.children === 'string' && node.props.children.startsWith('Password bound to '))?.props.children
+}
+
+async function nativeSaveAndPair(slot, serverUrl) {
+  nativeInput(slot, 'baseUrl', serverUrl)
+  nativeInput(slot, 'collection', 'shared')
+  nativeInput(slot, 'username', 'owner')
+  nativeInput(slot, 'password', 'synthetic-fixture')
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  nativeInput(slot, 'pairWith', DEVICE_A)
+  await nativeClick(slot, 'pair')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.equal(slot.controller.getSnapshot().data.sync.paired, true)
+}
+
+test('settings update reconciles the saved server before a real replacement-server preview and apply', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  const first = makeRegisteredSlot(fixture.service)
+  const second = makeRegisteredSlot(fixture.service)
+  await first.controller.load(); await second.controller.load()
+  assert.ok(nativeSavedConnectionBanner(first).includes(fixture.firstServer.baseUrl))
+  nativeInput(first, 'baseUrl', 'https://draft.example.test/unsaved')
+  nativeInput(first, 'collection', 'draft-folder')
+  nativeInput(first, 'username', 'draft-owner')
+  await nativeSaveAndPair(second, fixture.secondWorld.server.url)
+  await nativeSwitch(first, 'categorySkills', false)
+  await nativeClick(first, 'preview')
+  const bannerBeforeApply = nativeSavedConnectionBanner(first)
+  const bindingBeforeApply = first.controller.getSnapshot().data.secrets.webdav.bindingId
+  const authorizedBeforeApply = await fixture.service.status()
+  assert.equal(first.controller.getSnapshot().preview.plan.status, 'ready')
+  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  await nativeClick(first, 'apply')
+  const capture = fixture.desktop.capture()
+  assert.deepEqual(capture.blobs.get(fixture.secondServer.marker.item.value.contentDigest), fixture.secondServer.marker.blob)
+  assert.equal(capture.blobs.has(fixture.firstServer.marker.item.value.contentDigest), false)
+  assert.equal(authorizedBeforeApply.secrets.webdav.baseUrl, fixture.secondServer.baseUrl)
+  assert.deepEqual(bindingBeforeApply, authorizedBeforeApply.secrets.webdav.bindingId)
+  assert.ok(bannerBeforeApply.includes(authorizedBeforeApply.secrets.webdav.baseUrl), `saved banner must name the applied server: ${bannerBeforeApply}`)
+  assert.equal(first.controller.getSnapshot().drafts.baseUrl, 'https://draft.example.test/unsaved')
+  assert.equal(first.controller.getSnapshot().drafts.collection, 'draft-folder')
+  assert.equal(first.controller.getSnapshot().drafts.username, 'draft-owner')
+})
+
+
+test('a binding change around settings Preview never leaves a ready plan under the older server', async (t) => {
+  for (const boundary of ['before-owner-preview', 'during-owner-preview', 'after-owner-preview']) {
+    await t.test(boundary, async (subtest) => {
+      const fixture = await makeNativeRealCoordinator(subtest)
+      let armed = false
+      let swapped = false
+      let second
+      const swap = async (method, phase) => {
+        if (!armed || swapped || method !== 'preview' || boundary !== phase) return
+        swapped = true
+        await nativeSaveAndPair(second, fixture.firstWorld.server.url)
+      }
+      const first = makeRegisteredSlot(fixture.service, {
+        beforeRpc: method => swap(method, 'before-owner-preview'),
+        afterRpc: method => swap(method, 'after-owner-preview'),
+      })
+      const originalPreview = fixture.coordinator.preview
+      fixture.coordinator.preview = async (...args) => {
+        const result = await originalPreview(...args)
+        await swap('preview', 'during-owner-preview')
+        return result
+      }
+      second = makeRegisteredSlot(fixture.service)
+      await first.controller.load(); await second.controller.load()
+      await nativeSaveAndPair(second, fixture.secondWorld.server.url)
+      await nativeClick(first, 'refresh')
+      assert.ok(nativeSavedConnectionBanner(first).includes(fixture.secondServer.baseUrl))
+      armed = true
+      await nativeSwitch(first, 'categorySkills', false)
+      assert.equal(swapped, true)
+      const actual = await fixture.service.status()
+      assert.equal(actual.secrets.webdav.baseUrl, fixture.firstServer.baseUrl)
+      const snapshot = first.controller.getSnapshot()
+      const plan = snapshot.preview?.plan
+      if (plan && ['ready', 'conflict'].includes(plan.status)) {
+        assert.ok(nativeSavedConnectionBanner(first).includes(fixture.firstServer.baseUrl), 'an actionable plan must display the current owner binding')
+        assert.deepEqual(snapshot.data.secrets.webdav.bindingId, actual.secrets.webdav.bindingId)
+        assert.equal(actual.preview.valid, true, 'an actionable plan must still be the owner’s current observation')
+        assert.equal(actual.preview.planRevision, snapshot.preview.observation.planRevision)
+      } else {
+        const apply = first.nodes().find(node => node.type === 'Button' && node.props.children === first.t('apply'))
+        assert.ok(apply?.props.disabled, 'a stale observation cannot be applied')
+      }
+    })
+  }
+})
+
+
+test('a settings response adopts the owner-reconciled receipt before a failed preview', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'old-receipt' })
+  const { service, settings } = await makeService(coordinator)
+  await settings.setUndoRevision('old-receipt')
+  let failPreview = false
+  const slot = makeRegisteredSlot(service, { beforeRpc(method) {
+    if (failPreview && method === 'preview') throw new Error('synthetic preview failure')
+  } })
+  await slot.controller.load()
+  assert.equal(slot.controller.getSnapshot().data.undoRevision, 'old-receipt')
+  coordinator.state.status = coordinatorStatus({ undoAvailable: false, undoRevision: null })
+  failPreview = true
+  await nativeSwitch(slot, 'categorySkills', false)
+  const data = slot.controller.getSnapshot().data
+  assert.equal(data.undoRevision, null)
+  assert.equal(data.settings.undoRevision, null, 'nested settings must use the same authoritative receipt state')
+  assert.equal(slot.controller.getSnapshot().preview, null)
+})
+
+test('owner Preview rejects supplied stale and malformed credential IDs but keeps legacy calls', async () => {
+  const coordinator = makeCoordinator()
+  const credentials = createMemoryCredentials()
+  const { service } = await makeService(coordinator, { credentials })
+  const saved = await service.saveWebDav({ baseUrl: 'https://dav.example.test/owned', username: 'owner', password: 'fixture-local-value' })
+  const before = coordinator.state.calls.filter(([method]) => method === 'preview').length
+  for (const expectedBindingId of [undefined, null, [], 'invalid', Array(16), Array(16).fill(256)]) {
+    await assert.rejects(() => service.preview({ expectedBindingId }), error => error.code === 'DSHSYNC_RECONNECT_REQUIRED')
+  }
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'preview').length, before)
+  assert.equal((await service.preview({ expectedBindingId: saved.bindingId })).plan.status, 'ready')
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/owned', username: 'owner', password: 'fixture-replacement' })
+  await assert.rejects(() => service.preview({ expectedBindingId: saved.bindingId }), error => error.code === 'DSHSYNC_RECONNECT_REQUIRED')
+  credentials.records.set('dshsync/webdav', { kind: 'grant', payload: { baseUrl: 'https://dav.example.test/owned', username: 'owner', password: 'legacy-fixture' } })
+  assert.equal((await service.preview({})).plan.status, 'ready', 'ID-less legacy owner calls remain valid')
+  assert.equal(credentials.records.get('dshsync/webdav').payload.bindingId, undefined, 'Preview does not migrate the legacy record')
+})
+
+
+test('an Apply response cannot restore an old plan or receipt after another slot saves a new binding', async (t) => {
+  for (const outcome of ['plan', 'applied']) {
+    await t.test(outcome, async () => {
+      const coordinator = makeCoordinator()
+      if (outcome === 'plan') {
+        coordinator.state.apply = {
+          status: 'blocked', code: 'unresolved-conflict',
+          plan: { status: 'conflict', mode: 'follow-server', revision: 'rev-adopt', firstJoin: false, items: [], conflicts: [{ key: 'plugin:one', reason: 'same-item' }], summary: { conflicts: 1 } },
+          observation: { planRevision: 'rev-adopt', headGeneration: 'hg-1', confirmationTag: 'tag-1' },
+          confirmation: { required: false },
+        }
+      }
+      const { service } = await makeService(coordinator)
+      await service.saveWebDav({ baseUrl: 'https://first.example.test/folder', username: 'owner', password: 'fixture-local-value' })
+      let replaced = false
+      let second
+      const first = makeRegisteredSlot(service, { async afterRpc(method) {
+        if (method !== 'apply' || replaced) return
+        replaced = true
+        nativeInput(second, 'baseUrl', 'https://second.example.test')
+        nativeInput(second, 'collection', 'folder')
+        nativeInput(second, 'username', 'owner')
+        nativeInput(second, 'password', 'fixture-local-value')
+        await nativeClick(second, 'saveConnection')
+      } })
+      second = makeRegisteredSlot(service)
+      await first.controller.load(); await second.controller.load()
+      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+      assert.ok(adoption)
+      adoption.props.onChange(true)
+      await nativeClick(first, 'apply')
+      assert.equal(replaced, true)
+      const snapshot = first.controller.getSnapshot()
+      assert.equal(snapshot.data.secrets.webdav.baseUrl, 'https://second.example.test/folder')
+      assert.equal(snapshot.preview, null, 'the old Apply result cannot arm another plan')
+      assert.equal(snapshot.data.undoRevision, null, 'the previous binding cannot restore its undo receipt')
+    })
+  }
+})
+
+
+test('an unchanged binding retains an owner-confirmed conflict plan returned by Apply', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.apply = {
+    status: 'blocked', code: 'unresolved-conflict',
+    plan: { status: 'conflict', mode: 'follow-server', revision: 'rev-adopt', firstJoin: false, items: [], conflicts: [{ key: 'plugin:one', reason: 'same-item' }], summary: { conflicts: 1 } },
+    observation: { planRevision: 'rev-adopt', headGeneration: 'hg-1', confirmationTag: 'tag-1' },
+    confirmation: { required: false },
+  }
+  const { service } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: 'https://first.example.test/folder', username: 'owner', password: 'fixture-local-value' })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  await nativeClick(slot, 'apply')
+  assert.equal(slot.controller.getSnapshot().preview.plan.status, 'conflict')
+  assert.equal(slot.controller.getSnapshot().preview.plan.conflicts[0].key, 'plugin:one')
+})
+
+test('a native legacy credential can still preview and apply without an identity write', async () => {
+  const coordinator = makeCoordinator()
+  const credentials = createMemoryCredentials()
+  credentials.records.set('dshsync/webdav', { kind: 'grant', payload: { baseUrl: 'https://dav.example.test/owned', username: 'owner', password: 'legacy-fixture' } })
+  let writes = 0
+  const modifyRecord = credentials.modifyRecord
+  credentials.modifyRecord = async (...args) => { writes += 1; return await modifyRecord(...args) }
+  const { service } = await makeService(coordinator, { credentials })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  await nativeClick(slot, 'preview')
+  assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
+  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  await nativeClick(slot, 'apply')
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').length, 1)
+  assert.equal(writes, 0)
+  assert.equal(credentials.records.get('dshsync/webdav').payload.bindingId, undefined)
+})
+
+
+test('a successful Apply is not repeated or given a stale receipt if status verification fails', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ undoAvailable: true, undoRevision: 'prior-undo' })
+  const { service, settings } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: 'https://first.example.test/folder', username: 'owner', password: 'fixture-local-value' })
+  await settings.setUndoRevision('prior-undo')
+  let failStatus = false
+  const slot = makeRegisteredSlot(service, {
+    beforeRpc(method) { if (method === 'status' && failStatus) throw new Error('synthetic status failure') },
+    afterRpc(method) { if (method === 'apply') failStatus = true },
+  })
+  await slot.controller.load()
+  assert.equal(slot.controller.getSnapshot().data.undoRevision, 'prior-undo')
+  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  await nativeClick(slot, 'apply')
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').length, 1)
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'pending')
+  assert.equal(slot.controller.getSnapshot().preview, null)
+  assert.equal(slot.controller.getSnapshot().data.undoRevision, null)
+})
+
+
+test('Pair never publishes a new sync state alongside an old actionable preview', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  let pairReturned = false
+  const first = makeRegisteredSlot(fixture.service, { afterRpc(method) { if (method === 'connect') pairReturned = true } })
+  const second = makeRegisteredSlot(fixture.service)
+  await first.controller.load(); await second.controller.load()
+  assert.equal(first.controller.getSnapshot().preview.plan.status, 'ready')
+  nativeInput(second, 'baseUrl', fixture.secondWorld.server.url)
+  nativeInput(second, 'collection', 'shared')
+  nativeInput(second, 'username', 'owner')
+  nativeInput(second, 'password', 'synthetic-fixture')
+  await nativeClick(second, 'saveConnection')
+  nativeInput(first, 'pairWith', DEVICE_A)
+  const mixed = []
+  const unsubscribe = first.controller.subscribe(() => {
+    const snapshot = first.controller.getSnapshot()
+    if (pairReturned && snapshot.preview?.plan?.status === 'ready' && snapshot.data?.secrets?.webdav?.baseUrl === fixture.firstServer.baseUrl) mixed.push(snapshot)
+  })
+  try { await nativeClick(first, 'pair') } finally { unsubscribe() }
+  assert.deepEqual(mixed, [], 'pairing cannot publish an actionable old-server plan after pairing the replacement')
+  assert.equal(first.controller.getSnapshot().data.secrets.webdav.baseUrl, fixture.secondServer.baseUrl)
+  assert.equal(first.controller.getSnapshot().preview, null)
+})
+
+
+test('Forget immediately disarms the displayed sync state for its removed connection', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  const slot = makeRegisteredSlot(fixture.service)
+  await slot.controller.load()
+  assert.equal(slot.controller.getSnapshot().data.sync.paired, true)
+  assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
+  await nativeClick(slot, 'forgetConnection')
+  const snapshot = slot.controller.getSnapshot()
+  assert.equal(snapshot.data.secrets.webdav.configured, false)
+  assert.equal(snapshot.data.sync.connected, false)
+  assert.equal(snapshot.data.sync.paired, false)
+  assert.equal(snapshot.data.sync.remote, null)
+  assert.equal(snapshot.preview, null)
 })

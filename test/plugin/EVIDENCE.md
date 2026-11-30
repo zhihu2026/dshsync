@@ -2334,3 +2334,60 @@ contained x86_64 and arm64 slices. After extracting the package and copying in
 test fixtures, the registered-slot contract suite passed **86/86**. These
 checks used isolated fixtures and loopback DAV only; genuine installed Desktop
 GUI/restart and Intel execution remain downstream verification.
+
+
+## 46. Review: saved binding, Preview and Apply adoption
+
+The independent review of `fa64a94` found a ready plan could be applied from
+server B while the page still displayed saved server A after a settings update.
+On that exact source a RED test used two registered Plugins slots, one real
+owner/credential/settings service, the real current coordinator, and two
+separately seeded disposable loopback DAV listeners. The second slot saved and
+paired B; the first changed Skills, previewed and applied. The captured
+AGENTS.md marker came from B, while the saved-connection banner named A. The
+first slot's independent unsaved address, folder and username drafts were
+retained. Three further RED cases switched the saved binding before, during,
+and after the owner Preview call but before the page received its result.
+Each exposed a ready plan under an older server.
+
+Settings responses now adopt the owner status, including the saved credential
+presentation, sync state, permissions and reconciled receipts, as a unit; they
+do not replace the separate editable draft. Native Preview supplies the
+existing credential binding ID when available. The owner verifies it and checks
+its existing state epoch before and after the coordinator call. Before exposing
+a result, the page reads owner status and checks the binding, preview validity
+and observation revision; an intervening change clears the plan. A legacy
+credential without an ID still supports native Preview and Apply, without an
+identity write. Direct ID-less owner Preview calls remain compatible; supplied
+malformed or stale IDs fail before coordinator work. These checks use the
+existing same-service owner epoch and persisted binding ID; they do not claim
+to serialize concurrent separate Hosts or protect old cached renderers.
+
+The analogous Apply response can no longer reintroduce an old conflict plan or
+undo receipt after another slot changes the saved binding. If an Apply returns
+but its follow-up status is unavailable, the page does not repeat the action:
+it marks verification pending and hides unverified receipts until Refresh.
+A matching binding retains a valid returned conflict plan and same-binding
+receipts. Pair clears its previous preview before connecting and adopts whole
+owner status rather than publishing a partial sync response. Forget immediately
+marks the removed connection's sync state disconnected and unpaired while
+preserving its existing permission-row and receipt protections. RED/GREEN
+cases cover these paths and an owner-reconciled receipt when Preview fails.
+
+On base `b84c0e8`, `npm test` passed **342/342**. The full command
+`node --test 'test/*/*.test.mjs'` ran **1666 tests: 1663 passed, 0 failed,
+3 skipped**. The skipped tests require stock Apache DAV for lock,
+damaged-revision repair and weak-ETag checks. The generated client check and
+`git diff --check` passed.
+
+Normal `npm pack` and `npm run pack:check` matched **176 files**, **486876
+bytes**, SHA-256
+`76c19c4d7c876e73af384c4b58fa5f68d3b92859a31acd9159a1237ffad53326`.
+Every archive entry was tracked and matched source bytes and mode; no tests,
+archives, node_modules or credentials were included. The packaged native
+helper passed its recorded source and binary hashes, remained 0755, and
+contained x86_64 and arm64 slices. The extracted package passed **139/139**
+cases across the registered-slot, client and UI test files after their test
+fixtures were copied into the temporary tree. No live user Desktop/Host,
+profile, DAV server or real credential was used. Installed Desktop GUI/restart
+and Intel execution remain downstream checks.

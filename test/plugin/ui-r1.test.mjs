@@ -82,6 +82,11 @@ function harness({ statusValue = status(), previewValue = preview() } = {}) {
   const call = async (method, args) => {
     calls.push([method, args])
     if (method === 'status') return typeof statusValue === 'function' ? statusValue() : statusValue
+    if (method === 'updateSettings' && typeof statusValue !== 'function') {
+      const settings = { ...statusValue.settings, ...args, categories: { ...statusValue.settings.categories, ...args?.categories } }
+      statusValue = { ...statusValue, settings }
+      return { settings, status: statusValue }
+    }
     if (method === 'preview') return previewValue
     if (method === 'apply') return { status: 'pending', pending: { kind: 'restart', reason: 'app-host' }, transaction: { state: 'pending', restartRequired: true } }
     if (method === 'restoreUndo') return { status: 'pending', pending: { kind: 'carrier', reason: 'network' } }

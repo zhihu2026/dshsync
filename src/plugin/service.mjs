@@ -447,6 +447,11 @@ export class DshSyncService extends ServiceBase {
       const settings = this.settings.get()
       const request = input === undefined ? {} : input
       if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'preview input must be an object', {})
+      const previewEpoch = this.stateEpoch
+      if (Object.hasOwn(request, 'expectedBindingId') && !sameOpaqueId(request.expectedBindingId, (await this.secrets.readWebDav())?.bindingId)) {
+        throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection changed; refresh before previewing', {})
+      }
+      if (this.stateEpoch !== previewEpoch) throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection or sync settings changed; preview again', {})
       const categories = categoriesFromSettings(validateCategories(request.categories, settings.categories))
       const payload = {
         silent: request.silent === true,
@@ -462,11 +467,12 @@ export class DshSyncService extends ServiceBase {
         payload[field] = supplied
       }
       const result = await coordinator.preview(payload)
+      if (this.stateEpoch !== previewEpoch) throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection or sync settings changed; preview again', {})
       const withFirstSeed = typeof result === 'object' && result !== null
         ? { ...result, firstSeed: firstSeedOf(result, settings.mode) }
         : result
       this.lastPreview = withFirstSeed
-      this.lastPreviewEpoch = this.stateEpoch
+      this.lastPreviewEpoch = previewEpoch
       this.lastPreviewSilent = request.silent === true
       this.lastPreviewSignature = this.reconcileSignature()
       this.previewInvalidated = false

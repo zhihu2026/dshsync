@@ -127,6 +127,11 @@ function harness() {
   const table = responseTable()
   const call = async (method, args) => {
     calls.push([method, args])
+    if (method === 'updateSettings') {
+      const settings = { ...table.status.settings, ...args, categories: { ...table.status.settings.categories, ...args?.categories } }
+      table.status = { ...table.status, settings, mode: settings.mode }
+      return { ...table.updateSettings, settings, status: table.status }
+    }
     if (method === 'saveWebDav') {
       // The owner stores the effective base URL: the address with the named
       // collection as its last segment, and the address itself when it
@@ -204,6 +209,7 @@ test('the wire wrapper sends one named input argument per Host method', async ()
       silent: true,
       categories: { plugins: true, instructions: true, skills: true },
       mode: 'follow-server',
+      expectedBindingId: BINDING_ID,
     } },
   }])
   injectedController.selectConflict('plugin:beta', 'remote')
@@ -219,11 +225,12 @@ test('the wire wrapper sends one named input argument per Host method', async ()
 test('opening the page loads status and a silent read-only preview', async () => {
   const { controller, calls } = harness()
   await controller.load()
-  assert.deepEqual(calls.map(([method]) => method), ['status', 'backupStatus', 'preview'])
+  assert.deepEqual(calls.map(([method]) => method), ['status', 'backupStatus', 'preview', 'status'])
   assert.deepEqual(calls.find(([method]) => method === 'preview')[1], {
     silent: true,
     categories: { plugins: true, instructions: true, skills: true },
     mode: 'follow-server',
+    expectedBindingId: BINDING_ID,
   })
   const snapshot = controller.getSnapshot()
   assert.equal(snapshot.phase, 'ready')
