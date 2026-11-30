@@ -1,0 +1,10 @@
+# Build outputs and local secrets must never be committed.
+node_modules/
+*.tgz
+.env
+.env.*
+.credentials.yaml
+coverage/
+dist/
+*.log
+.DS_Store

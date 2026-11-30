@@ -77,6 +77,62 @@ function encodePathSegments(path) {
   return `/${encoded.join('/')}${trailingSlash ? '/' : ''}`;
 }
 
+/**
+ * Verify that one requested WebDAV path really is a collection.
+ *
+ * This is a narrow, read-only proof for a single resource. It reuses the
+ * discovery parser, so the response is understood exactly as the rest of the
+ * vault understands it, and it is deliberately strict:
+ *
+ * - the response must contain **exactly one** usable entry, for exactly the
+ *   requested path, so a response about a descendant or a sibling proves
+ *   nothing;
+ * - that entry must be a collection, proven by a `DAV:collection` child of
+ *   `DAV:resourcetype`;
+ * - the requested path and the response href are compared in their canonical
+ *   form, so a server that writes the trailing slash still matches and a
+ *   percent-encoded name still compares equal to its decoded form.
+ *
+ * A path that exists but is an ordinary file is reported as `file`, not as a
+ * collection, and a response for another resource is reported as `unknown`.
+ *
+ * @param {string} xml - the PROPFIND response body.
+ * @param {{ origin?: string, basePath?: string, requestedPath?: string }} [context]
+ *   - `origin`: the server origin, used to resolve a relative href.
+ *   - `basePath`: the canonical path of the transport base, which is the
+ *     parent of the requested resource.
+ *   - `requestedPath`: the requested path, relative to the base path.
+ * @returns {{ status: 'collection' | 'file' | 'unknown', collection: boolean }}
+ */
+export function verifyRequestedCollection(xml, context = {}) {
+  const origin = context.origin;
+  const basePath = typeof context.basePath === 'string' && context.basePath.length > 0 ? context.basePath : '/';
+  // The response must stay within the base path; a descendant of the
+  // requested resource is not a proof of it.
+  const expectedPath = canonicalPathname(basePath.endsWith('/') ? basePath : `${basePath}/`);
+  const requestedPath = typeof context.requestedPath === 'string' ? context.requestedPath : undefined;
+  const absoluteRequested = requestedPath === undefined
+    ? undefined
+    : canonicalPathname(`${expectedPath}${requestedPath.replace(/^\/+/, '')}`);
+
+  const entries = parseMultiStatus(xml, { origin, expectedPath });
+  if (entries.length !== 1) return { status: 'unknown', collection: false };
+  const entry = entries[0];
+  if (absoluteRequested !== undefined && withoutTrailingSlash(entry.href) !== withoutTrailingSlash(absoluteRequested)) {
+    return { status: 'unknown', collection: false };
+  }
+  return entry.collection
+    ? { status: 'collection', collection: true }
+    : { status: 'file', collection: false };
+}
+
+/** One path without its trailing slash, so a collection href compares equal. */
+function withoutTrailingSlash(path) {
+  if (typeof path !== 'string' || path.length === 0) return path;
+  const trimmed = path.replace(/\/+$/, '');
+  return trimmed === '' ? '/' : trimmed;
+}
+
 export function davStatusError(response, method, path) {
   const status = response?.status ?? 0;
   const mapping = {

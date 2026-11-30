@@ -1,0 +1,48 @@
+{
+  "name": "dshsync",
+  "version": "0.1.0-rc.1",
+  "description": "DSHSYNC: macOS Desktop-only DeepSeek Harness bundle for previewed, owner-authenticated sync of plugins, instructions and skills over WebDAV.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/plugin/index.mjs",
+  "exports": {
+    ".": "./src/plugin/index.mjs",
+    "./client": "./src/client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./src/*": "./src/*"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.4 <=0.2.2-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.4 <=0.2.2-rc.5"
+  },
+  "scripts": {
+    "build:client": "node src/client/build-endpoint.mjs",
+    "test": "node --test 'test/plugin/*.test.mjs'",
+    "pack:check": "npm pack --dry-run --json --ignore-scripts"
+  },
+  "dsh": {
+    "bundle": {
+      "platforms": [
+        "darwin"
+      ],
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
