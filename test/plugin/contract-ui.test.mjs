@@ -1,6 +1,6 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { rm } from 'node:fs/promises'
+import { mkdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createServer, request } from 'node:http'
 import { createWebDavTransport, createVaultStore, createPeerRegistry } from '../../src/vault/index.mjs'
@@ -151,6 +151,8 @@ async function makeService(coordinator, options = {}) {
   const service = new DshSyncService(ctx, {
     settings, secrets, desktop: createDesktopFacts(),
     coordinator: { available: true, reason: null, coordinator },
+    ...(options.roots === undefined ? {} : { roots: options.roots }),
+    ...(options.profileDir === undefined ? {} : { profileDir: options.profileDir }),
     ...(options.vaultModule === undefined ? {} : { vaultModule: options.vaultModule }),
   })
   return { service, settings, dir, secrets }
@@ -179,7 +181,7 @@ function makeRegisteredSlot(service, options = {}) {
         const input = payload?.args?.input
         await options.beforeRpc?.(method, input)
         const value = input === undefined ? await service[method]() : await service[method](input)
-        response = { ok: true, value }
+        response = { ok: true, value: options.mapResponse?.(method, value) ?? value }
       } catch (error) {
         response = { ok: false, error: { code: error.code, message: error.message, details: error.details } }
       }
@@ -1729,4 +1731,177 @@ test('Refresh never attaches an old native draft to another saved account', asyn
   assert.deepEqual(requests, [])
   assert.equal(first.outbound.some(item => item.method === 'provisionWebDavCollection'), false)
   assert.match(first.controller.getSnapshot().notice.message, /save.*connection/i)
+})
+
+
+function nativeApprovalButton(slot, suffix) {
+  const row = slot.nodes().find(node => node.type === 'li'
+    && collect(node).some(child => child.type === 'span' && typeof child.props.children === 'string' && child.props.children.endsWith(suffix))
+    && collect(node).some(child => child.type === 'Button' && child.props.children === slot.t('removeEndpoint')))
+  assert.ok(row, `approval row ${suffix} is visible`)
+  return collect(row).find(child => child.type === 'Button' && child.props.children === slot.t('removeEndpoint'))
+}
+
+async function nativeSwitch(slot, key, value) {
+  const control = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t(key))
+  assert.ok(control, `registered slot has ${key} switch`)
+  await nativeClickNode(slot, { props: { onClick: () => control.props.onChange(value) } }, key)
+}
+
+test('a routine settings update removes the displayed approval after another owner reorders it', async (t) => {
+  for (const masked of [false, true]) {
+    await t.test(masked ? 'masked rows' : 'unmasked rows', async () => {
+      const host = '192.168.42.10'
+      const [active, other, displayed] = ['A', 'B', 'C'].map(name => `http://${host}:8080/owned/${name}`)
+      const password = masked ? host : 'fixture-local-value'
+      const { service, settings } = await makeService(makeCoordinator())
+      await settings.update({ allowPlainHttpEndpoints: [active, other, displayed] })
+      await service.saveWebDav({ baseUrl: active, username: 'owner', password })
+      const first = makeRegisteredSlot(service)
+      const second = makeRegisteredSlot(service)
+      await first.controller.load(); await second.controller.load()
+      await nativeClickNode(second, nativeApprovalButton(second, '/B'), 'remove B')
+      nativeInput(second, 'baseUrl', `http://${host}:8080/owned`)
+      nativeInput(second, 'collection', 'B')
+      await nativeClick(second, 'allowPrivateEndpoint')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, displayed, other])
+      await nativeSwitch(first, 'categorySkills', false)
+      assert.equal(settings.get().categories.skills, false)
+      await nativeClickNode(first, nativeApprovalButton(first, '/C'), 'remove displayed C')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, other], 'the displayed C was removed, not B')
+      if (masked) assert.equal(JSON.stringify([...first.outbound, ...second.outbound]).includes(password), false)
+    })
+  }
+})
+
+test('Forget immediately enables removal of the former active LAN approval', async (t) => {
+  for (const masked of [false, true]) {
+    await t.test(masked ? 'masked row' : 'unmasked row', async () => {
+      const host = '192.168.42.11'
+      const active = `http://${host}:8080/owned/A`
+      const password = masked ? host : 'fixture-local-value'
+      const { service, settings } = await makeService(makeCoordinator())
+      await settings.update({ allowPlainHttpEndpoints: [active] })
+      await service.saveWebDav({ baseUrl: active, username: 'owner', password })
+      const first = makeRegisteredSlot(service)
+      const second = makeRegisteredSlot(service)
+      await first.controller.load(); await second.controller.load()
+      assert.equal(nativeApprovalButton(first, '/A').props.disabled, true)
+      await nativeClick(first, 'forgetConnection')
+      assert.equal((await service.status()).secrets.webdav.configured, false)
+      const button = nativeApprovalButton(first, '/A')
+      assert.notEqual(button.props.disabled, true, 'the inactive approval can be removed without Refresh')
+      await nativeClickNode(first, button, 'remove former active approval')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [])
+      if (masked) assert.equal(JSON.stringify(first.outbound).includes(password), false)
+    })
+  }
+})
+
+
+test('each settings control keeps approval rows bound to their displayed endpoints', async (t) => {
+  for (const action of ['mode', 'interval', 'add-source', 'remove-source']) {
+    await t.test(action, async () => {
+      const fixture = await tempDir()
+      serviceDirs.push(fixture)
+      const root = join(fixture, 'library')
+      await mkdir(root)
+      const canonicalRoot = await realpath(root)
+      const { service, settings } = await makeService(makeCoordinator(), {
+        roots: { 'dsh-home': join(fixture, 'dsh-home'), 'agents-home': join(fixture, 'agents-home') },
+        profileDir: join(fixture, 'profile'),
+      })
+      const [active, other, displayed] = ['A', 'B', 'C'].map(name => `http://192.168.42.12:8080/owned/${name}`)
+      await settings.update({ allowPlainHttpEndpoints: [active, other, displayed], ...(action === 'remove-source' ? { approvedSourceRoots: [canonicalRoot] } : {}) })
+      await service.saveWebDav({ baseUrl: active, username: 'owner', password: 'fixture-local-value' })
+      const first = makeRegisteredSlot(service)
+      const second = makeRegisteredSlot(service)
+      await first.controller.load(); await second.controller.load()
+      await nativeClickNode(second, nativeApprovalButton(second, '/B'), 'remove B')
+      nativeInput(second, 'baseUrl', 'http://192.168.42.12:8080/owned')
+      nativeInput(second, 'collection', 'B')
+      await nativeClick(second, 'allowPrivateEndpoint')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, displayed, other])
+      if (action === 'add-source') {
+        nativeInput(first, 'sourceRootsHeading', root)
+        await nativeClick(first, 'sourceRootsAdd')
+        assert.deepEqual(settings.get().approvedSourceRoots, [canonicalRoot])
+      } else if (action === 'remove-source') {
+        await nativeClick(first, 'sourceRootsRemove')
+        assert.deepEqual(settings.get().approvedSourceRoots, [])
+      } else {
+        const control = first.nodes().find(node => node.type === 'SegmentedControl' && node.props.label === first.t(action))
+        assert.ok(control)
+        const value = action === 'mode' ? 'bidirectional' : '15'
+        await nativeClickNode(first, { props: { onClick: () => control.props.onChange(value) } }, action)
+        if (action === 'mode') assert.equal(settings.get().mode, 'bidirectional')
+        else assert.equal(settings.get().autoIntervalMinutes, 15)
+      }
+      await nativeClickNode(first, nativeApprovalButton(first, '/C'), 'remove displayed C')
+      assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, other])
+    })
+  }
+})
+
+test('saving a different approved connection protects its row and leaves the prior row removable', async () => {
+  const [firstEndpoint, nextEndpoint] = ['A', 'B'].map(name => `http://192.168.42.13:8080/owned/${name}`)
+  const { service, settings } = await makeService(makeCoordinator())
+  await settings.update({ allowPlainHttpEndpoints: [firstEndpoint, nextEndpoint] })
+  await service.saveWebDav({ baseUrl: firstEndpoint, username: 'owner', password: 'fixture-local-value' })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  nativeInput(slot, 'baseUrl', 'http://192.168.42.13:8080/owned')
+  nativeInput(slot, 'collection', 'B')
+  nativeInput(slot, 'password', 'fixture-local-value')
+  await nativeClick(slot, 'saveConnection')
+  assert.equal(nativeApprovalButton(slot, '/B').props.disabled, true)
+  const previous = nativeApprovalButton(slot, '/A')
+  assert.notEqual(previous.props.disabled, true)
+  await nativeClickNode(slot, previous, 'remove previous active approval')
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [nextEndpoint])
+})
+
+
+test('settings status disarms an old draft after another owner changes the saved connection', async () => {
+  const [firstEndpoint, nextEndpoint] = ['A', 'B'].map(name => `http://192.168.42.14:8080/owned/${name}`)
+  const { service, settings } = await makeService(makeCoordinator())
+  await settings.update({ allowPlainHttpEndpoints: [firstEndpoint, nextEndpoint] })
+  await service.saveWebDav({ baseUrl: firstEndpoint, username: 'owner', password: 'fixture-local-value' })
+  const first = makeRegisteredSlot(service)
+  const second = makeRegisteredSlot(service)
+  await first.controller.load(); await second.controller.load()
+  nativeInput(second, 'baseUrl', 'http://192.168.42.14:8080/owned')
+  nativeInput(second, 'collection', 'B')
+  nativeInput(second, 'password', 'fixture-local-value')
+  await nativeClick(second, 'saveConnection')
+  await nativeSwitch(first, 'categorySkills', false)
+  assert.equal(first.controller.getSnapshot().draftBindingId, null)
+  assert.equal(nativeApprovalButton(first, '/B').props.disabled, true)
+  await nativeClick(first, 'provisionCollection')
+  assert.equal(first.outbound.some(item => item.method === 'provisionWebDavCollection'), false)
+  assert.match(first.controller.getSnapshot().notice.message, /save.*connection/i)
+})
+
+
+test('older status metadata without row labels cannot authorize removing a different endpoint', async () => {
+  const [active, other, displayed] = ['A', 'B', 'C'].map(name => `http://192.168.42.16:8080/owned/${name}`)
+  const { service, settings } = await makeService(makeCoordinator())
+  await settings.update({ allowPlainHttpEndpoints: [active, other, displayed] })
+  await service.saveWebDav({ baseUrl: active, username: 'owner', password: 'fixture-local-value' })
+  const omitLabels = status => ({ ...status, lanApprovals: status.lanApprovals.map(({ endpoint, ...approval }) => approval) })
+  const first = makeRegisteredSlot(service, { mapResponse(method, value) {
+    if (method === 'status') return omitLabels(value)
+    if (method === 'updateSettings') return { ...value, status: omitLabels(value.status) }
+    return value
+  } })
+  const second = makeRegisteredSlot(service)
+  await first.controller.load(); await second.controller.load()
+  await nativeClickNode(second, nativeApprovalButton(second, '/B'), 'remove B')
+  nativeInput(second, 'baseUrl', 'http://192.168.42.16:8080/owned')
+  nativeInput(second, 'collection', 'B')
+  await nativeClick(second, 'allowPrivateEndpoint')
+  await nativeSwitch(first, 'categorySkills', false)
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, [active, displayed, other])
+  assert.equal(nativeApprovalButton(first, '/C').props.disabled, true, 'missing row labels cannot be paired with an old ID')
+  assert.equal(nativeApprovalButton(first, '/B').props.disabled, true)
 })

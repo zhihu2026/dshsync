@@ -735,14 +735,14 @@ window.__ModuleLoader__.load({
         if (Object.keys(patch).length > 0) publish(patch)
       }
 
-      function reconcileApprovalUpdate(result) {
+      function reconcileApprovalUpdate(result, settingsOverride) {
         const data = state.data
         if (data === null) return
-        const settings = result?.settings ?? data.settings
+        const settings = settingsOverride ?? result?.settings ?? data.settings
         const lanApprovals = Array.isArray(result?.status?.lanApprovals) ? result.status.lanApprovals : data.lanApprovals
         const next = { ...data, settings, mode: settings.mode, lanApprovals }
         publish({ data: next })
-        reconcileAuthority(next)
+        reconcileAuthority(result?.status ?? next)
       }
 
       function reconcilePreviewValidity(data) {
@@ -959,7 +959,7 @@ window.__ModuleLoader__.load({
             publish({ maskedConnectionFields: [], draftBindingId: null, draftApproval: null })
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...clearReceipts(data), secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              publish({ data: { ...clearReceipts(data), lanApprovals: Array.isArray(data.lanApprovals) ? data.lanApprovals.map(approval => ({ ...approval, active: false })) : data.lanApprovals, secrets: { ...data.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
               clearPreviewConsent()
               reconcileConsent()
             } else {
@@ -1238,7 +1238,7 @@ window.__ModuleLoader__.load({
               const settings = result?.settings !== undefined
                 ? { ...result.settings, categories: { ...result.settings.categories, [category]: value } }
                 : { ...data.settings, categories: { ...data.settings.categories, [category]: value } }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              reconcileApprovalUpdate(result, settings)
             }
             await controller.preview({ silent: true })
           })
@@ -1277,7 +1277,8 @@ window.__ModuleLoader__.load({
               const settings = result?.settings !== undefined
                 ? { ...result.settings, approvedSourceRoots: roots }
                 : { ...data.settings, approvedSourceRoots: roots }
-              publish({ data: { ...data, settings, mode: settings.mode }, drafts: { ...state.drafts, sourceRoot: '' } })
+              reconcileApprovalUpdate(result, settings)
+              publish({ drafts: { ...state.drafts, sourceRoot: '' } })
             }
             await controller.preview({ silent: true })
           })
@@ -1293,7 +1294,7 @@ window.__ModuleLoader__.load({
               const settings = result?.settings !== undefined
                 ? { ...result.settings, approvedSourceRoots: roots }
                 : { ...data.settings, approvedSourceRoots: roots }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              reconcileApprovalUpdate(result, settings)
             }
             await controller.preview({ silent: true })
           })
@@ -1305,7 +1306,7 @@ window.__ModuleLoader__.load({
             const data = state.data
             if (data !== null) {
               const settings = result?.settings ?? { ...data.settings, autoIntervalMinutes: intervalMinutes, follow: intervalMinutes === 0 ? false : data.settings.follow }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              reconcileApprovalUpdate(result, settings)
             }
             await controller.preview({ silent: true })
           })
@@ -1317,7 +1318,7 @@ window.__ModuleLoader__.load({
             const data = state.data
             if (data !== null) {
               const settings = result?.settings ?? { ...data.settings, mode }
-              publish({ data: { ...data, settings, mode: settings.mode } })
+              reconcileApprovalUpdate(result, settings)
             }
             await controller.preview({ silent: true })
           })
@@ -1609,7 +1610,9 @@ window.__ModuleLoader__.load({
         const webdav = data?.secrets?.webdav
         const passphrase = data?.secrets?.passphrase
         const allowedPlain = data?.settings?.allowPlainHttpEndpoints ?? []
-        const approvals = Array.isArray(data?.lanApprovals) ? data.lanApprovals : []
+        const approvals = Array.isArray(data?.lanApprovals) && data.lanApprovals.every(approval => typeof approval?.endpoint === 'string')
+          ? data.lanApprovals
+          : allowedPlain.filter(endpoint => typeof endpoint === 'string').map(endpoint => ({ endpoint }))
         const draftPlain = plainHttpEndpointOf(effectiveDestination(snapshot) ?? '')
         const draftProof = draftPlain !== null && snapshot.draftApproval?.endpoint === draftPlain
           && approvals.some(approval => sameOpaqueId(approval?.id, snapshot.draftApproval.id))
@@ -1664,19 +1667,19 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dshsync-hint' }, t('vaultIdHint')),
           h('div', { className: 'dshsync-section' },
             h('h4', null, t('allowedPrivateEndpoints')),
-            allowedPlain.length === 0
+            approvals.length === 0
               ? h('p', { className: 'dshsync-hint' }, t('privateHttpHint'))
               : h('ul', { className: 'dshsync-list' },
-                ...allowedPlain.map((entry, index) => h('li', { key: index },
+                ...approvals.map((approval, index) => h('li', { key: index },
                   h('div', { className: 'dshsync-item' },
-                    h('span', { className: 'dshsync-mono' }, entry),
+                    h('span', { className: 'dshsync-mono' }, approval.endpoint),
                     h(Button, {
                       size: 'sm',
                       variant: 'outline',
-                      disabled: !isOpaqueId(approvals[index]?.id) || approvals[index]?.active === true,
-                      onClick: () => { void controller.removePlainHttpApproval(approvals[index]?.id) },
+                      disabled: !isOpaqueId(approval.id) || approval.active === true,
+                      onClick: () => { void controller.removePlainHttpApproval(approval.id) },
                     }, t('removeEndpoint')))))),
-            draftPlain !== null && allowedPlain.some(entry => typeof entry === 'string' && entry.includes('[redacted]'))
+            draftPlain !== null && approvals.some(approval => approval.endpoint.includes('[redacted]'))
               ? h(Button, {
                 variant: 'outline',
                 onClick: () => { void controller.removePlainHttpEndpoint(draftPlain) },

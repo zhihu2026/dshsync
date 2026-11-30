@@ -369,7 +369,7 @@ export class DshSyncService extends ServiceBase {
         try { activeEndpoint = normalizePlainHttpEndpoint(secrets.webdav.baseUrl) } catch { /* Invalid bindings have no active LAN approval. */ }
       }
       const endpoints = Array.isArray(settings.allowPlainHttpEndpoints) ? settings.allowPlainHttpEndpoints : []
-      const lanApprovals = endpoints.map(endpoint => ({ id: this.approvalId(endpoint), active: endpoint === activeEndpoint }))
+      const lanApprovals = endpoints.map(endpoint => ({ endpoint, id: this.approvalId(endpoint), active: endpoint === activeEndpoint }))
       return {
         lanApprovals,
         desktop: {

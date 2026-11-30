@@ -2289,3 +2289,48 @@ file and its fixture helpers were copied into the temporary tree and all
 server-backed first-pull and new authority regressions. This is an isolated
 stub-Host proof; an installed Desktop GUI/restart and Intel execution remain
 downstream checks.
+
+
+## 45. Review: LAN rows after settings changes and Forget
+
+Independent review of `49fb59d` found two ordinary permission-management
+regressions. On the exact reviewed source, registered Plugins slots sharing the
+real owner service and isolated settings reproduced both: after the second
+slot removed and reapproved B, the first slot's Skills toggle changed labels
+from `[A,B,C]` to `[A,C,B]` while retaining the old IDs. Clicking displayed C
+removed B. Separately, Forget left the previously active row disabled until
+Refresh. Both behaviors were RED for masked and unmasked rows. Additional RED
+cases showed the wrong-row removal through mode, interval, and adding or
+removing a source root. An intervening credential change also left the first
+slot's old draft authority armed after a settings response.
+
+The owner now emits each LAN display endpoint, opaque ID and active flag as a
+single redacted row in status. The page renders and revokes that row as a unit;
+it does not pair separately replaced label and ID arrays. If the row metadata
+is missing, the fallback displays settings labels without actionable IDs.
+Every settings update path adopts the returned status rows, and its status
+also disarms a draft tied to a different saved binding. A separate RED/GREEN
+case exercised the new page with a legacy-shaped Host response lacking row
+labels and confirmed that the fallback disables removal; it does not claim to
+protect an old cached renderer. Save updates active flags within the existing
+row snapshot using the owner-issued active ID; Forget marks the snapshot
+inactive immediately. The owner still refuses revocation of an active
+connection, and existing draft approvals, credential binding, receipt and
+redaction regressions remain covered.
+
+On base `b84c0e8`, the focused cases passed, `npm test` passed **327/327**,
+and `node --test 'test/*/*.test.mjs'` ran **1651 tests: 1648 passed, 0 failed,
+3 skipped**. The skips were the stock Apache DAV environment-gated lock,
+damaged-revision repair and weak-ETag tests. The generated client check and
+`git diff --check` passed.
+
+Normal `npm pack` and `npm run pack:check` matched **176 files**, **486137
+bytes**, SHA-256
+`56bccc22e9c43943eccf70987bbe3fea40d80fd6f08ad28fa36aaf2b6314d58a`.
+Each archive entry was tracked and matched source bytes and mode; no tests,
+archives, node_modules or credentials were included. The packaged native
+helper passed its recorded source and binary hashes, remained 0755, and
+contained x86_64 and arm64 slices. After extracting the package and copying in
+test fixtures, the registered-slot contract suite passed **86/86**. These
+checks used isolated fixtures and loopback DAV only; genuine installed Desktop
+GUI/restart and Intel execution remain downstream verification.
