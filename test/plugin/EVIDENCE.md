@@ -2391,3 +2391,60 @@ cases across the registered-slot, client and UI test files after their test
 fixtures were copied into the temporary tree. No live user Desktop/Host,
 profile, DAV server or real credential was used. Installed Desktop GUI/restart
 and Intel execution remain downstream checks.
+
+
+## 47. Review: exact observation and authoritative Apply status
+
+On reviewed source `21b1ed8`, RED tests used ordinary registered Plugins slots,
+one owner service, the real current coordinator, synthetic desktop contents and
+disposable loopback DAV. Republishing the same sealed snapshot produced the
+same item-plan revision but a new head generation and confirmation tag. A later
+slot's Preview replaced the owner/coordinator observation while the first
+response was in flight; the first slot accepted its old observation and
+applied the replacement observation. A separate case let the first page adopt
+its old observation before the second Preview; its later Apply still changed
+the Desktop. Save and Forget of the passphrase also rearmed an in-flight owner
+Preview. A controlled real-coordinator barrier showed another Preview entering
+between the owner's Apply check and effect.
+
+Each owner Preview now receives a fresh opaque 16-byte observation ID. The page
+compares it with the owner's current Preview status before adoption, includes it
+in the consent key, and sends it with native Apply and Restore. The owner checks
+the supplied ID before the effect; stale or malformed supplied IDs are refused.
+The existing owner queue now serializes Preview and observation-dependent actions,
+connection changes, passphrase changes and scheduled effects within one Host.
+Passphrase Save/Forget also advance the existing invalidation epoch. Direct
+legacy callers that omit the observation ID keep their existing path and
+coordinator preconditions; a legacy credential without a binding ID continues
+to work without an identity write. The handle does not claim to protect an old
+cached renderer or serialize concurrent separate Hosts.
+
+Two more real two-slot RED cases delayed the first Apply response while the
+second slot first consumed its undo receipt, or consumed it and performed a new
+Apply producing a different receipt. The first page previously restored the
+old receipt in both cases. It now keeps the fresh owner status and its latest
+result, including explicit unavailable/null receipts, instead of rewriting it
+from the earlier Apply response. Restore likewise retains fresh status. Fake
+successful Apply/Undo state was corrected to mirror coordinator status. Tests
+also cover explicit false/null Undo state, unchanged same-binding conflict plans,
+ordinary native Apply/Undo/Restore/restore-Undo, identical successive Previews,
+malformed IDs, legacy direct calls, and zero Desktop and DAV writes from a stale
+Apply.
+
+On base `b84c0e8`, `npm test` passed **358/358**. The full command
+`node --test 'test/*/*.test.mjs'` ran **1682 tests: 1679 passed, 0 failed,
+3 skipped**. The skipped tests require stock Apache DAV for lock,
+damaged-revision repair and weak-ETag checks. The generated client check and
+`git diff --check` passed.
+
+Normal `npm pack` and `npm run pack:check` matched **176 files**, **486962
+bytes**, SHA-256
+`ca0a01c7ba8cc35d520fa6bbdc4cf6810f5db97dd698a307891970e4d2797ec7`.
+Every archive entry was tracked and matched source bytes and mode; no tests,
+archives, node_modules or credentials were included. The packaged native
+helper passed its recorded source and binary hashes, remained 0755, and
+contained x86_64 and arm64 slices. After copying test fixtures into the
+extracted package, the registered-slot, client, consent and UI test files
+passed **160/160** cases. No live user Desktop/Host, profile, DAV server or
+real credential was used. Installed Desktop GUI/restart and Intel execution
+remain downstream checks.

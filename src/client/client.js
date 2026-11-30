@@ -540,6 +540,14 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    function undoRevisionOf(data) {
+      const sync = data?.sync
+      if (sync?.undoAvailable === false) return null
+      if (sync != null && Object.hasOwn(sync, 'undoRevision')) return typeof sync.undoRevision === 'string' && sync.undoRevision.length > 0 ? sync.undoRevision : null
+      if (data?.undoAvailable === false) return null
+      return typeof data?.undoRevision === 'string' && data.undoRevision.length > 0 ? data.undoRevision : null
+    }
+
     const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
 
     function rpcCall(ctx, method, args) {
@@ -633,6 +641,7 @@ window.__ModuleLoader__.load({
         const webdav = data?.secrets?.webdav
         return JSON.stringify({
           planRevision: observation?.planRevision ?? plan?.revision ?? null,
+          observationId: isOpaqueId(preview?.observationId) ? preview.observationId : null,
           mode: plan?.mode ?? data?.settings?.mode ?? null,
           headGeneration,
           confirmationTag,
@@ -767,6 +776,10 @@ window.__ModuleLoader__.load({
           clearPreviewConsent()
           return
         }
+        if (validity.valid === true && !sameOpaqueId(state.preview?.observationId, validity.observationId)) {
+          clearPreviewConsent()
+          return
+        }
         const currentRevision = state.preview?.observation?.planRevision
         if (validity.valid === true && typeof currentRevision === 'string' && typeof validity.planRevision === 'string' && currentRevision !== validity.planRevision) {
           clearPreviewConsent()
@@ -781,13 +794,15 @@ window.__ModuleLoader__.load({
       }
 
       function bindingOf() {
+        const observationId = state.preview?.observationId
+        if (!isOpaqueId(observationId)) return null
         const observation = state.preview?.observation
         if (typeof observation?.headGeneration === 'string' && typeof observation?.confirmationTag === 'string') {
-          return { expectedHeadGeneration: observation.headGeneration, confirmationTag: observation.confirmationTag }
+          return { expectedHeadGeneration: observation.headGeneration, confirmationTag: observation.confirmationTag, expectedObservationId: [...observationId] }
         }
         const confirmation = state.preview?.confirmation
         if (typeof confirmation?.headGeneration === 'string' && typeof confirmation?.tag === 'string') {
-          return { expectedHeadGeneration: confirmation.headGeneration, confirmationTag: confirmation.tag }
+          return { expectedHeadGeneration: confirmation.headGeneration, confirmationTag: confirmation.tag, expectedObservationId: [...observationId] }
         }
         return null
       }
@@ -912,8 +927,9 @@ window.__ModuleLoader__.load({
           const ownerPreview = status?.preview
           const revision = result?.observation?.planRevision ?? result?.plan?.revision
           const validRevision = typeof ownerPreview?.planRevision !== 'string' || typeof revision !== 'string' || ownerPreview.planRevision === revision
+          const validObservation = sameOpaqueId(result?.observationId, ownerPreview?.observationId)
           adoptOwnerStatus(status)
-          if (!validBinding || ownerPreview?.valid === false || ownerPreview?.invalidated === true || !validRevision) return stale()
+          if (!validBinding || ownerPreview?.valid !== true || ownerPreview?.invalidated === true || !validRevision || !validObservation) return stale()
           publish({ preview: result })
           reconcileConsent()
           return result
@@ -1056,7 +1072,7 @@ window.__ModuleLoader__.load({
               publish({ notice: { kind: 'error', message: `The plan is ${plan.status}; nothing was applied` } })
               return
             }
-            if (observationKey() !== state.consentKey) {
+            if (!isOpaqueId(state.preview?.observationId) || observationKey() !== state.consentKey) {
               publish({ notice: { kind: 'error', message: 'The preview or connection changed; run Preview again before syncing' } })
               resetConsent()
               return
@@ -1081,10 +1097,11 @@ window.__ModuleLoader__.load({
             const seed = seedRequired && state.seed === true
             const confirmFirstPull = firstPull && state.seed === true
             const applyRevision = state.preview?.observation?.planRevision ?? plan.revision
+            const observationId = [...state.preview.observationId]
             const applyData = state.data
             let result
             try {
-              result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull })
+              result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull, expectedObservationId: observationId })
             } catch (error) {
               if (error?.code === 'DSHSYNC_RECONNECT_REQUIRED' || error?.code === 'stale-preview') {
                 clearPreviewConsent()
@@ -1121,7 +1138,7 @@ window.__ModuleLoader__.load({
               const revision = result?.observation?.planRevision ?? result?.plan?.revision
               const validRevision = typeof ownerPreview?.planRevision !== 'string' || typeof revision !== 'string' || ownerPreview.planRevision === revision
               adoptOwnerStatus(status)
-              if (!validBinding || (willAdoptPlan && (ownerPreview?.valid === false || ownerPreview?.invalidated === true || !validRevision))) {
+              if (!validBinding || (willAdoptPlan && (ownerPreview?.valid !== true || ownerPreview?.invalidated === true || !validRevision || !sameOpaqueId(observationId, ownerPreview?.observationId)))) {
                 clearPreviewConsent()
                 publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The connection or preview changed; run Preview again.' } })
                 return
@@ -1129,29 +1146,14 @@ window.__ModuleLoader__.load({
             }
             publish({ notice: noticeForStatus(result?.status, result) })
             if (result?.status === 'applied' || result?.status === 'noop') {
-              const data = state.data
-              if (data !== null) {
-                const undoRevision = typeof result.undoRevision === 'string' ? result.undoRevision : (result.status === 'applied' ? data.undoRevision : data.undoRevision)
-                publish({
-                  data: {
-                    ...data,
-                    lastResult: { at: new Date().toISOString(), status: result.status, undoRevision: result.undoRevision, replacement: result.replacement },
-                    undoRevision: result.status === 'applied' ? (result.undoRevision ?? data.undoRevision) : data.undoRevision,
-                    sync: result.status === 'applied' && typeof result.undoRevision === 'string' && data.sync !== null && data.sync !== undefined
-                      ? { ...data.sync, undoAvailable: true, undoRevision: result.undoRevision }
-                      : data.sync,
-                    transaction: result.transaction ?? data.transaction,
-                    lastRestore: data.lastRestore,
-                  },
-                  preview: null,
-                })
-              }
+              publish({ preview: null })
               resetConsent()
             } else if (result?.plan !== undefined && result.plan !== null) {
               const nextPlan = { ...result.plan, revision: result.plan.revision ?? result.planRevision ?? result.observation?.planRevision }
               const nextPreview = {
                 plan: nextPlan,
                 observation: result.observation,
+                observationId,
                 confirmation: result.confirmation,
                 localOnly: result.localOnly,
                 status: result.status,
@@ -1181,9 +1183,7 @@ window.__ModuleLoader__.load({
         async undo() {
           await controller.run('undo', async () => {
             const data = state.data
-            const revision = typeof data?.undoRevision === 'string'
-              ? data.undoRevision
-              : (data?.sync?.undoAvailable === false ? undefined : data?.sync?.undoRevision)
+            const revision = undoRevisionOf(data)
             if (typeof revision !== 'string' || revision.length === 0) {
               publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
               return
@@ -1236,15 +1236,6 @@ window.__ModuleLoader__.load({
             publish({ notice: noticeForStatus(result?.status === 'restored' ? 'applied' : result?.status, result) })
             if (result?.status === 'restored') {
               await controller.refreshStatus()
-              const data = state.data
-              const receipt = result.restoreRevision ?? result.undoRevision
-              if (data !== null) {
-                publish({ data: {
-                  ...data,
-                  lastRestore: { at: new Date().toISOString(), status: 'restored', revision: result.revision, undoRevision: result.undoRevision, restoreRevision: receipt },
-                  sync: data.sync === null || data.sync === undefined ? data.sync : { ...data.sync, restoreAvailable: true, restoreRevision: receipt },
-                } })
-              }
             } else {
               clearPreviewConsent()
               await controller.refreshStatus()
@@ -1956,11 +1947,9 @@ window.__ModuleLoader__.load({
         const confirmation = snapshot.preview?.confirmation ?? {}
         const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
         const confirmableNoop = plan?.status === 'noop' && firstPull
-        const applyDisabled = plan === undefined || plan === null || conflictsUnresolved
+        const applyDisabled = plan === undefined || plan === null || !isOpaqueId(preview?.observationId) || conflictsUnresolved
           || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
-        const undoRevision = typeof snapshot.data?.undoRevision === 'string'
-          ? snapshot.data.undoRevision
-          : (snapshot.data?.sync?.undoAvailable === false ? undefined : snapshot.data?.sync?.undoRevision)
+        const undoRevision = undoRevisionOf(snapshot.data)
         const restoreBinding = controller.bindingOf()
         const restoreAvailable = restoreBinding !== null
         const restoreUndoAvailable = snapshot.data?.sync?.restoreAvailable === false

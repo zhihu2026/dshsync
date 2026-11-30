@@ -174,6 +174,7 @@ export class DshSyncService extends ServiceBase {
     this.roots = options.roots ?? null
     this.profileDir = options.profileDir ?? null
     this.lastPreview = null
+    this.lastPreviewId = null
     this.stateEpoch = 0
     this.lastPreviewEpoch = 0
     this.queue = Promise.resolve()
@@ -190,6 +191,7 @@ export class DshSyncService extends ServiceBase {
   invalidatePreview() {
     if (this.lastPreview === null) return
     this.lastPreview = null
+    this.lastPreviewId = null
     this.previewInvalidated = true
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
@@ -199,6 +201,7 @@ export class DshSyncService extends ServiceBase {
   /** One source of truth: a consumed/invalidated observation disarms the page view. */
   markObservationConsumed() {
     this.lastPreview = null
+    this.lastPreviewId = null
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
     this.previewInvalidated = true
@@ -210,6 +213,7 @@ export class DshSyncService extends ServiceBase {
     this.stateEpoch += 1
     this.settingsEpoch += 1
     this.lastPreview = null
+    this.lastPreviewId = null
     this.lastPreviewSilent = null
     this.lastPreviewSignature = null
     this.previewInvalidated = true
@@ -225,6 +229,13 @@ export class DshSyncService extends ServiceBase {
   /** Signature of everything M6 must mirror before an automatic effect. */
   reconcileSignature() {
     return JSON.stringify({ settings: coordinatorSettingsOf(this.settings.get()), binding: this.settingsEpoch })
+  }
+
+  requireObservation(input) {
+    if (Object.hasOwn(input, 'expectedObservationId')
+      && (!sameOpaqueId(input.expectedObservationId, this.lastPreviewId) || this.lastPreview === null || this.lastPreviewEpoch !== this.stateEpoch)) {
+      throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The preview observation changed; run Preview again', {})
+    }
   }
 
   /** Serialize settings-affecting work with automatic effects. */
@@ -401,6 +412,7 @@ export class DshSyncService extends ServiceBase {
           valid: this.lastPreview !== null && this.lastPreviewEpoch === this.stateEpoch,
           planRevision: this.lastPreview?.observation?.planRevision ?? null,
           headGeneration: this.lastPreview?.observation?.headGeneration ?? null,
+          observationId: this.lastPreviewId,
         },
         transaction: sync?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false },
       }
@@ -409,7 +421,7 @@ export class DshSyncService extends ServiceBase {
 
   async connect(input) {
     this.owner()
-    return await this.run('connect', async () => {
+    return await this.serialize(() => this.run('connect', async () => {
       const coordinator = this.coordinatorOrThrow('connect')
       const request = input === undefined ? {} : input
       if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'connect input must be an object', {})
@@ -432,17 +444,18 @@ export class DshSyncService extends ServiceBase {
       } else {
         this.stateEpoch += 1
         this.lastPreview = null
+        this.lastPreviewId = null
         this.lastPreviewSilent = null
         this.lastPreviewSignature = null
         this.previewInvalidated = true
       }
       return result
-    })
+    }))
   }
 
   async preview(input) {
     this.owner()
-    return await this.run('preview', async () => {
+    return await this.serialize(() => this.run('preview', async () => {
       const coordinator = this.coordinatorOrThrow('preview')
       const settings = this.settings.get()
       const request = input === undefined ? {} : input
@@ -468,23 +481,26 @@ export class DshSyncService extends ServiceBase {
       }
       const result = await coordinator.preview(payload)
       if (this.stateEpoch !== previewEpoch) throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection or sync settings changed; preview again', {})
-      const withFirstSeed = typeof result === 'object' && result !== null
-        ? { ...result, firstSeed: firstSeedOf(result, settings.mode) }
+      const observationId = isPlainObject(result) ? [...randomBytes(16)] : null
+      const withFirstSeed = isPlainObject(result)
+        ? { ...result, firstSeed: firstSeedOf(result, settings.mode), observationId }
         : result
       this.lastPreview = withFirstSeed
+      this.lastPreviewId = observationId
       this.lastPreviewEpoch = previewEpoch
       this.lastPreviewSilent = request.silent === true
       this.lastPreviewSignature = this.reconcileSignature()
       this.previewInvalidated = false
       return withFirstSeed
-    })
+    }))
   }
 
   async apply(input) {
     this.owner()
-    return await this.run('apply', async () => {
+    return await this.serialize(() => this.run('apply', async () => {
       const coordinator = this.coordinatorOrThrow('apply')
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'apply input must be an object', {})
+      this.requireObservation(input)
       if (this.lastPreviewEpoch !== this.stateEpoch) {
         throw new RemoteError('DSHSYNC_RECONNECT_REQUIRED', 'The WebDAV connection, vault or sync settings changed; run Preview again before syncing', {})
       }
@@ -508,7 +524,7 @@ export class DshSyncService extends ServiceBase {
         this.markObservationConsumed()
       }
       return result
-    })
+    }))
   }
 
   async follow(input) {
@@ -529,7 +545,7 @@ export class DshSyncService extends ServiceBase {
 
   async undo(input) {
     this.owner()
-    return await this.run('undo', async () => {
+    return await this.serialize(() => this.run('undo', async () => {
       const coordinator = this.coordinatorOrThrow('undo')
       const request = input === undefined ? {} : input
       const stored = this.settings.get()
@@ -559,7 +575,7 @@ export class DshSyncService extends ServiceBase {
         }
       }
       return result
-    })
+    }))
   }
 
   confirmation(input, action) {
@@ -579,9 +595,11 @@ export class DshSyncService extends ServiceBase {
 
   async restore(input) {
     this.owner()
-    return await this.run('restore', async () => {
+    return await this.serialize(() => this.run('restore', async () => {
       const coordinator = this.coordinatorOrThrow('restore')
-      const binding = this.confirmation(input === undefined ? {} : input, 'restore')
+      const request = input === undefined ? {} : input
+      const binding = this.confirmation(request, 'restore')
+      this.requireObservation(request)
       const result = await coordinator.restore(binding)
       if (isPlainObject(result)
         && ['restored', 'noop', 'stale-preview', 'pending', 'unknown', 'failed', 'blocked'].includes(result.status)) {
@@ -603,12 +621,12 @@ export class DshSyncService extends ServiceBase {
         }
       }
       return result
-    })
+    }))
   }
 
   async restoreUndo(input) {
     this.owner()
-    return await this.run('restoreUndo', async () => {
+    return await this.serialize(() => this.run('restoreUndo', async () => {
       const coordinator = this.coordinatorOrThrow('restoreUndo')
       const request = input === undefined ? {} : input
       let restoreRevision = typeof request.restoreRevision === 'string' && request.restoreRevision.length > 0
@@ -636,12 +654,12 @@ export class DshSyncService extends ServiceBase {
         }
       }
       return result
-    })
+    }))
   }
 
   async repairRemote(input) {
     this.owner()
-    return await this.run('repairRemote', async () => {
+    return await this.serialize(() => this.run('repairRemote', async () => {
       const coordinator = this.coordinatorOrThrow('repairRemote')
       const binding = this.confirmation(input === undefined ? {} : input, 'repairRemote')
       const result = await coordinator.repairRemote(binding)
@@ -650,7 +668,7 @@ export class DshSyncService extends ServiceBase {
         this.markObservationConsumed()
       }
       return result
-    })
+    }))
   }
 
   /**
@@ -661,7 +679,7 @@ export class DshSyncService extends ServiceBase {
    */
   async recover() {
     this.owner()
-    return await this.run('recover', async () => {
+    return await this.serialize(() => this.run('recover', async () => {
       const coordinator = this.coordinatorOrThrow('recover')
       if (typeof coordinator.recover !== 'function') {
         throw new RemoteError('DSHSYNC_ACTION_UNSUPPORTED', 'The coordinator does not support recover', {})
@@ -716,12 +734,12 @@ export class DshSyncService extends ServiceBase {
         if (['applied', 'noop', 'stale-preview'].includes(result.status)) this.markObservationConsumed()
       }
       return { ...result, ...(typeof status?.restoreRevision === 'string' ? { restoreRevision: status.restoreRevision } : {}) }
-    })
+    }))
   }
 
   async resumeFollow(input) {
     this.owner()
-    return await this.run('resumeFollow', async () => {
+    return await this.serialize(() => this.run('resumeFollow', async () => {
       const coordinator = this.coordinatorOrThrow('resumeFollow')
       if (typeof coordinator.resumeFollow !== 'function') {
         throw new RemoteError('DSHSYNC_ACTION_UNSUPPORTED', 'The coordinator does not support resumeFollow', {})
@@ -732,8 +750,10 @@ export class DshSyncService extends ServiceBase {
       if (keys === null || keys.length === 0 || keys.some(key => typeof key !== 'string' || key.trim().length === 0)) {
         throw new RemoteError('DSHSYNC_INVALID_INPUT', 'resumeFollow needs a non-empty key or keys', {})
       }
-      return await coordinator.resumeFollow(request.key === undefined ? { keys: keys.map(key => key.trim()) } : { key: request.key.trim() })
-    })
+      const result = await coordinator.resumeFollow(request.key === undefined ? { keys: keys.map(key => key.trim()) } : { key: request.key.trim() })
+      this.markObservationConsumed()
+      return result
+    }))
   }
 
   backupModuleOrThrow() {
@@ -1308,22 +1328,24 @@ export class DshSyncService extends ServiceBase {
 
   async savePassphrase(input) {
     this.owner()
-    return await this.run('savePassphrase', async () => {
+    return await this.serialize(() => this.run('savePassphrase', async () => {
       await this.secrets.savePassphrase(input)
       this.settingsEpoch += 1
+      this.stateEpoch += 1
       this.markObservationConsumed()
       return await this.secrets.describe()
-    }, [input?.passphrase])
+    }, [input?.passphrase]))
   }
 
   async forgetPassphrase() {
     this.owner()
-    return await this.run('forgetPassphrase', async () => {
+    return await this.serialize(() => this.run('forgetPassphrase', async () => {
       await this.secrets.forgetPassphrase()
       this.settingsEpoch += 1
+      this.stateEpoch += 1
       this.markObservationConsumed()
       return await this.secrets.describe()
-    })
+    }))
   }
 
   async saveWebDav(input) {

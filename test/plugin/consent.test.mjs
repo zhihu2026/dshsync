@@ -74,14 +74,20 @@ function preview(overrides = {}) {
 function harness({ status = baseStatus(), previewResults = [preview()], previewError = null } = {}) {
   const calls = []
   let previewIndex = 0
+  let previewStatus = null
   const call = async (method, args) => {
     calls.push([method, args])
-    if (method === 'status') return typeof status === 'function' ? status() : status
+    if (method === 'status') {
+      const current = typeof status === 'function' ? status() : status
+      return previewStatus === null ? current : { ...current, preview: previewStatus }
+    }
     if (method === 'preview') {
       if (previewError !== null) throw previewError
       const result = previewResults[Math.min(previewIndex, previewResults.length - 1)]
       previewIndex += 1
-      return result
+      const observationId = Array(16).fill(previewIndex)
+      previewStatus = { valid: true, invalidated: false, observationId, planRevision: result.observation?.planRevision ?? null }
+      return { ...result, observationId }
     }
     if (method === 'apply') return { status: 'applied', undoRevision: 'undo-1' }
     if (method === 'restore') return { status: 'restored', revision: 'restore-1', undoRevision: 'undo-restore' }

@@ -125,8 +125,18 @@ function harness() {
   const plugin = loadPlugin()
   const calls = []
   const table = responseTable()
+  let previewSequence = 0
   const call = async (method, args) => {
     calls.push([method, args])
+    if (method === 'preview') {
+      const observationId = Array(16).fill(++previewSequence)
+      table.status = { ...table.status, preview: { valid: true, invalidated: false, observationId, planRevision: table.preview.observation?.planRevision ?? null } }
+      return { ...table.preview, observationId }
+    }
+    if (method === 'restore' && table.restore?.status === 'restored') {
+      const restoreRevision = table.restore.restoreRevision ?? table.restore.undoRevision
+      table.status = { ...table.status, preview: { valid: false, invalidated: true }, lastRestore: { status: 'restored', revision: table.restore.revision, restoreRevision }, sync: { ...table.status.sync, restoreAvailable: true, restoreRevision } }
+    }
     if (method === 'updateSettings') {
       const settings = { ...table.status.settings, ...args, categories: { ...table.status.settings.categories, ...args?.categories } }
       table.status = { ...table.status, settings, mode: settings.mode }
@@ -188,11 +198,17 @@ test('the client plugin registers a native Plugins tab with DSH services', () =>
 test('the wire wrapper sends one named input argument per Host method', async () => {
   const plugin = loadPlugin()
   const payloads = []
+  const table = responseTable()
+  const observationId = Array(16).fill(1)
   let injectedController
   const ctx = {
     connection: { rpc: { call: async (channel, endpoint, payload) => {
       payloads.push([channel, endpoint, payload])
-      return { ok: true, value: endpoint === 'dshSync/status' ? responseTable().status : responseTable().preview }
+      if (endpoint === 'dshSync/preview') {
+        table.status.preview = { valid: true, invalidated: false, observationId }
+        return { ok: true, value: { ...table.preview, observationId } }
+      }
+      return { ok: true, value: endpoint === 'dshSync/status' ? table.status : table.preview }
     } } },
     slots: {
       inject(_name, factory) { factory() },
@@ -217,6 +233,7 @@ test('the wire wrapper sends one named input argument per Host method', async ()
   await injectedController.apply()
   const applyCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/apply')
   assert.equal(applyCall[2].args.input.revision, 'rev-1')
+  assert.deepEqual(applyCall[2].args.input.expectedObservationId, observationId)
   await injectedController.forgetConnection()
   const forgetCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/forgetWebDav')
   assert.deepEqual(forgetCall[2], { args: {} })
@@ -319,8 +336,14 @@ function harnessWithPreview(preview, statusOverrides = {}) {
   const calls = []
   const base = responseTable()
   const table = { ...base, status: { ...base.status, ...statusOverrides }, preview }
+  let previewSequence = 0
   const call = async (method, args) => {
     calls.push([method, args])
+    if (method === 'preview') {
+      const observationId = Array(16).fill(++previewSequence)
+      table.status = { ...table.status, preview: { valid: true, invalidated: false, observationId, planRevision: preview.observation?.planRevision ?? null } }
+      return { ...preview, observationId }
+    }
     return table[method]
   }
   const controller = plugin.__test.createController({ call })
@@ -385,9 +408,10 @@ test('a bidirectional empty server shows the explicit seed switch and applies it
 test('restore and repair send the validated head generation and opaque tag', async () => {
   const { controller, calls } = harness()
   await controller.load()
+  const observationId = controller.getSnapshot().preview.observationId
   calls.length = 0
   await controller.restore()
-  assert.deepEqual(calls.find(([method]) => method === 'restore'), ['restore', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' }])
+  assert.deepEqual(calls.find(([method]) => method === 'restore'), ['restore', { expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1', expectedObservationId: observationId }])
   assert.equal(controller.getSnapshot().notice.kind, 'ok')
 
   controller.setRepairConfirmed(false)
@@ -710,4 +734,36 @@ test('Create this folder refuses an invalid draft instead of provisioning the pr
   await controller.provisionCollection()
   assert.equal(calls.slice(before).some(([method]) => method === 'provisionWebDavCollection'), false)
   assert.equal(controller.getSnapshot().notice.kind, 'error')
+})
+
+
+test('explicit unavailable or null owner undo state never falls back to an old receipt', async (t) => {
+  for (const undoAvailable of [false, true]) {
+    await t.test(`undoAvailable=${undoAvailable}`, async () => {
+      const { controller, calls, table } = harness()
+      table.status.undoRevision = 'stale-receipt'
+      table.status.sync = { ...table.status.sync, undoAvailable, undoRevision: null }
+      await controller.load()
+      const { nodes } = renderNodes(controller)
+      const undo = nodes.find(node => node.type === 'Button' && node.props.children === 'undo')
+      assert.equal(undo.props.disabled, true)
+      calls.length = 0
+      await controller.undo()
+      assert.equal(calls.some(([method]) => method === 'undo'), false)
+    })
+  }
+})
+
+
+test('explicit top-level unavailable undo status blocks a stale receipt without sync details', async () => {
+  const { controller, calls, table } = harness()
+  table.status.undoAvailable = false
+  table.status.undoRevision = 'stale-receipt'
+  table.status.sync = null
+  await controller.load()
+  const { nodes } = renderNodes(controller)
+  assert.equal(nodes.find(node => node.type === 'Button' && node.props.children === 'undo').props.disabled, true)
+  calls.length = 0
+  await controller.undo()
+  assert.equal(calls.some(([method]) => method === 'undo'), false)
 })

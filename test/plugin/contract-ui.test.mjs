@@ -104,7 +104,15 @@ function makeCoordinator() {
     state,
     async status() { state.calls.push(['status']); return state.status },
     async preview(input) { state.calls.push(['preview', input]); return state.preview },
-    async apply(input) { state.calls.push(['apply', input]); return state.apply },
+    async apply(input) {
+      state.calls.push(['apply', input])
+      const result = state.apply
+      if (result.status === 'applied') {
+        const undoRevision = typeof result.undoRevision === 'string' ? result.undoRevision : null
+        state.status = { ...state.status, undoAvailable: undoRevision !== null, undoRevision, lastResult: { status: 'applied', undoRevision } }
+      }
+      return result
+    },
     async restore(input) {
       state.calls.push(['restore', input])
       const result = state.restore
@@ -119,7 +127,11 @@ function makeCoordinator() {
       if (result.status === 'undone') state.status = { ...state.status, restoreAvailable: false, restoreRevision: null }
       return result
     },
-    async undo(input) { state.calls.push(['undo', input]); return { status: 'undone' } },
+    async undo(input) {
+      state.calls.push(['undo', input])
+      state.status = { ...state.status, undoAvailable: false, undoRevision: null, lastResult: { status: 'undone' } }
+      return { status: 'undone' }
+    },
     async recover() { state.calls.push(['recover']); return state.recover },
     async repairRemote(input) { state.calls.push(['repairRemote', input]); return state.repairRemote },
     async updateSettings(input) { state.calls.push(['updateSettings', input]); return input },
@@ -1931,7 +1943,7 @@ async function seedNativeServer(world, content) {
   await engine.configure({ mode: 'bidirectional' })
   const seeded = await engine.syncNow({ seed: true })
   assert.equal(seeded.status, 'applied', JSON.stringify(seeded))
-  return { baseUrl, marker }
+  return { baseUrl, marker, store: stores[DEVICE_A] }
 }
 
 async function makeNativeRealCoordinator(t) {
@@ -2012,6 +2024,7 @@ test('a binding change around settings Preview never leaves a ready plan under t
       const fixture = await makeNativeRealCoordinator(subtest)
       let armed = false
       let swapped = false
+      let pendingSwap = null
       let second
       const swap = async (method, phase) => {
         if (!armed || swapped || method !== 'preview' || boundary !== phase) return
@@ -2020,12 +2033,19 @@ test('a binding change around settings Preview never leaves a ready plan under t
       }
       const first = makeRegisteredSlot(fixture.service, {
         beforeRpc: method => swap(method, 'before-owner-preview'),
-        afterRpc: method => swap(method, 'after-owner-preview'),
+        async afterRpc(method) {
+          if (method === 'preview' && pendingSwap !== null) await pendingSwap
+          else await swap(method, 'after-owner-preview')
+        },
       })
       const originalPreview = fixture.coordinator.preview
       fixture.coordinator.preview = async (...args) => {
         const result = await originalPreview(...args)
-        await swap('preview', 'during-owner-preview')
+        if (armed && !swapped && boundary === 'during-owner-preview') {
+          swapped = true
+          pendingSwap = nativeSaveAndPair(second, fixture.firstWorld.server.url)
+          await Promise.race([pendingSwap, new Promise(resolve => setImmediate(resolve))])
+        }
         return result
       }
       second = makeRegisteredSlot(fixture.service)
@@ -2117,9 +2137,11 @@ test('an Apply response cannot restore an old plan or receipt after another slot
         nativeInput(second, 'username', 'owner')
         nativeInput(second, 'password', 'fixture-local-value')
         await nativeClick(second, 'saveConnection')
+        coordinator.state.status = coordinatorStatus({ undoAvailable: false, undoRevision: null, code: 'connection-changed' })
       } })
       second = makeRegisteredSlot(service)
       await first.controller.load(); await second.controller.load()
+      await first.controller.preview({ silent: false })
       const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
       assert.ok(adoption)
       adoption.props.onChange(true)
@@ -2239,4 +2261,262 @@ test('Forget immediately disarms the displayed sync state for its removed connec
   assert.equal(snapshot.data.sync.paired, false)
   assert.equal(snapshot.data.sync.remote, null)
   assert.equal(snapshot.preview, null)
+})
+
+
+test('a later same-plan Preview cannot authorize the first slot’s stale observation', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  let armed = false
+  let interleaved = false
+  let oldObservation
+  let newObservation
+  let second
+  const first = makeRegisteredSlot(fixture.service, { async afterRpc(method, _input, value) {
+    if (!armed || interleaved || method !== 'preview') return
+    interleaved = true
+    oldObservation = value.observation
+    const head = await fixture.firstServer.store.readHead()
+    const revision = await fixture.firstServer.store.readRevision(head.head.revision)
+    const entries = await SNAPSHOT_PORT.unpack(revision.bytes, fixture.firstWorld.passphrase)
+    const repacked = await SNAPSHOT_PORT.pack(entries, fixture.firstWorld.passphrase)
+    const published = await fixture.firstServer.store.publish({ sealedBytes: repacked, deviceId: DEVICE_A })
+    assert.equal(published.status, 'applied')
+    await second.controller.load()
+    newObservation = second.controller.getSnapshot().preview?.observation
+    assert.ok(newObservation)
+    assert.equal(newObservation.planRevision, oldObservation.planRevision, 'the item plan stays identical')
+    assert.notEqual(newObservation.headGeneration, oldObservation.headGeneration)
+    assert.notEqual(newObservation.confirmationTag, oldObservation.confirmationTag)
+  } })
+  second = makeRegisteredSlot(fixture.service)
+  await first.controller.load()
+  armed = true
+  await nativeClick(first, 'preview')
+  assert.equal(interleaved, true)
+  const current = first.controller.getSnapshot()
+  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+  if (adoption) adoption.props.onChange(true)
+  await first.controller.apply()
+  assert.equal(fixture.desktop.applyCount(), 0, 'a superseded observation cannot mutate the Desktop')
+  assert.ok(current.preview === null || !['ready', 'conflict'].includes(current.preview.plan?.status), 'the older observation is not actionable')
+})
+
+
+test('Apply refuses an adopted observation superseded by another same-plan Preview', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  const first = makeRegisteredSlot(fixture.service)
+  const second = makeRegisteredSlot(fixture.service)
+  await first.controller.load()
+  const old = first.controller.getSnapshot().preview.observation
+  const head = await fixture.firstServer.store.readHead()
+  const revision = await fixture.firstServer.store.readRevision(head.head.revision)
+  const entries = await SNAPSHOT_PORT.unpack(revision.bytes, fixture.firstWorld.passphrase)
+  const repacked = await SNAPSHOT_PORT.pack(entries, fixture.firstWorld.passphrase)
+  assert.equal((await fixture.firstServer.store.publish({ sealedBytes: repacked, deviceId: DEVICE_A })).status, 'applied')
+  await second.controller.load()
+  const latest = second.controller.getSnapshot().preview.observation
+  assert.equal(latest.planRevision, old.planRevision)
+  assert.notEqual(latest.headGeneration, old.headGeneration)
+  assert.notEqual(latest.confirmationTag, old.confirmationTag)
+  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  const writesBefore = fixture.firstWorld.server.requests.filter(entry => ['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY', 'PROPPATCH'].includes(entry.method)).length
+  await nativeClick(first, 'apply')
+  assert.equal(fixture.desktop.applyCount(), 0, 'a stale observed head cannot authorize a later cached observation')
+  assert.equal(fixture.firstWorld.server.requests.filter(entry => ['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY', 'PROPPATCH'].includes(entry.method)).length, writesBefore, 'a stale observation performs no DAV writes')
+})
+
+test('passphrase changes cannot rearm an in-flight owner Preview', async (t) => {
+  for (const action of ['savePassphrase', 'forgetPassphrase']) {
+    await t.test(action, async (subtest) => {
+      const fixture = await makeNativeRealCoordinator(subtest)
+      const first = makeRegisteredSlot(fixture.service)
+      const second = makeRegisteredSlot(fixture.service)
+      await first.controller.load(); await second.controller.load()
+      let armed = true
+      let release
+      let observed
+      const waiting = new Promise(resolve => { observed = resolve })
+      const gate = new Promise(resolve => { release = resolve })
+      subtest.after(() => release())
+      const originalPreview = fixture.coordinator.preview
+      fixture.coordinator.preview = async (...args) => {
+        const result = await originalPreview(...args)
+        if (armed) { armed = false; observed(); await gate }
+        return result
+      }
+      const pendingPreview = nativeClick(first, 'preview')
+      await waiting
+      if (action === 'savePassphrase') nativeInput(second, 'passphrase', 'synthetic replacement passphrase')
+      const changing = nativeClick(second, action)
+      await Promise.race([changing, new Promise(resolve => setImmediate(resolve))])
+      release()
+      await Promise.all([pendingPreview, changing])
+      const status = await fixture.service.status()
+      assert.equal(status.preview.valid, false, 'passphrase change must leave the prior observation invalid')
+      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+      if (adoption) adoption.props.onChange(true)
+      await first.controller.apply()
+      assert.equal(fixture.desktop.applyCount(), 0)
+    })
+  }
+})
+
+
+test('a delayed Apply cannot overwrite a consumed or superseding same-binding receipt', async (t) => {
+  for (const outcome of ['consumed', 'superseded']) {
+    await t.test(outcome, async (subtest) => {
+      const fixture = await makeNativeRealCoordinator(subtest)
+      let firstReceipt
+      let currentStatus
+      let interleaved = false
+      let second
+      const first = makeRegisteredSlot(fixture.service, { async afterRpc(method, _input, value) {
+        if (method !== 'apply' || interleaved) return
+        interleaved = true
+        firstReceipt = value.undoRevision
+        assert.equal(typeof firstReceipt, 'string')
+        await second.controller.refreshStatus()
+        assert.equal(second.controller.getSnapshot().data.undoRevision, firstReceipt)
+        await second.controller.undo()
+        assert.equal(second.controller.getSnapshot().notice.kind, 'ok')
+        if (outcome === 'superseded') {
+          await second.controller.preview({ silent: false })
+          assert.ok(['ready', 'conflict'].includes(second.controller.getSnapshot().preview?.plan?.status), JSON.stringify({ preview: second.controller.getSnapshot().preview, notice: second.controller.getSnapshot().notice }))
+          const confirm = second.nodes().find(node => node.type === 'Switch' && node.props.label === second.t('firstAdoption'))
+          if (confirm) confirm.props.onChange(true)
+          await second.controller.apply()
+          assert.equal(second.controller.getSnapshot().notice.kind, 'ok')
+        }
+        currentStatus = await fixture.service.status()
+        if (outcome === 'consumed') {
+          assert.equal(currentStatus.sync.undoAvailable, false)
+          assert.equal(currentStatus.undoRevision, null)
+          assert.equal(currentStatus.lastResult.status, 'undone')
+        } else {
+          assert.equal(currentStatus.sync.undoAvailable, true)
+          assert.equal(typeof currentStatus.undoRevision, 'string')
+          assert.notEqual(currentStatus.undoRevision, firstReceipt)
+        }
+      } })
+      second = makeRegisteredSlot(fixture.service)
+      await first.controller.load(); await second.controller.load()
+      await nativeClick(first, 'preview')
+      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+      assert.ok(adoption)
+      adoption.props.onChange(true)
+      await nativeClick(first, 'apply')
+      assert.equal(interleaved, true)
+      assert.ok(currentStatus, JSON.stringify(first.outbound.filter(item => item.method === 'apply').at(-1)?.response))
+      const shown = first.controller.getSnapshot().data
+      assert.equal(shown.undoRevision, currentStatus.undoRevision)
+      assert.equal(shown.sync.undoAvailable, currentStatus.sync.undoAvailable)
+      assert.equal(shown.sync.undoRevision ?? null, currentStatus.sync.undoRevision ?? null)
+      assert.deepEqual(shown.lastResult, currentStatus.lastResult)
+    })
+  }
+})
+
+
+test('owner Apply checks and uses an observation before another slot can Preview', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  const first = makeRegisteredSlot(fixture.service)
+  const second = makeRegisteredSlot(fixture.service)
+  await first.controller.load(); await second.controller.load()
+  await first.controller.preview({ silent: false })
+  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
+  assert.ok(adoption)
+  adoption.props.onChange(true)
+  let release
+  let notify
+  const entered = new Promise(resolve => { notify = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  t.after(() => release())
+  const events = []
+  const originalApply = fixture.coordinator.apply
+  const originalPreview = fixture.coordinator.preview
+  fixture.coordinator.apply = async (...args) => {
+    events.push('apply-enter')
+    notify()
+    await gate
+    const result = await originalApply(...args)
+    events.push('apply-complete')
+    return result
+  }
+  fixture.coordinator.preview = async (...args) => {
+    events.push('other-preview')
+    return await originalPreview(...args)
+  }
+  const applying = first.controller.apply()
+  await entered
+  const previewing = second.controller.preview({ silent: false })
+  await Promise.race([previewing, new Promise(resolve => setImmediate(resolve))])
+  release()
+  await Promise.all([applying, previewing])
+  assert.ok(events.indexOf('other-preview') > events.indexOf('apply-complete'), `another Preview ran inside Apply: ${events.join(', ')}`)
+  assert.equal(fixture.desktop.applyCount(), 1)
+})
+
+
+test('native Restore and restore-Undo use the current real owner observation', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  const slot = makeRegisteredSlot(fixture.service)
+  await slot.controller.load()
+  await nativeClick(slot, 'preview')
+  assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
+  await slot.controller.restore()
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.deepEqual(fixture.desktop.capture().blobs.get(fixture.firstServer.marker.item.value.contentDigest), fixture.firstServer.marker.blob)
+  const status = await fixture.service.status()
+  assert.equal(status.sync.restoreAvailable, true)
+  await slot.controller.restoreUndo()
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+  assert.equal((await fixture.service.status()).sync.restoreAvailable, false)
+})
+
+
+test('two identical Previews still require the current owner-issued observation', async (t) => {
+  const fixture = await makeNativeRealCoordinator(t)
+  let armed = false
+  let prior
+  let later
+  let second
+  const first = makeRegisteredSlot(fixture.service, { async afterRpc(method, _input, value) {
+    if (!armed || prior !== undefined || method !== 'preview') return
+    prior = value
+    await second.controller.load()
+    later = second.controller.getSnapshot().preview
+    assert.equal(later.observation.planRevision, prior.observation.planRevision)
+    assert.equal(later.observation.headGeneration, prior.observation.headGeneration)
+    assert.equal(later.observation.confirmationTag, prior.observation.confirmationTag)
+  } })
+  second = makeRegisteredSlot(fixture.service)
+  await first.controller.load()
+  armed = true
+  await nativeClick(first, 'preview')
+  assert.ok(prior && later)
+  assert.notDeepEqual(prior.observationId, later.observationId)
+  assert.equal(first.controller.getSnapshot().preview, null)
+  await first.controller.apply()
+  assert.equal(fixture.desktop.applyCount(), 0)
+})
+
+test('owner actions reject a stale or malformed observation ID while legacy direct calls stay valid', async () => {
+  const coordinator = makeCoordinator()
+  const { service } = await makeService(coordinator)
+  const first = await service.preview({})
+  const second = await service.preview({})
+  assert.ok(Array.isArray(first.observationId) && first.observationId.length === 16)
+  assert.notDeepEqual(first.observationId, second.observationId)
+  assert.deepEqual((await service.status()).preview.observationId, second.observationId)
+  for (const expectedObservationId of [first.observationId, undefined, null, [], 'bad', Array(16), Array(16).fill(256)]) {
+    await assert.rejects(() => service.apply({ revision: 'rev-adopt', choices: [], expectedObservationId }), error => error.code === 'DSHSYNC_RECONNECT_REQUIRED')
+  }
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').length, 0)
+  await assert.rejects(() => service.restore({ expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1', expectedObservationId: first.observationId }), error => error.code === 'DSHSYNC_RECONNECT_REQUIRED')
+  assert.equal(coordinator.state.calls.filter(([method]) => method === 'restore').length, 0)
+  assert.equal((await service.restore({ expectedHeadGeneration: 'hg-1', confirmationTag: 'tag-1' })).status, 'restored')
+  await service.preview({})
+  assert.equal((await service.apply({ revision: 'rev-adopt', choices: [] })).status, 'applied')
 })

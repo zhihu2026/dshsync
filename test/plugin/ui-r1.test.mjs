@@ -79,16 +79,28 @@ function preview(overrides = {}, confirmation = { required: [], seedRequired: fa
 
 function harness({ statusValue = status(), previewValue = preview() } = {}) {
   const calls = []
+  let previewSequence = 0
+  let previewStatus = null
   const call = async (method, args) => {
     calls.push([method, args])
-    if (method === 'status') return typeof statusValue === 'function' ? statusValue() : statusValue
+    if (method === 'status') {
+      const current = typeof statusValue === 'function' ? statusValue() : statusValue
+      return previewStatus === null ? current : { ...current, preview: previewStatus }
+    }
     if (method === 'updateSettings' && typeof statusValue !== 'function') {
       const settings = { ...statusValue.settings, ...args, categories: { ...statusValue.settings.categories, ...args?.categories } }
       statusValue = { ...statusValue, settings }
       return { settings, status: statusValue }
     }
-    if (method === 'preview') return previewValue
-    if (method === 'apply') return { status: 'pending', pending: { kind: 'restart', reason: 'app-host' }, transaction: { state: 'pending', restartRequired: true } }
+    if (method === 'preview') {
+      const observationId = Array(16).fill(++previewSequence)
+      previewStatus = { valid: true, invalidated: false, observationId, planRevision: previewValue.observation?.planRevision ?? null }
+      return { ...previewValue, observationId }
+    }
+    if (method === 'apply') {
+      previewStatus = { valid: false, invalidated: true, observationId: null }
+      return { status: 'pending', pending: { kind: 'restart', reason: 'app-host' }, transaction: { state: 'pending', restartRequired: true } }
+    }
     if (method === 'restoreUndo') return { status: 'pending', pending: { kind: 'carrier', reason: 'network' } }
     if (method === 'resumeFollow') return { status: 'noop', code: 'resume-follow-queued', released: [args?.key] }
     if (method === 'connect') return { status: 'pending', code: 'peer-registration-unknown', paired: false, deviceId: 'device-A', devices: [] }
