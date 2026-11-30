@@ -110,24 +110,49 @@ test('refuses to publish when the server ignores conditional writes', async (t) 
 
 test('concurrent publication has one winner, retains both revisions and supports a conflict retry', async (t) => {
   const { server, transport } = await setup(t);
-  const storeA = newStore(transport, VAULT_ID, 'device-local-a');
-  const storeB = newStore(transport, VAULT_ID, 'device-local-b');
+  let releaseReads;
+  let initialReads = 0;
+  const bothReadsFinished = new Promise((resolve) => { releaseReads = resolve; });
+  t.after(releaseReads);
+  const synchronizedTransport = {
+    ...transport,
+    async get(path, ...args) {
+      const response = await transport.get(path, ...args);
+      if (path === HEAD_PATH && initialReads < 2) {
+        initialReads += 1;
+        if (initialReads === 2) releaseReads();
+        await bothReadsFinished;
+      }
+      return response;
+    },
+  };
+  const storeA = newStore(synchronizedTransport, VAULT_ID, 'device-local-a');
+  const storeB = newStore(synchronizedTransport, VAULT_ID, 'device-local-b');
   const sealedA = sealText('concurrent revision A');
   const sealedB = sealText('concurrent revision B');
 
-  server.faults.onRequest = ({ method, path }) => (
-    method === 'GET' && path === HEAD_PATH ? { delayMs: 80 } : null
-  );
-
   const [resultA, resultB] = await Promise.all([
-    storeA.publish({ sealedBytes: sealedA }),
-    storeB.publish({ sealedBytes: sealedB }),
+    storeA.publish({ sealedBytes: sealedA }).finally(releaseReads),
+    storeB.publish({ sealedBytes: sealedB }).finally(releaseReads),
   ]);
-  server.faults.onRequest = null;
+
+  const headRequests = server.requests.filter(({ path }) => path === HEAD_PATH);
+  assert.equal(initialReads, 2);
+  assert.deepEqual(headRequests.slice(0, 2).map(({ method, status }) => [method, status]), [
+    ['GET', 404],
+    ['GET', 404],
+  ]);
+  const headPuts = headRequests.filter(({ method }) => method === 'PUT');
+  assert.equal(headPuts.length, 2);
+  assert.deepEqual(headPuts.map(({ status }) => status).sort(), [201, 412]);
+  for (const request of headPuts) {
+    assert.equal(request.headers['if-none-match'], '*');
+    assert.equal(request.headers['if-match'], undefined);
+  }
 
   const results = [
-    { store: storeA, sealed: sealedA, result: resultA, device: 'device-local-a' },
-    { store: storeB, sealed: sealedB, result: resultB, device: 'device-local-b' },
+    { store: storeA, sealed: sealedA, result: resultA },
+    { store: storeB, sealed: sealedB, result: resultB },
   ];
   const winners = results.filter((entry) => entry.result.status === 'applied');
   const losers = results.filter((entry) => entry.result.status === 'conflict');
@@ -136,22 +161,83 @@ test('concurrent publication has one winner, retains both revisions and supports
 
   const winner = winners[0];
   const loser = losers[0];
-  assert.equal(JSON.parse(server.read(HEAD_PATH).toString('utf8')).revision, winner.result.revisionId);
+  const winnerHeadBytes = server.read(HEAD_PATH);
+  assert.equal(JSON.parse(winnerHeadBytes.toString('utf8')).revision, winner.result.revisionId);
+  assert.equal(winner.result.head.parent, null);
+  assert.equal(winner.result.historyRecorded, true);
+  assert.equal(winner.result.revision.status, 'created');
+  assert.equal(loser.result.revision.status, 'created');
   assert.deepEqual(server.read(revisionPath(sealedA)), sealedA);
   assert.deepEqual(server.read(revisionPath(sealedB)), sealedB);
   assert.equal(server.filePaths().filter((path) => path.includes('/revisions/')).length, 2);
   assert.equal(server.filePaths().filter((path) => path.includes('/history/')).length, 1);
+  assert.deepEqual(server.read(`${BASE}/snapshots/history/${sha256(winnerHeadBytes)}.json`), winnerHeadBytes);
   assert.equal(loser.result.head.revision, winner.result.revisionId);
+  assert.equal(loser.result.etag, winner.result.etag);
 
   const retried = await loser.store.publish({
     sealedBytes: loser.sealed,
     expectedEtag: loser.result.etag,
   });
   assert.equal(retried.status, 'applied');
-  const finalHead = JSON.parse(server.read(HEAD_PATH).toString('utf8'));
+  assert.equal(retried.revision.status, 'exists');
+  assert.equal(retried.historyRecorded, true);
+  const allHeadPuts = server.requests.filter(({ method, path }) => method === 'PUT' && path === HEAD_PATH);
+  assert.equal(allHeadPuts.length, 3);
+  const retryPut = allHeadPuts[2];
+  assert.equal(retryPut.status, 204);
+  assert.equal(retryPut.headers['if-match'], winner.result.etag);
+  assert.equal(retryPut.headers['if-none-match'], undefined);
+  const finalHeadBytes = server.read(HEAD_PATH);
+  const finalHead = JSON.parse(finalHeadBytes.toString('utf8'));
   assert.equal(finalHead.revision, loser.result.revisionId);
   assert.equal(finalHead.parent, winner.result.revisionId);
+  assert.deepEqual(server.read(revisionPath(sealedA)), sealedA);
+  assert.deepEqual(server.read(revisionPath(sealedB)), sealedB);
+  assert.equal(server.filePaths().filter((path) => path.includes('/revisions/')).length, 2);
   assert.equal(server.filePaths().filter((path) => path.includes('/history/')).length, 2);
+  assert.deepEqual(server.read(`${BASE}/snapshots/history/${sha256(winnerHeadBytes)}.json`), winnerHeadBytes);
+  assert.deepEqual(server.read(`${BASE}/snapshots/history/${sha256(finalHeadBytes)}.json`), finalHeadBytes);
+});
+
+test('publication reading a committed head advances it without a conflict', async (t) => {
+  const { server, transport } = await setup(t);
+  let releaseSecondRead;
+  const firstPublished = new Promise((resolve) => { releaseSecondRead = resolve; });
+  t.after(releaseSecondRead);
+  const delayedTransport = {
+    ...transport,
+    async get(path, ...args) {
+      if (path === HEAD_PATH) await firstPublished;
+      return transport.get(path, ...args);
+    },
+  };
+  const storeA = newStore(transport, VAULT_ID, 'device-local-a');
+  const storeB = newStore(delayedTransport, VAULT_ID, 'device-local-b');
+  const sealedA = sealText('late observation revision A');
+  const sealedB = sealText('late observation revision B');
+
+  const [first, second] = await Promise.all([
+    storeA.publish({ sealedBytes: sealedA }).finally(releaseSecondRead),
+    storeB.publish({ sealedBytes: sealedB }),
+  ]);
+  assert.equal(first.status, 'applied');
+  assert.equal(second.status, 'applied');
+  assert.equal(second.head.parent, first.revisionId);
+  assert.deepEqual(server.read(revisionPath(sealedA)), sealedA);
+  assert.deepEqual(server.read(revisionPath(sealedB)), sealedB);
+
+  const headRequests = server.requests.filter(({ path }) => path === HEAD_PATH);
+  assert.deepEqual(headRequests.map(({ method, status }) => [method, status]), [
+    ['GET', 404],
+    ['PUT', 201],
+    ['GET', 200],
+    ['PUT', 204],
+  ]);
+  assert.equal(headRequests[1].headers['if-none-match'], '*');
+  assert.equal(headRequests[1].headers['if-match'], undefined);
+  assert.equal(headRequests[3].headers['if-match'], first.etag);
+  assert.equal(headRequests[3].headers['if-none-match'], undefined);
 });
 
 test('rejects a stale expected ETag before writing a revision', async (t) => {
