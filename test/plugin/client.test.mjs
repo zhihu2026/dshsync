@@ -767,3 +767,128 @@ test('explicit top-level unavailable undo status blocks a stale receipt without 
   await controller.undo()
   assert.equal(calls.some(([method]) => method === 'undo'), false)
 })
+
+
+function backupPickerHarness(pick) {
+  const calls = []
+  const table = responseTable()
+  table.status.coordinator = { available: false }
+  table.backupStatus = {
+    available: true,
+    directoryConfigured: true,
+    directoryName: 'Previous Backups',
+    passphraseConfigured: true,
+    versions: [{ id: 'version-1', status: 'ok' }],
+  }
+  table.backupSetDirectory = { ...table.backupStatus, directoryName: 'New Backups' }
+  table.backupExport = { filename: 'version-1.dshbackup', sizeBytes: 42 }
+  let controller
+  loadPlugin().apply({
+    connection: { rpc: { call: async (channel, endpoint, payload) => {
+      calls.push([channel, endpoint, payload])
+      if (endpoint === 'directoryPicker/pick') return pick()
+      const result = table[endpoint.replace('dshSync/', '')]
+      if (result instanceof Error) return { ok: false, error: { code: result.code, message: result.message } }
+      return { ok: true, value: result }
+    } } },
+    slots: {
+      inject(_name, factory) { factory() },
+      register(options) { controller = options.inject().controller },
+    },
+    locale: { register() {}, bind() { return key => key } },
+    effect() {},
+  })
+  return { controller, calls, table }
+}
+
+const pickerUnavailableMessage = 'typert gateway: directoryPicker/pick: active Service "directoryPickerController" is unavailable'
+const pickerCall = ['/api', 'directoryPicker/pick', { args: {} }]
+
+test('rc.5 picker unavailability offers explicit backup and export paths through owner RPC', async () => {
+  const { controller, calls } = backupPickerHarness(() => ({ ok: false, error: { code: 'directoryPickerController', message: pickerUnavailableMessage } }))
+  await controller.load()
+  calls.length = 0
+  await controller.chooseBackupFolder()
+
+  assert.deepEqual(calls, [pickerCall], 'the unavailable picker must not submit a path')
+  assert.equal(controller.getSnapshot().notice.code, 'backupPickerUnavailable', controller.getSnapshot().notice.message)
+  assert.equal(controller.getSnapshot().backup.directoryName, 'Previous Backups')
+  const { nodes } = renderNodes(controller)
+  const backupPath = nodes.find(node => node.type === 'Input' && node.props['aria-label'] === 'backupDirectoryPath')
+  const exportPath = nodes.find(node => node.type === 'Input' && node.props['aria-label'] === 'backupExportDirectoryPath')
+  assert.ok(backupPath && exportPath)
+  assert.ok(nodes.some(node => node.type === 'Button' && node.props.children === 'backupSaveDirectory'))
+
+  backupPath.props.onChange({ target: { value: '/fixture/New Backups' } })
+  exportPath.props.onChange({ target: { value: '/fixture/Exports' } })
+  assert.deepEqual(calls, [pickerCall], 'typing a path is not consent to save or export')
+  await controller.chooseBackupFolder()
+  await controller.exportBackupVersion('version-1')
+  assert.deepEqual(calls, [
+    pickerCall,
+    ['/api', 'dshSync/backupSetDirectory', { args: { input: { path: '/fixture/New Backups' } } }],
+    ['/api', 'dshSync/backupExport', { args: { input: { id: 'version-1', destinationDir: '/fixture/Exports' } } }],
+  ])
+  assert.equal(controller.getSnapshot().backup.directoryName, 'New Backups')
+  assert.equal(controller.getSnapshot().notice.kind, 'ok')
+})
+
+test('export can discover a missing picker and show an owner path rejection separately', async () => {
+  const { controller, calls, table } = backupPickerHarness(() => { throw new Error(pickerUnavailableMessage) })
+  await controller.load()
+  calls.length = 0
+  await controller.exportBackupVersion('version-1')
+  assert.deepEqual(calls, [pickerCall])
+  assert.equal(controller.getSnapshot().notice.code, 'backupPickerUnavailable', controller.getSnapshot().notice.message)
+
+  const message = 'The export destination is not a directory'
+  table.backupExport = Object.assign(new Error(message), { code: 'DSHSYNC_BACKUP_EXPORT_INVALID' })
+  controller.setDraft('backupExportDirectory', '/fixture/an-existing-file')
+  await controller.exportBackupVersion('version-1')
+  assert.deepEqual(calls[1], ['/api', 'dshSync/backupExport', { args: { input: { id: 'version-1', destinationDir: '/fixture/an-existing-file' } } }])
+  assert.equal(controller.getSnapshot().notice.kind, 'error')
+  assert.equal(controller.getSnapshot().notice.message, message)
+  assert.equal(controller.getSnapshot().drafts.backupExportDirectory, '/fixture/an-existing-file')
+})
+
+test('an available picker routes both selected folders through the owner and treats cancellation as a no-op', async () => {
+  let picked = '/fixture/New Backups'
+  const { controller, calls } = backupPickerHarness(() => ({ ok: true, value: picked }))
+  await controller.load()
+  calls.length = 0
+  await controller.chooseBackupFolder()
+  picked = '/fixture/Exports'
+  await controller.exportBackupVersion('version-1')
+  assert.deepEqual(calls, [
+    pickerCall,
+    ['/api', 'dshSync/backupSetDirectory', { args: { input: { path: '/fixture/New Backups' } } }],
+    pickerCall,
+    ['/api', 'dshSync/backupExport', { args: { input: { id: 'version-1', destinationDir: '/fixture/Exports' } } }],
+  ])
+  const { backup, notice } = controller.getSnapshot()
+  picked = null
+  calls.length = 0
+  await controller.chooseBackupFolder()
+  await controller.exportBackupVersion('version-1')
+  assert.deepEqual(calls, [pickerCall, pickerCall])
+  assert.equal(controller.getSnapshot().backup, backup)
+  assert.equal(controller.getSnapshot().notice, notice)
+  assert.ok(!renderNodes(controller).nodes.some(node => node.props['aria-label'] === 'backupDirectoryPath'))
+})
+
+test('a valid no-change WebDAV preview omits the absent confirmation and retains real confirmation prompts', async () => {
+  const { controller, table } = harness()
+  table.preview = {
+    plan: { status: 'noop', mode: 'follow-server', revision: 'rev-noop', firstJoin: false, items: [], conflicts: [] },
+    confirmation: { required: false, kind: null },
+  }
+  await controller.load()
+  const { nodes } = renderNodes(controller)
+  assert.ok(nodes.some(node => node.props.children === 'planNoop'))
+  assert.ok(!nodes.some(node => node.props.children === 'null'))
+
+  table.preview = responseTable().preview
+  table.preview.confirmation.needsInitialPublication = true
+  await controller.preview()
+  assert.ok(renderNodes(controller).nodes.some(node => node.props.children === 'initialize-publish · initialize'))
+})

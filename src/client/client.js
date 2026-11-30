@@ -190,6 +190,10 @@ window.__ModuleLoader__.load({
       backupUnavailable: '此安装包未包含本地备份模块。',
       backupFolder: '备份文件夹',
       backupChooseFolder: '选择文件夹',
+      backupPickerUnavailable: '文件夹选择器不可用。请输入已有文件夹的绝对路径。',
+      backupDirectoryPath: '备份文件夹绝对路径',
+      backupDirectoryPathRequired: '请输入以「/」开头的备份文件夹绝对路径。',
+      backupSaveDirectory: '保存备份文件夹',
       backupNotConfigured: '尚未选择备份文件夹',
       backupPassphrase: '备份口令',
       backupPassphraseSaved: '备份口令已保存在本机；留空表示沿用。',
@@ -202,6 +206,8 @@ window.__ModuleLoader__.load({
       backupEmpty: '还没有备份版本。',
       backupExport: '导出',
       backupExportChoose: '选择导出文件夹',
+      backupExportDirectoryPath: '导出文件夹绝对路径',
+      backupExportDirectoryPathRequired: '请输入以「/」开头的导出文件夹绝对路径。',
       backupVerify: '验证版本',
       backupOlder: '加载更早版本',
       backupImportPath: '导入文件（绝对路径）',
@@ -363,6 +369,10 @@ window.__ModuleLoader__.load({
       backupUnavailable: 'This package does not include the local backup module.',
       backupFolder: 'Backup folder',
       backupChooseFolder: 'Choose folder',
+      backupPickerUnavailable: 'The directory picker is unavailable. Enter the absolute path of an existing folder.',
+      backupDirectoryPath: 'Backup folder (absolute path)',
+      backupDirectoryPathRequired: 'Enter an absolute backup folder path starting with /.',
+      backupSaveDirectory: 'Save backup folder',
       backupNotConfigured: 'No backup folder chosen',
       backupPassphrase: 'Backup passphrase',
       backupPassphraseSaved: 'Backup passphrase saved on this device; leave empty to reuse.',
@@ -375,6 +385,8 @@ window.__ModuleLoader__.load({
       backupEmpty: 'No backup versions yet.',
       backupExport: 'Export',
       backupExportChoose: 'Choose export folder',
+      backupExportDirectoryPath: 'Export folder (absolute path)',
+      backupExportDirectoryPathRequired: 'Enter an absolute export folder path starting with /.',
       backupVerify: 'Verify version',
       backupOlder: 'Load older versions',
       backupImportPath: 'Import file (absolute path)',
@@ -592,8 +604,9 @@ window.__ModuleLoader__.load({
         draftBindingId: null,
         draftApproval: null,
         maskedConnectionFields: [],
-        drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupImportPath: '' },
+        drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupDirectory: '', backupExportDirectory: '', backupImportPath: '' },
         backup: null,
+        backupPickerUnavailable: false,
         backupPreview: null,
         conflicts: {},
         resolvedChoices: null,
@@ -815,6 +828,30 @@ window.__ModuleLoader__.load({
         if (typeof remote.headGeneration === 'string' && typeof tag === 'string') {
           return { expectedHeadGeneration: remote.headGeneration, confirmationTag: tag }
         }
+        return null
+      }
+
+      async function resolveBackupDirectory(draftField, requiredNotice) {
+        if (state.backupPickerUnavailable) {
+          const path = state.drafts[draftField]
+          if (typeof path === 'string' && path.startsWith('/')) return path
+          publish({ notice: { kind: 'error', code: requiredNotice, message: en[requiredNotice] } })
+          return null
+        }
+        if (typeof pickDirectory === 'function') {
+          try {
+            const path = await pickDirectory()
+            return typeof path === 'string' && path.length > 0 ? path : null
+          } catch (error) {
+            const missingService = error?.code === 'directoryPickerController'
+              || String(error?.message ?? error).includes('active Service "directoryPickerController" is unavailable')
+            if (!missingService) throw error
+          }
+        }
+        publish({
+          backupPickerUnavailable: true,
+          notice: { kind: 'error', code: 'backupPickerUnavailable', message: en.backupPickerUnavailable },
+        })
         return null
       }
 
@@ -1474,15 +1511,11 @@ window.__ModuleLoader__.load({
 
         async chooseBackupFolder() {
           await controller.run('chooseBackupFolder', async () => {
-            if (typeof pickDirectory !== 'function') {
-              publish({ notice: { kind: 'error', message: 'The Desktop directory picker is unavailable; enter no path is not supported' } })
-              return
-            }
-            const path = await pickDirectory()
-            if (typeof path !== 'string' || path.length === 0) return
+            const path = await resolveBackupDirectory('backupDirectory', 'backupDirectoryPathRequired')
+            if (path === null) return
             const result = await call('backupSetDirectory', { path })
             publish({ backup: result, notice: { kind: 'ok', message: 'Backup folder saved' } })
-          })
+          }, { preserveNotice: true })
         },
 
         async saveBackupPassphrase() {
@@ -1560,15 +1593,11 @@ window.__ModuleLoader__.load({
 
         async exportBackupVersion(id) {
           await controller.run('exportBackupVersion', async () => {
-            if (typeof pickDirectory !== 'function') {
-              publish({ notice: { kind: 'error', message: 'The Desktop directory picker is unavailable for export' } })
-              return
-            }
-            const destinationDir = await pickDirectory()
-            if (typeof destinationDir !== 'string' || destinationDir.length === 0) return
+            const destinationDir = await resolveBackupDirectory('backupExportDirectory', 'backupExportDirectoryPathRequired')
+            if (destinationDir === null) return
             const result = await call('backupExport', { id, destinationDir })
             publish({ notice: { kind: 'ok', message: `Exported ${result.filename} (${result.sizeBytes} bytes)` } })
-          })
+          }, { preserveNotice: true })
         },
 
         async previewBackupImport() {
@@ -1841,11 +1870,9 @@ window.__ModuleLoader__.load({
           || confirmation.requiredInput === 'seed'
           || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0)))
         const firstPull = !modeBlocked && (confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull')
-        const firstUse = waiting || modeBlocked
-          ? null
-          : confirmation.kind !== undefined
-            ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
-            : null
+        const firstUse = !waiting && !modeBlocked && typeof confirmation.kind === 'string'
+          ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
+          : null
         const excluded = plan.excluded !== undefined && plan.excluded.length > 0
           ? h('div', null,
             h('h4', null, t('excluded')),
@@ -2007,7 +2034,17 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dshsync-hint' }, t('backupIntro')),
           h('div', { className: 'dshsync-row' },
             h('span', null, backup.directoryConfigured === true ? `${t('backupFolder')}: ${backup.directoryName ?? ''}` : t('backupNotConfigured')),
-            h(Button, { variant: 'outline', onClick: () => { void controller.chooseBackupFolder() } }, t('backupChooseFolder'))),
+            snapshot.backupPickerUnavailable ? null
+              : h(Button, { variant: 'outline', onClick: () => { void controller.chooseBackupFolder() } }, t('backupChooseFolder'))),
+          snapshot.backupPickerUnavailable
+            ? h('div', { className: 'dshsync-row' },
+              h(Field, { label: t('backupDirectoryPath') }, h(Input, {
+                value: snapshot.drafts.backupDirectory, 'aria-label': t('backupDirectoryPath'),
+                placeholder: '/absolute/path/to/folder',
+                onChange: event => controller.setDraft('backupDirectory', event.target.value),
+              })),
+              h(Button, { variant: 'primary', onClick: () => { void controller.chooseBackupFolder() } }, t('backupSaveDirectory')))
+            : null,
           h('div', { className: 'dshsync-row' },
             h(Field, { label: t('backupPassphrase') }, h(Input, {
               value: snapshot.drafts.backupPassphrase, type: 'password', 'aria-label': t('backupPassphrase'), autoComplete: 'new-password',
@@ -2038,6 +2075,13 @@ window.__ModuleLoader__.load({
               ? h('p', { className: 'dshsync-hint' }, tr(t, 'backupNextDue', { time: backup.schedule.nextDueAt }))
               : null,
           h('h4', null, t('backupVersions')),
+          snapshot.backupPickerUnavailable
+            ? h(Field, { label: t('backupExportDirectoryPath') }, h(Input, {
+              value: snapshot.drafts.backupExportDirectory, 'aria-label': t('backupExportDirectoryPath'),
+              placeholder: '/absolute/path/to/folder',
+              onChange: event => controller.setDraft('backupExportDirectory', event.target.value),
+            }))
+            : null,
           versions.length === 0
             ? h('p', { className: 'dshsync-hint' }, t('backupEmpty'))
             : h('ul', { className: 'dshsync-list' }, ...versions.map(entry => h('li', { key: entry.id ?? 'unknown' },
