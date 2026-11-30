@@ -497,7 +497,7 @@ export function buildDesktopPort(options = {}) {
       : Array.isArray(projectedOrders?.rows?.requested)
         ? projectedOrders.rows.requested
         : [];
-    const rowEnablementChange = (projected.configs?.changes ?? []).some((entry) => entry && typeof entry.disabled === 'boolean');
+    const rowEnablementChange = rowEffects.applied.some((entry) => entry.field === 'disabled' && entry.changed === true);
     if (rowsPresent && !rowEnablementChange) {
       return {
         status: 'rejected',

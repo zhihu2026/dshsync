@@ -389,6 +389,32 @@ test('an approved bundle uninstall accounts for its contributed rows and order',
   assert.equal(calls[0].order, null);
 });
 
+test('restoring a bundle and its enabled row is not a pure row reorder', async () => {
+  const snapshot = fakeSnapshot();
+  const order = (key, value) => ({ key, kind: 'order', category: 'plugin', value, fingerprint: snapshotModule.itemFingerprint('order', value) });
+  const before = [order('order:bundles', []), order('order:rows', [])];
+  const descriptor = { name: 'alpha', version: '2.0.0', source: { kind: 'registry', name: 'alpha', version: '2.0.0' }, contentFingerprint: `sha256:${'a'.repeat(64)}` };
+  const rowValue = { name: 'beta', disabled: false };
+  const after = [
+    order('order:bundles', ['alpha']), order('order:rows', ['row-1']),
+    { key: 'plugin:alpha', kind: 'plugin', category: 'plugin', value: descriptor, fingerprint: snapshotModule.itemFingerprint('plugin', descriptor) },
+    { key: 'plugin-row:row-1#beta', kind: 'setting', category: 'plugin', value: rowValue, fingerprint: snapshotModule.itemFingerprint('setting', rowValue) },
+  ];
+  let effect;
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile', dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => ({ ...snapshot, items: before, blobs: new Map() }),
+    projectSnapshot: snapshotModule.projectSnapshot,
+    transaction: { apply: async (request) => { effect = request; return { status: 'committed' }; } },
+    target: { installed: [], rows: [], bundleOrder: [], rowOrder: [] },
+  });
+  const actions = after.map((item) => ({ key: item.key, kind: item.kind, action: 'restore', item }));
+  const result = await port.apply({ actions, affected: actions });
+  assert.equal(result.status, 'committed', JSON.stringify(result));
+  assert.deepEqual(effect.order.rows, ['row-1']);
+  assert.equal(effect.rows.rows[0].disabled, false);
+});
+
 const desktopModule = await import('../../src/desktop/index.mjs').catch(() => null);
 
 test('real M4 capture/projection through M6 bridge commits in the real M5 offline transaction', { skip: (snapshotModule && desktopModule) ? false : 'requires M4 + M5' }, async () => {
