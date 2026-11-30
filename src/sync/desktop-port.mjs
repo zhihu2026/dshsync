@@ -299,20 +299,6 @@ export function buildDesktopPort(options = {}) {
         blobs.set(digest, Buffer.from(bytes));
       }
     }
-    const unsupported = (request.actions ?? []).find((action) => action.action === 'delete'
-      && (action.kind === 'order' || (action.kind === 'setting' && action.key.startsWith('plugin-row:'))));
-    if (unsupported) {
-      return {
-        status: 'rejected',
-        code: 'unsupported-effect',
-        reason: '该动作包含 Desktop 事务无法安全表达的行/顺序删除，已拒绝。',
-        effect: {
-          key: unsupported.key,
-          kind: unsupported.kind,
-          reason: unsupported.kind === 'order' ? 'order-removal-unsupported' : 'row-removal-unsupported',
-        },
-      };
-    }
     let resultItems;
     try {
       resultItems = applyActionsToItems(current.items, request.actions ?? [], blobs);
@@ -334,6 +320,60 @@ export function buildDesktopPort(options = {}) {
       },
     };
     const effectiveTarget = request.target ?? (typeof target === 'function' ? await target(snapshot) : target);
+    const remainingKeys = new Set(resultItems.map((item) => item.key));
+    const installedFacts = effectiveTarget?.installed ?? [];
+    const approvedPackageSlots = Array.isArray(request.affected)
+      ? new Set(request.affected.filter((entry) => entry.kind === 'plugin' && typeof entry.key === 'string' && entry.key.startsWith('plugin:'))
+        .map((entry) => entry.key.slice('plugin:'.length)))
+      : null;
+    const approvedPackageActions = (entry) => approvedPackageSlots === null || approvedPackageSlots.has(entry.slot ?? entry.name);
+    const packageRemovals = current.items
+      .filter((item) => item.kind === 'plugin' && !remainingKeys.has(item.key))
+      .flatMap((item) => {
+        const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.value?.name;
+        const installed = installedFacts.find((entry) => entry.slot === name || entry.name === name);
+        if (!installed) return [];
+        return [{
+          slot: installed.slot ?? name,
+          name: installed.name ?? name,
+          action: 'remove',
+          version: installed.version ?? item.value?.version,
+          contentFingerprint: installed.contentFingerprint ?? item.value?.contentFingerprint,
+        }];
+      })
+      .filter(approvedPackageActions);
+    const removedSlots = new Set(packageRemovals.map((entry) => entry.slot));
+    const targetRows = effectiveTarget?.rows ?? [];
+    const removedRows = new Set();
+    const removedSettings = new Set();
+    if (removedSlots.size > 0) {
+      const settingsByRow = Map.groupBy(current.items.filter((item) => parsePluginKey(item.key)), (item) => parsePluginKey(item.key).id);
+      const targetById = Map.groupBy(targetRows, (row) => row.id);
+      const survivingRows = new Set(resultItems.map((item) => parsePluginKey(item.key)?.id));
+      for (const [id, [row, ...duplicates]] of targetById) {
+        if (duplicates.length > 0 || row.managed !== true || !removedSlots.has(row.slot) || survivingRows.has(id)) continue;
+        const rowKey = `plugin-row:${encodeURIComponent(id)}#${row.name}`;
+        const settings = settingsByRow.get(id) ?? [];
+        if (!settings.some((item) => item.key === rowKey) || settings.some((item) => parsePluginKey(item.key).plugin !== row.name)) continue;
+        removedRows.add(id);
+        for (const item of settings) removedSettings.add(item.key);
+      }
+    }
+    const unsupported = (request.actions ?? []).find((action) => action.action === 'delete'
+      && (action.kind === 'order' || (action.kind === 'setting' && action.key.startsWith('plugin-row:')
+        && !removedSettings.has(action.key))));
+    if (unsupported) {
+      return {
+        status: 'rejected',
+        code: 'unsupported-effect',
+        reason: '该动作包含 Desktop 事务无法安全表达的行/顺序删除，已拒绝。',
+        effect: {
+          key: unsupported.key,
+          kind: unsupported.kind,
+          reason: unsupported.kind === 'order' ? 'order-removal-unsupported' : 'row-removal-unsupported',
+        },
+      };
+    }
     let projected;
     try {
       projected = projectSnapshot({ snapshot, target: effectiveTarget, policy });
@@ -419,7 +459,7 @@ export function buildDesktopPort(options = {}) {
       .filter((item) => item.kind === 'setting' && item.category === 'plugin' && !resultByKey.has(item.key))
       .map((item) => ({ item, unset: rowUnsetForRemovedSetting(item) }))
       .filter((entry) => {
-        if (entry.unset === null) return false;
+        if (entry.unset === null || removedSettings.has(entry.item.key)) return false;
         if (scope.empty) return true;
         const parsed = parsePluginKey(entry.item.key);
         if (parsed === null || parsed.kind !== 'config') return false;
@@ -428,35 +468,22 @@ export function buildDesktopPort(options = {}) {
           && approved.field === parsed.field);
       })
       .map((entry) => entry.unset);
-    const installedFacts = (effectiveTarget?.installed ?? []);
-    const packageRemovals = current.items
-      .filter((item) => item.kind === 'plugin' && !resultByKey.has(item.key))
-      .map((item) => {
-        const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.value?.name;
-        const installed = installedFacts.find((entry) => entry.slot === name || entry.name === name);
-        if (!installed) return null;
-        return {
-          slot: installed.slot ?? name,
-          name: installed.name ?? name,
-          action: 'remove',
-          version: installed.version ?? item.value?.version,
-          contentFingerprint: installed.contentFingerprint ?? item.value?.contentFingerprint,
-        };
-      })
-      .filter(Boolean);
-    const approvedPackageSlots = Array.isArray(request.affected)
-      ? new Set(request.affected.filter((entry) => entry.kind === 'plugin' && typeof entry.key === 'string' && entry.key.startsWith('plugin:'))
-        .map((entry) => entry.key.slice('plugin:'.length)))
-      : null;
-    const approvedPackageActions = (entry) => approvedPackageSlots === null || approvedPackageSlots.has(entry.slot ?? entry.name);
     const packages = {
       ...(projected.plugins ?? { actions: [], blocked: false }),
-      actions: [...(projected.plugins?.actions ?? []), ...packageRemovals].filter(approvedPackageActions),
+      actions: [...(projected.plugins?.actions ?? []).filter(approvedPackageActions), ...packageRemovals],
     };
     const projectedOrders = projected.orders;
     const protectedPackages = effectiveTarget?.protectedPackages ?? [];
-    const bundlesPresent = projectedOrders?.bundles?.present === true && bundlesChanged;
-    const rowsPresent = projectedOrders?.rows?.present === true && rowsChanged;
+    const installs = packages.actions.some((entry) => entry.action === 'install');
+    const followsRemoval = (before, after, removed) => Array.isArray(before) && Array.isArray(after)
+      && before.some((id) => removed.has(id))
+      && stableStringify(before.filter((id) => !removed.has(id))) === stableStringify(after);
+    const bundlesFollowRemoval = !installs && followsRemoval(currentOrder?.bundles, resultOrder?.bundles, removedSlots)
+      && followsRemoval(effectiveTarget?.bundleOrder, projectedOrders?.bundles?.effective, removedSlots);
+    const rowsFollowRemoval = !installs && followsRemoval(currentOrder?.rows, resultOrder?.rows, removedRows)
+      && followsRemoval(effectiveTarget?.rowOrder, projectedOrders?.rows?.effective, removedRows);
+    const bundlesPresent = projectedOrders?.bundles?.present === true && bundlesChanged && !bundlesFollowRemoval;
+    const rowsPresent = projectedOrders?.rows?.present === true && rowsChanged && !rowsFollowRemoval;
     const managedSlots = Array.isArray(projectedOrders?.bundles?.managedSlots)
       ? projectedOrders.bundles.managedSlots
       : Array.isArray(projectedOrders?.bundles?.requested)
@@ -482,7 +509,7 @@ export function buildDesktopPort(options = {}) {
     const packageEffect = (packages.actions ?? []).some((action) => action.action === 'install' || action.action === 'remove');
     const packageTouchesManagedSlot = (packages.actions ?? []).some((action) => (action.action === 'install' || action.action === 'remove')
       && managedSlots.includes(action.slot ?? action.name));
-    const orderInvariant = !bundlesPresent && packageEffect && packageTouchesManagedSlot
+    const orderInvariant = !bundlesPresent && !bundlesFollowRemoval && packageEffect && packageTouchesManagedSlot
       && Array.isArray(effectiveTarget?.bundleOrder) && effectiveTarget.bundleOrder.length > 0;
     let order = (bundlesPresent || rowsPresent) && orderChanged
       ? {

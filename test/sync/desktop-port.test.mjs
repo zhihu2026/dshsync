@@ -351,6 +351,44 @@ test('removed settings and plugin slots become rows.unset and explicit package r
   assert.equal(calls[0].packages.actions.some((action) => action.action === 'remove' && action.slot === 'alpha'), true);
 });
 
+test('an approved bundle uninstall accounts for its contributed rows and order', async () => {
+  const snapshot = fakeSnapshot();
+  snapshot.items[0].value = {
+    name: 'alpha', version: '2.0.0', contentFingerprint: 'sha256:fp',
+    source: { kind: 'registry', name: 'alpha', version: '2.0.0' },
+  };
+  const row = { key: 'plugin-row:row-1#beta', kind: 'setting', category: 'plugin', value: { name: 'beta', disabled: false }, fingerprint: 'sha256:row' };
+  const field = { key: 'plugin-config:row-1#beta#color', kind: 'setting', category: 'plugin', value: 'blue', fingerprint: 'sha256:field' };
+  snapshot.items = [...snapshot.items.filter((item) => item.kind !== 'file'), row, field];
+  snapshot.blobs.clear();
+  const actions = snapshot.items.map((item) => item.kind === 'order'
+    ? { key: item.key, kind: 'order', action: 'restore', item: { ...item, value: [], fingerprint: snapshotModule.itemFingerprint('order', []) } }
+    : { key: item.key, kind: item.kind, action: 'delete', item: null });
+  const request = { actions, affected: actions };
+  const calls = [];
+  const port = buildDesktopPort({
+    profileDir: '/tmp/profile', dshVersion: '0.2.2-rc.5',
+    captureSnapshot: async () => snapshot,
+    projectSnapshot: snapshotModule.projectSnapshot,
+    transaction: { apply: async (request) => { calls.push(request); return { status: 'committed' }; } },
+    target: {
+      installed: [{ ...snapshot.items[0].value, slot: 'alpha', enabled: true }],
+      rows: [{ id: 'row-1', name: 'beta', slot: 'alpha', managed: true, disabled: false, config: { color: 'blue' } }],
+      bundleOrder: ['dshsync', 'alpha'], rowOrder: ['row-1'],
+    },
+  });
+  const noPackage = request.actions.filter((action) => action.kind !== 'plugin');
+  assert.equal((await port.preflight({ actions: noPackage, affected: noPackage })).effect?.reason, 'row-removal-unsupported');
+  const retainedField = request.actions.filter((action) => action.key !== field.key);
+  assert.equal((await port.preflight({ actions: retainedField, affected: retainedField })).effect?.reason, 'row-removal-unsupported');
+  const preflight = await port.preflight(request);
+  assert.equal(preflight.status, 'ready', JSON.stringify(preflight));
+  assert.equal((await port.apply(request)).status, 'committed');
+  assert.deepEqual(calls[0].packages.actions, [{ slot: 'alpha', name: 'alpha', action: 'remove', version: '2.0.0', contentFingerprint: 'sha256:fp' }]);
+  assert.deepEqual(calls[0].rows.unset, []);
+  assert.equal(calls[0].order, null);
+});
+
 const desktopModule = await import('../../src/desktop/index.mjs').catch(() => null);
 
 test('real M4 capture/projection through M6 bridge commits in the real M5 offline transaction', { skip: (snapshotModule && desktopModule) ? false : 'requires M4 + M5' }, async () => {
