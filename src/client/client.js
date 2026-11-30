@@ -1974,7 +1974,9 @@ window.__ModuleLoader__.load({
         const confirmation = snapshot.preview?.confirmation ?? {}
         const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
         const confirmableNoop = plan?.status === 'noop' && firstPull
-        const applyDisabled = plan === undefined || plan === null || !isOpaqueId(preview?.observationId) || conflictsUnresolved
+        const transaction = snapshot.data?.sync?.transaction ?? snapshot.data?.transaction
+        const recoverAvailable = transaction?.state !== undefined && transaction.state !== 'confirmed'
+        const applyDisabled = recoverAvailable || plan === undefined || plan === null || !isOpaqueId(preview?.observationId) || conflictsUnresolved
           || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
         const undoRevision = undoRevisionOf(snapshot.data)
         const restoreBinding = controller.bindingOf()
@@ -1985,9 +1987,6 @@ window.__ModuleLoader__.load({
             || typeof snapshot.data?.lastRestore?.restoreRevision === 'string'
             || typeof snapshot.data?.lastRestore?.undoRevision === 'string'
         const invalid = snapshot.data?.sync?.remote?.invalid
-
-        const transaction = snapshot.data?.sync?.transaction ?? snapshot.data?.transaction
-        const recoverAvailable = transaction?.state !== undefined && transaction.state !== 'confirmed'
         const actions = h('div', { className: 'dshsync-row' },
           h(Button, { variant: 'primary', disabled: applyDisabled, onClick: () => { void controller.apply() } }, t('apply')),
           h(Button, { variant: 'outline', disabled: !(typeof undoRevision === 'string'), onClick: () => { void controller.undo() } }, t('undo')),

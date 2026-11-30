@@ -366,6 +366,21 @@ function renderNodes(controller) {
   return { tree, nodes }
 }
 
+test('a pending write leaves preview and recovery available but disables immediate sync', async () => {
+  const status = responseTable().status
+  const preview = { plan: { status: 'ready', revision: 'rev-pull', items: [], conflicts: [] } }
+  for (const state of ['unknown', 'pending', 'restart-required', 'confirmed']) {
+    const transaction = { state, reason: null, restartRequired: state === 'restart-required' }
+    const { controller } = harnessWithPreview(preview, { sync: { ...status.sync, transaction } })
+    await controller.load()
+    const { nodes } = renderNodes(controller)
+    const button = label => nodes.find(node => node.type === 'Button' && node.props.children === label)
+    assert.equal(Boolean(button('preview').props.disabled), false, state)
+    assert.equal(button('apply').props.disabled, state !== 'confirmed', state)
+    assert.equal(button('recover').props.disabled, state === 'confirmed', state)
+  }
+})
+
 test('a follow-mode empty server shows the switch requirement and no seed switch', async () => {
   const preview = {
     plan: { status: 'noop', mode: 'follow-server', revision: 'rev-wait', firstJoin: true, items: [], conflicts: [], summary: { total: 0, push: 0 }, digests: { base: null, local: 'l', remote: null } },
