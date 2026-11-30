@@ -599,10 +599,16 @@ export function buildDesktopPort(options = {}) {
     const keptIds = new Set(kept.map((entry) => entry.rowId ?? entry.id));
     for (const entry of scope.enablement) keptIds.add(entry.id);
     for (const entry of scope.fields) keptIds.add(entry.id);
+    const scopedRows = (entries) => entries.filter((row) => keptIds.has(row.rowId ?? row.id)).map((row) => {
+      const id = row.rowId ?? row.id;
+      if (scope.enablement.some((entry) => entry.id === id && entry.plugin === row.name)) return row;
+      const { disabled, ...configOnly } = row;
+      return configOnly;
+    });
     return {
       applied: kept,
-      rows: rows.filter((row) => keptIds.has(row.rowId ?? row.id)),
-      changes: changes.filter((row) => keptIds.has(row.rowId ?? row.id)),
+      rows: scopedRows(rows),
+      changes: scopedRows(changes),
     };
   }
 

@@ -234,7 +234,12 @@ test('real M4 projection bytes and M5 file writes travel through buildDesktopPor
     key: settingKey, kind: 'setting', category: 'plugin', value: settingValue,
     fingerprint: snapshotModule.itemFingerprint('setting', settingValue),
   };
-  const currentSnapshot = { schema: snapshotModule.SNAPSHOT_SCHEMA, source, items: [v1Item, oldItem], omissions: [], blobs: new Map([[v1Value.contentDigest, v1Body], [oldValue.contentDigest, oldBody]]) };
+  const rowValue = { name: '@deepseek-ai/dsh-skill-filesystem', disabled: false };
+  const row = {
+    key: 'plugin-row:row-1#@deepseek-ai/dsh-skill-filesystem', kind: 'setting', category: 'plugin', value: rowValue,
+    fingerprint: snapshotModule.itemFingerprint('setting', rowValue),
+  };
+  const currentSnapshot = { schema: snapshotModule.SNAPSHOT_SCHEMA, source, items: [v1Item, oldItem, row], omissions: [], blobs: new Map([[v1Value.contentDigest, v1Body], [oldValue.contentDigest, oldBody]]) };
   const resultSnapshot = { ...currentSnapshot, items: [fileItem, setting], blobs: new Map([[fileValue.contentDigest, body]]) };
   const calls = [];
   const port = buildDesktopPort({
@@ -255,9 +260,12 @@ test('real M4 projection bytes and M5 file writes travel through buildDesktopPor
       { key: oldKey, action: 'delete', item: null },
     ],
     blobs: resultSnapshot.blobs,
+    affected: [{ key: settingKey, kind: 'setting' }],
   });
   assert.equal(result.status, 'committed');
   const request = calls[0];
+  assert.equal(request.rows.rows[0].disabled, undefined);
+  assert.equal(request.rows.changes[0].disabled, undefined);
   assert.equal(request.files.blobs instanceof Map, true, 'blobs Map must reach M5');
   assert.equal(request.files.writes.some((write) => write.contentDigest === fileValue.contentDigest), true);
   assert.equal(request.files.writes[0].mode, 0o644);
