@@ -89,7 +89,7 @@ semver injection.
 
 ```bash
 node scripts/acceptance/run-acceptance.mjs --layers=dav,apache,desktop,product \
-  --tarball=/path/to/dshsync-0.1.0-rc.1.tgz [--lower-app="/path/to/rc.4/DeepSeek Harness.app"]
+  --tarball=/path/to/dshsync-0.1.1.tgz [--lower-app="/path/to/rc.4/DeepSeek Harness.app"]
 ```
 
 - Without `--tarball` every product scenario is recorded **blocked** and the run

@@ -22,10 +22,10 @@ DSHSYNC 是一个**独立的本地可安装 Cordis 插件包**，只挂载在 ma
 ```bash
 cd /path/to/dshsync
 npm pack
-# 生成 dshsync-0.1.0-rc.1.tgz（构建产物已被 .gitignore 忽略，不要提交）
+# 生成 dshsync-0.1.1.tgz（构建产物已被 .gitignore 忽略，不要提交）
 
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
-  plugin --profile desktop add /path/to/dshsync-0.1.0-rc.1.tgz
+  plugin --profile desktop add /path/to/dshsync-0.1.1.tgz
 ```
 
 `plugin add` 会把包安装进 Desktop profile 并自动把 `dshsync` 追加到 `dsh.profile.bundles`（包声明了 `dsh.bundle`）。**Desktop profile 必须已经由应用首次启动初始化**（`~/.dsh/profiles/desktop` 已存在）；否则先用应用打开一次，或让 CLI 初始化该 profile。随后重新打开 DeepSeek Harness，进入 **设置 → 插件 → DSHSYNC 同步** 页。
