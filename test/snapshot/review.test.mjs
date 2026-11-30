@@ -195,6 +195,8 @@ test('default rc.5 skill-filesystem schema enforces leaf types and ranges', asyn
         watchMaxProjects: 999999,
         includeDefaultRoots: 'yes',
         customSkillDirs: ['/Users/canary/private'],
+        bundledSkillDir: { __jsExpr: 'resolveBundledSkillDirectory()' },
+        watchUsePolling: { __jsExpr: 'readPollingPreference()' },
       },
     }],
   });
@@ -211,6 +213,13 @@ test('default rc.5 skill-filesystem schema enforces leaf types and ranges', asyn
   assert.ok(snapshot.omissions.some((omission) => (
     omission.path === 'customSkillDirs' && omission.reason === 'device-local-field'
   )));
+  assert.ok(snapshot.omissions.some((omission) => (
+    omission.path === 'bundledSkillDir' && omission.reason === 'device-local-field' && omission.subject === 'none'
+  )));
+  assert.ok(snapshot.omissions.some((omission) => (
+    omission.path === 'watchUsePolling' && omission.reason === 'dynamic-value' && omission.subject === 'config'
+  )));
+  assert.equal(snapshot.items.some((item) => item.key.endsWith('#bundledSkillDir')), false);
 });
 
 /* P1.2 — trusted inventory, persisted ids, split bundle/row order, self exclusion */

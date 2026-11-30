@@ -379,12 +379,16 @@ export function collectPortableConfig({ pluginName, config, policy }) {
       omissions.push({ path, segments: [...segments], reason: 'protected-field' });
       return;
     }
-    if (isDynamicValue(value)) {
-      omissions.push({ path, reason: 'dynamic-value' });
+    if (node?.portability === DEVICE_LOCAL) {
+      omissions.push({ path, reason: 'device-local-field' });
       return;
     }
-    if (isSensitiveFieldName(segments.at(-1))) {
+    if (node?.portability === SECRET || isSensitiveFieldName(segments.at(-1))) {
       omissions.push({ path, reason: 'secret-field' });
+      return;
+    }
+    if (isDynamicValue(value)) {
+      omissions.push({ path, reason: 'dynamic-value' });
       return;
     }
     if (node === undefined) {
@@ -392,9 +396,7 @@ export function collectPortableConfig({ pluginName, config, policy }) {
       return;
     }
     if (typeof node?.portability === 'string') {
-      if (node.portability === SECRET) omissions.push({ path, reason: 'secret-field' });
-      else if (node.portability === DEVICE_LOCAL) omissions.push({ path, reason: 'device-local-field' });
-      else if (node.portability !== PORTABLE) omissions.push({ path, reason: 'unknown-field' });
+      if (node.portability !== PORTABLE) omissions.push({ path, reason: 'unknown-field' });
       else {
         const result = validatePortableValue(node, value);
         if (!result.ok) omissions.push({ path, segments: [...segments], reason: result.reason });
