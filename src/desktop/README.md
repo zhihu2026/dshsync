@@ -177,9 +177,12 @@ enabled rows only while `rows`/`pluginConfigs` include resolvable disabled rows.
 projected enablement is refused rather than flattening a conditional row.
 Package records carry `loadedVersion`, `loadedPackageName`,
 `loadedOriginVerified` and `loadedEvidence`: verification fails closed unless
-the Loader entry exposes a real `moduleNamespace`, that namespace maps to a
-loaded module URL inside the installed slot, and `pluginPackages.packageOf` names
-the same slot. Resolver publication alone is not activation: if the package
+the Loader entry exposes a real `moduleNamespace` and its loaded module URL
+matches the directory reported by `pluginPackages.packageOf`. A bundle may
+contribute a row from another package when the Host reports a unique bundle
+owner and the declared module matches both the inventory and Loader entry.
+The contributing bundle's version is checked against its installed manifest.
+Resolver publication alone is not activation: if the package
 version moves while the observed module-namespace identity stays unchanged, the
 record is reported unverified (`stale-module-namespace`) and keeps the older
 bound version across repeated reads; a same-version reinstall must additionally

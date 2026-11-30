@@ -247,9 +247,12 @@ export function createDesktopHostAdapter(options = {}) {
     const entryById = new Map()
     for (const entry of entries) if (typeof entry?.entryId === 'string') entryById.set(entry.entryId, entry)
     const bundleByEntry = new Map()
+    const ambiguousBundleEntries = new Set()
     for (const [slot, record] of bundleByName) {
       for (const row of record.rows ?? []) {
-        if (typeof row?.entryId === 'string') bundleByEntry.set(row.entryId, { slot, row })
+        if (typeof row?.entryId !== 'string') continue
+        if (bundleByEntry.has(row.entryId)) ambiguousBundleEntries.add(row.entryId)
+        bundleByEntry.set(row.entryId, { slot, row })
       }
     }
     const loaderEntries = typeof services.loader?.entries === 'function' ? services.loader.entries() : []
@@ -264,6 +267,7 @@ export function createDesktopHostAdapter(options = {}) {
       if (!builtIn) {
         try { contentFingerprint = await fingerprintPackage(await realpath(join(profileContext.dir, 'node_modules', slot))) } catch { contentFingerprint = undefined }
       }
+      const declaredRows = new Map((record.rows ?? []).map((row) => [row.entryId, row]))
       const entriesForBundle = (record.rows ?? []).map((row) => entryById.get(row.entryId))
       const completeRows = (record.rows ?? []).length > 0 && entriesForBundle.every((entry) => entry !== undefined)
       const requiredEntries = entriesForBundle.filter((entry) => entry !== undefined && entry.enabled === true)
@@ -295,27 +299,35 @@ export function createDesktopHostAdapter(options = {}) {
           }
           let candidateDir
           try { candidateDir = await realpath(candidate.dir) } catch { candidateDir = undefined }
-          if (candidateDir === undefined || candidateDir !== installedDir) { loadedEvidence = 'package-dir-mismatch'; loadedEvidenceComplete = false; continue }
+          if (candidateDir === undefined || installedDir === undefined) { loadedEvidence = 'package-dir-mismatch'; loadedEvidenceComplete = false; continue }
           if (!(await urlInsidePackage(namespaceLocation, candidateDir))) { loadedEvidence = 'namespace-url-outside-package'; loadedEvidenceComplete = false; continue }
-          if (candidate.name !== name) { loadedEvidence = 'package-name-mismatch'; loadedEvidenceComplete = false; continue }
-          if (record.version !== undefined && candidate.version !== record.version) { loadedEvidence = 'package-version-mismatch'; loadedEvidenceComplete = false; continue }
-          const previous = moduleObservations.get(entry.entryId)
+          const declaredModule = declaredRows.get(entry.entryId)?.moduleName
+          const delegated = candidateDir !== installedDir
+          if (delegated && (ambiguousBundleEntries.has(entry.entryId)
+            || candidate.name === name || candidate.name !== packageName(declaredModule)
+            || declaredModule !== entry.moduleName || declaredModule !== loaderEntry.options?.name)) {
+            loadedEvidence = 'package-dir-mismatch'; loadedEvidenceComplete = false; continue
+          }
+          if (!delegated && candidate.name !== name) { loadedEvidence = 'package-name-mismatch'; loadedEvidenceComplete = false; continue }
+          const bundleVersion = delegated ? await installedVersion(profileContext.dir, slot) : candidate.version
+          if (bundleVersion === undefined || (record.version !== undefined && bundleVersion !== record.version)) {
+            loadedEvidence = 'package-version-mismatch'; loadedEvidenceComplete = false; continue
+          }
+          const observationKey = `${slot}\u0000${entry.entryId}`
+          const previous = moduleObservations.get(observationKey)
           const generationAdvanced = previous === undefined || previous.namespace !== namespace
-          if (previous !== undefined && previous.namespaceVersion !== candidate.version && !generationAdvanced) {
+          if (previous !== undefined && (previous.namespaceVersion !== candidate.version || previous.bundleVersion !== bundleVersion) && !generationAdvanced) {
             // Resolver publication moved the package while the imported module
             // namespace stayed the same: the running module is the older one.
             loadedEvidenceComplete = false
             loadedEvidence = 'stale-module-namespace'
-            moduleObservations.set(entry.entryId, {
-              namespace, namespaceVersion: previous.namespaceVersion, namespaceLocation,
-            })
             continue
           }
           const token = activationToken(namespace, namespaceLocation)
           if (token === undefined) { loadedEvidence = 'namespace-token-unavailable'; loadedEvidenceComplete = false; continue }
-          activationRows.push({ entryId: entry.entryId, token, version: candidate.version })
-          moduleObservations.set(entry.entryId, { namespace, namespaceVersion: candidate.version, namespaceLocation })
-          loaded = loaded ?? { name: candidate.name, version: previous !== undefined && !generationAdvanced ? previous.namespaceVersion : candidate.version, dir: candidateDir }
+          activationRows.push({ entryId: entry.entryId, token, version: bundleVersion })
+          moduleObservations.set(observationKey, { namespace, namespaceVersion: candidate.version, bundleVersion })
+          loaded = loaded ?? { name, version: bundleVersion }
           if (previous !== undefined && generationAdvanced) loadedGeneration = 'advanced'
         }
       }

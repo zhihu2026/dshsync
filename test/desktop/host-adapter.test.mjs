@@ -484,6 +484,55 @@ test('R3-1 loaded origin rejects a resolver directory outside the installed slot
   assert.equal(plugin.loadedOriginVerified, false)
 })
 
+test('a bundle verifies an active row contributed by its patch but loaded from another package', async () => {
+  const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  manifest.dsh.profile.bundles.push('dsh-new-bundle')
+  await fixture.write('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+  const services = makeAdapterServices(fixture, makeLiveHost(fixture))
+  const entryId = 'entry:dsh-new-bundle'
+  const provider = 'dsh-old-bundle'
+  let declaredModule = provider
+  let duplicateOwner = false
+  const listBundles = services.pluginManager.listBundles
+  services.pluginManager.listBundles = async () => (await listBundles()).map(bundle => {
+    if (bundle.name === 'dsh-new-bundle') {
+      return { ...bundle, rows: [{ entryId, rowId: 'new-row', moduleName: declaredModule }] }
+    }
+    if (duplicateOwner && bundle.name === provider) {
+      return { ...bundle, rows: [...bundle.rows, { entryId, rowId: 'new-row', moduleName: provider }] }
+    }
+    return bundle
+  })
+  const listEntries = services.pluginInventory.list
+  services.pluginInventory.list = async () => ({
+    entries: (await listEntries()).entries.map(entry => entry.entryId === entryId ? { ...entry, moduleName: provider } : entry),
+  })
+  const providerURL = pathToFileURL(join(fixture.profileDir, 'node_modules', provider, 'package.json')).href
+  const namespace = {}
+  const loader = services.loader.entries
+  services.loader.entries = () => loader().map(entry => {
+    if (entry.id !== entryId) return entry
+    services.loader.internal.loadCache.set(providerURL, { module: { getNamespace: () => namespace } })
+    return { ...entry, options: { name: provider }, moduleNamespace: namespace }
+  })
+  const adapter = makeAdapter(fixture, makeLiveHost(fixture), { services })
+  const installed = async () => (await adapter.readInventory()).plugins.find(plugin => plugin.slot === 'dsh-new-bundle')
+  let plugin = await installed()
+  assert.equal(plugin.loadedOriginVerified, true, plugin.loadedEvidence)
+  assert.equal(plugin.loadedVersion, '2.0.0')
+  assert.equal(plugin.loadedPackageName, 'dsh-new-bundle')
+
+  declaredModule = 'different-provider'
+  plugin = await installed()
+  assert.equal(plugin.loadedOriginVerified, false)
+
+  declaredModule = provider
+  duplicateOwner = true
+  plugin = await installed()
+  assert.equal(plugin.loadedOriginVerified, false)
+})
+
 test('R3-1 every declared bundle row must resolve to an active Loader fiber', async () => {
   const fixture = await makeFixture({ initialDependencies: { 'dsh-old-bundle': '1.0.0', 'dsh-new-bundle': '2.0.0' } })
   const manifestWithBundle = JSON.parse(await fixture.file('package.json'))
