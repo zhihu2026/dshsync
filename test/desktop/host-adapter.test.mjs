@@ -9,6 +9,7 @@ import {
 } from './helpers.mjs'
 import { createDesktopHostAdapter, createDesktopTransaction, HostAdapterError, PINNED_RELEASE, hostAdapterFromContext } from '../../src/desktop/index.mjs'
 import { sourceFromDependencySpec } from '../../src/desktop/host-adapter.mjs'
+import { captureSnapshot, createPortablePolicy } from '../../src/snapshot/index.mjs'
 
 function packageName(moduleName) {
   if (typeof moduleName !== 'string') return undefined
@@ -522,6 +523,21 @@ test('a bundle verifies an active row contributed by its patch but loaded from a
   assert.equal(plugin.loadedOriginVerified, true, plugin.loadedEvidence)
   assert.equal(plugin.loadedVersion, '2.0.0')
   assert.equal(plugin.loadedPackageName, 'dsh-new-bundle')
+
+  const configEntries = services.configEditor.entries
+  services.configEditor.entries = () => [...configEntries(), {
+    options: { id: 'new-row', name: provider, config: { watch: true, devicePath: '/private/local-only' } },
+  }]
+  const inventory = await adapter.readInventory()
+  const snapshot = await captureSnapshot({
+    profileDir: fixture.profileDir, dshHome: fixture.dshHome, agentsHome: fixture.agentsHome,
+    inventory, pluginConfigs: await adapter.pluginConfigs(inventory),
+    policy: createPortablePolicy({ pluginSchemas: { [provider]: { fields: {
+      watch: { portability: 'portable', type: 'boolean' }, devicePath: { portability: 'device-local' },
+    } } } }),
+  })
+  assert.equal(snapshot.items.find(item => item.key === 'plugin-config:new-row#dsh-old-bundle#watch')?.value, true)
+  assert.equal(snapshot.items.some(item => item.key.endsWith('#devicePath')), false)
 
   declaredModule = 'different-provider'
   plugin = await installed()

@@ -691,7 +691,7 @@ export function createDesktopPort(options = {}) {
   const resolvedProfileDir = options.profileDir ?? facts.profileDir ?? hostAdapter.transactionOptions({ stageRoot }).profileDir;
   const baseTarget = async () => {
     const inventory = await hostAdapter.readInventory();
-    const configs = typeof hostAdapter.pluginConfigs === 'function' ? await hostAdapter.pluginConfigs() : [];
+    const configs = typeof hostAdapter.pluginConfigs === 'function' ? await hostAdapter.pluginConfigs(inventory) : [];
     const configById = new Map((configs ?? []).map((entry) => [entry.id, entry]));
     const rows = (inventory.rows ?? []).map((row) => {
       const config = configById.get(row.id);
@@ -726,7 +726,7 @@ export function createDesktopPort(options = {}) {
       dshHome: roots['dsh-home'],
       agentsHome: roots['agents-home'],
       inventory,
-      pluginConfigs: await hostAdapter.pluginConfigs(),
+      pluginConfigs: await hostAdapter.pluginConfigs(inventory),
       omissions: rowCoverageOmissions(inventory.rowOmissions),
       ...(hostCwd === undefined ? {} : { hostCwd }),
       ...(hostHome === undefined ? {} : { hostHome }),

@@ -143,7 +143,7 @@ export async function apply(ctx, config = {}) {
       try { facts.inventory = await ports.hostAdapter.readInventory() } catch { /* inventory stays unavailable */ }
     }
     if (typeof ports.hostAdapter?.pluginConfigs === 'function') {
-      try { facts.pluginConfigs = await ports.hostAdapter.pluginConfigs() } catch { /* portable configs stay unavailable */ }
+      try { facts.pluginConfigs = await ports.hostAdapter.pluginConfigs(facts.inventory) } catch { /* portable configs stay unavailable */ }
     }
     return facts
   }

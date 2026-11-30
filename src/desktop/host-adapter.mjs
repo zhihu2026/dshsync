@@ -335,6 +335,10 @@ export function createDesktopHostAdapter(options = {}) {
       const loadedVersion = loadedOriginVerified ? loaded?.version : undefined
       const firstEntryId = (record.rows ?? []).find((row) => typeof row?.entryId === 'string')?.entryId
       const rowInfo = firstEntryId === undefined ? undefined : rowByEntry.get(firstEntryId)
+      const firstDeclaredModule = declaredRows.get(firstEntryId)?.moduleName
+      const rowName = firstDeclaredModule === entryById.get(firstEntryId)?.moduleName
+        && resolveDependency(firstDeclaredModule) !== slot
+        && !ambiguousBundleEntries.has(firstEntryId) ? packageName(firstDeclaredModule) : undefined
       plugins.push({
         slot, name, version: loadedVersion ?? version ?? null,
         loadedVersion,
@@ -348,6 +352,7 @@ export function createDesktopHostAdapter(options = {}) {
         ...(record.error === undefined ? {} : { error: record.error?.code ?? 'bundle-error' }),
         entryId: entriesForBundle[0]?.entryId,
         patchId: rowInfo?.patchId,
+        ...(rowName === undefined || rowName === name ? {} : { rowName }),
         contentFingerprint,
       })
     }
@@ -392,10 +397,13 @@ export function createDesktopHostAdapter(options = {}) {
       const contribution = bundleByEntry.get(entry.entryId)
       const slot = contribution?.slot
       if (slot === undefined || excluded(slot) || builtInNames.has(slot)) continue
-      const name = await canonicalName(slot)
+      const declaredModule = contribution.row.moduleName
+      const rowModule = declaredModule === entry.moduleName && resolveDependency(declaredModule) !== slot
+        ? packageName(declaredModule) : undefined
+      const name = rowModule ?? await canonicalName(slot)
       const row = rowByEntry.get(entry.entryId)
-      if (row?.patchId === undefined) {
-        rowOmissions.push({ entryId: entry.entryId, slot, name, reason: 'row-id-unresolved' })
+      if (row?.patchId === undefined || ambiguousBundleEntries.has(entry.entryId)) {
+        rowOmissions.push({ entryId: entry.entryId, slot, name, reason: row?.patchId === undefined ? 'row-id-unresolved' : 'row-slot-ambiguous' })
         continue
       }
       const bundleEnabled = bundleByName.get(slot)?.enabled === true
@@ -419,8 +427,9 @@ export function createDesktopHostAdapter(options = {}) {
     }
   }
 
-  async function pluginConfigs() {
+  async function pluginConfigs(inventory) {
     const entries = services.configEditor.entries()
+    const ownership = new Map(((inventory ?? await readInventory()).rows ?? []).map(row => [row.id, row]))
     const manifest = await readManifest(profileContext.dir)
     const dependencies = isPlainObject(manifest?.dependencies) ? Object.keys(manifest.dependencies) : []
     const effective = typeof services.configEditor.configuration === 'function'
@@ -431,11 +440,12 @@ export function createDesktopHostAdapter(options = {}) {
       const id = entry?.options?.id
       const moduleName = packageName(entry?.options?.name)
       if (typeof id !== 'string' || moduleName === undefined) continue
-      const slot = dependencies.find((dependency) => dependency === moduleName)
+      const owner = ownership.get(id)
+      const slot = owner?.slot ?? dependencies.find((dependency) => dependency === moduleName)
         ?? dependencies.find((dependency) => new RegExp(`^npm:${escapeRegExp(moduleName)}@`).test(manifest.dependencies[dependency]))
         ?? moduleName
       if (excluded(slot)) continue
-      const name = await canonicalName(slot)
+      const name = owner?.name === moduleName ? moduleName : await canonicalName(slot)
       const current = effective?.get(entry)
       const config = isPlainObject(current?.override)
         ? { ...(isPlainObject(current?.inherited) ? clone(current.inherited) : {}), ...clone(current.override) }

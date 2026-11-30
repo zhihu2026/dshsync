@@ -112,8 +112,9 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       && typeof record.source.name === 'string' && record.source.name.length > 0
       ? record.source.name
       : record.name;
+    const rowName = typeof record.rowName === 'string' && record.rowName.length > 0 ? record.rowName : canonicalName;
     if (typeof record.patchId === 'string' && record.patchId.length > 0) {
-      slotById.set(record.patchId, { slot, name: canonicalName });
+      slotById.set(record.patchId, { slot, name: rowName });
     }
     const nameExcluded = excluded(record.name) || excluded(canonicalName);
     const slotExcluded = excluded(slot);
@@ -219,7 +220,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
       );
       managed.set(record.patchId, {
         id: record.patchId,
-        name: canonicalName,
+        name: rowName,
         disabled: record.enabled === false,
         conditional,
       });
