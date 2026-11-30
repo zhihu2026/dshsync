@@ -22,7 +22,8 @@ test('provisioning without a named folder is refused before any server or packag
 })
 
 test('provisioning without the external mode is refused', () => {
-  const result = spawnSync(process.execPath, ['scripts/acceptance/run-acceptance.mjs', '--layers=desktop,product', '--tarball=absent.tgz', '--drivers=F0', '--external-provision', '--external-folder=dsh备份'], { env: ENV, encoding: 'utf8' })
+  const result = spawnSync(process.execPath, ['scripts/acceptance/run-acceptance.mjs', '--layers=', '--tarball=absent.tgz', '--drivers=F0', '--external-provision', '--external-folder=dsh备份'], { env: ENV, encoding: 'utf8' })
   assert.notEqual(result.status, 0)
-  assert.doesNotMatch(result.stderr, /ENOENT/)
+  assert.match(result.stderr, /external provisioning requires --external-dav/)
+  assert.equal(result.stdout, '')
 })

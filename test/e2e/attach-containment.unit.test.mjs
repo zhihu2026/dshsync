@@ -53,6 +53,21 @@ test('a file symlink escaping the package is unverifiable, not hashed through', 
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }) }
 })
 
+test('a nested link that leaves the package prevents content verification', () => {
+  const { root, profile } = fixture()
+  try {
+    const packageDir = join(profile, 'node_modules', 'pkg')
+    const nested = join(packageDir, 'nested')
+    const outside = join(root, 'outside.txt')
+    mkdirSync(nested)
+    writeFileSync(outside, 'fixture\n')
+    symlinkSync(outside, join(nested, 'link.txt'))
+    const verdict = verifyPackageContainment({ profilePath: profile, expectedRoot: root, packageName: 'pkg' })
+    assert.equal(verdict.ok, false)
+    assert.match(verdict.reason, /outside the package/)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('a profile outside the expected acceptance root is refused before any read', () => {
   const { root, profile } = fixture()
   try {

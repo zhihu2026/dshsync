@@ -52,6 +52,28 @@ test('the attach entry plans ordinary cases without any lifecycle or remote dele
   assert.deepEqual(d.lifecycle, [])
 })
 
+test('execution cannot pass when the requested case needs a restart', async () => {
+  const result = await runAttachEntry({
+    descriptors: DESCRIPTORS,
+    cases: ['P7'],
+    expectedDigest: 'sha256:' + 'a'.repeat(64),
+    execute: true,
+  }, { ...deps(), dispatch: () => { throw new Error('a lifecycle case must not be dispatched') } })
+  assert.equal(result.status, 'blocked')
+  assert.deepEqual(result.plan.blocked.map(entry => entry.id), ['P7'])
+})
+
+test('execution cannot pass with an empty case list', async () => {
+  const result = await runAttachEntry({
+    descriptors: DESCRIPTORS,
+    cases: [],
+    expectedDigest: 'sha256:' + 'a'.repeat(64),
+    execute: true,
+  }, { ...deps(), dispatch: () => { throw new Error('an empty plan must not be dispatched') } })
+  assert.equal(result.status, 'blocked')
+  assert.ok(result.problems.length > 0)
+})
+
 test('a profile whose installed package is absent is a concrete blocker, not a pass', async () => {
   const d = deps({ digest: null })
   const result = await runAttachEntry({

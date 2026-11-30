@@ -83,6 +83,13 @@ export async function runAttachEntry({ descriptors, cases, expectedDigest, execu
   if (typeof deps.dispatch !== 'function') {
     return { status: 'blocked', problems: ['no execution dispatcher is available in attach mode'], plan, instances: resolved, digests }
   }
+  if (plan.blocked.length > 0) {
+    const problems = plan.blocked.map(({ id, reason }) => `${id}: ${reason}`)
+    return { status: 'blocked', problems, plan, instances: resolved, digests }
+  }
+  if (plan.supported.length === 0) {
+    return { status: 'blocked', problems: ['no acceptance cases were requested'], plan, instances: resolved, digests }
+  }
   const results = []
   for (const id of plan.supported) results.push(await deps.dispatch(id, { instances: resolved, digests }))
   return { status: results.every(entry => entry?.status === 'pass') ? 'pass' : 'blocked', problems: [], plan, instances: resolved, digests, results }

@@ -45,7 +45,11 @@ export function verifyPackageContainment({ profilePath, expectedRoot, packageNam
         files.push({ path: relative(resolvedPackage, target).split(sep).join('/'), bytes: readFileSync(target), mode: stat.mode & 0o777 })
         continue
       }
-      if (stat.isDirectory()) { walk(absolute); continue }
+      if (stat.isDirectory()) {
+        const nested = walk(absolute)
+        if (!nested.ok) return nested
+        continue
+      }
       if (!stat.isFile()) return { ok: false, reason: 'the package contains an unsupported file type' }
       files.push({ path: relative(resolvedPackage, absolute).split(sep).join('/'), bytes: readFileSync(absolute), mode: stat.mode & 0o777 })
     }

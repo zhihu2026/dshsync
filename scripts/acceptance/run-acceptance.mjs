@@ -60,6 +60,7 @@ function parseArguments(argv) {
     else throw new Error(`unknown argument ${argument}`)
   }
   for (const layer of options.layers) if (!LAYERS.includes(layer)) throw new Error(`unknown layer ${layer}`)
+  if (options.externalProvision && !options.externalDav) throw new Error('external provisioning requires --external-dav')
   if (options.externalDav) {
     const safeDrivers = new Set(['F0', 'F1', 'F2', 'F3', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10', 'P11', 'P12', 'P13', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19', 'P20', 'P21', 'N0'])
     if (options.externalFolder !== undefined) {
