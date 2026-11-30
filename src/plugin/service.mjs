@@ -931,8 +931,12 @@ export class DshSyncService extends ServiceBase {
       if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
         throw new RemoteError('DSHSYNC_BACKUP_DIRECTORY_REQUIRED', 'Choose an absolute existing backup folder', {})
       }
+      let resolved
+      try { resolved = await realpath(input.path) } catch {
+        throw new RemoteError('INVALID_DIRECTORY', 'The backup folder is not usable', {})
+      }
       let directory
-      try { directory = await module.validateBackupDirectory(input.path) } catch (error) {
+      try { directory = await module.validateBackupDirectory(resolved) } catch (error) {
         throw new RemoteError(error?.code ?? 'DSHSYNC_BACKUP_DIRECTORY_INVALID', 'The backup folder is not usable', {})
       }
       await this.settings.update({ backupDirectory: directory })

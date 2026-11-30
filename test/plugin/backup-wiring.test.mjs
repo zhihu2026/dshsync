@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile, writeFile, mkdir, rm, symlink } from 'node:fs/promises'
+import { readFile, readdir, writeFile, mkdir, rm, symlink } from 'node:fs/promises'
+import * as backupLibrary from '../../src/backup/index.mjs'
 import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
 import { createBackupScheduler } from '../../src/plugin/backup-scheduler.mjs'
+import { makeCaptureProfile, makeTemp, PASSPHRASE } from '../backup/helpers.mjs'
 import { createDesktopFacts, createFakeCoordinator, createMemoryCredentials, tempDir } from './helpers.mjs'
 
 function fakeBackupModule({ directory, versions = [] } = {}) {
@@ -132,6 +134,57 @@ test('directory, passphrase, settings, list, now, export and import preview stay
   const bad = await service.backupImportPreview({ path: join(backing, 'bad.dshbackup') })
   assert.equal(bad.ok, false)
   assert.equal(bad.code, 'MALFORMED_ARCHIVE')
+})
+
+test('choosing a backup folder writes a sealed archive to the resolved directory', async (t) => {
+  const backing = await makeTemp(t, 'backup-wiring')
+  const intended = join(backing, 'intended')
+  const child = join(intended, 'child')
+  const shortcut = join(backing, 'shortcut')
+  await mkdir(child, { recursive: true })
+  await symlink(child, shortcut)
+
+  const { captureOptions } = await makeCaptureProfile(t)
+  const { service, settings, dir } = await harness({
+    module: { available: true, module: backupLibrary },
+    passphrase: PASSPHRASE,
+    captureOptions,
+  })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const chosen = await service.backupSetDirectory({ path: `${shortcut}/..` })
+  const { run } = await service.backupNow()
+  assert.equal(run.durable, true)
+  assert.deepEqual({
+    parent: (await readdir(backing)).filter(name => name.endsWith('.dshbackup')),
+    intended: (await readdir(intended)).filter(name => name.endsWith('.dshbackup')),
+  }, { parent: [], intended: [run.id] })
+  const archive = await readFile(join(intended, run.id))
+  assert.equal(archive.subarray(0, 8).toString('ascii'), 'DSHSEAL1')
+  assert.equal(settings.get().backupDirectory, intended)
+  assert.equal(chosen.directoryName, 'intended')
+})
+
+test('choosing a backup folder rejects the filesystem root, its aliases and unusable paths', async (t) => {
+  const backing = await makeTemp(t, 'backup-wiring')
+  const rootAlias = join(backing, 'root-alias')
+  const file = join(backing, 'file')
+  await symlink('/', rootAlias)
+  await writeFile(file, '')
+
+  const { service, settings, dir } = await harness({
+    module: { available: true, module: backupLibrary },
+    directory: backing,
+  })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  for (const path of ['/', rootAlias, file, join(backing, 'missing')]) {
+    await assert.rejects(() => service.backupSetDirectory({ path }), {
+      code: 'INVALID_DIRECTORY',
+      message: 'The backup folder is not usable',
+    })
+  }
+  assert.equal(settings.get().backupDirectory, backing)
 })
 
 test('export uses the resolved destination and refuses a duplicate there', async (t) => {
