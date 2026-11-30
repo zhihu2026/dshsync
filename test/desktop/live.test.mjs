@@ -54,12 +54,13 @@ test('live config commit checks the whole Host-written profile patch for an ID o
   const before = '# Local profile overrides\n- id: llm-pi-ai\n  config:\n    privateDirs:\n    - "local-one"\n    - "local-two"\n'
   const formatted = '# Local profile overrides\n- id: llm-pi-ai\n  config:\n    privateDirs:\n      - local-one\n      - local-two\n    providers:\n      zai:\n        reasoning: max\n'
   const cases = [
+    ['retaining an already-enabled row without writing a disabled override', formatted, 'committed', false],
     ['formatting an ID override', formatted, 'committed'],
     ['reordering private directories', formatted.replace('local-one\n      - local-two', 'local-two\n      - local-one'), 'needs-attention'],
     ['changing an unrelated comment', formatted.replace('# Local profile overrides', '# Changed comment'), 'needs-attention'],
     ['changing an unrelated override', `${formatted}- id: another-row\n  disabled: true\n`, 'needs-attention'],
   ]
-  for (const [label, after, status] of cases) {
+  for (const [label, after, status, disabled] of cases) {
     await t.test(label, async () => {
       const fixture = await makeFixture()
       await fixture.write('cordis.patch.yml', before)
@@ -69,10 +70,10 @@ test('live config commit checks the whole Host-written profile patch for an ID o
         await edit(entry, change)
         await fixture.write('cordis.patch.yml', after)
       }
+      const change = rowChange('llm-pi-ai', '@deepseek-ai/dsh-llm-pi-ai', { providers: { zai: { reasoning: 'max' } } })
+      if (disabled !== undefined) change.row.disabled = disabled
       const tx = await createTransaction(fixture, { host })
-      const result = await tx.apply(requestWith({
-        rows: [rowChange('llm-pi-ai', '@deepseek-ai/dsh-llm-pi-ai', { providers: { zai: { reasoning: 'max' } } })],
-      }))
+      const result = await tx.apply(requestWith({ rows: [change] }))
       assert.equal(result.status, status, JSON.stringify(result))
       assert.equal(await fixture.file('cordis.patch.yml'), after)
       if (status === 'needs-attention') assert.equal(result.code, 'control-file-independent-edit')

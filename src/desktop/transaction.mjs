@@ -276,7 +276,7 @@ function ordinaryApprovedDependencySpecs(request, plan) {
   return allowed
 }
 
-function ordinaryExpectedControlFiles(request, plan) {
+function ordinaryExpectedControlFiles(request, plan, changes) {
   const expected = { ...plan.control.files }
   expected['package.json'] = plan.afterFiles['package.json']
   if (request.approvals.builds.length > 0 && expected['pnpm-workspace.yaml'] !== undefined) {
@@ -286,7 +286,7 @@ function ordinaryExpectedControlFiles(request, plan) {
   if ((request.rows.changes.length > 0 || (request.rows.unset ?? []).length > 0)
     && typeof expected['cordis.patch.yml'] === 'string') {
     let patchText = expected['cordis.patch.yml']
-    for (const change of plan.changes) {
+    for (const change of changes) {
       const applied = applyConfigRow(patchText, { id: change.id, name: change.name }, change.config, {
         ...(change.disabled === undefined ? {} : { disabled: change.disabled }),
         patch: change.patch ?? 'update',
@@ -545,12 +545,17 @@ function hostPatchMatches(actualText, beforeText, changes, unsets) {
   } catch { return false }
 }
 
-function ordinaryControlMatches(actualFiles, request, plan, profileDir) {
-  const expected = ordinaryExpectedControlFiles(request, plan)
+function ordinaryControlMatches(actualFiles, request, plan, profileDir, enablement) {
+  const toggled = new Map(enablement.map((entry) => [entry.patchId, !entry.after]))
+  const changes = plan.changes.map((change) => ({ ...change, disabled: toggled.get(change.id) }))
+  for (const [id, disabled] of toggled) {
+    if (!changes.some((change) => change.id === id)) changes.push({ id, disabled, patch: 'update' })
+  }
+  const expected = ordinaryExpectedControlFiles(request, plan, changes)
   const expectedPatch = expected['cordis.patch.yml']
   const actualPatch = actualFiles['cordis.patch.yml']
   const matchesHostPatch = Array.isArray(expectedPatch) && !expectedPatch.includes(actualPatch)
-    && hostPatchMatches(actualPatch, plan.control.files['cordis.patch.yml'], plan.changes, request.rows.unset ?? [])
+    && hostPatchMatches(actualPatch, plan.control.files['cordis.patch.yml'], changes, request.rows.unset ?? [])
   return controlFilesMatchExpected(actualFiles, expected, {
     exactBundleOrder: true,
     allowedDependencySpecs: ordinaryApprovedDependencySpecs(request, plan),
@@ -3256,7 +3261,7 @@ export function createDesktopTransaction(options = {}) {
     }
     if (restarted.length > 0) {
       const restartControl = await readStateFiles(profileDir)
-      if (!ordinaryControlMatches(restartControl.files, request, plan, profileDir)
+      if (!ordinaryControlMatches(restartControl.files, request, plan, profileDir, journal.effects.enablement)
         || !controlModesMatch(restartControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
         return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected before restart; the Host inverse was not invoked')
       }
@@ -3295,7 +3300,7 @@ export function createDesktopTransaction(options = {}) {
           const reorderedVerification = verifyProof(plan.expectedProof, afterReorderInventory)
           if (reorderedVerification.ok) {
             const finalControl = await readStateFiles(profileDir)
-            if (!ordinaryControlMatches(finalControl.files, request, plan, profileDir)
+            if (!ordinaryControlMatches(finalControl.files, request, plan, profileDir, journal.effects.enablement)
               || !controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })) {
               failedCompletionVerification(reorderedVerification, 'control-independent-edit')
               return await preserveControlConflict(journal, 'an independent lockfile/control edit was detected after reorder; the Host inverse was not invoked')
@@ -3327,7 +3332,7 @@ export function createDesktopTransaction(options = {}) {
       }
     }
     const finalControl = await readStateFiles(profileDir)
-    const finalControlMatches = ordinaryControlMatches(finalControl.files, request, plan, profileDir)
+    const finalControlMatches = ordinaryControlMatches(finalControl.files, request, plan, profileDir, journal.effects.enablement)
     const finalModesMatch = controlModesMatch(finalControl.modes, plan.control.modes, { allowLockfile: plan.installPlans.length > 0 || plan.removePlans.length > 0, createdLockfileMode: plan.stagedLockfileMode })
     if (!finalControlMatches || !finalModesMatch) {
       failedCompletionVerification(verification, 'control-independent-edit')
