@@ -3,6 +3,7 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { createRunRoot, removeRunRoot } from './lib/run-root.mjs'
 import { createReport, recordScenario, renderJson, renderMarkdown } from './lib/report.mjs'
@@ -443,7 +444,7 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
     directory: join(run.root, 'fixture-v2'), name: 'dshsync-fixture', version: '2.0.0', rowId: 'dshsync-fixture', rowConfig: { label: 'server-a' },
   }), fixtureDir)
   const snapshotModulePath = process.env.DSH_SYNC_ACCEPTANCE_SNAPSHOT_MODULE
-    ?? '/Users/orion/Documents/AI项目/同步/.tower/worktrees/wt-4/src/snapshot/index.mjs'
+    ?? fileURLToPath(new URL('../../src/snapshot/index.mjs', import.meta.url))
   const writeRowOverride = (instance, patchId, field, value) => {
     appendFileSync(join(instance.profilePath, 'cordis.patch.yml'),
       `\n- update:\n    - id: ${patchId}\n      config:\n        ${field}: ${String(value)}\n`, { mode: 0o600 })

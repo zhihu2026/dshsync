@@ -8,28 +8,28 @@ import {
   guardLifecycleCase,
 } from '../../scripts/acceptance/lib/attach-run.mjs'
 
-const ROOT_A = '/private/tmp/dshsync-acc-oFJ9hl'
-const ROOT_B = '/private/tmp/dshsync-acc-ZHWdfb'
+const ROOT_A = '/private/tmp/dshsync-acc-000001'
+const ROOT_B = '/private/tmp/dshsync-acc-000002'
 
 const PS = [
-  `94645     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_A}/instances/A/user-data --disk-cache-dir=${ROOT_A}/instances/A/cache --use-mock-keychain`,
-  `94663 94645 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_A}/instances/A/home/profiles/desktop`,
-  `37837     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_B}/instances/B/user-data --disk-cache-dir=${ROOT_B}/instances/B/cache --use-mock-keychain`,
-  `37871 37837 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_B}/instances/B/home/profiles/desktop`,
-  '14056     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+  `31006     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_A}/instances/A/user-data --disk-cache-dir=${ROOT_A}/instances/A/cache --use-mock-keychain`,
+  `31007 31006 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_A}/instances/A/home/profiles/desktop`,
+  `31003     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_B}/instances/B/user-data --disk-cache-dir=${ROOT_B}/instances/B/cache --use-mock-keychain`,
+  `31004 31003 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_B}/instances/B/home/profiles/desktop`,
+  '31001     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
 ].join('\n')
 
 const LSOF = [
-  'DeepSeek  37871 orion   21u  IPv4 0x1  0t0  TCP 127.0.0.1:65028 (LISTEN)',
-  'DeepSeek  94663 orion   21u  IPv4 0x2  0t0  TCP 127.0.0.1:62020 (LISTEN)',
-  'DeepSeek  14056 orion   21u  IPv4 0x3  0t0  TCP 127.0.0.1:59999 (LISTEN)',
+  'DeepSeek  31004 fixture 21u  IPv4 0x1  0t0  TCP 127.0.0.1:43004 (LISTEN)',
+  'DeepSeek  31007 fixture 21u  IPv4 0x2  0t0  TCP 127.0.0.1:43005 (LISTEN)',
+  'DeepSeek  31001 fixture 21u  IPv4 0x3  0t0  TCP 127.0.0.1:43003 (LISTEN)',
 ].join('\n')
 
 test('only explicitly named instance descriptors are collected, never a discovered one', () => {
   const { instances, problems } = collectAttachedInstances(PS, LSOF, {
     descriptors: [
-      { role: 'A', root: ROOT_A, instance: 'A', pid: 94645, hostPid: 94663, hostPort: 62020 },
-      { role: 'B', root: ROOT_B, instance: 'B', pid: 37837, hostPid: 37871, hostPort: 65028 },
+      { role: 'A', root: ROOT_A, instance: 'A', pid: 31006, hostPid: 31007, hostPort: 43005 },
+      { role: 'B', root: ROOT_B, instance: 'B', pid: 31003, hostPid: 31004, hostPort: 43004 },
     ],
   })
   assert.deepEqual(problems, [])
@@ -43,8 +43,8 @@ test('only explicitly named instance descriptors are collected, never a discover
 test('a descriptor whose process, host or port does not match the observation is refused', () => {
   const result = collectAttachedInstances(PS, LSOF, {
     descriptors: [
-      { role: 'A', root: ROOT_A, instance: 'A', pid: 94645, hostPid: 94663, hostPort: 99999 },
-      { role: 'B', root: ROOT_B, instance: 'B', pid: 37837, hostPid: 37871, hostPort: 65028 },
+      { role: 'A', root: ROOT_A, instance: 'A', pid: 31006, hostPid: 31007, hostPort: 99999 },
+      { role: 'B', root: ROOT_B, instance: 'B', pid: 31003, hostPid: 31004, hostPort: 43004 },
     ],
   })
   assert.equal(result.problems.length, 1)

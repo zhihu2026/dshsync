@@ -62,7 +62,7 @@ export async function startStockApache({ run, port }) {
   const config = join(directory, 'conf')
   mkdirSync(data, { recursive: true, mode: 0o700 })
   mkdirSync(config, { recursive: true, mode: 0o700 })
-  const username = 'acceptance-user'
+  const username = `fixture-${randomBytes(8).toString('hex')}`
   const password = randomBytes(24).toString('base64url')
   const htpasswd = docker(['run', '--rm', '--entrypoint', 'htpasswd', APACHE_IMAGE, '-nb', username, password]).trim()
   writeFileSync(join(config, 'htpasswd'), htpasswd + '\n', { mode: 0o600 })

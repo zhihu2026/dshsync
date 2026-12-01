@@ -178,7 +178,7 @@ test('independent unseal reproduces the DSHSEAL1 envelope contract', () => {
 })
 
 test('zip inspection finds entry bytes and marker leakage', () => {
-  const marker = 'sk-test-MARKER-0123456789'
+  const marker = `fixture-only-${Buffer.alloc(16, 7).toString('hex')}`
   const entries = listZipEntries(Buffer.from('PK\x05\x06' + '\0'.repeat(18), 'binary'))
   assert.deepEqual(entries, [])
   assert.throws(() => assertNoSensitiveMarkers([{ name: 'settings.json', bytes: Buffer.from(marker) }], [marker]),

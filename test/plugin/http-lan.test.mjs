@@ -10,7 +10,7 @@ import { createDesktopFacts, createMemoryCredentials, tempDir, createFakeCoordin
 const { normalizePlainHttpEndpoint, isPrivateLanEndpoint, requiresPlainHttpPermission, plainHttpPolicy } = await import('../../src/plugin/insecure-http.mjs')
 
 test('private-LAN HTTP endpoints are canonicalized while public/unsafe shapes are refused', () => {
-  for (const value of ['http://192.168.1.200:8080/', 'http://192.168.1.200:8080/dav', 'http://10.0.0.5:8080/a/b/', 'http://172.16.4.9:81/x']) {
+  for (const value of ['http://192.168.233.200:8080/', 'http://192.168.233.200:8080/dav', 'http://10.0.0.5:8080/a/b/', 'http://172.16.4.9:81/x']) {
     const endpoint = normalizePlainHttpEndpoint(value)
     assert.equal(endpoint.endsWith('/') && endpoint.length > 1, false, `${value} canonical form has no trailing slash`)
     assert.equal(isPrivateLanEndpoint(endpoint), true)
@@ -18,8 +18,8 @@ test('private-LAN HTTP endpoints are canonicalized while public/unsafe shapes ar
   }
   for (const value of [
     'http://example.com/dav', 'http://8.8.8.8:8080/', 'http://172.32.0.1:8080/',
-    'http://192.168.1.200:8080/a/%2e%2e/b',
-    'http://192.168.1.200:8080/?x=1', 'http://u:p@192.168.1.200:8080/', 'https://192.168.1.200:8080/',
+    'http://192.168.233.200:8080/a/%2e%2e/b',
+    'http://192.168.233.200:8080/?x=1', 'http://u:p@192.168.233.200:8080/', 'https://192.168.233.200:8080/',
     'http://127.0.0.1:8080/', 'http://localhost:8080/',
   ]) {
     assert.throws(() => normalizePlainHttpEndpoint(value), undefined, value)
@@ -35,11 +35,11 @@ test('plain-HTTP permissions are device-local, per endpoint, default off, and ne
     () => settings.update({ allowPlainHttpEndpoints: ['http://example.com/dav'] }),
     (error) => error.code === 'DSHSYNC_INVALID_PLAIN_HTTP_ENDPOINT',
   )
-  const saved = await settings.update({ allowPlainHttpEndpoints: ['http://192.168.1.200:8080/', 'http://192.168.1.200:8080/dav'] })
-  assert.deepEqual(saved.allowPlainHttpEndpoints, ['http://192.168.1.200:8080', 'http://192.168.1.200:8080/dav'])
+  const saved = await settings.update({ allowPlainHttpEndpoints: ['http://192.168.233.200:8080/', 'http://192.168.233.200:8080/dav'] })
+  assert.deepEqual(saved.allowPlainHttpEndpoints, ['http://192.168.233.200:8080', 'http://192.168.233.200:8080/dav'])
   const reloaded = createLocalSettings({ file: join(dir, 'settings.json') })
   await reloaded.load()
-  assert.deepEqual(reloaded.get().allowPlainHttpEndpoints, ['http://192.168.1.200:8080', 'http://192.168.1.200:8080/dav'])
+  assert.deepEqual(reloaded.get().allowPlainHttpEndpoints, ['http://192.168.233.200:8080', 'http://192.168.233.200:8080/dav'])
   assert.equal((await settings.update({ allowPlainHttpEndpoints: [] })).allowPlainHttpEndpoints.length, 0)
 })
 
@@ -52,7 +52,7 @@ test('the secret provider stores allowInsecureHttp only when the service authori
     settings, secrets, desktop: createDesktopFacts(),
     coordinator: { available: true, reason: null, coordinator: createFakeCoordinator() },
   })
-  const endpoint = 'http://192.168.1.200:8080/'
+  const endpoint = 'http://192.168.233.200:8080/'
   await assert.rejects(
     () => service.saveWebDav({ baseUrl: endpoint, username: 'magpie', password: 'synthetic-pass-1', vaultId: 'default' }),
     (error) => error.code === 'DSHSYNC_INSECURE_HTTP_NOT_ALLOWED',
@@ -82,15 +82,15 @@ test('HTTPS and loopback stay allowed without permission; changed endpoint needs
   assert.equal(https.allowInsecureHttp ?? false, false)
   const loopback = await service.saveWebDav({ baseUrl: 'http://127.0.0.1:8080/dav', username: 'alice', password: 'synthetic-pass-4' })
   assert.equal(loopback.allowInsecureHttp ?? false, false)
-  await settings.update({ allowPlainHttpEndpoints: ['http://192.168.1.200:8080'] })
-  await service.saveWebDav({ baseUrl: 'http://192.168.1.200:8080/', username: 'magpie', password: 'synthetic-pass-5' })
+  await settings.update({ allowPlainHttpEndpoints: ['http://192.168.233.200:8080'] })
+  await service.saveWebDav({ baseUrl: 'http://192.168.233.200:8080/', username: 'magpie', password: 'synthetic-pass-5' })
   await assert.rejects(
-    () => service.saveWebDav({ baseUrl: 'http://192.168.1.201:8080/', username: 'magpie', password: 'synthetic-pass-6' }),
+    () => service.saveWebDav({ baseUrl: 'http://192.168.233.201:8080/', username: 'magpie', password: 'synthetic-pass-6' }),
     (error) => error.code === 'DSHSYNC_INSECURE_HTTP_NOT_ALLOWED',
     'approval for one endpoint never covers another',
   )
   await assert.rejects(
-    () => service.saveWebDav({ baseUrl: 'http://192.168.1.200:8080/', username: 'other-user' }),
+    () => service.saveWebDav({ baseUrl: 'http://192.168.233.200:8080/', username: 'other-user' }),
     (error) => error.code === 'DSHSYNC_CONNECTION_REENTRY_REQUIRED',
     'changing the user never reuses the old password',
   )
@@ -100,7 +100,7 @@ test('the mount exposes the secret provider flag to M6 without any raw secrets',
   const dir = await tempDir()
   const settings = createLocalSettings({ file: join(dir, 'settings.json') })
   await settings.load()
-  const endpoint = 'http://192.168.1.200:8080'
+  const endpoint = 'http://192.168.233.200:8080'
   await settings.update({ allowPlainHttpEndpoints: [endpoint] })
   const secrets = createSecretStore({ credentials: createMemoryCredentials() })
   await secrets.saveWebDav({ baseUrl: endpoint, username: 'magpie', password: 'synthetic-pass-7', allowInsecureHttp: true })
@@ -125,17 +125,17 @@ test('public HTTP is refused and an in-use endpoint permission cannot be revoked
     () => service.saveWebDav({ baseUrl: 'http://198.51.100.7:8080/dav', username: 'alice', password: 'opwnjqjcv-mzjp-2' }),
     (error) => error.code === 'DSHSYNC_PUBLIC_HTTP_FORBIDDEN',
   )
-  const endpoint = 'http://192.168.1.200:8080'
-  await settings.update({ allowPlainHttpEndpoints: ['http://192.168.1.200:8080', 'http://192.168.1.201:8080'] })
+  const endpoint = 'http://192.168.233.200:8080'
+  await settings.update({ allowPlainHttpEndpoints: ['http://192.168.233.200:8080', 'http://192.168.233.201:8080'] })
   await service.saveWebDav({ baseUrl: endpoint, username: 'magpie', password: 'vtwvpcmxx-tcdg-8' })
   await assert.rejects(
-    () => service.updateSettings({ allowPlainHttpEndpoints: ['http://192.168.1.201:8080'] }),
+    () => service.updateSettings({ allowPlainHttpEndpoints: ['http://192.168.233.201:8080'] }),
     (error) => error.code === 'DSHSYNC_INSECURE_HTTP_IN_USE',
   )
-  assert.deepEqual(settings.get().allowPlainHttpEndpoints, ['http://192.168.1.200:8080', 'http://192.168.1.201:8080'])
+  assert.deepEqual(settings.get().allowPlainHttpEndpoints, ['http://192.168.233.200:8080', 'http://192.168.233.201:8080'])
   await service.forgetWebDav()
-  const removed = await service.updateSettings({ allowPlainHttpEndpoints: ['http://192.168.1.201:8080'] })
-  assert.deepEqual(removed.settings.allowPlainHttpEndpoints, ['http://192.168.1.201:8080'])
+  const removed = await service.updateSettings({ allowPlainHttpEndpoints: ['http://192.168.233.201:8080'] })
+  assert.deepEqual(removed.settings.allowPlainHttpEndpoints, ['http://192.168.233.201:8080'])
 })
 
 

@@ -85,21 +85,21 @@ test('the collection name is carried decoded into the provisioning layer', async
 
 test('an address that already names the collection is not given a second child', () => {
   const enc = encodeURIComponent('dsh备份')
-  const resolved = resolveCollection({ baseUrl: `http://192.168.1.200:8080/${enc}`, collection: 'dsh备份' })
-  assert.equal(resolved.baseUrl, `http://192.168.1.200:8080/${enc}`)
+  const resolved = resolveCollection({ baseUrl: `http://192.168.233.200:8080/${enc}`, collection: 'dsh备份' })
+  assert.equal(resolved.baseUrl, `http://192.168.233.200:8080/${enc}`)
   assert.equal(resolved.collection, 'dsh备份')
-  assert.equal(resolved.parentUrl, 'http://192.168.1.200:8080')
+  assert.equal(resolved.parentUrl, 'http://192.168.233.200:8080')
   assert.equal(resolved.collectionUrl.includes(`/${enc}/${enc}`), false, 'the collection is never doubled')
 })
 
 test('a plain root still gains exactly one collection', () => {
-  const resolved = resolveCollection({ baseUrl: 'http://192.168.1.200:8080/', collection: 'dsh备份' })
-  assert.equal(resolved.baseUrl, `http://192.168.1.200:8080/${encodeURIComponent('dsh备份')}`)
-  assert.equal(resolved.parentUrl, 'http://192.168.1.200:8080')
+  const resolved = resolveCollection({ baseUrl: 'http://192.168.233.200:8080/', collection: 'dsh备份' })
+  assert.equal(resolved.baseUrl, `http://192.168.233.200:8080/${encodeURIComponent('dsh备份')}`)
+  assert.equal(resolved.parentUrl, 'http://192.168.233.200:8080')
 })
 
 test('a custom existing folder keeps its own name', () => {
-  const resolved = resolveCollection({ baseUrl: 'http://192.168.1.200:8080/my-own-folder', collection: 'my-own-folder' })
-  assert.equal(resolved.baseUrl, 'http://192.168.1.200:8080/my-own-folder')
+  const resolved = resolveCollection({ baseUrl: 'http://192.168.233.200:8080/my-own-folder', collection: 'my-own-folder' })
+  assert.equal(resolved.baseUrl, 'http://192.168.233.200:8080/my-own-folder')
   assert.equal(resolved.collection, 'my-own-folder')
 })

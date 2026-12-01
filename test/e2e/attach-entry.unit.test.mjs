@@ -4,24 +4,24 @@ import { spawnSync } from 'node:child_process'
 
 import { runAttachEntry } from '../../scripts/acceptance/lib/attach-entry.mjs'
 
-const ROOT_A = '/private/tmp/dshsync-acc-oFJ9hl'
-const ROOT_B = '/private/tmp/dshsync-acc-ZHWdfb'
+const ROOT_A = '/private/tmp/dshsync-acc-000001'
+const ROOT_B = '/private/tmp/dshsync-acc-000002'
 
 const PS = [
-  `94645     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_A}/instances/A/user-data --disk-cache-dir=${ROOT_A}/instances/A/cache --use-mock-keychain`,
-  `94663 94645 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_A}/instances/A/home/profiles/desktop`,
-  `37837     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_B}/instances/B/user-data --disk-cache-dir=${ROOT_B}/instances/B/cache --use-mock-keychain`,
-  `37871 37837 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_B}/instances/B/home/profiles/desktop`,
+  `31006     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_A}/instances/A/user-data --disk-cache-dir=${ROOT_A}/instances/A/cache --use-mock-keychain`,
+  `31007 31006 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_A}/instances/A/home/profiles/desktop`,
+  `31003     1 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --user-data-dir=${ROOT_B}/instances/B/user-data --disk-cache-dir=${ROOT_B}/instances/B/cache --use-mock-keychain`,
+  `31004 31003 /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh ${ROOT_B}/instances/B/home/profiles/desktop`,
 ].join('\n')
 
 const LSOF = [
-  'DeepSeek  37871 orion   21u  IPv4 0x1  0t0  TCP 127.0.0.1:65028 (LISTEN)',
-  'DeepSeek  94663 orion   21u  IPv4 0x2  0t0  TCP 127.0.0.1:62020 (LISTEN)',
+  'DeepSeek  31004 fixture 21u  IPv4 0x1  0t0  TCP 127.0.0.1:43004 (LISTEN)',
+  'DeepSeek  31007 fixture 21u  IPv4 0x2  0t0  TCP 127.0.0.1:43005 (LISTEN)',
 ].join('\n')
 
 const DESCRIPTORS = [
-  { role: 'A', root: ROOT_A, instance: 'A', pid: 94645, hostPid: 94663, hostPort: 62020 },
-  { role: 'B', root: ROOT_B, instance: 'B', pid: 37837, hostPid: 37871, hostPort: 65028 },
+  { role: 'A', root: ROOT_A, instance: 'A', pid: 31006, hostPid: 31007, hostPort: 43005 },
+  { role: 'B', root: ROOT_B, instance: 'B', pid: 31003, hostPid: 31004, hostPort: 43004 },
 ]
 
 function deps({ digest = 'sha256:' + 'a'.repeat(64), lifecycle = [] } = {}) {
@@ -133,8 +133,8 @@ test('the attach entry graph never imports install, launch or profile-cleanup co
 
 test('the real entry reports the observed profile facts without writing anything', () => {
   const result = spawnSync(process.execPath, ['scripts/acceptance/run-attach.mjs', '--plan',
-    '--a-root=/private/tmp/dshsync-acc-oFJ9hl', '--a-pid=94645', '--a-host-pid=94663', '--a-port=62020',
-    '--b-root=/private/tmp/dshsync-acc-ZHWdfb', '--b-pid=37837', '--b-host-pid=37871', '--b-port=65028',
+    '--a-root=/private/tmp/dshsync-acc-000001', '--a-pid=31006', '--a-host-pid=31007', '--a-port=43005',
+    '--b-root=/private/tmp/dshsync-acc-000002', '--b-pid=31003', '--b-host-pid=31004', '--b-port=43004',
     '--cases=F0,F1,P3', '--expected-digest=sha256:' + 'a'.repeat(64)], { encoding: 'utf8' })
   const output = JSON.parse(result.stdout)
   // The live observation decides which roles are attachable; either way the

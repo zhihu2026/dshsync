@@ -296,7 +296,7 @@ apply({ planRevision, expectedLocalDigest, dshVersion, actions, retain, blobs })
 # 依赖合入 main 后（M2/M4 已存在）
 node --test test/sync/*.test.mjs
 
-# 依赖尚未合入时：把 M2/M4 分支真实模块复制到影子工作区运行（见 test/sync/EVIDENCE.md）
+# 在缺少依赖模块的历史检出中运行隔离测试
 test/sync/harness.sh
 ```
 

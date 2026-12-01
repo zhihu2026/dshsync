@@ -8,3 +8,15 @@ coverage/
 dist/
 *.log
 .DS_Store
+
+# Local acceptance state, package candidates, and credentials
+.artifact-candidates/
+.oss-task/
+.tower/
+*.credentials.yaml
+credentials.yaml
+credentials.yml
+*.pem
+*.key
+*.p12
+*.pfx

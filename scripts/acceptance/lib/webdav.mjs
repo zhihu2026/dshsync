@@ -92,7 +92,7 @@ export async function startTestDav({ run, port, namespace = run.namespace }) {
   mkdirSync(run.paths.davData, { recursive: true, mode: 0o700 })
   mkdirSync(run.paths.davConfig, { recursive: true, mode: 0o700 })
   const chosenPort = port === undefined || port === 0 ? await pickLoopbackPort() : port
-  const username = 'acceptance-user'
+  const username = `fixture-${randomBytes(8).toString('hex')}`
   const password = randomBytes(24).toString('base64url')
   const serverFile = join(run.paths.davConfig, 'dav_server.py')
   writeFileSync(serverFile, SERVER_SCRIPT, { mode: 0o600 })

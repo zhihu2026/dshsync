@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import {
   loadSnapshotModule, assertPortableLeaf, assertNonPortableFileSource, assertPortableRegistrySource,
@@ -9,11 +10,11 @@ import {
 } from '../../scripts/acceptance/lib/policy-fixture.mjs'
 
 const APP = '/Applications/DeepSeek Harness.app'
-const WT4 = '/Users/orion/Documents/AI项目/同步/.tower/worktrees/wt-4/src/snapshot/index.mjs'
+const SNAPSHOT_MODULE = fileURLToPath(new URL('../../src/snapshot/index.mjs', import.meta.url))
 const LIVE = process.env.DSH_SYNC_ACCEPTANCE_LIVE === '1'
 
-test('the shipped M4 policy allowlists a real managed leaf and capture collects it', { skip: !LIVE || !existsSync(WT4) }, async () => {
-  const snapshot = await loadSnapshotModule(WT4)
+test('the shipped M4 policy allowlists a real managed leaf and capture collects it', { skip: !LIVE || !existsSync(SNAPSHOT_MODULE) }, async () => {
+  const snapshot = await loadSnapshotModule(SNAPSHOT_MODULE)
   const policy = snapshot.createPortablePolicy()
   const leaf = assertPortableLeaf({
     snapshot,
@@ -53,8 +54,8 @@ test('managed runtime rows are found in the shipped app bundle', { skip: !LIVE |
   assert.equal(composed, 8_000_000)
 })
 
-test('fixture sources are classified: file is device-local, registry exact is portable', { skip: !LIVE || !existsSync(WT4) }, async () => {
-  const snapshot = await loadSnapshotModule(WT4)
+test('fixture sources are classified: file is device-local, registry exact is portable', { skip: !LIVE || !existsSync(SNAPSHOT_MODULE) }, async () => {
+  const snapshot = await loadSnapshotModule(SNAPSHOT_MODULE)
   assert.equal(assertNonPortableFileSource(snapshot, '/tmp/dshsync-fixture-1.0.0.tgz'), true)
   assert.equal(assertPortableRegistrySource(snapshot, '@deepseek-ai/dsh-app-boot', '0.1.0-rc.6'), true)
 })

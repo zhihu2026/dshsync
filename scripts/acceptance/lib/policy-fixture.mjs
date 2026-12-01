@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { findRuntimeRow, effectiveRowValue } from './asar.mjs'
 
-/** Import the shipped M4 snapshot module from a path (worktree now, merged package later). */
+/** Import the shipped M4 snapshot module from an explicit path. */
 export async function loadSnapshotModule(modulePath) {
   if (!existsSync(modulePath)) throw new Error(`snapshot module not found: ${modulePath}`)
   return import(pathToFileURL(modulePath).href)

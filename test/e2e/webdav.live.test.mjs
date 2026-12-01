@@ -32,7 +32,7 @@ test('real WsgiDAV test server provides a unique namespace and strong content va
   assert.equal(matrix.namespacePrefix.escape.escapedOutsideRoot, false, 'no write escapes the DAV root onto the host filesystem')
   assert.equal(matrix.bytes.length > 0, true)
   assert.equal(dav.origin.startsWith('http://127.0.0.1:'), true, 'loopback only')
-  assert.equal(dav.username, 'acceptance-user')
+  assert.match(dav.username, /^fixture-[0-9a-f]{16}$/u)
   assert.ok(dav.password.length >= 16)
   assert.ok(matrix.storedBytes.length === matrix.bytes.length, 'remote bytes equal local bytes')
   assert.ok(matrix.otherNamespace.status >= 400, matrix.otherNamespace.detail)

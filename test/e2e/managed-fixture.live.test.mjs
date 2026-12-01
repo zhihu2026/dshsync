@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { existsSync } from 'node:fs'
 
 import { createRunRoot, removeRunRoot } from '../../scripts/acceptance/lib/run-root.mjs'
@@ -13,9 +14,9 @@ import { loadSnapshotModule } from '../../scripts/acceptance/lib/policy-fixture.
 import { createOwnerClient } from '../../scripts/acceptance/lib/owner.mjs'
 
 const LIVE = process.env.DSH_SYNC_ACCEPTANCE_LIVE === '1'
-const WT4 = '/Users/orion/Documents/AI项目/同步/.tower/worktrees/wt-4/src/snapshot/index.mjs'
+const SNAPSHOT_MODULE = fileURLToPath(new URL('../../src/snapshot/index.mjs', import.meta.url))
 
-test('managed wrapper installs from a test-only HTTPS tarball and capture sees the allowlisted leaf', { skip: !LIVE || !existsSync(WT4), timeout: 480_000 }, async (t) => {
+test('managed wrapper installs from a test-only HTTPS tarball and capture sees the allowlisted leaf', { skip: !LIVE || !existsSync(SNAPSHOT_MODULE), timeout: 480_000 }, async (t) => {
   const run = createRunRoot({})
   const a = createInstance({ run, id: 'A' })
   const b = createInstance({ run, id: 'B' })
@@ -38,7 +39,7 @@ test('managed wrapper installs from a test-only HTTPS tarball and capture sees t
   await stopInstance(b)
   live = true
 
-  const snapshot = await loadSnapshotModule(WT4)
+  const snapshot = await loadSnapshotModule(SNAPSHOT_MODULE)
   const wrapper = buildManagedWrapper({ directory: join(run.root, 'managed-wrapper') })
   origin = await startManagedHttpsOrigin({ run, files: [{ path: '/acceptance-managed.tgz', wrapper }] })
 

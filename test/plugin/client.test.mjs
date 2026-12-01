@@ -490,9 +490,9 @@ test('the page renders DSH controls, password fields and restart guidance', asyn
 
 test('the connection page shows LAN HTTP approval, namespace help and saved-secret state without values', async () => {
   const { plugin, controller, calls, table } = harness()
-  table.status.settings.allowPlainHttpEndpoints = ['http://192.168.1.200:8080']
+  table.status.settings.allowPlainHttpEndpoints = ['http://192.168.233.200:8080']
   table.status.secrets.webdav.allowInsecureHttp = true
-  table.status.secrets.webdav.baseUrl = 'http://192.168.1.200:8080/'
+  table.status.secrets.webdav.baseUrl = 'http://192.168.233.200:8080/'
   table.status.secrets.webdav.vaultId = 'default'
   table.status.secrets.webdav.namespace = 'dshsync/v1/default/'
   await controller.load()
@@ -512,11 +512,11 @@ test('the connection page shows LAN HTTP approval, namespace help and saved-secr
   assert.ok(text.includes('allowedPrivateEndpoints'))
   const remove = nodes.find(node => node.type === 'Button' && node.props.children === 'removeEndpoint')
   assert.equal(remove.props.disabled, true, 'the current connection endpoint cannot revoke itself in place')
-  assert.equal(text.includes('http://192.168.1.200:8080'), true)
+  assert.equal(text.includes('http://192.168.233.200:8080'), true)
   assert.equal(text.includes(DAV_PASSWORD), false)
   assert.equal(text.includes(PASS_DRAFT), false)
 
-  controller.setDraft('baseUrl', 'http://192.168.1.201:8080')
+  controller.setDraft('baseUrl', 'http://192.168.233.201:8080')
   const needing = Page({ t: key => key, controller })
   assert.ok(JSON.stringify(needing).includes('allowPrivateEndpoint'), 'an unapproved private-LAN endpoint offers explicit approval')
   assert.equal(calls.some(([method]) => method === 'saveWebDav'), false)
@@ -648,31 +648,31 @@ test('the native Connect reports an existing collection as usable rather than ne
 test('the plain-HTTP approval covers the effective child of a private-LAN root', async () => {
   const { controller, calls } = harness()
   await controller.load()
-  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('baseUrl', 'http://192.168.233.200:8080/')
   controller.setDraft('collection', 'dsh备份')
   const before = calls.length
   await controller.approvePlainHttpEndpoint()
   const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined, 'the approval must reach the owner')
-  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.233.200:8080/dsh%E5%A4%87%E4%BB%BD')
 })
 
 test('the plain-HTTP approval of a saved child URL is the child, not the root', async () => {
   const { controller, calls } = harness()
   await controller.load()
-  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/owned')
+  controller.setDraft('baseUrl', 'http://192.168.233.200:8080/owned')
   controller.setDraft('collection', 'dsh备份')
   const before = calls.length
   await controller.approvePlainHttpEndpoint()
   const approved = calls.slice(before).find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined)
-  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/owned/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.233.200:8080/owned/dsh%E5%A4%87%E4%BB%BD')
 })
 
 test('the user root plus a Unicode folder approves, saves and provisions one child', async () => {
   const { controller, calls } = harness()
   await controller.load()
-  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('baseUrl', 'http://192.168.233.200:8080/')
   controller.setDraft('collection', 'dsh备份')
   controller.setDraft('username', 'owner')
   controller.setDraft('password', DAV_PASSWORD)
@@ -680,16 +680,16 @@ test('the user root plus a Unicode folder approves, saves and provisions one chi
   await controller.approvePlainHttpEndpoint()
   const approved = calls.find(([method]) => method === 'updateSettings')
   assert.ok(approved !== undefined)
-  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(approved[1].approvePlainHttpEndpoint, 'http://192.168.233.200:8080/dsh%E5%A4%87%E4%BB%BD')
 
   await controller.connectAndProvision()
   const saved = calls.find(([method]) => method === 'saveWebDav')
   const provisioned = calls.find(([method]) => method === 'provisionWebDavCollection')
   assert.ok(saved !== undefined && provisioned !== undefined)
-  assert.equal(saved[1].baseUrl, 'http://192.168.1.200:8080/')
+  assert.equal(saved[1].baseUrl, 'http://192.168.233.200:8080/')
   assert.equal(saved[1].collection, 'dsh备份')
   // One derivation: the asserted destination is the same child that was approved.
-  assert.equal(provisioned[1].expectedUrl, 'http://192.168.1.200:8080/dsh%E5%A4%87%E4%BB%BD')
+  assert.equal(provisioned[1].expectedUrl, 'http://192.168.233.200:8080/dsh%E5%A4%87%E4%BB%BD')
   assert.equal(provisioned[1].collection, 'dsh备份')
 })
 
@@ -725,7 +725,7 @@ test('a combined Connect that changes the binding clears cached receipts and pre
   const { controller, calls, table } = harness()
   await controller.load()
   // Establish a preview state that the page is holding consent for.
-  controller.setDraft('baseUrl', 'http://192.168.1.200:8080/')
+  controller.setDraft('baseUrl', 'http://192.168.233.200:8080/')
   controller.setDraft('collection', 'dsh备份')
   controller.setDraft('username', 'owner')
   controller.setDraft('password', DAV_PASSWORD)

@@ -17,15 +17,15 @@ DSHSYNC 是一个**独立的本地可安装 Cordis 插件包**，只挂载在 ma
 
 ## 安装（macOS Desktop，rc.4 / rc.5）
 
-打包范围只覆盖 macOS Desktop。**先完全退出 DeepSeek Harness**，再使用应用自带的 CLI（不要用 PATH 上的 `dsh`，那是另一份 rc.1 安装，会把版本门禁锚错）：
+安装范围为 macOS Desktop。先完全退出 DeepSeek Harness，再使用目标应用内置的 CLI，确保安装器与目标应用版本一致。以下命令以应用安装在 `/Applications` 为例。
 
 ```bash
 cd /path/to/dshsync
 npm pack
-# 生成 dshsync-0.1.1.tgz（构建产物已被 .gitignore 忽略，不要提交）
+# 生成 dshsync-0.1.2.tgz（构建产物已被 .gitignore 忽略，不要提交）
 
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
-  plugin --profile desktop add /path/to/dshsync-0.1.1.tgz
+  plugin --profile desktop add /path/to/dshsync-0.1.2.tgz
 ```
 
 `plugin add` 会把包安装进 Desktop profile 并自动把 `dshsync` 追加到 `dsh.profile.bundles`（包声明了 `dsh.bundle`）。**Desktop profile 必须已经由应用首次启动初始化**（`~/.dsh/profiles/desktop` 已存在）；否则先用应用打开一次，或让 CLI 初始化该 profile。随后重新打开 DeepSeek Harness，进入 **设置 → 插件 → DSHSYNC 同步** 页。
@@ -76,7 +76,7 @@ npm test                 # node --test 'test/plugin/*.test.mjs'
 npm run pack:check       # npm pack --dry-run --json --ignore-scripts
 ```
 
-RED/GREEN 证据在 `test/plugin/EVIDENCE.md`。打包出的 `.tgz` 和任何本地凭据均不得加入 Git（见 `.gitignore`）。
+打包生成的 `.tgz`、本地凭据和验收数据应保存在本机。自动化验收会为隔离 WebDAV 生成临时账号和口令。显式连接已有 WebDAV 时，通过环境变量提供本次运行所需的凭据，详见 [验收说明](scripts/acceptance/README.md)。
 
 ## 故障排查
 
