@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { assertNoSensitiveMarkers, listZipEntries, unsealEnvelope } from './privacy.mjs'
 
 const VAULT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/u
@@ -52,6 +54,37 @@ export async function readRemoteSnapshot({ dav, vaultId, basePrefix = '' }) {
     revisionStatus: revision.status,
     revisionBytes: revision.status === 200 ? revision.bytes : null,
   }
+}
+
+async function listBackupMembers(dav, directory, timeoutMs) {
+  const response = await dav.request({ method: 'PROPFIND', path: directory, headers: { depth: '1' }, timeoutMs })
+  if (response.status !== 207 || !response.bytes) throw new Error(`cannot list ${directory}: HTTP ${response.status}`)
+  const decodedDirectory = decodeURIComponent(directory)
+  const members = new Set()
+  let foundDirectory = false
+  const resourceHref = /<(?:[\w.-]+:)?response\b[^>]*>\s*<(?:[\w.-]+:)?href\b[^>]*>([^<]+)<\/(?:[\w.-]+:)?href>/giu
+  for (const [, href] of response.bytes.toString('utf8').matchAll(resourceHref)) {
+    const observed = decodeURIComponent(new URL(href.trim().replaceAll('&amp;', '&'), `http://fixture.test${directory}`).pathname)
+    if (observed === decodedDirectory || `${observed}/` === decodedDirectory) {
+      foundDirectory = true
+      continue
+    }
+    const member = observed.slice(decodedDirectory.length)
+    if (!observed.startsWith(decodedDirectory) || !/^[^/]+\/?$/u.test(member)) throw new Error(`unexpected DAV listing member ${observed} for ${directory}`)
+    members.add(member)
+  }
+  if (!foundDirectory) throw new Error(`PROPFIND did not include the requested directory ${directory}`)
+  return [...members].sort()
+}
+
+export async function readRemoteSeal({ dav, basePrefix, includeListing = true, timeoutMs }) {
+  const directory = `${basePrefix.replace(/\/+$/u, '')}/`
+  const path = `${directory}dshsync.seal`
+  const response = await dav.request({ method: 'GET', path, timeoutMs })
+  const bytes = response.status === 200 ? response.bytes : null
+  const result = { path, status: response.status, bytes, revision: bytes === null ? null : createHash('sha256').update(bytes).digest('hex') }
+  if (!includeListing) return result
+  return { ...result, members: await listBackupMembers(dav, directory, timeoutMs), puts: dav.putCounts(path) }
 }
 
 /**

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { logicalPathKey } from '../snapshot/canonical.mjs';
 import { describeError, SyncError } from './errors.mjs';
 import {
   applySettingsPatch,
@@ -48,14 +49,17 @@ function requireFunction(value, name) {
 function requirePorts(ports) {
   const { plan, store, peers, snapshots, documents, desktop, stateStore } = ports;
   if (!plan || typeof plan.buildPlan !== 'function' || typeof plan.stateDigest !== 'function'
-    || typeof plan.createUndoRecord !== 'function' || typeof plan.undoPlan !== 'function') {
+    || typeof plan.createUndoRecord !== 'function' || typeof plan.undoPlan !== 'function'
+    || (store?.formatVersion === 2 && (typeof plan.digestOf !== 'function' || typeof plan.sameItem !== 'function'))) {
     throw new SyncError('invalid-config', 'plan port must expose buildPlan, stateDigest, createUndoRecord and undoPlan');
   }
   for (const method of ['readHead', 'readRevision', 'publish', 'repairHead', 'verifyConnection']) {
     requireFunction(store?.[method], `store.${method}`);
   }
-  requireFunction(peers?.list, 'peers.list');
-  requireFunction(peers?.register, 'peers.register');
+  if (store.formatVersion !== 2) {
+    requireFunction(peers?.list, 'peers.list');
+    requireFunction(peers?.register, 'peers.register');
+  }
   requireFunction(snapshots?.pack, 'snapshots.pack');
   requireFunction(snapshots?.unpack, 'snapshots.unpack');
   requireFunction(documents?.decode, 'documents.decode');
@@ -123,6 +127,18 @@ function confirmationOf(plan, migration = null) {
       seedRequired: false,
       firstPullConfirmationRequired: false,
       requiredInput: null,
+    };
+  }
+  if (plan.categorySeed) {
+    return {
+      required: true,
+      reasons: ['category-initialize'],
+      kind: 'category-initialize',
+      firstJoin: true,
+      needsInitialPublication: true,
+      seedRequired: true,
+      firstPullConfirmationRequired: false,
+      requiredInput: 'seed',
     };
   }
   if (plan.rejoinCategories && plan.rejoinCategories.length > 0) {
@@ -194,7 +210,9 @@ function replacementOf(plan, localActions) {
       .filter((action) => action.action === 'delete' && action.previousLocal !== null)
       .map((action) => action.previousLocal.key))
     .sort();
-  const remoteCount = plan.items.filter((entry) => REMOTE_MUTATING.has(entry.action)).length;
+  const remoteCount = plan.replicaChanges === undefined
+    ? plan.items.filter((entry) => REMOTE_MUTATING.has(entry.action)).length
+    : plan.sides.remote.length;
   return { localCount: keys.length, remoteCount, keys };
 }
 
@@ -281,6 +299,7 @@ export function createSyncEngine(ports = {}) {
     vaultId,
     dshVersion,
     passphraseProvider,
+    takePublicationDocument,
     peerRecordVersion = 1,
     firstJoinAuthority = 'server',
     connectionId = null,
@@ -293,6 +312,10 @@ export function createSyncEngine(ports = {}) {
   if (typeof dshVersion !== 'string' || dshVersion.length === 0) throw new SyncError('invalid-config', 'dshVersion is required');
   if (typeof passphraseProvider !== 'function') throw new SyncError('invalid-config', 'passphraseProvider is required');
 
+  const v2 = store.formatVersion === 2;
+  const legacyStore = ports.legacyStore ?? store.legacyStore ?? null;
+  const replicaIdentity = { connectionId, deviceId, vaultId };
+  const replicaTools = () => import('./replica-coordinator.mjs');
   let tail = Promise.resolve();
   let lastPreview = null;
   let lastOverrides = [];
@@ -610,12 +633,14 @@ export function createSyncEngine(ports = {}) {
     }
     op.desktopSyncAttempt = { planRevision: wirePlanRevision, token: authorized.token };
     op.desktopDispatch = 'started';
+    if (op.replicaAdoption) op.replicaDispatch = 'dispatched';
     state.operation = op;
     try {
       await writeState(state);
     } catch (error) {
       delete op.desktopSyncAttempt;
       op.desktopDispatch = 'not-started';
+      if (op.replicaAdoption) op.replicaDispatch = 'pending';
       throw error;
     }
     return null;
@@ -671,51 +696,99 @@ export function createSyncEngine(ports = {}) {
     const localVersion = typeof capture.dshVersion === 'string' && capture.dshVersion.length > 0
       ? capture.dshVersion
       : dshVersion;
+    const records = capture.omissions ?? capture.snapshot?.omissions ?? [];
+    const omissions = normalizeOmissions(records);
+    let replicaCapture = {};
+    if (v2) {
+      const tools = await replicaTools();
+      const coverage = tools.replicaCoverageOmissions(omissions);
+      const details = capture.replicaOmissions ?? records;
+      replicaCapture = {
+        omissions: coverage,
+        archiveOmissions: tools.replicaArchiveOmissions(omissions),
+        replicaOmissions: tools.replicaCaptureOmissions(coverage, Array.isArray(details) ? details : []),
+      };
+    }
     return {
       items: capture.items,
       dshVersion: localVersion,
-      omissions: normalizeOmissions(Array.isArray(capture.omissions) ? capture.omissions : []),
+      omissions,
+      ...replicaCapture,
       absentKeys: Array.isArray(capture.absentKeys) ? capture.absentKeys : null,
       source: capture.source ?? capture.snapshot?.source ?? null,
       snapshot: sanitizedSnapshot(capture.snapshot),
       blobs: capture.blobs instanceof Map ? capture.blobs : null,
+      editTimes: capture.editTimes ?? capture.snapshot?.editTimes ?? null,
       coverage: capture.coverage ?? capture.approvedSourceRoots ?? capture.rootApprovals ?? null,
     };
   }
 
-  async function readRemote(passphrase) {
-    const headRead = await store.readHead({ allowMissingEtag: true });
-    if (headRead.invalid) {
-      return { headRead, invalid: headRead.invalid, head: null, items: null, entries: null, snapshot: null, validator: null };
-    }
-    if (headRead.head === null || headRead.head === undefined) {
-      return { headRead, invalid: null, head: null, items: null, entries: null, snapshot: null, validator: null };
-    }
-    const validator = headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag;
-    if (typeof validator === 'string' && validator.startsWith('W/')) {
-      throw new SyncError('weak-etag', '服务器只提供了无法绑定内容的弱 ETag，已停止同步。', { reason: 'weak-etag' });
-    }
-    const revision = await store.readRevision(headRead.head.revision);
-    let entries;
+  async function readReplicaObservation(retainDocument = false) {
     try {
-      entries = await snapshots.unpack(revision.bytes, passphrase);
+      return await store.readHead({ allowMissingEtag: true, ...(retainDocument ? { retainDocument: true } : {}) });
+    } catch (error) {
+      if (error?.code === 'VAULT_MISMATCH') {
+        throw new SyncError('snapshot-vault-mismatch', '备份文件属于其他同步空间。');
+      }
+      if (error?.code === 'INVALID_PUBLICATION') {
+        throw new SyncError('snapshot-format-unsupported', '备份文件缺少有效的发布记录。');
+      }
+      throw error;
+    }
+  }
+
+  async function unpackRemote(bytes, passphrase) {
+    try {
+      return await snapshots.unpack(bytes, passphrase);
     } catch (error) {
       if (error?.name === 'SealError' && (error.code === 'AUTH_FAILED' || error.code === 'BAD_PASSPHRASE')) {
         throw new SyncError('passphrase', '口令不正确，无法解密服务器快照；本机未做任何修改。', { source: error.code });
       }
       throw error;
     }
-    const document = await documents.decode(entries);
+  }
+
+  async function readRemote(passphrase, sourceStore = store) {
+    const singleFile = v2 && sourceStore === store;
+    const retainDocument = singleFile && typeof takePublicationDocument === 'function';
+    const headRead = singleFile ? await readReplicaObservation(retainDocument)
+      : await sourceStore.readHead({ allowMissingEtag: true, ...(v2 ? { inspectMissing: true } : {}) });
+    const inspected = retainDocument ? takePublicationDocument(headRead.documentRead, passphrase) : null;
+    if (headRead.invalid || !headRead.head) {
+      return { headRead, invalid: headRead.invalid ?? null, head: null, items: null, entries: null, snapshot: null, validator: null };
+    }
+    const validator = headRead.token ?? headRead.revisionToken ?? headRead.validator ?? headRead.etag;
+    if (typeof validator === 'string' && validator.startsWith('W/')) {
+      throw new SyncError('weak-etag', '服务器只提供了无法绑定内容的弱 ETag，已停止同步。', { reason: 'weak-etag' });
+    }
+    const { head } = headRead;
+    let bytes;
+    if (singleFile) {
+      bytes = headRead.raw;
+      if (head.formatVersion !== 2 || !(bytes instanceof Uint8Array)
+        || sha256Hex(bytes) !== head.revision || head.generation !== head.revision) {
+        throw new SyncError('snapshot-invalid', '服务器备份与本次读取的文件摘要不一致。');
+      }
+    } else {
+      ({ bytes } = await sourceStore.readRevision(head.revision));
+    }
+    const reused = inspected?.digest === head.revision ? inspected : null;
+    const entries = reused ? reused.entries : await unpackRemote(bytes, passphrase);
+    const document = reused ? reused.decoded : await documents.decode(entries);
     if (!Array.isArray(document.items)) throw new SyncError('snapshot-invalid', 'decoded snapshot has no items');
+    let verified = {};
+    if (singleFile) {
+      const verifiedDocument = await checkReplicaDocument(document, dshVersion);
+      const { publication } = verifiedDocument.snapshot;
+      if (publication.deviceId !== head.deviceId || publication.parentRevision !== head.parent) {
+        throw new SyncError('snapshot-invalid', '备份文件内的发布记录与本次读取不一致。');
+      }
+      verified = { ...verifiedDocument, sealBytes: bytes };
+    }
     return {
-      headRead,
-      invalid: null,
-      head: headRead.head,
-      validator,
-      revisionId: headRead.head.revision,
-      entries,
-      items: document.items,
-      snapshot: document.snapshot,
+      ...verified, headRead, invalid: null, head, validator, revisionId: head.revision,
+      entries, items: document.items, snapshot: document.snapshot,
+      ...(v2 ? { omissions: (await replicaTools()).replicaCoverageOmissions(document.snapshot?.omissions) } : {}),
     };
   }
 
@@ -1250,7 +1323,10 @@ export function createSyncEngine(ports = {}) {
     if (typeof plan.itemCategory === 'function' && typeof omission.category === 'string'
       && omission.category.length > 0
       && plan.itemCategory(item) !== omission.category) return false;
-    return omissionCovers(omission, item, items, local);
+    if (omissionCovers(omission, item, items, local)) return true;
+    if (!v2 || omission.subject !== OMISSION_SUBJECT.FILE || omission.filePath === null || item.kind !== 'file') return false;
+    return omissionCovers({ ...omission, filePath: logicalPathKey(omission.filePath) },
+      { ...item, value: { ...item.value, path: logicalPathKey(item.value.path) } }, items, local);
   }
 
   function localIndex(capture) {
@@ -1390,6 +1466,379 @@ export function createSyncEngine(ports = {}) {
     }
   }
 
+  async function observeReplicaState(state, local, categories, editTimes, persist) {
+    const tools = await replicaTools();
+    const sync = tools.localReplicaState(state, replicaIdentity);
+    const changed = tools.captureReplicaEdits(sync, { local, categories, editTimes });
+    if (changed || state.replicaSync === sync) state.replicaSync = sync;
+    if (changed && persist) await writeState(state);
+    return sync;
+  }
+
+  async function captureReplicaBeforeAdoption(state, op, categories, persist) {
+    const local = await captureLocal();
+    if (!sameVersionIdentity(local.dshVersion, op.localDshVersion)) {
+      throw new SyncError('recovery-local-version-changed', '本机 DSH 版本与发布记录不一致，已停止恢复。');
+    }
+    await observeReplicaState(state, local, categories, null, persist);
+    return local;
+  }
+
+  async function observeLocal(options = {}) {
+    if (!v2) return { status: 'noop', operation: 'observeLocal' };
+    return exclusive(async () => {
+      const state = await readState();
+      try {
+        const sync = (await replicaTools()).localReplicaState(state, replicaIdentity);
+        const settings = normalizeSettings(state.settings);
+        const op = activeOperation(state);
+        if ((op && op.replicaDispatch !== 'pending') || settings.mode === 'follow-server' || !sync.appliedRevision) {
+          return { status: 'noop', operation: 'observeLocal', syncProgress: replicaProgress(state) };
+        }
+        const local = await captureLocal();
+        await observeReplicaState(state, local, settings.categories, options.editTimes, true);
+        return { status: 'observed', operation: 'observeLocal', syncProgress: replicaProgress(state) };
+      } catch (error) {
+        return fault('observeLocal', error, { syncProgress: replicaProgress(state) });
+      }
+    });
+  }
+
+  function replicaProgress(state, { remoteRevision, code, firstImport = false, transaction, categories } = {}) {
+    const sync = state.replicaSync;
+    const pending = activeOperation(state);
+    const matching = sync?.vaultId === vaultId && sync?.deviceId === deviceId && sync?.connectionId === connectionId;
+    const current = remoteRevision ?? (matching ? sync.remoteRevision ?? sync.legacyRevision : null) ?? null;
+    const selection = categories ?? state.settings.categories;
+    const adopted = matching ? selection.map((category) => sync.adopted[category] ?? null) : [];
+    const lagging = adopted.find((revision) => revision && revision !== current);
+    const appliedRevision = adopted.length > 0 && adopted.every(Boolean) ? lagging ?? adopted[0] : null;
+    let phase;
+    if (transaction?.restartRequired || pending?.transaction?.restartRequired) phase = 'restart-pending';
+    else if (matching && sync.installFailure) phase = 'install-failed';
+    else if (code === 'network' || code === 'write-outcome-unknown') phase = 'offline';
+    else if (firstImport || !appliedRevision) phase = 'first-import';
+    else if (pending || lagging || current !== appliedRevision || selection.some((category) => matching && sync.pending[category])) phase = 'pending-local';
+    else if (code && code !== 'nothing-to-recover') phase = 'blocked';
+    else phase = 'synced';
+    const reason = phase === 'install-failed' ? sync.installFailure : code;
+    return { phase, remoteRevision: current, appliedRevision, ...(reason ? { code: reason } : {}) };
+  }
+
+  function replicaHeadBlocked(headRead) {
+    return {
+      status: 'blocked', code: 'head-invalid', message: '服务器上的同步指针无效，需要修复后才能同步。',
+      remote: {
+        valid: false, headGeneration: headGenerationOf(headRead),
+        invalid: { reason: headRead.invalid.reason, confirmationTag: invalidHeadTag({ vaultId, headRead }) },
+      },
+    };
+  }
+
+  async function replicaDamage(headRead, sync, passphrase, pending = null) {
+    if (headRead.head) return null;
+    const attempted = Boolean(pending?.target && ['remote-pending', 'remote-committed'].includes(pending.phase));
+    const verifiedRevision = pending?.committed?.revision ?? pending?.publishIdentity?.revision
+      ?? (!pending?.target ? pending?.remoteBefore?.revision : null);
+    const source = operationSeal(pending, verifiedRevision) ?? sync.lastVerifiedSeal;
+    const invalid = headRead.invalid;
+    if (!invalid && !attempted && !sync.remoteRevision && !sync.publishedRevision && !source) return null;
+    const digest = invalid && headRead.raw instanceof Uint8Array ? sha256Hex(headRead.raw) : null;
+    const reason = invalid?.reason ?? 'missing-head';
+    const validator = headObservation(headRead).validator;
+    const generation = digest ?? (invalid ? headGenerationOf(headRead) : `missing:${source?.revision ?? sync.remoteRevision ?? 'unverified'}`);
+    const repairable = !invalid || (invalid.repairable === true && digest !== null);
+    let verified = null;
+    if (source && repairable) {
+      try { verified = await verifyStoredReplica(source, passphrase, dshVersion); } catch { /* leave repair unavailable */ }
+    }
+    const confirmationTag = verified
+      ? `dshsync-tag:${digestValue({ connectionId, vaultId, reason, digest, validator, source: source.revision }).slice('sha256:'.length)}`
+      : null;
+    return {
+      digest, generation, verified, confirmationTag,
+      blocked: {
+        status: 'blocked', code: invalid ? 'head-invalid' : 'remote-snapshot-missing',
+        message: invalid ? '服务器备份文件已损坏，需要明确修复。' : '服务器缺少已使用的备份文件，需要明确恢复。',
+        remote: { valid: false, headGeneration: generation, invalid: { reason, confirmationTag } },
+      },
+    };
+  }
+
+  async function replicaSource(passphrase, sync, local, pending = null) {
+    const tools = await replicaTools();
+    const current = await readRemote(passphrase);
+    const damage = await replicaDamage(current.headRead, sync, passphrase, pending);
+    if (damage) return { blocked: damage.blocked };
+    let remote = current;
+    let legacy = false;
+    if (!current.head && legacyStore) {
+      const old = await readRemote(passphrase, legacyStore);
+      if (old.invalid) return { blocked: replicaHeadBlocked(old.headRead) };
+      if (old.head) {
+        remote = old;
+        legacy = true;
+      } else {
+        const oldHistory = old.headRead.spaceState === undefined && typeof legacyStore.listHistory === 'function'
+          ? await legacyStore.listHistory() : [];
+        if (sync.legacyRevision || old.headRead.spaceState === 'missing-head' || oldHistory.length > 0) {
+          throw new SyncError('remote-snapshot-missing', '旧同步空间缺少当前指针，需要恢复已有修订。');
+        }
+      }
+    }
+    const remoteVersion = remote.head ? remote.snapshot?.source?.dshVersion : local.dshVersion;
+    if (!sameVersionIdentity(remoteVersion, local.dshVersion) || !sameVersionIdentity(local.dshVersion, dshVersion)) {
+      throw new SyncError('snapshot-version-mismatch', '服务器快照与本机的 DSH 版本不兼容。', {
+        local: local.dshVersion, remote: remoteVersion ?? null, running: dshVersion,
+      });
+    }
+    const categories = remote.categories ?? FULL_CATEGORIES;
+    let replica = remote.replica ?? null;
+    if (legacy) {
+      if (remote.snapshot?.replica) throw new SyncError('snapshot-format-unsupported', '旧同步空间包含不兼容的快照格式。');
+      replica = sync.bases[remote.revisionId] ?? tools.initialReplica({
+        items: remote.items,
+        blobs: remote.snapshot?.blobs ?? new Map(),
+        deviceId: `legacy-${remote.revisionId}`,
+        categories,
+        omissions: remote.omissions,
+      });
+    }
+    return { remote: { ...remote, categories, dshVersion: remoteVersion, replica }, current, legacy };
+  }
+
+  function scopeWithOmissions(local, remote, baseItems, categories) {
+    const combined = [...local.items, ...(remote.items ?? []), ...baseItems];
+    const threatened = new Set();
+    for (const capture of [local, remote]) {
+      const affected = new Set(omissionThreatenedKeys({ ...capture, omissions: capture.omissions ?? [] }, combined));
+      for (const item of combined) {
+        if (affected.has(item.key)) threatened.add(itemCategory(item));
+      }
+      if (capture.omissions?.some(({ subject }) => subject === OMISSION_SUBJECT.GLOBAL)) return categories;
+    }
+    return categories.filter((category) => threatened.has(category));
+  }
+
+  async function prepareReplica({ mode, categories, state, record = false, editTimes }) {
+    const tools = await replicaTools();
+    const local = await captureLocal();
+    const localProof = fullSnapshotDigest(local);
+    const sync = mode === 'bidirectional' && !activeOperation(state)
+      ? await observeReplicaState(state, local, categories, editTimes, record)
+      : tools.localReplicaState(state, replicaIdentity);
+    const passphrase = await resolvePassphrase();
+    const source = await replicaSource(passphrase, sync, local);
+    if (source.blocked) return source;
+    const { remote, current, legacy } = source;
+    const legacyChanged = legacy && sync.legacyRevision !== remote.revisionId;
+    const firstJoin = !sync.appliedRevision || legacyChanged;
+    const covered = categories.filter((category) => remote.categories.includes(category));
+    const baseItems = tools.replicaBaselineItems(sync, covered);
+    const omitted = scopeWithOmissions(local, remote, baseItems, categories);
+    const effective = covered.filter((category) => !omitted.includes(category));
+    const rejoin = firstJoin ? [] : effective.filter((category) => !sync.adopted[category]);
+    const trusted = effective.filter((category) => sync.adopted[category]);
+    const migrationOnly = legacy && !legacyChanged && !firstJoin && rejoin.length === 0 && mode === 'bidirectional';
+    const seed = !remote.head && mode === 'bidirectional' && effective.length > 0;
+    const uncovered = remote.head && !legacy && !firstJoin && mode === 'bidirectional' && rejoin.length === 0
+      ? categories.filter((category) => !covered.includes(category) && !omitted.includes(category) && !sync.adopted[category]) : [];
+    const categorySeed = uncovered.length > 0;
+    const adoptingScope = categorySeed ? uncovered : rejoin.length > 0 ? rejoin : effective;
+    const authoritative = firstJoin || rejoin.length > 0 || mode === 'follow-server' || legacy;
+    if (remote.head && effective.length === 0 && !categorySeed && categories.length > 0) {
+      return { blocked: { status: 'blocked', code: omitted.length ? 'local-capture-incomplete' : 'snapshot-coverage-incomplete',
+        message: '无法完整核对当前选择的同步范围。', categories: omitted.length ? omitted : categories }, remoteRevision: remote.revisionId };
+    }
+    if (!remote.head && mode === 'bidirectional' && effective.length === 0 && categories.length > 0) {
+      return { blocked: { status: 'blocked', code: 'local-capture-incomplete', message: '无法完整核对首次发布的同步范围。' } };
+    }
+    let replica = remote.replica;
+    if (seed || categorySeed) {
+      replica = tools.initialReplica({ base: remote.replica ?? undefined, items: local.items, blobs: local.blobs ?? new Map(),
+        deviceId, categories: adoptingScope, omissions: local.replicaOmissions });
+    } else if (!authoritative) {
+      replica = tools.mergeReplicaEdits(remote.replica, sync.pending, trusted);
+    }
+    const publish = seed || categorySeed || migrationOnly
+      || (!authoritative && tools.replicaLedgerDigest(replica) !== tools.replicaLedgerDigest(remote.replica));
+    const target = replica ? tools.replicaView(replica) : null;
+    const publicationCategories = migrationOnly ? remote.categories : adoptingScope;
+    const archiveCategories = seed ? effective : [...new Set([...remote.categories, ...publicationCategories])].sort();
+    const planObject = tools.replicaPlan({ plan, mode, local, remote, firstJoin, categorySeed,
+      target, categories: migrationOnly ? [] : adoptingScope, publicationCategories, rejoin, publish, ledger: replica,
+      omissions: categories.filter((category) => !effective.includes(category) && !uncovered.includes(category)) });
+    const adoptionCategories = migrationOnly
+      ? Object.keys(sync.adopted).filter((category) => state.settings.categories.includes(category) && sync.adopted[category] === remote.revisionId)
+      : adoptingScope.filter((category) => !planObject.excluded.some(({ key }) =>
+        [...local.items, ...(target?.items ?? [])].some((item) => item.key === key && itemCategory(item) === category)));
+    const context = {
+      passphrase, local, remote, overrides: [], sync, plan: planObject, requestedCategories: categories,
+      peer: { rows: [], fingerprint: null, remoteDshVersion: remote.dshVersion },
+      migration: null,
+      replica: {
+        ledger: replica, target, publish, current, legacy, migrationOnly, categorySeed,
+        publishedEvents: publish && Object.entries(replica.clock).some(([author, sequence]) => sequence > (remote.replica?.clock[author] ?? 0)),
+        archiveCategories, publicationCategories, adoptionCategories, firstImport: Boolean(remote.head && (firstJoin || rejoin.length > 0)),
+        proof: { local: localProof, format: legacy ? 1 : 2, head: headObservation(remote.headRead), archiveCategories },
+      },
+    };
+    return context;
+  }
+
+  function replicaPreviewResult(operation, state, context, observation) {
+    if (context.blocked) {
+      return { ...context.blocked, operation, syncProgress: replicaProgress(state, {
+        code: context.blocked.code, remoteRevision: context.remoteRevision,
+      }) };
+    }
+    const result = previewResult(operation, context.plan, observation, context, {
+      syncProgress: replicaProgress(state, { remoteRevision: context.remote.revisionId, categories: context.requestedCategories,
+        firstImport: context.replica.firstImport, code: describePlanBlock(context.plan)?.code }),
+    });
+    if (result.confirmation.required && result.status === 'noop') result.status = 'ready';
+    return result;
+  }
+
+  async function replicaLocalStillMatches(context) {
+    const observed = await captureLocal();
+    return fullSnapshotDigest(observed) === context.replica.proof.local
+      && stableStringify(observed.omissions) === stableStringify(context.local.omissions);
+  }
+
+  async function replicaHeadStillMatches(context) {
+    const sourceStore = context.replica.legacy ? legacyStore : store;
+    const current = await sourceStore.readHead({ allowMissingEtag: true });
+    if (current.invalid || !sameHeadObservation(headObservation(context.remote.headRead), headObservation(current))) return false;
+    if (!context.replica.legacy) return true;
+    const currentBackup = await readReplicaObservation();
+    return !currentBackup.invalid && !currentBackup.head;
+  }
+
+  async function finishReplicaNoop(state, context, operation, settings) {
+    if (context.remote.head) {
+      if (!(await replicaHeadStillMatches(context)) || !(await replicaLocalStillMatches(context))) {
+        if (context.replica.firstImport || operation === 'restore') return staleResult(operation, 'observation-changed');
+        return { replicaRetry: true };
+      }
+      state.replicaSync = context.sync;
+      await completeOperation(state, {
+        kind: operation, categories: context.replica.adoptionCategories,
+        replicaAdoption: { replica: context.replica.ledger, categories: context.replica.adoptionCategories, legacy: context.replica.legacy },
+        replicaSeal: context.remote.sealBytes ? sealRecord(context.remote.sealBytes, context.remote.revisionId) : undefined,
+      }, context.remote.head);
+      bindConnection(state);
+    }
+    state.settings = settings;
+    const result = {
+      status: 'noop', operation, planRevision: context.plan.revision, headGeneration: headGenerationOf(context.remote.headRead),
+      headRevision: context.remote.revisionId ?? null, changed: { local: 0, remote: 0 }, summary: context.plan.summary,
+      syncProgress: replicaProgress(state, { remoteRevision: context.remote.revisionId }),
+    };
+    recordResult(state, result);
+    await writeState(state);
+    lastPreview = null;
+    return result;
+  }
+
+  async function runReplica(state, options, operation, { saved = null, recovering = false, recoverApproval = null } = {}) {
+    const settings = normalizeSettings(state.settings);
+    const mode = saved?.mode ?? normalizeMode(options.mode ?? settings.mode);
+    const categories = saved?.categories ?? normalizeCategories(options.categories ?? settings.categories);
+    if (operation === 'auto' && (!settings.follow || settings.intervalMinutes === 0)) {
+      return { status: 'noop', operation, code: 'schedule-disabled', changed: { local: 0, remote: 0 }, syncProgress: replicaProgress(state) };
+    }
+    const pending = activeOperation(state);
+    if (pending) return { ...operationFence(pending, operation), syncProgress: replicaProgress(state) };
+    let remoteRevision = null;
+    let firstImport = false;
+    try {
+      for (let retry = 0; retry < 4; retry += 1) {
+        const context = await prepareReplica({ mode, categories, state, record: operation !== 'restore', editTimes: options.editTimes });
+        if (context.blocked) return replicaPreviewResult(operation, state, context);
+        remoteRevision = context.remote.revisionId ?? null;
+        firstImport = context.replica.firstImport;
+        const planObject = context.plan;
+        const observation = observationOf({ planObject, context, mode, categories, choices: [], authority: 'server', state });
+        const result = replicaPreviewResult(operation, state, context, observation);
+        if (planObject.status === 'blocked') return result;
+        if (saved && retry === 0) {
+          const match = observationMatches(saved, context, planObject, { checkPlan: operation !== 'restore' });
+          if (!match.ok) {
+            lastPreview = null;
+            return staleResult(operation, match.code, { syncProgress: result.syncProgress });
+          }
+        }
+        const confirmation = result.confirmation;
+        if (confirmation.waitingForInitialSnapshot) {
+          return { ...result, status: 'noop', code: 'waiting-for-initial-snapshot' };
+        }
+        if (context.replica.migrationOnly && operation === 'auto') {
+          return { ...result, status: 'noop', code: 'migration-awaiting-sync' };
+        }
+        if (recoverApproval && (retry !== 0 || recoverApproval.snapshot !== context.replica.proof.local
+          || recoverApproval.legacy !== context.replica.legacy || recoverApproval.planRevision !== planObject.revision
+          || !sameHeadObservation(recoverApproval.head, context.replica.proof.head))) {
+          return staleResult(operation, 'observation-changed', { syncProgress: result.syncProgress });
+        }
+        if (confirmation.required) {
+          const approved = retry === 0 && (recoverApproval || operation === 'restore' || (!recovering && operation !== 'auto'
+            && (confirmation.seedRequired ? options.seed === true : options.confirmFirstPull === true)));
+          if (!approved) {
+            if (operation !== 'auto') lastPreview = observation;
+            return { ...result, status: 'blocked', code: 'confirmation-required', requiredInput: confirmation.requiredInput,
+              message: '首次导入或初始化同步空间需要明确确认。' };
+          }
+        }
+        if (categories.length === 0) return { ...result, status: 'noop', code: 'no-categories' };
+        const guarded = await desktopEffectGuard();
+        if (guarded) return { ...guarded, operation, syncProgress: replicaProgress(state, { remoteRevision, transaction: guarded.transaction }) };
+        if (context.replica.firstImport && !context.replica.publish && operation !== 'restore') {
+          await store.cleanupProbeResidue?.();
+        }
+        bindConnection(state);
+        state.replicaSync = context.sync;
+        if (remoteRevision && !context.replica.legacy) context.sync.remoteRevision = remoteRevision;
+        const reply = planObject.status === 'noop'
+          ? await finishReplicaNoop(state, context, operation, settings)
+          : await executePlan({ operation: operation === 'restore' ? 'restore' : mode === 'follow-server' ? 'follow' : 'apply',
+            state, settings, planObject, context, saved: observation, passphrase: context.passphrase, mode,
+            categories: planObject.categories, authority: 'server', choices: [] });
+        if (reply.replicaRetry === true) continue;
+        return { ...reply, operation, syncProgress: replicaProgress(state, {
+          remoteRevision: context.sync.remoteRevision ?? reply.headRevision ?? remoteRevision, code: reply.code,
+          transaction: reply.transaction, categories,
+          firstImport: firstImport && !['noop', 'applied'].includes(reply.status),
+        }) };
+      }
+      return { status: 'pending', operation, code: 'remote-changed', syncProgress: replicaProgress(state, { remoteRevision, code: 'remote-changed' }) };
+    } catch (error) {
+      const result = fault(operation, error);
+      return { ...result, syncProgress: replicaProgress(state, { remoteRevision, firstImport, code: result.code }) };
+    }
+  }
+
+  async function startReplica(operation, options = {}) {
+    return exclusive(async () => {
+      const state = await readState();
+      if (operation === 'apply') {
+        if (!lastPreview || options.revision !== lastPreview.planRevision) {
+          return staleResult(operation, lastPreview ? 'revision-mismatch' : 'preview-missing', { syncProgress: replicaProgress(state) });
+        }
+        return runReplica(state, options, operation, { saved: lastPreview });
+      }
+      if (operation === 'restore') {
+        const saved = lastPreview;
+        if (!saved || !options.expectedHeadGeneration || !options.confirmationTag
+          || options.expectedHeadGeneration !== saved.headGeneration || options.confirmationTag !== saved.confirmationTag) {
+          return staleResult(operation, 'confirmation-missing-or-stale', { syncProgress: replicaProgress(state) });
+        }
+        return runReplica(state, options, operation, { saved: { ...saved, mode: 'follow-server' } });
+      }
+      return runReplica(state, options, operation);
+    });
+  }
+
   async function prepare({ mode, categories, choices = [], firstJoinAuthority: authority = firstJoinAuthority, state, bind = false }) {
     const passphrase = await resolvePassphrase();
     const remote = await readRemote(passphrase);
@@ -1465,6 +1914,8 @@ export function createSyncEngine(ports = {}) {
       migration: context.migration ?? null,
       rejoinCategories: planObject.rejoinCategories ?? [],
       releasedKeys: planObject.releasedKeys ?? [],
+      ...(context.replica ? { replicaProof: { ...context.replica.proof, connectionId,
+        omissions: context.local.omissions, adopted: context.sync.adopted } } : {}),
       vaultId,
     };
     observation.confirmationTag = confirmationTagOf(observation);
@@ -1486,6 +1937,14 @@ export function createSyncEngine(ports = {}) {
     if (JSON.stringify(saved.rejoinCategories ?? []) !== JSON.stringify(planObject.rejoinCategories ?? [])) return { ok: false, code: 'rejoin-changed' };
     if (JSON.stringify(saved.releasedKeys ?? []) !== JSON.stringify(planObject.releasedKeys ?? [])) return { ok: false, code: 'release-changed' };
     if (JSON.stringify(saved.coverage ?? null) !== JSON.stringify(context.local.coverage ?? null)) return { ok: false, code: 'coverage-changed' };
+    if (context.replica && (!saved.replicaProof || saved.replicaProof.local !== context.replica.proof.local
+      || saved.replicaProof.format !== context.replica.proof.format || saved.replicaProof.connectionId !== connectionId
+      || !sameHeadObservation(saved.replicaProof.head, context.replica.proof.head)
+      || stableStringify(saved.replicaProof.archiveCategories) !== stableStringify(context.replica.proof.archiveCategories)
+      || stableStringify(saved.replicaProof.omissions) !== stableStringify(context.local.omissions)
+      || stableStringify(saved.replicaProof.adopted) !== stableStringify(context.sync.adopted))) {
+      return { ok: false, code: 'observation-changed' };
+    }
     if (checkPlan && saved.planRevision !== planObject.revision) return { ok: false, code: 'plan-changed' };
     return { ok: true };
   }
@@ -1569,6 +2028,16 @@ export function createSyncEngine(ports = {}) {
         const categories = options.categories === undefined
           ? settings.categories
           : normalizeCategories(options.categories);
+        if (v2) {
+          const context = await prepareReplica({ mode, categories, state });
+          if (context.blocked) {
+            lastPreview = null;
+            return replicaPreviewResult('preview', state, context);
+          }
+          const observation = observationOf({ planObject: context.plan, context, mode, categories, choices: [], authority: 'server', state });
+          lastPreview = observation;
+          return replicaPreviewResult('preview', state, context, observation);
+        }
         const choices = options.choices ?? [];
         const authority = options.firstJoinAuthority ?? firstJoinAuthority;
         const prepared = await prepare({ mode, categories, choices, firstJoinAuthority: authority, state });
@@ -1611,7 +2080,8 @@ export function createSyncEngine(ports = {}) {
         trail('preview', prepared.plan.status, describePlanBlock(prepared.plan)?.code ?? null);
         return previewResult('preview', prepared.plan, observation, prepared);
       } catch (error) {
-        return fault('preview', error);
+        if (v2) lastPreview = null;
+        return fault('preview', error, v2 ? { syncProgress: replicaProgress(state, { code: describeError(error).code }) } : {});
       }
     });
   }
@@ -1624,6 +2094,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function apply(options = {}) {
+    if (v2) return startReplica('apply', options);
     return exclusive(async () => {
       const state = await readState();
       try {
@@ -1803,7 +2274,7 @@ export function createSyncEngine(ports = {}) {
         if (planObject.status === 'noop') {
           if (prepared.remote.head) advanceBase(state, prepared.remote.head.revision, planObject.categories ?? categories);
           const headForBase = null;
-          completeOperation(state, {
+          await completeOperation(state, {
             kind: 'apply',
             consume: null,
             localActions: [],
@@ -1898,8 +2369,11 @@ export function createSyncEngine(ports = {}) {
   async function executePlan({ operation, state, settings, planObject, context, saved, passphrase, mode, categories, authority, choices, forceRemotePublish = false, consumeFreshApproval = false }) {
     const localActions = localActionsOf(planObject);
     const replacement = replacementOf(planObject, localActions);
-    const remoteMutations = planObject.items.filter((entry) => REMOTE_MUTATING.has(entry.action));
-    const shouldPublish = remoteMutations.length > 0 || forceRemotePublish;
+    const replica = context.replica ?? null;
+    const remoteMutations = replica ? planObject.sides.remote : planObject.items.filter((entry) => REMOTE_MUTATING.has(entry.action));
+    const shouldPublish = replica ? replica.publish : remoteMutations.length > 0 || forceRemotePublish;
+    const beforeRemote = replica?.current ?? context.remote;
+    const targetBlobs = replica ? replica.target?.blobs : context.remote.snapshot?.blobs;
     const existing = activeOperation(state);
     if (existing) return operationFence(existing, operation);
 
@@ -1909,7 +2383,7 @@ export function createSyncEngine(ports = {}) {
       ? await desktop.localDigest()
       : null;
     const expectedAfterDigest = expectedLocalAfter(planObject, context.local);
-    const expectedAfterSnapshotDigest = fullSnapshotAfter(planObject, context.local, context.remote.snapshot?.blobs ?? null);
+    const expectedAfterSnapshotDigest = fullSnapshotAfter(planObject, context.local, targetBlobs ?? null);
     const desktopRequest = {
       planRevision: planObject.revision,
       expectedLocalDigest: approvedTransactionDigest ?? approvedLocalDigest,
@@ -1920,11 +2394,15 @@ export function createSyncEngine(ports = {}) {
       actions: localActions.map(({ previousLocal, ...action }) => action),
       affected: affectedSet(localActions, context.local),
       retain: localActions.filter((action) => action.previousLocal !== null).map((action) => action.previousLocal),
-      blobs: context.remote.snapshot?.blobs ?? null,
+      blobs: targetBlobs ?? null,
     };
-    if ((shouldPublish || planObject.items.some(isRowDeletion)) && typeof desktop.preflight === 'function') {
+    if ((replica ? localActions.length > 0 : shouldPublish || planObject.items.some(isRowDeletion)) && typeof desktop.preflight === 'function') {
       const preflight = await desktop.preflight(desktopRequest);
       if (preflight.status !== 'ready') {
+        if (replica) {
+          state.replicaSync.installFailure = preflight.code ?? 'desktop-preflight-failed';
+          await writeState(state);
+        }
         return {
           status: 'blocked',
           operation,
@@ -1947,12 +2425,16 @@ export function createSyncEngine(ports = {}) {
           revision: record.recordDigest ?? digestValue(record),
           blobs: retainedFileBlobs(context.local, localActions),
           at: nowIso(now),
+          ...(replica?.firstImport ? { replicaImportCategories: replica.adoptionCategories } : {}),
         };
       } catch (error) {
         return fault(operation, error, { plan: sanitizePlan(planObject), planRevision: planObject.revision });
       }
     }
 
+    if (replica && !(await replicaLocalStillMatches(context))) {
+      return replica.firstImport ? staleResult(operation, 'local-changed-before-write') : { replicaRetry: true };
+    }
     const op = {
       id: `op-${randomUUID()}`,
       kind: operation,
@@ -1982,15 +2464,23 @@ export function createSyncEngine(ports = {}) {
       expectedAfterDigest,
       expectedAfterSnapshotDigest,
       remoteBefore: {
-        generation: headGenerationOf(context.remote.headRead),
-        revision: context.remote.head?.revision ?? null,
-        validator: context.remote.validator ?? null,
+        ...headObservation(shouldPublish ? beforeRemote.headRead : context.remote.headRead),
         peerFingerprint: context.peer.fingerprint,
       },
       target: null,
       committed: null,
       localActions,
-      undo,
+      undo: operation === 'restore' ? null : undo,
+      ...(operation === 'restore' ? { consume: 'restore', restoreRecord: undo } : {}),
+      ...(replica ? {
+        replicaAdoption: { replica: replica.ledger, categories: replica.adoptionCategories, legacy: replica.legacy && !shouldPublish },
+        replicaDispatch: 'pending',
+        replicaNeedsConfirmation: replica.firstImport || replica.categorySeed || operation === 'restore',
+        replicaMigration: replica.migrationOnly,
+        replicaPublishedEvents: replica.publishedEvents,
+        ...(!shouldPublish && context.remote.sealBytes ? { replicaSeal: sealRecord(context.remote.sealBytes, context.remote.revisionId) } : {}),
+        requestedCategories: context.requestedCategories,
+      } : {}),
       rejoinCategories: planObject.rejoinCategories ?? [],
       releasedKeys: planObject.releasedKeys ?? [],
       reason: null,
@@ -2007,14 +2497,24 @@ export function createSyncEngine(ports = {}) {
       let entries;
       try {
         entries = await documents.encode({
-          items: targetRemoteItems(planObject, context.remote.items),
+          items: replica ? replica.target.items : targetRemoteItems(planObject, context.remote.items),
           previous: context.remote.snapshot,
-          source: context.local.source,
+          source: replica ? (replica.migrationOnly ? context.remote.snapshot.source
+            : { ...context.local.source, dshVersion: context.local.dshVersion }) : context.local.source,
           readBlob: async (ref) => {
             const digest = typeof ref === 'string' && ref.startsWith('blob:') ? ref.slice('blob:'.length) : ref;
+            if (replica) return targetBlobs?.get(digest);
             if (context.local.blobs && context.local.blobs.has(digest)) return context.local.blobs.get(digest);
             return desktop.readBlob(ref);
           },
+          ...(replica ? {
+            replica: replica.ledger,
+            categories: replica.publicationCategories,
+            publication: { vaultId, deviceId, parentRevision: beforeRemote.revisionId ?? null },
+            omissions: replica.migrationOnly
+              ? (await replicaTools()).replicaArchiveOmissions(context.remote.snapshot?.omissions)
+              : context.local.archiveOmissions,
+          } : {}),
         });
       } catch (error) {
         state.operation = null;
@@ -2030,7 +2530,8 @@ export function createSyncEngine(ports = {}) {
         return fault(operation, error, { plan: sanitizePlan(planObject), planRevision: planObject.revision });
       }
       const attemptedRevisionId = sha256Hex(sealed);
-      op.target = { revisionId: attemptedRevisionId, sealedDigest: attemptedRevisionId };
+      op.target = { revisionId: attemptedRevisionId, sealedDigest: attemptedRevisionId,
+        ...(replica ? { seal: Buffer.from(sealed).toString('base64') } : {}) };
       state.operation = op;
       await writeState(state);
 
@@ -2059,7 +2560,7 @@ export function createSyncEngine(ports = {}) {
 
       let headNow;
       try {
-        headNow = await store.readHead({ allowMissingEtag: true });
+        headNow = replica ? await readReplicaObservation() : await store.readHead({ allowMissingEtag: true });
       } catch (error) {
         state.operation = null;
         await writeState(state);
@@ -2068,59 +2569,50 @@ export function createSyncEngine(ports = {}) {
       if (headNow.invalid) {
         state.operation = null;
         await writeState(state);
+        if (replica) return { ...(await replicaDamage(headNow, context.sync, passphrase)).blocked, operation };
         return { status: 'blocked', operation, code: 'head-invalid', message: '服务器同步指针在提交前变为无效。' };
       }
-      const validatorNow = headNow.token ?? headNow.revisionToken ?? headNow.validator ?? headNow.etag;
-      if ((headNow.head?.generation ?? null) !== (context.remote.head?.generation ?? null)
-        || (headNow.head?.revision ?? null) !== (context.remote.head?.revision ?? null)) {
+      const previousHead = headObservation(beforeRemote.headRead);
+      const observedHead = headObservation(headNow);
+      const validatorNow = observedHead.validator;
+      if (!sameHeadObservation(previousHead, observedHead)) {
         state.operation = null;
         await writeState(state);
-        return staleResult(operation, 'head-changed-before-write', { planRevision: planObject.revision });
-      }
-      const approvedHeadDigest = context.remote.headRead?.raw ? sha256Hex(Buffer.from(context.remote.headRead.raw)) : null;
-      const nowHeadDigest = headNow.raw ? sha256Hex(Buffer.from(headNow.raw)) : null;
-      const representationChanged = Boolean(approvedHeadDigest && nowHeadDigest && approvedHeadDigest !== nowHeadDigest);
-      const rawMissing = !approvedHeadDigest || !nowHeadDigest;
-      const validatorChanged = (validatorNow ?? null) !== (context.remote.validator ?? null);
-      if (representationChanged || (rawMissing && validatorChanged)) {
-        state.operation = null;
-        await writeState(state);
-        return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
-      }
-      if (validatorChanged) {
-        state.operation = null;
-        await writeState(state);
-        return staleResult(operation, 'head-representation-changed', { planRevision: planObject.revision });
+        if (replica) return { replicaRetry: true };
+        const drift = previousHead.revision !== observedHead.revision || previousHead.generation !== observedHead.generation;
+        return staleResult(operation, drift ? 'head-changed-before-write' : 'head-representation-changed', { planRevision: planObject.revision });
       }
       try {
-        const peerNow = await readPeers(state, headNow.head);
-        if (peerNow.fingerprint !== context.peer.fingerprint) {
+        if (replica?.migrationOnly) {
+          const legacyHead = await legacyStore.readHead({ allowMissingEtag: true });
+          if (legacyHead.invalid || !sameHeadObservation(headObservation(context.remote.headRead), headObservation(legacyHead))) {
+            state.operation = null;
+            await writeState(state);
+            return { replicaRetry: true };
+          }
+        } else if (!replica) {
+          const peerNow = await readPeers(state, headNow.head);
+          if (peerNow.fingerprint !== context.peer.fingerprint) {
+            state.operation = null;
+            await writeState(state);
+            return staleResult(operation, 'peer-changed-before-write', { planRevision: planObject.revision });
+          }
+        }
+        const localMatches = replica ? await replicaLocalStillMatches(context)
+          : fullSnapshotDigest(await captureLocal()) === approvedSnapshotDigest;
+        if (!localMatches) {
           state.operation = null;
           await writeState(state);
-          return staleResult(operation, 'peer-changed-before-write', { planRevision: planObject.revision });
+          if (replica && !planObject.firstJoin) return { replicaRetry: true };
+          return staleResult(operation, 'local-changed-before-write', { planRevision: planObject.revision });
         }
       } catch (error) {
         state.operation = null;
         await writeState(state);
         return fault(operation, error, { planRevision: planObject.revision });
       }
-      let localNow;
-      try {
-        localNow = await captureLocal();
-      } catch (error) {
-        state.operation = null;
-        await writeState(state);
-        return fault(operation, error, { planRevision: planObject.revision });
-      }
-      if (fullSnapshotDigest(localNow) !== approvedSnapshotDigest) {
-        state.operation = null;
-        await writeState(state);
-        return staleResult(operation, 'local-changed-before-write', { planRevision: planObject.revision });
-      }
-      op.remoteBefore.validator = validatorNow ?? null;
-      op.remoteBefore.generation = headNow.head?.generation ?? op.remoteBefore.generation;
-      op.remoteBefore.revision = headNow.head?.revision ?? op.remoteBefore.revision;
-      op.remoteBefore.rawDigest = nowHeadDigest ?? op.remoteBefore.rawDigest ?? null;
+      Object.assign(op.remoteBefore, observedHead);
+      if (replica) op.phase = 'remote-pending';
       state.operation = op;
       await writeState(state);
 
@@ -2161,11 +2653,13 @@ export function createSyncEngine(ports = {}) {
         }
       }
 
-      const reconciled = await reconcilePublish({ published, attemptedRevisionId, context, op });
+      const reconciled = replica
+        ? await reconcileReplicaPublish(published, op, passphrase)
+        : await reconcilePublish({ published, attemptedRevisionId, context, op });
       if (reconciled.status === 'conflict-remote') {
         state.operation = null;
         await writeState(state);
-        return staleResult(operation, 'remote-changed', { planRevision: planObject.revision });
+        return replica ? { replicaRetry: true } : staleResult(operation, 'remote-changed', { planRevision: planObject.revision });
       }
       if (reconciled.status === 'unresolved') {
         // The publication happened but cannot be tied to this call, and the
@@ -2219,6 +2713,10 @@ export function createSyncEngine(ports = {}) {
         rawDigest: reconciled.rawDigest ?? (reconciled.head?.raw ? sha256Hex(Buffer.from(reconciled.head.raw)) : null),
       };
       op.reason = null;
+      if (replica) {
+        state.replicaSync.publishedRevision = op.committed.revision;
+        state.replicaSync.remoteRevision = reconciled.latestRevision ?? op.committed.revision;
+      }
       state.operation = op;
       await writeState(state);
     } else {
@@ -2231,7 +2729,7 @@ export function createSyncEngine(ports = {}) {
     const headGeneration = remoteCommit?.head?.generation ?? headGenerationOf(context.remote.headRead);
     let localApplied = { status: 'applied' };
 
-    if (remoteCommit) {
+    if (remoteCommit && !replica) {
       let headAfter;
       try {
         headAfter = await store.readHead({ allowMissingEtag: true });
@@ -2276,9 +2774,30 @@ export function createSyncEngine(ports = {}) {
     }
 
     if (localActions.length > 0) {
+      if (replica) {
+        let adjacentMatches;
+        if (remoteCommit) {
+          const adjacent = await store.readHead({ allowMissingEtag: true });
+          adjacentMatches = !adjacent.invalid && sameHeadObservation(op.committed, headObservation(adjacent));
+        } else {
+          adjacentMatches = await replicaHeadStillMatches(context);
+        }
+        if (!adjacentMatches) {
+          state.operation = null;
+          await writeState(state);
+          if (replica.firstImport || operation === 'restore') return staleResult(operation, 'head-changed-before-write');
+          return { replicaRetry: true };
+        }
+      }
       const current = await captureLocal();
       const currentSnapshotDigest = fullSnapshotDigest(current);
-      if (currentSnapshotDigest !== approvedSnapshotDigest) {
+      if (currentSnapshotDigest !== approvedSnapshotDigest || (replica && stableStringify(current.omissions) !== stableStringify(context.local.omissions))) {
+        if (replica) {
+          state.operation = null;
+          await writeState(state);
+          if (replica.firstImport || operation === 'restore') return staleResult(operation, 'local-changed-before-write');
+          return { replicaRetry: true };
+        }
         op.reason = 'local-changed-after-approval';
         state.operation = op;
         await writeState(state);
@@ -2294,6 +2813,7 @@ export function createSyncEngine(ports = {}) {
         }
       }
       op.phase = 'local-pending';
+      if (replica && !supportsSyncAttempt()) op.replicaDispatch = 'dispatched';
       state.operation = op;
       await writeState(state);
       const applied = await writeThroughDesktop(op, desktopRequest, planObject.revision, state);
@@ -2319,9 +2839,18 @@ export function createSyncEngine(ports = {}) {
     }
 
     if (state.operation !== null) {
-      completeOperation(state, op, headForBase);
+      const remoteOnly = replica && remoteCommit && localActions.length === 0;
+      if (remoteOnly) {
+        const scope = replica.adoptionCategories.filter((category) => context.sync.adopted[category]);
+        if (scope.length > 0) await captureReplicaBeforeAdoption(state, op, scope, false);
+      }
+      await completeOperation(state, remoteOnly ? { ...op, replicaPreservePending: true } : op, headForBase);
     }
-    state.undo = undo ?? state.undo;
+    if (operation !== 'restore') state.undo = undo ?? state.undo;
+    if (replica && remoteCommit?.latestRevision) {
+      state.replicaSync.remoteRevision = remoteCommit.latestRevision;
+      rememberReplicaSeal(state.replicaSync, remoteCommit.current);
+    }
     state.settings = settings;
     lastPreview = null;
 
@@ -2332,10 +2861,11 @@ export function createSyncEngine(ports = {}) {
       headGeneration,
       headRevision: headForBase?.revision ?? null,
       changed: { local: localActions.length, remote: remoteMutations.length },
-      migration: Boolean(forceRemotePublish && remoteMutations.length === 0),
+      migration: replica?.migrationOnly === true || Boolean(forceRemotePublish && remoteMutations.length === 0),
       replacement,
       summary: planObject.summary,
-      undoRevision: undo?.revision ?? null,
+      undoRevision: operation === 'restore' ? null : undo?.revision ?? null,
+      ...(operation === 'restore' ? { restoreRevision: undo?.revision ?? null } : {}),
       transaction: localApplied.transaction ?? null,
       plan: sanitizePlan(planObject),
     };
@@ -2349,12 +2879,50 @@ export function createSyncEngine(ports = {}) {
 
   async function completeOperation(state, op, headForBase) {
     const scope = completionCategoriesOf(op);
-    if (scope !== undefined && headForBase?.revision) advanceBase(state, headForBase.revision, scope);
-    if (op.consume === 'undo') state.undo = null;
-    else if (op.consume === 'restoreUndo') state.restoreUndo = null;
-    else if (op.consume === 'restore') state.restoreUndo = op.restoreRecord ?? state.restoreUndo;
+    if (op.replicaAdoption && headForBase?.revision) {
+      const tools = await replicaTools();
+      const sync = tools.localReplicaState(state, replicaIdentity);
+      const legacyRevision = sync.legacyRevision;
+      const legacyHeadDigest = op.approvedHead?.rawDigest;
+      const publishedDigest = op.target?.sealedDigest;
+      const adoptedCategories = op.replicaAdoption.categories;
+      const migratedAdoptedSource = store.singleFile === true && op.replicaMigration === true
+        && op.mode === 'bidirectional' && op.remoteBefore?.revision === null
+        && typeof legacyRevision === 'string' && legacyRevision === op.approvedHead?.revision
+        && typeof legacyHeadDigest === 'string' && sync.appliedRevision === legacyRevision
+        && adoptedCategories.length > 0 && adoptedCategories.every((category) => sync.adopted[category] === legacyRevision)
+        && publishedDigest === headForBase.revision && sync.publishedRevision === publishedDigest;
+      tools.adoptReplica(sync, { revision: headForBase.revision, ...op.replicaAdoption,
+        preservePending: op.replicaMigration === true || op.replicaPreservePending === true });
+      state.replicaSync = sync;
+      if (!op.replicaAdoption.legacy) {
+        const verified = operationSeal(op, headForBase.revision);
+        if (verified) sync.lastVerifiedSeal = verified;
+        advanceBase(state, headForBase.revision, adoptedCategories);
+        if (migratedAdoptedSource && sync.appliedRevision === publishedDigest && state.legacyCleanup == null) {
+          state.legacyCleanup = {
+            legacyRevision, legacyHeadDigest, publishedDigest,
+            adoptedRevision: sync.appliedRevision, adoptedCategories: [...adoptedCategories],
+            probeId: randomUUID(), status: 'pending',
+          };
+        }
+      }
+    } else if (!v2 && scope !== undefined && headForBase?.revision) {
+      advanceBase(state, headForBase.revision, scope);
+    }
+    if (op.consume === 'undo' || op.consume === 'restoreUndo') {
+      const record = op.consume === 'undo' ? state.undo : state.restoreUndo;
+      if (v2 && record?.replicaImportCategories?.length) {
+        const tools = await replicaTools();
+        const sync = tools.localReplicaState(state, replicaIdentity);
+        tools.forgetReplicaScopes(sync, record.replicaImportCategories);
+        state.replicaSync = sync;
+      }
+      if (op.consume === 'undo') state.undo = null;
+      else state.restoreUndo = null;
+    } else if (op.consume === 'restore') state.restoreUndo = op.restoreRecord ?? state.restoreUndo;
     else state.undo = op.undo ?? state.undo;
-    if (op.kind === 'apply' || op.kind === 'follow') {
+    if (!v2 && (op.kind === 'apply' || op.kind === 'follow')) {
       updateFieldLedgerFromActions(state, op.localActions ?? [], op.releasedKeys ?? []);
       const doneRejoin = new Set(op.rejoinCategories ?? []);
       state.rejoinCategories = (state.rejoinCategories ?? []).filter((category) => !doneRejoin.has(category));
@@ -2820,6 +3388,33 @@ export function createSyncEngine(ports = {}) {
     return isLegacyBoundRecord(op);
   }
 
+  function replicaEffectsObserved(op, capture) {
+    return !op.replicaAdoption || omissionThreatenedKeys(capture, op.localActions.flatMap((action) =>
+      [action.item, action.previousLocal].filter(Boolean))).length === 0;
+  }
+
+  async function settleReplicaWithNewEdits(state, op, local, desktopStatus) {
+    if (!replicaEffectsObserved(op, local) || !sameVersionIdentity(local.dshVersion, op.localDshVersion)) return null;
+    const index = localIndex(local);
+    if (!op.localActions.every((action) => sameSlot(index.get(action.key), action.item))) return null;
+    const proof = isDeferredOperation(op)
+      ? await verifyReceiptProof(op, desktopStatus)
+      : await correlatedCommitProof(op, desktopStatus);
+    if (!proof.ok || (!isDeferredOperation(op) && proof.code !== 'desktop-commit-proof-verified')) return null;
+    const revision = op.committed?.revision ?? op.remoteBefore.revision;
+    await completeOperation(state, op, { revision });
+    if (state.settings.mode === 'bidirectional') {
+      await observeReplicaState(state, local, state.settings.categories, null, false);
+    }
+    const result = { status: 'applied', operation: 'recover', code: proof.code, recovered: true, headRevision: revision,
+      undoRevision: op.undo?.revision ?? null, restoreRevision: op.restoreRecord?.revision ?? null,
+      syncProgress: replicaProgress(state) };
+    recordResult(state, result);
+    await writeState(state);
+    lastPreview = null;
+    return result;
+  }
+
   async function mapLocalApply({ result, state, operation: op, planObject, context, expectedAfterDigest, remotePublished, headForBase, replayPhase = null }) {
     const status = result?.status;
     const transaction = transactionFromResult(result);
@@ -2860,6 +3455,18 @@ export function createSyncEngine(ports = {}) {
           }
         }
       }
+    }
+    if (op.replicaAdoption && ((status === 'rejected' && (!replayRefusal || replayAbsenceProven)) || status === 'rolled-back')) {
+      const code = refusalCode ?? (status === 'rolled-back' ? 'local-apply-rolled-back' : 'local-apply-rejected');
+      state.replicaSync.installFailure = code;
+      op.replicaDispatch = 'pending';
+      op.reason = code;
+      op.phase = remotePublished ? 'remote-committed' : 'local-pending';
+      op.transaction = null;
+      state.localTransaction = null;
+      state.operation = op;
+      return { status: 'pending', code, message: '本机应用未完成，保留此前已验证的内容和待应用记录。',
+        pending: sanitizePending(op), refusals: sanitizeRefusals(result?.refusals) };
     }
     if (replayRefusal && !replayAbsenceProven) {
       // A replay refusal only proves that this new call did not write. Lock
@@ -2906,7 +3513,7 @@ export function createSyncEngine(ports = {}) {
       }
       const afterSnapshotDigest = fullSnapshotDigest(post);
       const afterDigest = digestItems(plan, scopedItems(post.items, planObject));
-      if (afterSnapshotDigest === op.expectedAfterSnapshotDigest && afterDigest === expectedAfterDigest) {
+      if (afterSnapshotDigest === op.expectedAfterSnapshotDigest && afterDigest === expectedAfterDigest && replicaEffectsObserved(op, post)) {
         await completeOperation(state, op, headForBase);
         return null;
       }
@@ -2985,7 +3592,7 @@ export function createSyncEngine(ports = {}) {
     try { post = await captureLocal(); } catch { post = null; }
     if (post) {
       const afterSnapshotDigest = fullSnapshotDigest(post);
-      if (afterSnapshotDigest === op.expectedAfterSnapshotDigest) {
+      if (afterSnapshotDigest === op.expectedAfterSnapshotDigest && replicaEffectsObserved(op, post)) {
         // The local bytes matching is not proof on its own: another Desktop
         // transaction may have written the same content. Completion needs an
         // identity that belongs to this call.
@@ -3058,6 +3665,85 @@ export function createSyncEngine(ports = {}) {
       pending: sanitizePending(op),
       transaction: op.transaction,
     };
+  }
+
+  async function checkReplicaDocument({ snapshot }, version) {
+    const tools = await replicaTools();
+    const publication = snapshot?.publication;
+    if (!isPlainObject(publication) || typeof publication.deviceId !== 'string'
+      || (publication.parentRevision !== null && !/^[0-9a-f]{64}$/u.test(publication.parentRevision ?? ''))) {
+      throw new SyncError('snapshot-format-unsupported', '备份文件缺少有效的发布记录。');
+    }
+    if (publication.vaultId !== vaultId) throw new SyncError('snapshot-vault-mismatch', '备份文件属于其他同步空间。');
+    if (!sameVersionIdentity(snapshot.source?.dshVersion, version) || !sameVersionIdentity(version, dshVersion)) {
+      throw new SyncError('snapshot-version-mismatch', '服务器快照与本机 DSH 版本不兼容。');
+    }
+    const categories = normalizeCategories(snapshot.categories);
+    const replica = tools.checkedReplica(snapshot, categories, engineDigest);
+    return { snapshot, categories, replica };
+  }
+
+  function sealRecord(bytes, revision) {
+    return { revision, seal: Buffer.from(bytes).toString('base64') };
+  }
+
+  function operationSeal(op, revision) {
+    if (!revision) return null;
+    if (op?.replicaSeal?.revision === revision) return op.replicaSeal;
+    if (op?.target?.revisionId === revision && op.target.seal) return { revision, seal: op.target.seal };
+    return null;
+  }
+
+  function rememberReplicaSeal(sync, remote) {
+    if (remote.sealBytes && sync.lastVerifiedSeal?.revision !== remote.revisionId) {
+      sync.lastVerifiedSeal = sealRecord(remote.sealBytes, remote.revisionId);
+    }
+  }
+
+  async function verifyStoredReplica(record, passphrase, version) {
+    const sealBytes = typeof record?.seal === 'string' ? Buffer.from(record.seal, 'base64') : null;
+    if (!sealBytes || sealBytes.length === 0 || sha256Hex(sealBytes) !== record.revision) {
+      throw new SyncError('recovery-snapshot-unverified', '本机留存的备份文件与记录摘要不一致。');
+    }
+    const document = await documents.decode(await unpackRemote(sealBytes, passphrase));
+    return { ...await checkReplicaDocument(document, version), items: document.items, sealBytes };
+  }
+
+  async function replicaPublicationEvidence(current, op, passphrase) {
+    const revisionId = op.target.revisionId;
+    const exact = current.revisionId === revisionId;
+    const published = op.committed?.revision === revisionId || op.publishIdentity?.revision === revisionId;
+    const original = exact ? current : await verifyStoredReplica({ revision: revisionId, seal: op.target.seal }, passphrase, op.localDshVersion);
+    const { publication } = original.snapshot;
+    const tools = await replicaTools();
+    if (publication.deviceId !== deviceId || publication.parentRevision !== op.remoteBefore.revision
+      || (op.replicaAdoption && tools.replicaLedgerDigest(original.replica) !== tools.replicaLedgerDigest(op.replicaAdoption.replica))) {
+      throw new SyncError('recovery-snapshot-unverified', '本机发布候选与原发布记录不一致。');
+    }
+    if (!exact && !published && current.head?.parent !== revisionId
+      && !(op.replicaPublishedEvents === true && current.replica
+        && original.categories.every((category) => current.categories.includes(category))
+        && tools.replicaContains(current.replica, original.replica))) return null;
+    const observed = exact ? headObservation(current.headRead) : { validator: `digest:${revisionId}`, rawDigest: revisionId };
+    return {
+      ...observed, status: 'committed', revisionId, latestRevision: current.revisionId, current,
+      head: exact ? current.head : { revision: revisionId, generation: revisionId, deviceId, parent: publication.parentRevision },
+    };
+  }
+
+  async function reconcileReplicaPublish(published, op, passphrase) {
+    if (published?.status === 'conflict') return { status: 'conflict-remote' };
+    if (!['applied', 'unchanged', 'unknown'].includes(published?.status)) {
+      return { status: 'failed', error: new SyncError('remote-data-invalid', '服务器写入返回未知状态。') };
+    }
+    try {
+      const current = await readRemote(passphrase);
+      if (!current.head) return { status: 'unknown', reason: 'head-read-failed' };
+      return await replicaPublicationEvidence(current, op, passphrase)
+        ?? { status: 'unknown', reason: 'write-outcome-unknown' };
+    } catch {
+      return { status: 'unknown', reason: 'revision-verification-failed' };
+    }
   }
 
   async function reconcilePublish({ published, attemptedRevisionId, context, op }) {
@@ -3149,6 +3835,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function syncNow(options = {}) {
+    if (v2) return startReplica('sync', options);
     const previewed = await preview(options);
     if (previewed.status === 'blocked' || previewed.status === 'conflict' || previewed.status === 'stale-preview') {
       return {...previewed, operation: 'sync'};
@@ -3165,6 +3852,7 @@ export function createSyncEngine(ports = {}) {
   let autoTail = Promise.resolve();
 
   async function automaticTick(options = {}) {
+    if (v2) return startReplica('auto', options);
     const work = autoTail.then(async () => {
       const state = await readState();
       const pending = activeOperation(state);
@@ -3239,6 +3927,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function followOnce(options = {}) {
+    if (v2) return startReplica('follow', { ...options, mode: 'follow-server' });
     return exclusive(async () => {
       const state = await readState();
       const pendingOperation = activeOperation(state);
@@ -3359,6 +4048,7 @@ export function createSyncEngine(ports = {}) {
   async function resumeFollow(options = {}) {
     return exclusive(async () => {
       const state = await readState();
+      if (v2) return { status: 'noop', operation: 'resumeFollow', code: 'no-local-overrides', syncProgress: replicaProgress(state) };
       try {
         const requested = Array.isArray(options.keys)
           ? options.keys
@@ -3455,13 +4145,13 @@ export function createSyncEngine(ports = {}) {
             keys: undoResult.keys,
           };
         }
-        const unsupportedUndo = undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
+        const unsupportedUndo = !v2 && undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
           || (action.kind === 'setting' && action.key.startsWith('plugin-row:') && action.action !== 'restore'));
         if (unsupportedUndo) {
           return { status: 'blocked', operation: 'undo', code: 'unsupported-effect', message: '撤销包含无法表达的行/顺序效果，已拒绝。', effect: unsupportedUndo };
         }
         if (undoResult.status === 'noop' || undoResult.actions.length === 0) {
-          state.undo = null;
+          await completeOperation(state, { kind: 'undo', consume: 'undo' }, null);
           const result = { status: 'undone', operation: 'undo', code: 'noop', undoRevision: record.revision };
           recordResult(state, result);
           await writeState(state);
@@ -3482,9 +4172,11 @@ export function createSyncEngine(ports = {}) {
         let headRead = null;
         let peerNow = null;
         try {
-          headRead = await store.readHead({ allowMissingEtag: true });
-          if (headRead.invalid) headRead = null;
-          else peerNow = await readPeers(state, headRead.head);
+          if (!v2) {
+            headRead = await store.readHead({ allowMissingEtag: true });
+            if (headRead.invalid) headRead = null;
+            else peerNow = await readPeers(state, headRead.head);
+          }
         } catch {
           headRead = null;
           peerNow = null;
@@ -3555,9 +4247,7 @@ export function createSyncEngine(ports = {}) {
             await writeState(state);
             return { status: 'unknown', operation: 'undo', code: 'undo-outcome-unknown', message: '撤销结果与预期不一致，请重新核对。', transaction: operation.transaction, pending: sanitizePending(operation) };
           }
-          state.undo = null;
-          state.operation = null;
-          state.localTransaction = null;
+          await completeOperation(state, operation, null);
           const result = { status: 'undone', operation: 'undo', undoRevision: record.revision, changed: { local: undoResult.actions.length } };
           recordResult(state, result);
           await writeState(state);
@@ -3602,6 +4292,7 @@ export function createSyncEngine(ports = {}) {
   }
 
   async function restore(options = {}) {
+    if (v2) return startReplica('restore', options);
     return exclusive(async () => {
       const state = await readState();
       const pendingOperation = activeOperation(state);
@@ -3841,13 +4532,13 @@ export function createSyncEngine(ports = {}) {
             keys: undoResult.keys,
           };
         }
-        const unsupportedUndo = undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
+        const unsupportedUndo = !v2 && undoResult.actions.find((action) => (action.kind === 'order' && action.action !== 'restore')
           || (action.kind === 'setting' && action.key.startsWith('plugin-row:') && action.action !== 'restore'));
         if (unsupportedUndo) {
           return { status: 'blocked', operation: 'restoreUndo', code: 'unsupported-effect', message: '撤销恢复包含无法表达的行/顺序效果，已拒绝。', effect: unsupportedUndo };
         }
         if (undoResult.status === 'noop' || undoResult.actions.length === 0) {
-          state.restoreUndo = null;
+          await completeOperation(state, { kind: 'restoreUndo', consume: 'restoreUndo' }, null);
           const result = { status: 'undone', operation: 'restoreUndo', code: 'noop' };
           recordResult(state, result);
           await writeState(state);
@@ -3868,9 +4559,11 @@ export function createSyncEngine(ports = {}) {
         let headRead = null;
         let peerNow = null;
         try {
-          headRead = await store.readHead({ allowMissingEtag: true });
-          if (headRead.invalid) headRead = null;
-          else peerNow = await readPeers(state, headRead.head);
+          if (!v2) {
+            headRead = await store.readHead({ allowMissingEtag: true });
+            if (headRead.invalid) headRead = null;
+            else peerNow = await readPeers(state, headRead.head);
+          }
         } catch {
           headRead = null;
           peerNow = null;
@@ -3908,7 +4601,7 @@ export function createSyncEngine(ports = {}) {
             state.operation = operation; await writeState(state);
             return { status: 'unknown', operation: 'restoreUndo', code: 'undo-outcome-unknown', message: '撤销恢复结果与预期不一致，请重新核对。', transaction: operation.transaction, pending: sanitizePending(operation) };
           }
-          state.restoreUndo = null; state.operation = null; state.localTransaction = null;
+          await completeOperation(state, operation, null);
           const result = { status: 'undone', operation: 'restoreUndo', changed: { local: undoResult.actions.length } };
           recordResult(state, result); await writeState(state); return result;
         }
@@ -3979,9 +4672,104 @@ export function createSyncEngine(ports = {}) {
     };
   }
 
+  async function settleReplicaRepair(state, op, operation, passphrase) {
+    let current;
+    let committed;
+    try {
+      current = await readRemote(passphrase);
+      committed = current.head ? await replicaPublicationEvidence(current, op, passphrase) : null;
+    } catch {
+      return { status: 'unknown', operation, code: 'repair-outcome-unknown', pending: sanitizePending(op) };
+    }
+    if (!committed && operation !== 'recover') {
+      return { status: 'unknown', operation, code: 'repair-outcome-unknown', pending: sanitizePending(op) };
+    }
+    state.operation = null;
+    lastPreview = null;
+    if (!committed) {
+      const unchanged = headObservation(current.headRead).rawDigest === op.remoteBefore.revision;
+      await writeState(state);
+      return staleResult(operation, unchanged ? 'repair-not-applied' : 'remote-superseded');
+    }
+    const sync = (await replicaTools()).localReplicaState(state, replicaIdentity);
+    sync.publishedRevision = committed.revisionId;
+    sync.remoteRevision = current.revisionId;
+    sync.lastVerifiedSeal = sealRecord(current.sealBytes, current.revisionId);
+    state.replicaSync = sync;
+    const result = {
+      status: operation === 'recover' ? 'applied' : 'repaired', operation, headGeneration: committed.head.generation,
+      revision: committed.revisionId, syncProgress: replicaProgress(state),
+    };
+    recordResult(state, result);
+    await writeState(state);
+    return result;
+  }
+
+  async function repairReplicaBackup(state, options) {
+    const operation = 'repairRemote';
+    const pending = activeOperation(state);
+    if (pending && pending.replicaDispatch !== 'pending') return operationFence(pending, operation);
+    const passphrase = await resolvePassphrase();
+    const sync = (await replicaTools()).localReplicaState(state, replicaIdentity);
+    const observation = await readReplicaObservation();
+    const damage = await replicaDamage(observation, sync, passphrase, pending);
+    if (!damage) return { status: 'blocked', operation, code: 'head-valid', message: '没有需要修复的服务器备份文件。' };
+    if (!damage.verified) return { status: 'blocked', operation, code: 'no-valid-revision', message: '本机没有可验证的留存备份用于修复。' };
+    const { generation, confirmationTag, digest } = damage;
+    if (options.confirmationTag !== confirmationTag) return staleResult(operation, 'confirmation-tag-mismatch');
+    if (options.expectedHeadGeneration !== generation) return staleResult(operation, 'head-generation-mismatch');
+
+    const { items, snapshot, categories, replica } = damage.verified;
+    const entries = await documents.encode({ items, previous: snapshot, replica, categories,
+      publication: { vaultId, deviceId, parentRevision: digest },
+      readBlob: async (ref) => snapshot.blobs.get(ref.startsWith('blob:') ? ref.slice('blob:'.length) : ref) });
+    const sealedBytes = await snapshots.pack(entries, passphrase);
+    const revisionId = sha256Hex(sealedBytes);
+    const op = {
+      id: `op-${randomUUID()}`, kind: operation, phase: 'remote-pending', vaultId, deviceId,
+      target: { revisionId, seal: Buffer.from(sealedBytes).toString('base64') },
+      remoteBefore: { ...headObservation(observation), revision: digest, generation },
+      localDshVersion: dshVersion, localActions: [], startedAt: nowIso(now),
+    };
+    state.operation = op;
+    await writeState(state);
+    let published;
+    try {
+      published = digest === null ? await store.publish({ sealedBytes, deviceId, expectedEtag: null })
+        : await store.repairHead({ sealedBytes, expectedRevisionToken: `digest:${digest}` });
+    } catch (error) {
+      const mapped = describeError(error);
+      if (mapped.code === 'network' || mapped.code === 'write-unknown') {
+        return settleReplicaRepair(state, op, operation, passphrase);
+      }
+      state.operation = null;
+      await writeState(state);
+      return fault(operation, error);
+    }
+    if (published.status === 'conflict') {
+      state.operation = null;
+      await writeState(state);
+      return staleResult(operation, 'remote-superseded');
+    }
+    if (['applied', 'unchanged'].includes(published.status)) {
+      const identity = publishIdentityOf(published);
+      if (identity?.revision === revisionId) {
+        op.publishIdentity = identity;
+        await writeState(state);
+      }
+    }
+    return settleReplicaRepair(state, op, operation, passphrase);
+  }
+
   async function repairRemote(options = {}) {
     return exclusive(async () => {
       const state = await readState();
+      if (v2) {
+        if (state.settings.mode === 'follow-server') {
+          return { status: 'blocked', operation: 'repairRemote', code: 'follower-must-not-publish', message: '仅跟随服务器的设备不能修复服务器备份文件。' };
+        }
+        try { return await repairReplicaBackup(state, options); } catch (error) { return fault('repairRemote', error); }
+      }
       const pendingOperation = activeOperation(state);
       let supersededPublication = null;
       if (pendingOperation) {
@@ -4047,7 +4835,8 @@ export function createSyncEngine(ports = {}) {
             confirmationTag: tag,
           });
         }
-        if (!state.baseRevisionId) {
+        const validRevisionId = state.baseRevisionId;
+        if (!validRevisionId) {
           return {
             status: 'blocked',
             operation: 'repairRemote',
@@ -4055,61 +4844,37 @@ export function createSyncEngine(ports = {}) {
             message: '没有可用的有效修订，无法建立新的同步指针。',
           };
         }
-        let peerGate;
-        try {
-          peerGate = await readPeers(state, null);
-        } catch (error) {
-          const mapped = describeError(error);
-          return { ...fault('repairRemote', error), code: mapped.code, message: mapped.message };
-        }
-        if (planIdentity(peerGate.remoteDshVersion) !== planIdentity(dshVersion)) {
-          return {
-            status: 'blocked', operation: 'repairRemote', code: 'running-version-mismatch',
+        const passphrase = await resolvePassphrase();
+        const peerGate = await readPeers(state, null);
+        if (!sameVersionIdentity(peerGate.remoteDshVersion, dshVersion)) {
+          return { status: 'blocked', operation: 'repairRemote', code: 'running-version-mismatch',
             message: '已配对设备的版本与本机运行版本不一致，拒绝修复。',
-            runningVersion: dshVersion,
-            peerVersion: peerGate.remoteDshVersion,
-          };
+            runningVersion: dshVersion, peerVersion: peerGate.remoteDshVersion };
         }
-        let base;
-        try {
-          const passphrase = await resolvePassphrase();
-          base = await readBase(passphrase, state);
-        } catch (error) {
-          return fault('repairRemote', error);
-        }
+        const base = await readBase(passphrase, state);
         const baseVersion = base.snapshot?.source?.dshVersion;
-        if (typeof baseVersion !== 'string' || planIdentity(baseVersion) !== planIdentity(dshVersion)) {
-          return {
-            status: 'blocked',
-            operation: 'repairRemote',
-            code: 'snapshot-version-mismatch',
-            message: '保存的有效快照版本与本机 DSH 版本不一致，拒绝建立新的同步指针。',
-          };
+        if (!sameVersionIdentity(baseVersion, dshVersion)) {
+          return { status: 'blocked', operation: 'repairRemote', code: 'snapshot-version-mismatch',
+            message: '保存的有效快照版本与本机 DSH 版本不一致，拒绝建立新的同步指针。' };
         }
         let sealedRepair = null;
-        let repairRevision = state.baseRevisionId;
+        let repairRevision = validRevisionId;
         let preparedAttempt = null;
-        if (damagedRevision) {
-          const baseRevision = await store.readRevision(state.baseRevisionId);
-          const entries = await snapshots.unpack(baseRevision.bytes, await resolvePassphrase());
-          sealedRepair = await snapshots.pack(entries, await resolvePassphrase());
+        if (damagedRevision && typeof store.prepareHeadRepair !== 'function') {
+          const baseRevision = await store.readRevision(validRevisionId);
+          const entries = await snapshots.unpack(baseRevision.bytes, passphrase);
+          sealedRepair = await snapshots.pack(entries, passphrase);
           repairRevision = sha256Hex(sealedRepair);
         }
+        const headFormat = { format: 'dshsync.head/1' };
         const newHead = {
-          format: 'dshsync.head/1',
+          ...headFormat,
           revision: repairRevision,
           parent: damagedRevision ? damagedRevision.head.revision : null,
           deviceId,
           createdAt: nowIso(now),
         };
-        let peerAdjacent;
-        try {
-          peerAdjacent = await readPeers(state, null);
-        } catch (error) {
-          const mapped = describeError(error);
-          return { ...fault('repairRemote', error), code: mapped.code, message: mapped.message };
-        }
-        if (peerAdjacent.fingerprint !== peerGate.fingerprint) {
+        if ((await readPeers(state, null)).fingerprint !== peerGate.fingerprint) {
           return { status: 'blocked', operation: 'repairRemote', code: 'peer-changed-before-repair', message: '设备版本在修复前变化，已停止。' };
         }
         const repairOperation = {
@@ -4142,7 +4907,7 @@ export function createSyncEngine(ports = {}) {
             generation,
             revision: damagedRevision ? damagedRevision.head.revision : null,
             validator: invalidRepresentation.etag ?? null,
-            peerFingerprint: peerGate.fingerprint,
+            peerFingerprint: peerGate?.fingerprint ?? null,
           },
           committed: null,
           reason: null,
@@ -4168,13 +4933,7 @@ export function createSyncEngine(ports = {}) {
                 head: headRead.head,
               },
               damage: { revision: damagedRevision.head.revision, status: damagedRevision.status },
-              newHead: {
-                format: 'dshsync.head/1',
-                revision: state.baseRevisionId,
-                parent: null,
-                deviceId,
-                createdAt: nowIso(now),
-              },
+              newHead: { ...headFormat, revision: validRevisionId, parent: null, deviceId, createdAt: nowIso(now) },
             }
             : {
               kind: 'invalid-head',
@@ -4183,13 +4942,7 @@ export function createSyncEngine(ports = {}) {
                 etag: invalidRepresentation.etag ?? null,
                 digest: sha256Hex(Buffer.from(invalidRepresentation.bytes)),
               },
-              newHead: {
-                format: 'dshsync.head/1',
-                revision: state.baseRevisionId,
-                parent: null,
-                deviceId,
-                createdAt: nowIso(now),
-              },
+              newHead: { ...headFormat, revision: validRevisionId, parent: null, deviceId, createdAt: nowIso(now) },
             });
           preparedAttempt = prepared;
           repairOperation.target = {
@@ -4660,10 +5413,10 @@ export function createSyncEngine(ports = {}) {
     }
     let localNow;
     try { localNow = await captureLocal(); } catch { localNow = null; }
-    if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest) {
+    if (!localNow || fullSnapshotDigest(localNow) !== op.expectedAfterSnapshotDigest || !replicaEffectsObserved(op, localNow)) {
       return { ok: false, code: 'local-after-image-unverified', landed: false };
     }
-    const localOnly = op.kind === 'undo' || op.kind === 'restoreUndo';
+    const localOnly = op.kind === 'undo' || op.kind === 'restoreUndo' || Boolean(op.replicaAdoption);
     const revisionId = localOnly
       ? null
       : (op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null);
@@ -4946,7 +5699,7 @@ export function createSyncEngine(ports = {}) {
       try {
         const local = await captureLocal();
         if (local.dshVersion === op.localDshVersion
-          && fullSnapshotDigest(local) === op.expectedAfterSnapshotDigest) {
+          && fullSnapshotDigest(local) === op.expectedAfterSnapshotDigest && replicaEffectsObserved(op, local)) {
           const headForBase = { revision: op.committed?.revision ?? op.remoteBefore?.revision ?? op.approvedHead?.revision ?? null };
           await completeOperation(state, op, headForBase);
           lastPreview = null;
@@ -4955,6 +5708,10 @@ export function createSyncEngine(ports = {}) {
           await writeState(state);
           return result;
         }
+        if (op.replicaAdoption) {
+          const settled = await settleReplicaWithNewEdits(state, op, local, desktopStatus);
+          if (settled) return settled;
+        }
       } catch {
         return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: '无法读取完成后的本机证明，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
       }
@@ -4962,7 +5719,78 @@ export function createSyncEngine(ports = {}) {
     return { status: 'unknown', operation: 'recover', code: 'desktop-after-image-unverified', message: 'Desktop 缺少可验证的完成后控制映像，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: 'desktop-after-image-unverified', restartRequired: false } };
   }
 
+  async function recoverReplicaPending(state, op) {
+    const tools = await replicaTools();
+    const sync = tools.localReplicaState(state, replicaIdentity);
+    state.replicaSync = sync;
+    const target = op.phase === 'prepared' ? null : op.target?.revisionId;
+    const mode = state.settings.mode === 'follow-server' ? 'follow-server' : op.mode;
+    const categories = op.requestedCategories.filter((category) => state.settings.categories.includes(category));
+    if (target) {
+      const previouslyUnadopted = categories.filter((category) => !sync.adopted[category]);
+      const local = mode === 'bidirectional' && previouslyUnadopted.length < categories.length
+        ? await captureReplicaBeforeAdoption(state, op, categories, true) : null;
+      const passphrase = await resolvePassphrase();
+      const current = await readRemote(passphrase);
+      const damage = await replicaDamage(current.headRead, sync, passphrase, op);
+      if (damage) return { ...damage.blocked, operation: 'recover', pending: sanitizePending(op),
+        syncProgress: replicaProgress(state, { code: damage.blocked.code }) };
+      const committed = await replicaPublicationEvidence(current, op, passphrase);
+      if (committed) {
+        sync.publishedRevision = target;
+        sync.remoteRevision = current.revisionId;
+        if (op.localActions.length === 0) {
+          await completeOperation(state, { ...op, replicaPreservePending: true }, { revision: target });
+          sync.remoteRevision = current.revisionId;
+          rememberReplicaSeal(sync, current);
+          if (mode === 'bidirectional' && previouslyUnadopted.length > 0) {
+            if (local) await observeReplicaState(state, local, previouslyUnadopted, null, false);
+            else await captureReplicaBeforeAdoption(state, op, previouslyUnadopted, false);
+          }
+          if (current.revisionId === target && !categories.some((category) => sync.pending[category])) {
+            const result = { status: 'applied', operation: 'recover', code: 'remote-only-recovered', recovered: true,
+              headRevision: target, syncProgress: replicaProgress(state) };
+            recordResult(state, result);
+            await writeState(state);
+            lastPreview = null;
+            return result;
+          }
+        }
+      }
+    }
+    state.operation = null;
+    state.localTransaction = null;
+    lastPreview = null;
+    await writeState(state);
+    return runReplica(state, { mode, categories }, op.kind === 'restore' ? 'restore' : 'recover', {
+      recovering: true,
+      recoverApproval: op.replicaNeedsConfirmation && !target ? {
+        snapshot: op.approvedSnapshotDigest, head: op.approvedHead, legacy: op.replicaAdoption.legacy, planRevision: op.planRevision,
+      } : null,
+    });
+  }
+
+  async function retireReplicaDesktop(state, op, desktopStatus) {
+    if (!op.desktopSyncAttempt || !statusWithoutActiveTransaction(desktopStatus) || statusShowsThisCallCommitted(desktopStatus, op)) return false;
+    let retired = null;
+    try { retired = await desktop.retireSyncAttempt(op.desktopSyncAttempt); } catch { /* keep the durable operation */ }
+    if (retired?.status !== 'retired' || retired.planRevision !== op.desktopSyncAttempt.planRevision
+      || retired.token !== op.desktopSyncAttempt.token) return false;
+    op.replicaDispatch = 'pending';
+    state.operation = op;
+    await writeState(state);
+    return true;
+  }
+
   async function recover(options = {}) {
+    const result = await recoverOperation(options);
+    if (!v2 || result.syncProgress) return result;
+    const state = await readState();
+    const code = ['applied', 'noop'].includes(result.status) ? undefined : result.code;
+    return { ...result, syncProgress: replicaProgress(state, { code, transaction: result.transaction }) };
+  }
+
+  async function recoverOperation(options = {}) {
     return exclusive(async () => {
       const state = await readState();
       try {
@@ -4973,7 +5801,12 @@ export function createSyncEngine(ports = {}) {
         if (op.vaultId !== vaultId || op.deviceId !== deviceId) {
           return { status: 'blocked', operation: 'recover', code: 'operation-identity-mismatch', message: '持久化操作属于其他 vault/设备，拒绝恢复。', pending: sanitizePending(op) };
         }
-        const localOnlyRecovery = op.kind === 'undo' || op.kind === 'restoreUndo';
+        if (v2 && op.kind === 'repairRemote') {
+          if (!op.target?.seal) return { status: 'blocked', operation: 'recover', code: 'recovery-snapshot-unverified', pending: sanitizePending(op) };
+          return await settleReplicaRepair(state, op, 'recover', await resolvePassphrase());
+        }
+        if (op.replicaAdoption && op.replicaDispatch === 'pending') return await recoverReplicaPending(state, op);
+        const localOnlyRecovery = op.kind === 'undo' || op.kind === 'restoreUndo' || Boolean(op.replicaAdoption);
         let recoveryHead = null;
         let recoveryPeer = null;
         if (!localOnlyRecovery) {
@@ -4993,7 +5826,7 @@ export function createSyncEngine(ports = {}) {
               }
               return { status: 'blocked', operation: 'recover', code: 'head-invalid', message: '服务器指针无效，拒绝自动恢复。', pending: sanitizePending(op) };
             }
-            recoveryPeer = await readPeers(state, recoveryHead.head);
+            if (!v2) recoveryPeer = await readPeers(state, recoveryHead.head);
           } catch (error) {
             const mapped = describeError(error);
             return { status: 'blocked', operation: 'recover', code: `recovery-${mapped.code}`, message: '恢复前无法验证当前设备/版本，已停止。', pending: sanitizePending(op) };
@@ -5150,12 +5983,12 @@ export function createSyncEngine(ports = {}) {
           let peerAgain;
           try {
             headAgain = await store.readHead({ allowMissingEtag: true });
-            peerAgain = await readPeers(state, headAgain.head);
+            if (!v2) peerAgain = await readPeers(state, headAgain.head);
           } catch (error) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-recheck-failed', message: '恢复前无法再次验证服务器指针与设备版本，已停止。', pending: sanitizePending(op) };
           }
           if (headAgain.invalid || !sameHeadObservation(headObservation(recoveryHead), headObservation(headAgain))
-            || peerAgain.fingerprint !== recoveryPeer?.fingerprint) {
+            || (!v2 && peerAgain.fingerprint !== recoveryPeer?.fingerprint)) {
             return { status: 'blocked', operation: 'recover', code: 'recovery-head-changed', message: '服务器指针在恢复执行前发生变化，拒绝操作 Desktop。', pending: sanitizePending(op) };
           }
         }
@@ -5328,6 +6161,12 @@ export function createSyncEngine(ports = {}) {
               state.operation = op;
               await writeState(state);
               return { status: 'pending', operation: 'recover', code: 'desktop-rolled-back', pending: sanitizePending(op), transaction: { state: 'confirmed', reason: 'rolled-back', restartRequired: false } };
+            }
+            if (op.replicaAdoption) {
+              let desktopStatus = null;
+              try { desktopStatus = await desktop.status(); } catch { /* keep the durable operation */ }
+              if (await retireReplicaDesktop(state, op, desktopStatus)) return await recoverReplicaPending(state, op);
+              return { status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified', pending: sanitizePending(op) };
             }
             state.operation = null;
             state.localTransaction = { state: 'confirmed', reason: 'rolled-back', restartRequired: false };
@@ -5593,6 +6432,19 @@ export function createSyncEngine(ports = {}) {
               return { status: 'unknown', operation: 'recover', code: proof.code, message: '本机效果无法用可信凭据确认，保持待核对。', pending: sanitizePending(op), transaction: { state: 'unknown', reason: proof.code, restartRequired: false } };
             }
           }
+          if (op.replicaAdoption) {
+            let desktopStatus = null;
+            try { desktopStatus = await desktop.status?.(); } catch { /* keep the durable operation */ }
+            if (desktopStatus && snapshotNow !== op.expectedAfterSnapshotDigest) {
+              const settled = await settleReplicaWithNewEdits(state, op, local, desktopStatus);
+              if (settled) return settled;
+            }
+            if (await retireReplicaDesktop(state, op, desktopStatus)) return await recoverReplicaPending(state, op);
+            const waiting = op.transaction?.restartRequired;
+            return { status: waiting ? 'pending' : 'unknown', operation: 'recover',
+              code: waiting ? 'desktop-restart-pending' : 'desktop-transaction-unverified',
+              pending: sanitizePending(op), transaction: op.transaction };
+          }
           if (snapshotNow !== op.approvedSnapshotDigest && snapshotNow !== op.expectedAfterSnapshotDigest) {
             return {
               status: 'unknown', operation: 'recover', code: 'desktop-transaction-unverified',
@@ -5750,6 +6602,31 @@ export function createSyncEngine(ports = {}) {
       if (!connection.ok) result.code = describeError({ code: connection.error?.code ?? 'NETWORK' }).code;
     } catch (error) {
       result.code = describeError(error).code;
+    }
+
+    if (v2) {
+      const sync = (await replicaTools()).localReplicaState(state, replicaIdentity);
+      try {
+        const source = await replicaSource(await resolvePassphrase(), sync, { dshVersion }, activeOperation(state));
+        if (source.blocked) {
+          result.remote = source.blocked.remote ?? { valid: false, headGeneration: null, invalid: null };
+          result.code = source.blocked.code;
+        } else {
+          const { remote, legacy } = source;
+          result.remote = { valid: true, headGeneration: headGenerationOf(remote.headRead), invalid: null };
+          result.version = { local: dshVersion, remote: remote.head ? remote.dshVersion : null,
+            comparison: remote.head ? 0 : null, equal: Boolean(remote.head), lowerDevice: null };
+          const firstImport = Boolean(remote.head && (legacy && sync.legacyRevision !== remote.revisionId
+            || settings.categories.some((category) => !sync.adopted[category])));
+          result.syncProgress = replicaProgress(state, { remoteRevision: remote.revisionId, firstImport, code: result.code });
+        }
+      } catch (error) {
+        result.code = describeError(error).code;
+        result.remote = { valid: false, headGeneration: null, invalid: null, code: result.code };
+      }
+      result.syncProgress ??= replicaProgress(state, { code: result.code });
+      result.baseRevisionId = result.syncProgress.appliedRevision;
+      return result;
     }
 
     try {
@@ -5973,6 +6850,7 @@ export function createSyncEngine(ports = {}) {
     sync: apply,
     syncNow,
     followOnce,
+    observeLocal,
     automaticTick,
     autoSyncTick: automaticTick,
     follow,

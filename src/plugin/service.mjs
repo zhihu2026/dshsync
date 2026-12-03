@@ -8,9 +8,11 @@
 
 import { AUTO_INTERVALS, CATEGORIES, MODES, categoriesFromSettings, coordinatorSettingsOf } from './settings.mjs'
 import { mountDecision } from './desktop.mjs'
-import { open, readFile, realpath, writeFile, stat } from 'node:fs/promises'
-import { constants } from 'node:fs'
+import { realpath, writeFile, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
+import { backupImportFormat } from '../backup/import.mjs'
+import { createFileImport } from '../sync/import-file.mjs'
+import { SYNC_BACKUP_PATH, SYNC_FORMAT_VERSION } from '../sync/defaults.mjs'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { isBindingId } from './secrets.mjs'
 import { firstSeedOf } from './first-seed.mjs'
@@ -85,12 +87,29 @@ export const REMOTE_ENDPOINTS = Object.freeze([
   'backupList',
   'backupExport',
   'backupImportPreview',
+  'backupImportApply',
+  'backupImportUndo',
   'backupVerifyVersion',
 ])
 
 const REMOTE_METHOD_DESCRIPTOR = '@deepseek-ai/dsh-typert-protocol/remote-methods'
 const CONFLICT_CHOICES = new Set(['local', 'remote', 'delete'])
 const ACTIONS = new Set(REMOTE_ENDPOINTS)
+const FILE_IMPORT_ACTIONS = new Set(['backupImportPreview', 'backupImportApply', 'backupImportUndo'])
+const FILE_IMPORT_FENCED_ACTIONS = new Set(['apply', 'undo', 'restore', 'restoreUndo', 'repairRemote', 'resumeFollow'])
+const SYNC_PROGRESS_PHASES = new Set(['first-import', 'offline', 'pending-local', 'install-failed', 'restart-pending', 'blocked', 'synced'])
+
+function projectSyncProgress(value, secrets) {
+  if (!isPlainObject(value) || !SYNC_PROGRESS_PHASES.has(value.phase)) return null
+  const revision = id => typeof id === 'string' && /^[A-Za-z0-9:._-]{1,160}$/u.test(id) ? redactText(id, secrets) : null
+  const code = typeof value.code === 'string' && /^[a-z][a-z0-9-]{0,63}$/u.test(value.code) ? redactText(value.code, secrets) : null
+  return {
+    phase: value.phase,
+    remoteRevision: revision(value.remoteRevision),
+    appliedRevision: revision(value.appliedRevision),
+    ...(code === null ? {} : { code }),
+  }
+}
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -168,7 +187,14 @@ export class DshSyncService extends ServiceBase {
     this.vaultModule = options.vaultModule ?? { available: false, reason: 'not-installed' }
     this.backupCaptureOptions = options.backupCaptureOptions ?? null
     this.backupScheduler = options.backupScheduler ?? null
-    this.dshVersion = options.dshVersion ?? null
+    this.dshVersion = options.dshVersion ?? this.desktop?.version ?? null
+    this.fileImport = createFileImport({
+      desktop: options.desktopPort,
+      stateDir: this.stateDir,
+      dshVersion: this.dshVersion,
+      selectedCategories: () => categoriesFromSettings(this.settings.get().categories),
+      runningHostProvider: this.runningHostProvider ?? this.runningHost,
+    })
     this.backupService = null
     this.backupServiceKey = ''
     this.roots = options.roots ?? null
@@ -277,8 +303,28 @@ export class DshSyncService extends ServiceBase {
     const submitted = extraSecrets.filter(value => typeof value === 'string' && value.length > 0)
     const values = await this.secretValues(submitted)
     try {
+      if (FILE_IMPORT_FENCED_ACTIONS.has(action)) {
+        const pending = await this.fileImportFence(action)
+        if (pending) return projectForAction(action, pending, values)
+      }
       const value = await operation()
-      return projectForAction(action, value, values)
+      // The local importer constructs its own bounded summaries and opaque tags.
+      if (FILE_IMPORT_ACTIONS.has(action)) return value
+      const projected = projectForAction(action, value, values)
+      if (action === 'backupStatus') return { ...projected, import: await this.fileImport.status() }
+      if (isPlainObject(projected)) {
+        const progress = projectSyncProgress(value?.syncProgress, values)
+        if (progress) projected.syncProgress = progress
+        const status = action === 'status' ? projected : action === 'updateSettings' ? projected.status : null
+        const sync = projectSyncProgress((action === 'status' ? value : value?.status)?.sync?.syncProgress, values)
+        if (sync && isPlainObject(status?.sync)) status.sync.syncProgress = sync
+        if (action === 'connect') {
+          if (typeof value?.connected === 'boolean') projected.connected = value.connected
+          if (value?.formatVersion === 1 || value?.formatVersion === SYNC_FORMAT_VERSION) projected.formatVersion = value.formatVersion
+          if (value?.formatVersion === SYNC_FORMAT_VERSION) projected.namespace = redactText(SYNC_BACKUP_PATH, values)
+        }
+      }
+      return projected
     } catch (error) {
       if (error?.isDSHRemoteError === true) {
         throw new RemoteError(
@@ -313,6 +359,12 @@ export class DshSyncService extends ServiceBase {
     return this.coordinator.coordinator
   }
 
+  async fileImportFence(action) {
+    const state = await this.fileImport.status()
+    if (!['pending', 'unknown'].includes(state.status)) return null
+    return { status: 'blocked', operation: action, code: 'file-import-pending', transaction: state.transaction }
+  }
+
   async syncStatus() {
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) return null
     try {
@@ -340,6 +392,7 @@ export class DshSyncService extends ServiceBase {
       let settings = this.settings.get()
       const decision = mountDecision({ profileName: this.desktop?.profile, platform: this.desktop?.platform })
       const secrets = await this.secrets.describe()
+      const fileImport = await this.fileImport.status()
       const sync = await this.syncStatus()
       if (isPlainObject(sync) && (sync.connectionChanged === true || sync.code === 'connection-changed')) {
         try {
@@ -414,7 +467,7 @@ export class DshSyncService extends ServiceBase {
           headGeneration: this.lastPreview?.observation?.headGeneration ?? null,
           observationId: this.lastPreviewId,
         },
-        transaction: sync?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false },
+        transaction: fileImport.transaction ?? sync?.transaction ?? { state: 'confirmed', reason: null, restartRequired: false },
       }
     })
   }
@@ -425,17 +478,9 @@ export class DshSyncService extends ServiceBase {
       const coordinator = this.coordinatorOrThrow('connect')
       const request = input === undefined ? {} : input
       if (!isPlainObject(request)) throw new RemoteError('DSHSYNC_INVALID_INPUT', 'connect input must be an object', {})
-      const payload = {}
-      if (request.pairWith !== undefined) {
-        if (!Array.isArray(request.pairWith) || request.pairWith.length === 0
-          || request.pairWith.some(id => typeof id !== 'string' || id.trim().length === 0)) {
-          throw new RemoteError('DSHSYNC_INVALID_INPUT', 'pairWith must be a non-empty array of locally retained device IDs', {})
-        }
-        payload.pairWith = request.pairWith.map(id => id.trim())
-      }
       let before = null
       try { before = await coordinator.status() } catch { before = null }
-      const result = await coordinator.connect(payload)
+      const result = await coordinator.connect({})
       const beforeVault = typeof before?.vaultId === 'string' ? before.vaultId : null
       const afterVault = typeof result?.vaultId === 'string' ? result.vaultId : null
       const bindingChanged = beforeVault !== null && afterVault !== null && beforeVault !== afterVault
@@ -539,7 +584,15 @@ export class DshSyncService extends ServiceBase {
       this.stateEpoch += 1
       this.markObservationConsumed()
       this.configureScheduler(settings)
-      return await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
+      try {
+        const synced = await coordinator.follow({ enabled, intervalMinutes, mode: settings.mode })
+        if (isPlainObject(synced) && typeof synced.enabled === 'boolean') {
+          return synced
+        }
+        return { ...(isPlainObject(synced) ? synced : {}), enabled, intervalMinutes, mode: settings.mode }
+      } catch {
+        return { enabled, intervalMinutes, mode: settings.mode }
+      }
     }))
   }
 
@@ -671,15 +724,15 @@ export class DshSyncService extends ServiceBase {
     }))
   }
 
-  /**
-   * Owner-only, explicit recovery of one durable pending/unknown operation.
-   * M6 owns every safety check (vault/device, head, peer version, journal); M7
-   * never retries an ambiguous write automatically and refuses to call recover
-   * when no operation is pending.
-   */
+  /** Recover the pending file import or online sync transaction at the owner's request. */
   async recover() {
     this.owner()
     return await this.serialize(() => this.run('recover', async () => {
+      if (await this.fileImportFence('recover')) {
+        const result = await this.fileImport.recover()
+        if (['applied', 'undone'].includes(result.status)) this.markObservationConsumed()
+        return { ...result, operation: 'recover' }
+      }
       const coordinator = this.coordinatorOrThrow('recover')
       if (typeof coordinator.recover !== 'function') {
         throw new RemoteError('DSHSYNC_ACTION_UNSUPPORTED', 'The coordinator does not support recover', {})
@@ -926,7 +979,7 @@ export class DshSyncService extends ServiceBase {
 
   async backupSetDirectory(input) {
     this.owner()
-    return await this.run('backupSetDirectory', async () => {
+    return await this.serialize(() => this.run('backupSetDirectory', async () => {
       const module = this.backupModuleOrThrow()
       if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
         throw new RemoteError('DSHSYNC_BACKUP_DIRECTORY_REQUIRED', 'Choose an absolute existing backup folder', {})
@@ -943,32 +996,32 @@ export class DshSyncService extends ServiceBase {
       this.resetBackupService()
       await this.armBackupTimer()
       return await this.backupStatusValue()
-    })
+    }))
   }
 
   async backupSavePassphrase(input) {
     this.owner()
-    return await this.run('backupSavePassphrase', async () => {
+    return await this.serialize(() => this.run('backupSavePassphrase', async () => {
       await this.secrets.saveBackupPassphrase(input)
       this.resetBackupService()
       await this.armBackupTimer()
       return await this.backupStatusValue()
-    }, [input?.passphrase])
+    }, [input?.passphrase]))
   }
 
   async backupForgetPassphrase() {
     this.owner()
-    return await this.run('backupForgetPassphrase', async () => {
+    return await this.serialize(() => this.run('backupForgetPassphrase', async () => {
       await this.secrets.forgetBackupPassphrase()
       this.resetBackupService()
       await this.armBackupTimer()
       return await this.backupStatusValue()
-    })
+    }))
   }
 
   async backupUpdateSettings(input) {
     this.owner()
-    return await this.run('backupUpdateSettings', async () => {
+    return await this.serialize(() => this.run('backupUpdateSettings', async () => {
       const service = await this.backupServiceOrThrow()
       if (!isPlainObject(input)) throw new RemoteError('DSHSYNC_BACKUP_SETTINGS_INVALID', 'backup settings must be an object', {})
       const patch = {}
@@ -976,12 +1029,12 @@ export class DshSyncService extends ServiceBase {
       await service.updateSettings(patch)
       await this.armBackupTimer()
       return await this.backupStatusValue()
-    })
+    }))
   }
 
   async backupNow() {
     this.owner()
-    return await this.run('backupNow', async () => {
+    return await this.serialize(() => this.run('backupNow', async () => {
       const service = await this.backupServiceOrThrow()
       if (typeof this.backupCaptureOptions !== 'function') throw new RemoteError('DSHSYNC_BACKUP_CAPTURE_UNAVAILABLE', 'Trusted local capture facts are unavailable', {})
       const captureOptions = await this.backupCaptureOptions()
@@ -1001,7 +1054,7 @@ export class DshSyncService extends ServiceBase {
       }
       const status = await this.backupStatusValue()
       return { ...status, run: summary }
-    })
+    }))
   }
 
   async backupList(input) {
@@ -1072,83 +1125,74 @@ export class DshSyncService extends ServiceBase {
 
   async backupImportPreview(input) {
     this.owner()
-    return await this.run('backupImportPreview', async () => {
-      const service = await this.backupServiceOrThrow()
-      if (!isPlainObject(input) || typeof input.path !== 'string' || !isAbsolute(input.path)) {
-        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'Enter the absolute path of an encrypted .dshbackup file', {})
+    return await this.serialize(() => this.run('backupImportPreview', async () => {
+      const format = backupImportFormat(input?.path)
+      let passphrase = input.passphrase
+      if (passphrase === undefined) {
+        passphrase = format === 'seal' ? await this.secrets.readPassphrase() : await this.secrets.readBackupPassphrase()
       }
-      if (!/\.dshbackup$/iu.test(input.path)) {
-        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The import file must use the .dshbackup sealed extension', {})
+      if (typeof passphrase !== 'string' || passphrase.length === 0 || Buffer.byteLength(passphrase) > 1024) {
+        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_PASSPHRASE_REQUIRED', `Enter the ${format === 'seal' ? 'seal' : 'backup'} passphrase`, {})
       }
-      let handle
-      let bytes
-      try {
-        handle = await open(input.path, constants.O_RDONLY | constants.O_NOFOLLOW)
-        const info = await handle.stat()
-        if (!info.isFile()) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup path is not a regular file', {})
-        if (info.size > 536_870_981) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_TOO_LARGE', 'The backup file exceeds the sealed envelope bound', {})
-        bytes = await handle.readFile()
-        if (bytes.length !== info.size) throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file changed while being read', {})
-      } catch (error) {
-        if (error?.isDSHRemoteError === true) throw error
-        throw new RemoteError('DSHSYNC_BACKUP_IMPORT_INVALID', 'The backup file cannot be opened as a regular no-follow file', {})
-      } finally {
-        await handle?.close?.().catch(() => {})
-      }
-      const result = await service.validateImport(bytes)
-      const source = result?.preview?.source
-      const preview = isPlainObject(result?.preview)
-        ? {
-          source: typeof source === 'string' ? source : (isPlainObject(source) && typeof source.kind === 'string' ? source.kind : null),
-          schema: result.preview.schema ?? null,
-          itemCount: result.preview.itemCount ?? 0,
-          fileCount: result.preview.fileCount ?? 0,
-          entriesCount: Array.isArray(result.preview.entries) ? result.preview.entries.length : 0,
-        }
-        : null
-      return {
-        ok: result?.ok === true,
-        code: typeof result?.code === 'string' ? result.code : null,
-        issues: Array.isArray(result?.issues) ? result.issues.filter(issue => typeof issue === 'string').slice(0, 20) : [],
-        preview,
-        applyPlan: null,
-      }
-    })
+      return await this.fileImport.preview({ path: input.path, passphrase, format })
+    }, [input?.passphrase]))
+  }
+
+  async backupImportApply(input) {
+    this.owner()
+    return await this.serialize(() => this.run('backupImportApply', async () => {
+      const tag = nonEmptyString(input?.confirmationTag, 'DSHSYNC_CONFIRMATION_REQUIRED', 'confirmationTag')
+      const result = await this.fileImport.apply(tag)
+      if (['applied', 'pending', 'unknown'].includes(result.status)) this.markObservationConsumed()
+      return result
+    }))
+  }
+
+  async backupImportUndo(input) {
+    this.owner()
+    return await this.serialize(() => this.run('backupImportUndo', async () => {
+      const tag = nonEmptyString(input?.undoTag, 'DSHSYNC_UNDO_UNAVAILABLE', 'undoTag')
+      const result = await this.fileImport.undo(tag)
+      if (['undone', 'pending', 'unknown'].includes(result.status)) this.markObservationConsumed()
+      return result
+    }))
   }
 
   async backupTick() {
-    if (this.backupModule?.available !== true) return { ran: false, reason: 'backup-unavailable' }
-    try {
-      const service = await this.backupServiceOrThrow()
-      const directory = this.settings.get().backupDirectory
-      // Read the folder settings for this tick: the service instance caches
-      // its own copy, so another desktop process enabling or disabling
-      // backups would otherwise never be observed.
-      let settings = null
-      if (typeof directory === 'string' && directory.length > 0) {
-        try { settings = await this.backupModule.module.readBackupSettings(directory) } catch { settings = null }
+    return await this.serialize(async () => {
+      if (this.backupModule?.available !== true) return { ran: false, reason: 'backup-unavailable' }
+      try {
+        const service = await this.backupServiceOrThrow()
+        const directory = this.settings.get().backupDirectory
+        // Read the folder settings for this tick: the service instance caches
+        // its own copy, so another desktop process enabling or disabling
+        // backups would otherwise never be observed.
+        let settings = null
+        if (typeof directory === 'string' && directory.length > 0) {
+          try { settings = await this.backupModule.module.readBackupSettings(directory) } catch { settings = null }
+        }
+        const effective = isPlainObject(settings) ? settings : (isPlainObject(service.settings) ? service.settings : null)
+        if (effective?.enabled !== true) return { ran: false, reason: 'disabled' }
+        if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
+        const captureOptions = await this.backupCaptureOptions()
+        const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
+        if (result?.ran !== true) {
+          const reason = typeof result?.reason === 'string' ? result.reason : 'not-due'
+          const cadence = isPlainObject(result?.cadence)
+            ? {
+              status: ['ok', 'empty', 'inconclusive'].includes(result.cadence.status) ? result.cadence.status : 'inconclusive',
+              scanned: Number.isSafeInteger(result.cadence.scanned) ? result.cadence.scanned : null,
+              total: Number.isSafeInteger(result.cadence.total) ? result.cadence.total : null,
+              limit: Number.isSafeInteger(result.cadence.limit) ? result.cadence.limit : null,
+            }
+            : null
+          return { ran: false, reason, ...(reason === 'classification-inconclusive' ? { verificationRequired: true, nextDueAt: null } : {}), ...(cadence === null ? {} : { cadence }) }
+        }
+        return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: this.deadlineIso(result.nextDueAt) }
+      } catch {
+        return { ran: false, reason: 'backup-failed' }
       }
-      const effective = isPlainObject(settings) ? settings : (isPlainObject(service.settings) ? service.settings : null)
-      if (effective?.enabled !== true) return { ran: false, reason: 'disabled' }
-      if (typeof this.backupCaptureOptions !== 'function') return { ran: false, reason: 'capture-unavailable' }
-      const captureOptions = await this.backupCaptureOptions()
-      const result = await service.runScheduledBackup({ captureOptions, now: new Date() })
-      if (result?.ran !== true) {
-        const reason = typeof result?.reason === 'string' ? result.reason : 'not-due'
-        const cadence = isPlainObject(result?.cadence)
-          ? {
-            status: ['ok', 'empty', 'inconclusive'].includes(result.cadence.status) ? result.cadence.status : 'inconclusive',
-            scanned: Number.isSafeInteger(result.cadence.scanned) ? result.cadence.scanned : null,
-            total: Number.isSafeInteger(result.cadence.total) ? result.cadence.total : null,
-            limit: Number.isSafeInteger(result.cadence.limit) ? result.cadence.limit : null,
-          }
-          : null
-        return { ran: false, reason, ...(reason === 'classification-inconclusive' ? { verificationRequired: true, nextDueAt: null } : {}), ...(cadence === null ? {} : { cadence }) }
-      }
-      return { ran: true, id: typeof result.version?.id === 'string' ? result.version.id : null, nextDueAt: this.deadlineIso(result.nextDueAt) }
-    } catch {
-      return { ran: false, reason: 'backup-failed' }
-    }
+    })
   }
 
   async devices() {
@@ -1282,6 +1326,8 @@ export class DshSyncService extends ServiceBase {
   }
 
   async pollOnce() {
+    const pendingImport = await this.fileImportFence('auto')
+    if (pendingImport) return pendingImport
     if (this.coordinator?.available !== true || this.coordinator?.coordinator == null) {
       const result = { status: 'blocked', code: 'coordinator-unavailable', message: 'The sync coordinator is unavailable' }
       await this.recordOutcome(result)

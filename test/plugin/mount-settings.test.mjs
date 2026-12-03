@@ -162,7 +162,7 @@ test('a settings change or a writing tick marks the open preview stale and refus
     coordinator: { available: true, reason: null, coordinator },
   })
   await service.preview({ silent: true })
-  await settings.update({ mode: 'bidirectional' })
+  await settings.update({ mode: 'follow-server' })
   await service.pollScheduled()
   await assert.rejects(
     () => service.apply({ revision: 'rev-stale', choices: [], seed: false }),
@@ -273,7 +273,7 @@ test('a settings change or a writing tick marks the open preview stale and refus
     coordinator: { available: true, reason: null, coordinator },
   })
   await service.preview({ silent: true })
-  await settings.update({ mode: 'bidirectional' })
+  await settings.update({ mode: 'follow-server' })
   await service.pollScheduled()
   await assert.rejects(
     () => service.apply({ revision: 'rev-stale', choices: [], seed: false }),

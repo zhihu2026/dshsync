@@ -6,6 +6,7 @@ import { createServer, request } from 'node:http'
 import { createWebDavTransport, createVaultStore, createPeerRegistry } from '../../src/vault/index.mjs'
 import { createSyncEngine } from '../../src/sync/engine.mjs'
 import { createSyncCoordinator } from '../../src/sync/index.mjs'
+import { publicationInspector } from '../../src/sync/defaults.mjs'
 import { createInitialState, createMemoryStateStore } from '../../src/sync/state.mjs'
 import { createSettingsPort } from '../../src/plugin/index.mjs'
 import { setupWorld, DEVICE_A, DEVICE_B, PLAN_PORT, SNAPSHOT_PORT, DOCUMENTS_PORT } from '../sync/helpers/world.mjs'
@@ -73,8 +74,7 @@ function collect(tree) {
 
 function coordinatorStatus(overrides = {}) {
   return {
-    vaultId: 'vault-1', deviceId: 'device-local', connected: true, paired: true, mode: 'follow-server',
-    devices: [], upgradeFirst: false,
+    vaultId: 'vault-1', deviceId: 'device-local', connected: true, mode: 'follow-server',
     version: { local: '0.2.2-rc.5', remote: null, comparison: null, equal: false, lowerDevice: null },
     remote: { valid: true, headGeneration: 'hg-1' },
     transaction: { state: 'confirmed', reason: null, restartRequired: false },
@@ -138,15 +138,13 @@ function makeCoordinator() {
     async automaticTick() { state.calls.push(['automaticTick']); return state.tick ?? { status: 'noop' } },
     async connect(input) {
       state.calls.push(['connect', input])
-      const result = { paired: true, ...(state.connectResult ?? {}), deviceId: 'device-local', vaultId: state.connectResult?.vaultId ?? 'vault-1' }
-      if (result.paired === false) {
-        state.status = { ...state.status, paired: false }
-        return result
-      }
-      if (state.status.vaultId !== result.vaultId) {
-        state.status = coordinatorStatus({ vaultId: result.vaultId, deviceId: result.deviceId, paired: true, undoAvailable: false, undoRevision: null, restoreAvailable: false, restoreRevision: null })
+      const result = { status: 'connected', ...(state.connectResult ?? {}), deviceId: 'device-local', vaultId: state.connectResult?.vaultId ?? 'vault-1' }
+      if (result.status !== 'connected') {
+        state.status = { ...state.status, connected: false }
+      } else if (state.status.vaultId !== result.vaultId) {
+        state.status = coordinatorStatus({ vaultId: result.vaultId, deviceId: result.deviceId })
       } else {
-        state.status = { ...state.status, paired: true, deviceId: result.deviceId }
+        state.status = { ...state.status, connected: true, deviceId: result.deviceId }
       }
       return result
     },
@@ -255,13 +253,11 @@ test('the native page confirms existing-server adoption through the real project
   const { Page } = loadPlugin().__test
   const tree = Page({ t: key => key, controller })
   const nodes = collect(tree)
-  const switches = nodes.filter(node => node.type === 'Switch')
-  assert.ok(switches.some(node => node.props.label === 'firstAdoption'), 'the adoption switch has its own accessible label')
-  assert.equal(switches.some(node => node.props.label === 'seed'), false, 'no seed switch for a server-first adoption')
-  assert.ok(switches.some(node => node.props.label === 'firstAdoption'))
-
-  controller.setSeed(true)
-  await controller.apply()
+  const adoption = nodes.find(node => node.type === 'Button' && node.props.children === 'firstAdoption')
+  assert.ok(adoption)
+  assert.equal(nodes.some(node => node.type === 'Button' && node.props.children === 'seed'), false)
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false)
+  await nativeClickNode({ controller }, adoption, 'firstAdoption')
   const apply = coordinator.state.calls.find(([method]) => method === 'apply')
   assert.equal(apply[1].confirmFirstPull, true)
   assert.equal(apply[1].seed, false)
@@ -284,10 +280,8 @@ test('category rejoin uses the same explicit first-pull confirmation and label',
   await controller.load()
   const { Page } = loadPlugin().__test
   const tree = Page({ t: key => key, controller })
-  const switches = collect(tree).filter(node => node.type === 'Switch')
-  assert.ok(switches.some(node => node.props.label === 'firstAdoption'))
-  controller.setSeed(true)
-  await controller.apply()
+  const adoption = collect(tree).find(node => node.type === 'Button' && node.props.children === 'firstAdoption')
+  await nativeClickNode({ controller }, adoption, 'firstAdoption')
   const apply = coordinator.state.calls.find(([method]) => method === 'apply')
   assert.equal(apply[1].confirmFirstPull, true)
 })
@@ -355,10 +349,8 @@ test('a noop adoption with identical contents is explicitly confirmable', async 
   await controller.load()
   const { Page } = loadPlugin().__test
   const tree = Page({ t: key => key, controller })
-  const applyButton = collect(tree).find(node => node.type === 'Button' && node.props.children === 'apply')
-  assert.equal(applyButton.props.disabled, false, 'a confirmable noop adoption enables Apply')
-  controller.setSeed(true)
-  await controller.apply()
+  const applyButton = collect(tree).find(node => node.type === 'Button' && node.props.children === 'firstAdoption')
+  await nativeClickNode({ controller }, applyButton, 'firstAdoption')
   const apply = coordinator.state.calls.find(([method]) => method === 'apply')
   assert.equal(apply[1].confirmFirstPull, true)
   assert.equal(apply[1].seed, false)
@@ -373,12 +365,13 @@ test('an empty follow-wait with a noop plan stays non-actionable', async () => {
     confirmation: { required: false, kind: 'waiting-for-initial-snapshot', waitingForInitialSnapshot: true, seedRequired: false, firstPullConfirmationRequired: false },
     firstSeed: { code: 'first-seed-requires-bidirectional', serverEmpty: true, configuredMode: 'follow-server', requiredMode: 'bidirectional', modeChangeRequired: true, seedAllowed: false },
   }
-  const { service } = await makeService(coordinator)
+  const { service, settings } = await makeService(coordinator)
+  await settings.update({ mode: 'follow-server' })
   const controller = makeController(service)
   await controller.load()
   const { Page } = loadPlugin().__test
-  const applyButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'apply')
-  assert.equal(applyButton.props.disabled, true, 'the waiting noop is not an actionable adoption')
+  const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
+  assert.equal(buttons.some(node => ['apply', 'firstAdoption', 'seed'].includes(node.props.children)), false)
   await controller.apply()
   assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false)
 })
@@ -417,14 +410,12 @@ test('resolving a category conflict returns a second confirmation bound to the r
   const controller = makeController(service)
   await controller.load()
   controller.selectConflict('file:other.md', 'remote')
-  controller.setSeed(true)
   await controller.apply()
   const preview = controller.getSnapshot().preview
   assert.equal(preview.confirmation.firstPullConfirmationRequired, true, 'the resolved confirmation replaces the unresolved preview')
   assert.equal(preview.plan.status, 'ready')
   assert.equal(controller.getSnapshot().resolvedChoices.length, 1)
-  controller.setSeed(true)
-  await controller.apply()
+  await controller.apply({ firstUse: 'confirmFirstPull' })
   const second = coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)
   assert.equal(second[1].revision, 'rev-conflict', 'the coordinator boundary stays the original observation revision')
   assert.notEqual(second[1].revision, 'rev-resolved', 'the resolved display plan revision is never sent')
@@ -486,8 +477,7 @@ test('first Apply exposes ordinary undo immediately even when old status said un
   const controller = makeController(service)
   await controller.load()
   coordinator.state.apply = { status: 'applied', transaction: null, undoRevision: 'undo-first', changed: { applied: 1 }, replacement: { local: 1, remote: 0 } }
-  controller.setSeed(true)
-  await controller.apply()
+  await controller.apply({ firstUse: 'confirmFirstPull' })
   const snapshot = controller.getSnapshot()
   assert.equal(snapshot.data.undoRevision, 'undo-first')
   assert.equal(snapshot.data.sync.undoAvailable, true, 'the fresh ordinary receipt is authoritative')
@@ -529,7 +519,6 @@ test('a writing automatic tick invalidates the open page preview and allows a fr
   assert.equal(snapshot.preview, null, 'refresh consumes the authoritative invalidation')
   assert.equal(snapshot.consentKey, null)
   assert.deepEqual(snapshot.conflicts, {})
-  assert.equal(snapshot.seed, false)
   const { Page } = loadPlugin().__test
   const applyButton = collect(Page({ t: key => key, controller })).find(node => node.type === 'Button' && node.props.children === 'apply')
   assert.equal(applyButton.props.disabled, true)
@@ -539,25 +528,32 @@ test('a writing automatic tick invalidates the open page preview and allows a fr
   assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
 })
 
-test('a stale/reconnect Apply rejection clears preview and consent before any M6 apply', async () => {
+test('expired first-import consent loads new impact and requires a new click', async () => {
   const coordinator = makeCoordinator()
   const { service } = await makeService(coordinator)
-  const controller = makeController(service)
-  await controller.load()
-  controller.setSeed(true)
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  const old = slot.controller.getSnapshot().preview
   service.invalidatePreview()
-  await controller.apply()
-  const snapshot = controller.getSnapshot()
-  assert.equal(snapshot.preview, null)
-  assert.equal(snapshot.consentKey, null)
-  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false, 'M7 refused before M6 apply')
-  assert.equal(snapshot.notice.kind, 'stale')
+  coordinator.state.preview = {
+    ...coordinator.state.preview,
+    plan: { ...old.plan, revision: 'rev-new-impact', summary: { overwritesLocal: 3, deleteLocal: 2 } },
+    observation: { ...old.observation, planRevision: 'rev-new-impact' },
+  }
+  await nativeClick(slot, 'firstAdoption')
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false, 'expired authorization never reaches M6')
+  assert.notDeepEqual(slot.controller.getSnapshot().preview.observationId, old.observationId)
+  assert.ok(slot.nodes().some(node => node.props.children === 'Replace 1, remove 2 within the selected scope.'))
+  assert.equal(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('apply')), false)
+  await nativeClick(slot, 'firstAdoption')
+  assert.equal(coordinator.state.calls.find(([method]) => method === 'apply')[1].revision, 'rev-new-impact')
 })
 
-test('a binding edit or successful pairing clears both action receipts immediately', async () => {
+test('saving a different binding disarms both action receipts immediately', async () => {
   const coordinator = makeCoordinator()
   coordinator.state.status = coordinatorStatus({ undoRevision: 'undo-current', undoAvailable: true, restoreAvailable: true, restoreRevision: 'restore-current' })
   const { service, settings, secrets } = await makeService(coordinator)
+  await secrets.savePassphrase({ passphrase: 'synthetic test seal phrase' })
   await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: 'dav-draft-u2jv70' })
   await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-current' })
   const controller = makeController(service)
@@ -575,9 +571,8 @@ test('a binding edit or successful pairing clears both action receipts immediate
   assert.equal(buttons.find(node => node.props.children === 'undo').props.disabled, true)
   assert.equal(buttons.find(node => node.props.children === 'restoreUndo').props.disabled, true)
 
-  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-2' }
-  controller.setDraft('pairWith', 'device-peer')
-  await controller.pairDevice()
+  coordinator.state.connectResult = { vaultId: 'vault-2' }
+  await controller.connect()
   assert.equal(controller.getSnapshot().data.undoRevision, null)
   assert.equal(controller.getSnapshot().data.sync.undoAvailable, false)
   assert.equal(controller.getSnapshot().data.lastRestore, null)
@@ -633,16 +628,18 @@ test('a successful Restore consumes the preview; a stale Restore clears it for a
   assert.equal(Object.hasOwn(lastPreview[1], 'expectedHeadGeneration'), false)
 })
 
-test('same-binding Pair retains both independent receipts after its automatic refresh; changed binding clears', async () => {
+test('same-binding Connect retains both independent receipts and switching the space clears them', async () => {
   const coordinator = makeCoordinator()
   coordinator.state.status = coordinatorStatus({ undoRevision: 'undo-current', undoAvailable: true, restoreAvailable: true, restoreRevision: 'restore-current' })
-  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-1' }
-  const { service, settings } = await makeService(coordinator)
+  const { service, settings, secrets } = await makeService(coordinator)
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'owner', password: 'synthetic webdav password' })
+  await secrets.savePassphrase({ passphrase: 'synthetic test seal phrase' })
   await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-current' })
   const controller = makeController(service)
   await controller.load()
-  controller.setDraft('pairWith', 'device-peer')
-  await controller.pairDevice()
+  await controller.connect()
+  assert.deepEqual(coordinator.state.calls.find(([method]) => method === 'connect'), ['connect', {}])
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false)
   const { Page } = loadPlugin().__test
   const buttons = collect(Page({ t: key => key, controller })).filter(node => node.type === 'Button')
   assert.equal(controller.getSnapshot().data.sync.undoRevision, 'undo-current')
@@ -650,9 +647,8 @@ test('same-binding Pair retains both independent receipts after its automatic re
   assert.equal(buttons.find(node => node.props.children === 'undo').props.disabled, false)
   assert.equal(buttons.find(node => node.props.children === 'restoreUndo').props.disabled, false)
 
-  coordinator.state.connectResult = { paired: true, deviceId: 'device-local', vaultId: 'vault-2' }
-  controller.setDraft('pairWith', 'device-peer')
-  await controller.pairDevice()
+  coordinator.state.connectResult = { vaultId: 'vault-2' }
+  await controller.connect()
   assert.equal(controller.getSnapshot().data.sync.undoAvailable, false)
   assert.equal(controller.getSnapshot().data.sync.restoreAvailable, false)
   assert.equal(controller.getSnapshot().data.lastRestore, null)
@@ -711,10 +707,9 @@ test('a pending Apply disarms the preview but preserves the recovery transaction
   const controller = makeController(service)
   await controller.load()
   await controller.preview({ silent: false })
-  controller.setSeed(true)
   coordinator.state.apply = { status: 'pending', code: 'restart-pending', transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } }
   coordinator.state.status = coordinatorStatus({ transaction: { state: 'pending', reason: 'restart-pending', restartRequired: true } })
-  await controller.apply()
+  await controller.apply({ firstUse: 'confirmFirstPull' })
   await controller.refreshStatus()
   assert.equal(controller.getSnapshot().preview, null)
   assert.equal(controller.getSnapshot().data.transaction.state, 'pending')
@@ -742,19 +737,19 @@ test('a consuming Repair disarms the preview after quarantine', async () => {
   assert.equal(restore.props.disabled, true)
 })
 
-test('an unconfirmed Pair clears the page and keeps the failure notice', async () => {
+test('a blocked connection clears the old observation and keeps the refusal notice', async () => {
   const coordinator = makeCoordinator()
-  coordinator.state.connectResult = { paired: false, code: 'peer-unregistered', vaultId: 'vault-1' }
-  const { service } = await makeService(coordinator)
+  coordinator.state.connectResult = { status: 'blocked', code: 'connection-unavailable' }
+  const { service, secrets } = await makeService(coordinator)
+  await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'owner', password: 'synthetic webdav password' })
+  await secrets.savePassphrase({ passphrase: 'synthetic test seal phrase' })
   const controller = makeController(service)
   await controller.load()
-  await controller.preview({ silent: false })
-  controller.setDraft('pairWith', 'device-unknown')
-  await controller.pairDevice()
-  assert.equal(controller.getSnapshot().preview, null, 'an unconfirmed Pair can still discard the observation')
-  assert.equal(controller.getSnapshot().data.sync.paired, false)
+  await controller.connect()
+  assert.equal(controller.getSnapshot().preview, null)
+  assert.equal(controller.getSnapshot().data.sync.connected, false)
   assert.equal(controller.getSnapshot().notice.kind, 'error')
-  assert.match(controller.getSnapshot().notice.message, /peer-unregistered/)
+  assert.match(controller.getSnapshot().notice.message, /connection-unavailable/)
 })
 
 test('saving or forgetting the passphrase immediately disarms the plan and consent', async () => {
@@ -763,45 +758,39 @@ test('saving or forgetting the passphrase immediately disarms the plan and conse
   const controller = makeController(service)
   await controller.load()
   await controller.preview({ silent: false })
-  controller.setSeed(true)
   controller.setDraft('passphrase', 'pass-draft-w8lq3m')
   await controller.savePassphrase()
   assert.equal(controller.getSnapshot().preview, null)
   assert.equal(controller.getSnapshot().consentKey, null)
 
   await controller.preview({ silent: false })
-  controller.setSeed(true)
   await controller.forgetPassphrase()
   assert.equal(controller.getSnapshot().preview, null)
   assert.equal(controller.getSnapshot().consentKey, null)
   assert.equal((await service.status()).preview.valid, false)
 })
 
-test('the page names the lower version peer instead of this device', async () => {
-  const { Page } = loadPlugin().__test
-  const cases = [
-    { name: 'local is lower', lower: 'local', comparison: -1, expectKey: 'upgradeSelfRow', absentKey: 'upgradePeerRow', devices: [{ id: 'device-local', name: 'This Mac', version: '0.2.2-rc.4', current: true, upgradeRequired: false, trusted: true }, { id: 'device-peer', name: 'Peer Mac', version: '0.2.2-rc.5', current: false, upgradeRequired: true, trusted: true }] },
-    { name: 'peer is lower', lower: 'remote', comparison: 1, expectKey: 'upgradePeerRow', absentKey: 'upgradeSelfRow', devices: [{ id: 'device-local', name: 'This Mac', version: '0.2.2-rc.5', current: true, upgradeRequired: false, trusted: true }, { id: 'device-peer', name: 'Peer Mac', version: '0.2.2-rc.4', current: false, upgradeRequired: true, trusted: true }] },
-    { name: 'equal precedence identity difference', lower: 'remote', comparison: 0, equal: false, expectKey: 'versionUnknown', absentKey: 'upgradePeerRow', devices: [{ id: 'device-local', name: 'This Mac', version: '0.2.2-rc.5', current: true, upgradeRequired: false, trusted: true }, { id: 'device-peer', name: 'Peer Mac', version: '0.2.2-rc.5-internal', current: false, upgradeRequired: true, trusted: true }] },
-    { name: 'untrusted peer is never named', lower: 'remote', comparison: 1, expectKey: 'versionUnknown', absentKey: 'upgradePeerRow', devices: [{ id: 'device-local', name: 'This Mac', version: '0.2.2-rc.5', current: true, upgradeRequired: false, trusted: true }, { id: 'device-peer', name: 'Peer Mac', version: '0.2.2-rc.4', current: false, upgradeRequired: true, trusted: false }] },
-  ]
-  for (const entry of cases) {
-    const coordinator = makeCoordinator()
-    coordinator.state.status = coordinatorStatus({
-      devices: entry.devices, upgradeFirst: true,
-      version: { local: entry.devices[0].version, remote: entry.devices[1].version, comparison: entry.comparison, equal: entry.equal ?? (entry.comparison !== 0), lowerDevice: entry.lower },
-    })
-    const { service } = await makeService(coordinator)
-    const controller = makeController(service)
-    await controller.load()
-    const text = JSON.stringify(Page({ t: key => key, controller }))
-    assert.ok(text.includes(entry.expectKey), `${entry.name}: shows ${entry.expectKey}`)
-    assert.equal(text.includes(entry.absentKey), false, `${entry.name}: must not show ${entry.absentKey}`)
-    assert.equal(text.includes('upgradeFirst'), false, `${entry.name}: never names this device via the old string`)
-  }
+test('the owner projects first-import progress to the registered Desktop page', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status.syncProgress = { phase: 'first-import', remoteRevision: 'remote-r1', appliedRevision: null }
+  const { service } = await makeService(coordinator)
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  assert.ok(slot.nodes().some(node => node.props.children === 'First import pending'))
+  assert.ok(slot.nodes().some(node => node.props.children === 'Server remote-r1 · Applied on this device unknown'))
 })
 
-test('a saved connection still says the seal passphrase and pairing are needed', async () => {
+test('archive version compatibility is shown using the local and archive versions alone', async () => {
+  const coordinator = makeCoordinator()
+  coordinator.state.status = coordinatorStatus({ version: { local: '0.2.2-rc.4', remote: '0.2.2-rc.5', equal: false } })
+  const { service } = await makeService(coordinator)
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  assert.ok(slot.nodes().some(node => typeof node.props.children === 'string'
+    && node.props.children.includes('DSH version (0.2.2-rc.4)') && node.props.children.includes('archive version (0.2.2-rc.5)')))
+})
+
+test('a saved connection offers a prompt for its missing seal passphrase', async () => {
   const coordinator = makeCoordinator()
   const { service, secrets } = await makeService(coordinator)
   await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', collection: 'dsh备份', username: 'alice', password: 'dav-password-value' })
@@ -814,18 +803,22 @@ test('a saved connection still says the seal passphrase and pairing are needed',
   assert.equal(await secrets.describe().then(value => value.passphrase.configured), false)
 })
 
-test('the next-steps hint disappears once the passphrase is saved and a device is paired', async () => {
+test('saving the missing passphrase enables Connect without publishing or importing', async () => {
   const coordinator = makeCoordinator()
-  coordinator.state.status = coordinatorStatus({ paired: true })
   const { service } = await makeService(coordinator)
   await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', collection: 'dsh备份', username: 'alice', password: 'dav-password-value' })
-  await service.savePassphrase({ passphrase: 'seal-passphrase-value' })
-  const controller = makeController(service)
-  await controller.load()
-  const { Page } = loadPlugin().__test
-  const nodes = collect(Page({ t: key => key, controller }))
-  const hints = nodes.filter(node => node.type === 'p' && node.props.children === 'connectionNextSteps')
-  assert.equal(hints.length, 0, 'a fully set up connection needs no further step')
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  const connect = () => slot.nodes().find(node => node.type === 'Button' && node.props.children === slot.t('connectSync'))
+  assert.equal(connect().props.disabled, true)
+  nativeInput(slot, 'passphrase', 'seal-passphrase-value')
+  await nativeClick(slot, 'savePassphrase')
+  assert.equal(connect().props.disabled, false)
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'connect'), false)
+  await nativeClick(slot, 'connectSync')
+  assert.deepEqual(coordinator.state.calls.find(([method]) => method === 'connect'), ['connect', {}])
+  assert.equal(coordinator.state.calls.some(([method]) => method === 'apply'), false)
+  assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('firstAdoption')))
 })
 
 
@@ -844,7 +837,6 @@ test('a failed folder creation reconciles the committed connection without Refre
   const controller = makeController(service)
   await controller.load()
   await controller.preview({ silent: false })
-  controller.setSeed(true)
   assert.ok(controller.getSnapshot().preview)
   assert.equal(controller.getSnapshot().data.sync.undoAvailable, true)
   controller.setDraft('baseUrl', `${origin}/owned`)
@@ -983,10 +975,7 @@ test('registered slot previews and applies first-pull consent after either chang
       assert.notEqual(preview.consentKey, null, 'the new preview has a usable consent binding')
       assert.notEqual(preview.notice?.kind, 'error')
       assert.equal(slot.controller.repairBindingOf(), null)
-      const firstPull = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-      assert.ok(firstPull)
-      firstPull.props.onChange(true)
-      await nativeClick(slot, 'apply')
+      await nativeClick(slot, 'firstAdoption')
       const applied = coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)
       assert.equal(applied[1].revision, 'rev-adopt')
       assert.equal(applied[1].confirmFirstPull, true)
@@ -1126,10 +1115,7 @@ test('registered slot clears receipts for different bindings with identical reda
   assert.equal(after.data.sync.restoreAvailable, false)
   assert.equal(after.data.sync.remote, null)
   await nativeClick(slot, 'preview')
-  const firstPull = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-  assert.ok(firstPull)
-  firstPull.props.onChange(true)
-  await nativeClick(slot, 'apply')
+  await nativeClick(slot, 'firstAdoption')
   assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').at(-1)[1].confirmFirstPull, true)
   assert.equal(JSON.stringify(slot.outbound).includes(firstSecret), false)
   assert.equal(JSON.stringify(slot.outbound).includes(nextSecret), false)
@@ -1383,10 +1369,7 @@ test('registered slot applies a real server-backed first pull after changing the
       await nativeClick(slot, 'preview')
       assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
       assert.notEqual(slot.controller.getSnapshot().consentKey, null)
-      const consent = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-      assert.ok(consent)
-      consent.props.onChange(true)
-      await nativeClick(slot, 'apply')
+      await nativeClick(slot, 'firstAdoption')
       const capture = world.desktops[DEVICE_B].capture()
       assert.ok(capture.items.some(item => item.key === file.item.key))
       assert.deepEqual(capture.blobs.get(file.item.value.contentDigest), file.blob)
@@ -1927,23 +1910,21 @@ async function seedNativeServer(world, content) {
   world.server.seedCollection('/shared')
   const baseUrl = new URL('/shared', world.server.url).href
   const transport = createWebDavTransport({ baseUrl })
-  const stores = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createVaultStore({ transport, vaultId: world.vaultId, deviceId })]))
-  const peers = Object.fromEntries([DEVICE_A, DEVICE_B].map(deviceId => [deviceId, createPeerRegistry({ store: stores[deviceId], passphrase: world.passphrase, pairedDeviceIds: world.paired })]))
-  for (const deviceId of [DEVICE_A, DEVICE_B]) {
-    await peers[deviceId].register({ identity: { deviceId }, version: 1, dshVersion: '0.2.2-rc.5', displayName: deviceId })
-  }
+  const inspectPublication = publicationInspector({ documents: DOCUMENTS_PORT, snapshots: SNAPSHOT_PORT, passphraseProvider: () => world.passphrase })
+  const store = createVaultStore({ transport, vaultId: world.vaultId, deviceId: DEVICE_A, formatVersion: 2, inspectPublication })
+  await store.ensureNamespace()
   const engine = createSyncEngine({
-    plan: PLAN_PORT, store: stores[DEVICE_A], peers: peers[DEVICE_A], snapshots: SNAPSHOT_PORT,
+    plan: PLAN_PORT, store, snapshots: SNAPSHOT_PORT,
     documents: DOCUMENTS_PORT, desktop: world.desktops[DEVICE_A], stateStore: world.states[DEVICE_A],
     deviceId: DEVICE_A, vaultId: world.vaultId, dshVersion: '0.2.2-rc.5', passphraseProvider: async () => world.passphrase,
-    peerRecordVersion: 1, now: world.clock,
+    now: world.clock,
   })
   const marker = fileItem('instruction', 'agents-home', 'AGENTS.md', content)
   world.desktops[DEVICE_A].setItem(marker.item, marker.blob)
   await engine.configure({ mode: 'bidirectional' })
   const seeded = await engine.syncNow({ seed: true })
   assert.equal(seeded.status, 'applied', JSON.stringify(seeded))
-  return { baseUrl, marker, store: stores[DEVICE_A] }
+  return { baseUrl, marker, store }
 }
 
 async function makeNativeRealCoordinator(t) {
@@ -1964,27 +1945,127 @@ async function makeNativeRealCoordinator(t) {
   service.coordinator = { available: true, reason: null, coordinator }
   await service.savePassphrase({ passphrase: firstWorld.passphrase })
   await service.saveWebDav({ baseUrl: firstServer.baseUrl, username: 'owner', password: 'synthetic-fixture', vaultId: firstWorld.vaultId })
-  const paired = await service.connect({ pairWith: [DEVICE_A, DEVICE_B] })
-  assert.equal(paired.paired, true)
+  const connected = await service.connect({})
+  assert.equal(connected.deviceId, DEVICE_B)
   return { service, coordinator, desktop, firstWorld, secondWorld, firstServer, secondServer }
+}
+
+async function republishNativeBackup({ firstServer: { store }, firstWorld: { passphrase } }) {
+  const { head, revisionToken } = await store.readHead()
+  const { bytes } = await store.readRevision(head.revision)
+  const { snapshot } = await DOCUMENTS_PORT.decode(await SNAPSHOT_PORT.unpack(bytes, passphrase))
+  const entries = await DOCUMENTS_PORT.encode({
+    items: snapshot.items, previous: snapshot, replica: snapshot.replica, categories: snapshot.categories,
+    publication: { ...snapshot.publication, parentRevision: head.revision },
+  })
+  const sealedBytes = await SNAPSHOT_PORT.pack(entries, passphrase)
+  const published = await store.publish({ sealedBytes, deviceId: DEVICE_A, expectedEtag: revisionToken })
+  assert.equal(published.status, 'applied', JSON.stringify(published))
 }
 
 function nativeSavedConnectionBanner(slot) {
   return slot.nodes().find(node => node.type === 'p' && typeof node.props.children === 'string' && node.props.children.startsWith('Password bound to '))?.props.children
 }
 
-async function nativeSaveAndPair(slot, serverUrl) {
+async function nativeSaveAndConnect(slot, serverUrl) {
   nativeInput(slot, 'baseUrl', serverUrl)
   nativeInput(slot, 'collection', 'shared')
   nativeInput(slot, 'username', 'owner')
   nativeInput(slot, 'password', 'synthetic-fixture')
   await nativeClick(slot, 'saveConnection')
   assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
-  nativeInput(slot, 'pairWith', DEVICE_A)
-  await nativeClick(slot, 'pair')
+  const reconnect = slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('reconnectSync'))
+  await nativeClick(slot, reconnect ? 'reconnectSync' : 'connectSync')
   assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
-  assert.equal(slot.controller.getSnapshot().data.sync.paired, true)
+  assert.equal(slot.controller.getSnapshot().data.sync.connected, true)
 }
+
+test('manual first import overwrites and undoes the selected contents without writing to the v2 vault', async (t) => {
+  const { service, desktop, firstServer, firstWorld } = await makeNativeRealCoordinator(t)
+  await service.follow({ enabled: false, intervalMinutes: 0 })
+  await service.updateSettings({ categories: { plugins: false, instructions: true, skills: false } })
+  const previous = fileItem('instruction', 'agents-home', 'AGENTS.md', 'this device before import\n')
+  const localOnly = fileItem('instruction', 'dsh-home', 'AGENTS.md', 'remove only in selected scope\n')
+  const skill = fileItem('skill', 'agents-home', 'kept/SKILL.md', '# Unselected skill\n')
+  for (const { item, blob } of [previous, localOnly, skill]) desktop.setItem(item, blob)
+  const { head } = await firstServer.store.readHead()
+  firstWorld.server.requests.length = 0
+  const remoteWrites = () => firstWorld.server.requests.filter(({ method }) => ['MKCOL', 'PUT', 'DELETE', 'LOCK', 'UNLOCK'].includes(method))
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  await nativeClick(slot, 'connectSync')
+  await nativeClick(slot, 'preview')
+  assert.equal(desktop.applyCount(), 0)
+  assert.deepEqual(remoteWrites(), [])
+  const nodes = slot.nodes()
+  assert.equal(nodes.some(node => node.type === 'Button' && node.props.children === slot.t('apply')), false)
+  const adoption = nodes.find(node => node.type === 'Button' && node.props.children === slot.t('firstAdoption'))
+  const describedBy = adoption?.props['aria-describedby']
+  assert.ok(describedBy)
+  const impact = nodes.find(node => node.props.id === describedBy)
+  assert.ok(impact, 'the first import button describes its impact and undo guidance')
+  const description = collect(impact)
+  assert.ok(description.some(node => node.props.children === 'Replace 1, remove 1 within the selected scope.'))
+  assert.ok(description.some(node => node.props.children === slot.t('firstPullConfirm')))
+  await nativeClickNode(slot, adoption, 'firstAdoption')
+  const imported = desktop.capture()
+  assert.deepEqual(imported.items.map(item => item.key), [firstServer.marker.item.key, skill.item.key].sort())
+  assert.deepEqual(imported.blobs.get(firstServer.marker.item.value.contentDigest), firstServer.marker.blob)
+  await nativeClick(slot, 'undo')
+  assert.deepEqual(desktop.capture().items, [previous.item, localOnly.item, skill.item].sort((a, b) => a.key.localeCompare(b.key)))
+  assert.equal((await firstServer.store.readHead()).head.revision, head.revision)
+  assert.deepEqual(remoteWrites(), [])
+})
+
+test('Sync now previews and publishes a daily edit while automatic sync is off', async (t) => {
+  const { service, desktop, firstServer, firstWorld } = await makeNativeRealCoordinator(t)
+  await service.follow({ enabled: false, intervalMinutes: 0 })
+  const inputs = []
+  const slot = makeRegisteredSlot(service, { beforeRpc(method, input) { inputs.push([method, input]) } })
+  await slot.controller.load()
+  await nativeClick(slot, 'firstAdoption')
+  assert.equal(slot.controller.getSnapshot().preview, null, 'there is no cached plan after adoption')
+  assert.equal(slot.controller.getSnapshot().data.settings.autoIntervalMinutes, 0)
+  const edited = fileItem('instruction', 'dsh-home', 'AGENTS.md', 'new daily edit from the joined device\n')
+  desktop.setItem(edited.item, edited.blob)
+  const existingHead = (await firstServer.store.readHead()).head.revision
+  inputs.length = 0
+  await nativeClick(slot, 'apply')
+  const actions = inputs.filter(([method]) => ['preview', 'apply'].includes(method))
+  assert.deepEqual(actions.map(([method]) => method), ['preview', 'apply'])
+  assert.equal(Object.hasOwn(actions[0][1], 'expectedHeadGeneration'), false)
+  assert.equal(actions[1][1].seed, false)
+  assert.equal(actions[1][1].confirmFirstPull, false)
+  const head = (await firstServer.store.readHead()).head
+  assert.notEqual(head.revision, existingHead)
+  const { bytes } = await firstServer.store.readRevision(head.revision)
+  const { snapshot } = await DOCUMENTS_PORT.decode(await SNAPSHOT_PORT.unpack(bytes, firstWorld.passphrase))
+  assert.ok(snapshot.items.some(item => item.key === edited.item.key))
+  assert.deepEqual(snapshot.blobs.get(edited.item.value.contentDigest), edited.blob)
+  assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
+})
+
+test('Sync now refreshes a daily stale preview and stops at a newly required import', async () => {
+  const coordinator = makeCoordinator()
+  const firstImport = coordinator.state.preview
+  const dailyPlan = { ...firstImport.plan, firstJoin: false, revision: 'rev-daily' }
+  coordinator.state.preview = { ...firstImport, plan: dailyPlan, observation: { ...firstImport.observation, planRevision: dailyPlan.revision }, confirmation: { required: false } }
+  const { service } = await makeService(coordinator)
+  await service.saveWebDav({ baseUrl: 'https://dav.example.test/shared', username: 'owner', password: 'fixture webdav value' })
+  await service.savePassphrase({ passphrase: 'fixture sealing passphrase' })
+  const slot = makeRegisteredSlot(service)
+  await slot.controller.load()
+  coordinator.state.calls.length = 0
+  coordinator.apply = async input => {
+    coordinator.state.calls.push(['apply', input])
+    coordinator.state.preview = firstImport
+    return { status: 'stale-preview', code: 'head-changed' }
+  }
+  await nativeClick(slot, 'apply')
+  assert.deepEqual(coordinator.state.calls.filter(([method]) => ['preview', 'apply'].includes(method)).map(([method]) => method), ['preview', 'apply', 'preview'])
+  assert.ok(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('firstAdoption') && node.props.disabled === false))
+  assert.equal(slot.nodes().some(node => node.type === 'Button' && node.props.children === slot.t('apply')), false)
+})
 
 test('settings update reconciles the saved server before a real replacement-server preview and apply', async (t) => {
   const fixture = await makeNativeRealCoordinator(t)
@@ -1995,17 +2076,14 @@ test('settings update reconciles the saved server before a real replacement-serv
   nativeInput(first, 'baseUrl', 'https://draft.example.test/unsaved')
   nativeInput(first, 'collection', 'draft-folder')
   nativeInput(first, 'username', 'draft-owner')
-  await nativeSaveAndPair(second, fixture.secondWorld.server.url)
+  await nativeSaveAndConnect(second, fixture.secondWorld.server.url)
   await nativeSwitch(first, 'categorySkills', false)
   await nativeClick(first, 'preview')
   const bannerBeforeApply = nativeSavedConnectionBanner(first)
   const bindingBeforeApply = first.controller.getSnapshot().data.secrets.webdav.bindingId
   const authorizedBeforeApply = await fixture.service.status()
   assert.equal(first.controller.getSnapshot().preview.plan.status, 'ready')
-  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
-  await nativeClick(first, 'apply')
+  await nativeClick(first, 'firstAdoption')
   const capture = fixture.desktop.capture()
   assert.deepEqual(capture.blobs.get(fixture.secondServer.marker.item.value.contentDigest), fixture.secondServer.marker.blob)
   assert.equal(capture.blobs.has(fixture.firstServer.marker.item.value.contentDigest), false)
@@ -2029,7 +2107,7 @@ test('a binding change around settings Preview never leaves a ready plan under t
       const swap = async (method, phase) => {
         if (!armed || swapped || method !== 'preview' || boundary !== phase) return
         swapped = true
-        await nativeSaveAndPair(second, fixture.firstWorld.server.url)
+        await nativeSaveAndConnect(second, fixture.firstWorld.server.url)
       }
       const first = makeRegisteredSlot(fixture.service, {
         beforeRpc: method => swap(method, 'before-owner-preview'),
@@ -2043,14 +2121,14 @@ test('a binding change around settings Preview never leaves a ready plan under t
         const result = await originalPreview(...args)
         if (armed && !swapped && boundary === 'during-owner-preview') {
           swapped = true
-          pendingSwap = nativeSaveAndPair(second, fixture.firstWorld.server.url)
+          pendingSwap = nativeSaveAndConnect(second, fixture.firstWorld.server.url)
           await Promise.race([pendingSwap, new Promise(resolve => setImmediate(resolve))])
         }
         return result
       }
       second = makeRegisteredSlot(fixture.service)
       await first.controller.load(); await second.controller.load()
-      await nativeSaveAndPair(second, fixture.secondWorld.server.url)
+      await nativeSaveAndConnect(second, fixture.secondWorld.server.url)
       await nativeClick(first, 'refresh')
       assert.ok(nativeSavedConnectionBanner(first).includes(fixture.secondServer.baseUrl))
       armed = true
@@ -2066,8 +2144,9 @@ test('a binding change around settings Preview never leaves a ready plan under t
         assert.equal(actual.preview.valid, true, 'an actionable plan must still be the owner’s current observation')
         assert.equal(actual.preview.planRevision, snapshot.preview.observation.planRevision)
       } else {
-        const apply = first.nodes().find(node => node.type === 'Button' && node.props.children === first.t('apply'))
-        assert.ok(apply?.props.disabled, 'a stale observation cannot be applied')
+        const actions = ['apply', 'firstAdoption', 'seed'].map(key => first.t(key))
+        const enabled = first.nodes().filter(node => node.type === 'Button' && actions.includes(node.props.children) && !node.props.disabled)
+        assert.deepEqual(enabled, [], 'a stale observation cannot be applied')
       }
     })
   }
@@ -2142,10 +2221,7 @@ test('an Apply response cannot restore an old plan or receipt after another slot
       second = makeRegisteredSlot(service)
       await first.controller.load(); await second.controller.load()
       await first.controller.preview({ silent: false })
-      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-      assert.ok(adoption)
-      adoption.props.onChange(true)
-      await nativeClick(first, 'apply')
+      await nativeClick(first, 'firstAdoption')
       assert.equal(replaced, true)
       const snapshot = first.controller.getSnapshot()
       assert.equal(snapshot.data.secrets.webdav.baseUrl, 'https://second.example.test/folder')
@@ -2168,10 +2244,7 @@ test('an unchanged binding retains an owner-confirmed conflict plan returned by 
   await service.saveWebDav({ baseUrl: 'https://first.example.test/folder', username: 'owner', password: 'fixture-local-value' })
   const slot = makeRegisteredSlot(service)
   await slot.controller.load()
-  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
-  await nativeClick(slot, 'apply')
+  await nativeClick(slot, 'firstAdoption')
   assert.equal(slot.controller.getSnapshot().preview.plan.status, 'conflict')
   assert.equal(slot.controller.getSnapshot().preview.plan.conflicts[0].key, 'plugin:one')
 })
@@ -2188,10 +2261,7 @@ test('a native legacy credential can still preview and apply without an identity
   await slot.controller.load()
   await nativeClick(slot, 'preview')
   assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
-  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
-  await nativeClick(slot, 'apply')
+  await nativeClick(slot, 'firstAdoption')
   assert.equal(slot.controller.getSnapshot().notice.kind, 'ok')
   assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').length, 1)
   assert.equal(writes, 0)
@@ -2212,10 +2282,7 @@ test('a successful Apply is not repeated or given a stale receipt if status veri
   })
   await slot.controller.load()
   assert.equal(slot.controller.getSnapshot().data.undoRevision, 'prior-undo')
-  const adoption = slot.nodes().find(node => node.type === 'Switch' && node.props.label === slot.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
-  await nativeClick(slot, 'apply')
+  await nativeClick(slot, 'firstAdoption')
   assert.equal(coordinator.state.calls.filter(([method]) => method === 'apply').length, 1)
   assert.equal(slot.controller.getSnapshot().notice.kind, 'pending')
   assert.equal(slot.controller.getSnapshot().preview, null)
@@ -2223,10 +2290,9 @@ test('a successful Apply is not repeated or given a stale receipt if status veri
 })
 
 
-test('Pair never publishes a new sync state alongside an old actionable preview', async (t) => {
+test('Connect requires a fresh explicit action if another slot replaced its displayed connection', async (t) => {
   const fixture = await makeNativeRealCoordinator(t)
-  let pairReturned = false
-  const first = makeRegisteredSlot(fixture.service, { afterRpc(method) { if (method === 'connect') pairReturned = true } })
+  const first = makeRegisteredSlot(fixture.service)
   const second = makeRegisteredSlot(fixture.service)
   await first.controller.load(); await second.controller.load()
   assert.equal(first.controller.getSnapshot().preview.plan.status, 'ready')
@@ -2235,16 +2301,14 @@ test('Pair never publishes a new sync state alongside an old actionable preview'
   nativeInput(second, 'username', 'owner')
   nativeInput(second, 'password', 'synthetic-fixture')
   await nativeClick(second, 'saveConnection')
-  nativeInput(first, 'pairWith', DEVICE_A)
-  const mixed = []
-  const unsubscribe = first.controller.subscribe(() => {
-    const snapshot = first.controller.getSnapshot()
-    if (pairReturned && snapshot.preview?.plan?.status === 'ready' && snapshot.data?.secrets?.webdav?.baseUrl === fixture.firstServer.baseUrl) mixed.push(snapshot)
-  })
-  try { await nativeClick(first, 'pair') } finally { unsubscribe() }
-  assert.deepEqual(mixed, [], 'pairing cannot publish an actionable old-server plan after pairing the replacement')
+  await nativeClick(first, 'connectSync')
+  assert.equal(first.outbound.some(item => item.method === 'connect'), false)
   assert.equal(first.controller.getSnapshot().data.secrets.webdav.baseUrl, fixture.secondServer.baseUrl)
   assert.equal(first.controller.getSnapshot().preview, null)
+  assert.equal(first.controller.getSnapshot().notice.kind, 'stale')
+  await nativeClick(first, 'reconnectSync')
+  assert.equal(first.controller.getSnapshot().preview.plan.status, 'ready')
+  assert.equal(fixture.desktop.applyCount(), 0)
 })
 
 
@@ -2252,13 +2316,12 @@ test('Forget immediately disarms the displayed sync state for its removed connec
   const fixture = await makeNativeRealCoordinator(t)
   const slot = makeRegisteredSlot(fixture.service)
   await slot.controller.load()
-  assert.equal(slot.controller.getSnapshot().data.sync.paired, true)
+  assert.equal(slot.controller.getSnapshot().data.sync.connected, true)
   assert.equal(slot.controller.getSnapshot().preview.plan.status, 'ready')
   await nativeClick(slot, 'forgetConnection')
   const snapshot = slot.controller.getSnapshot()
   assert.equal(snapshot.data.secrets.webdav.configured, false)
   assert.equal(snapshot.data.sync.connected, false)
-  assert.equal(snapshot.data.sync.paired, false)
   assert.equal(snapshot.data.sync.remote, null)
   assert.equal(snapshot.preview, null)
 })
@@ -2275,12 +2338,7 @@ test('a later same-plan Preview cannot authorize the first slot’s stale observ
     if (!armed || interleaved || method !== 'preview') return
     interleaved = true
     oldObservation = value.observation
-    const head = await fixture.firstServer.store.readHead()
-    const revision = await fixture.firstServer.store.readRevision(head.head.revision)
-    const entries = await SNAPSHOT_PORT.unpack(revision.bytes, fixture.firstWorld.passphrase)
-    const repacked = await SNAPSHOT_PORT.pack(entries, fixture.firstWorld.passphrase)
-    const published = await fixture.firstServer.store.publish({ sealedBytes: repacked, deviceId: DEVICE_A })
-    assert.equal(published.status, 'applied')
+    await republishNativeBackup(fixture)
     await second.controller.load()
     newObservation = second.controller.getSnapshot().preview?.observation
     assert.ok(newObservation)
@@ -2293,10 +2351,9 @@ test('a later same-plan Preview cannot authorize the first slot’s stale observ
   armed = true
   await nativeClick(first, 'preview')
   assert.equal(interleaved, true)
+  assert.equal(first.outbound.filter(item => item.method === 'preview').at(-1)?.response.ok, true)
   const current = first.controller.getSnapshot()
-  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-  if (adoption) adoption.props.onChange(true)
-  await first.controller.apply()
+  await first.controller.apply({ firstUse: 'confirmFirstPull' })
   assert.equal(fixture.desktop.applyCount(), 0, 'a superseded observation cannot mutate the Desktop')
   assert.ok(current.preview === null || !['ready', 'conflict'].includes(current.preview.plan?.status), 'the older observation is not actionable')
 })
@@ -2308,21 +2365,14 @@ test('Apply refuses an adopted observation superseded by another same-plan Previ
   const second = makeRegisteredSlot(fixture.service)
   await first.controller.load()
   const old = first.controller.getSnapshot().preview.observation
-  const head = await fixture.firstServer.store.readHead()
-  const revision = await fixture.firstServer.store.readRevision(head.head.revision)
-  const entries = await SNAPSHOT_PORT.unpack(revision.bytes, fixture.firstWorld.passphrase)
-  const repacked = await SNAPSHOT_PORT.pack(entries, fixture.firstWorld.passphrase)
-  assert.equal((await fixture.firstServer.store.publish({ sealedBytes: repacked, deviceId: DEVICE_A })).status, 'applied')
+  await republishNativeBackup(fixture)
   await second.controller.load()
   const latest = second.controller.getSnapshot().preview.observation
   assert.equal(latest.planRevision, old.planRevision)
   assert.notEqual(latest.headGeneration, old.headGeneration)
   assert.notEqual(latest.confirmationTag, old.confirmationTag)
-  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
   const writesBefore = fixture.firstWorld.server.requests.filter(entry => ['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY', 'PROPPATCH'].includes(entry.method)).length
-  await nativeClick(first, 'apply')
+  await nativeClick(first, 'firstAdoption')
   assert.equal(fixture.desktop.applyCount(), 0, 'a stale observed head cannot authorize a later cached observation')
   assert.equal(fixture.firstWorld.server.requests.filter(entry => ['PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY', 'PROPPATCH'].includes(entry.method)).length, writesBefore, 'a stale observation performs no DAV writes')
 })
@@ -2355,9 +2405,7 @@ test('passphrase changes cannot rearm an in-flight owner Preview', async (t) => 
       await Promise.all([pendingPreview, changing])
       const status = await fixture.service.status()
       assert.equal(status.preview.valid, false, 'passphrase change must leave the prior observation invalid')
-      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-      if (adoption) adoption.props.onChange(true)
-      await first.controller.apply()
+      await first.controller.apply({ firstUse: 'confirmFirstPull' })
       assert.equal(fixture.desktop.applyCount(), 0)
     })
   }
@@ -2382,11 +2430,12 @@ test('a delayed Apply cannot overwrite a consumed or superseding same-binding re
         await second.controller.undo()
         assert.equal(second.controller.getSnapshot().notice.kind, 'ok')
         if (outcome === 'superseded') {
+          const local = fileItem('instruction', 'dsh-home', 'AGENTS.md', 'a new local before-image\n')
+          fixture.desktop.setItem(local.item, local.blob)
           await second.controller.preview({ silent: false })
           assert.ok(['ready', 'conflict'].includes(second.controller.getSnapshot().preview?.plan?.status), JSON.stringify({ preview: second.controller.getSnapshot().preview, notice: second.controller.getSnapshot().notice }))
-          const confirm = second.nodes().find(node => node.type === 'Switch' && node.props.label === second.t('firstAdoption'))
-          if (confirm) confirm.props.onChange(true)
-          await second.controller.apply()
+          const firstUse = second.controller.getSnapshot().preview?.confirmation?.firstPullConfirmationRequired ? 'confirmFirstPull' : null
+          await second.controller.apply({ firstUse })
           assert.equal(second.controller.getSnapshot().notice.kind, 'ok')
         }
         currentStatus = await fixture.service.status()
@@ -2403,10 +2452,7 @@ test('a delayed Apply cannot overwrite a consumed or superseding same-binding re
       second = makeRegisteredSlot(fixture.service)
       await first.controller.load(); await second.controller.load()
       await nativeClick(first, 'preview')
-      const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-      assert.ok(adoption)
-      adoption.props.onChange(true)
-      await nativeClick(first, 'apply')
+      await nativeClick(first, 'firstAdoption')
       assert.equal(interleaved, true)
       assert.ok(currentStatus, JSON.stringify(first.outbound.filter(item => item.method === 'apply').at(-1)?.response))
       const shown = first.controller.getSnapshot().data
@@ -2425,9 +2471,7 @@ test('owner Apply checks and uses an observation before another slot can Preview
   const second = makeRegisteredSlot(fixture.service)
   await first.controller.load(); await second.controller.load()
   await first.controller.preview({ silent: false })
-  const adoption = first.nodes().find(node => node.type === 'Switch' && node.props.label === first.t('firstAdoption'))
-  assert.ok(adoption)
-  adoption.props.onChange(true)
+  assert.ok(first.nodes().some(node => node.type === 'Button' && node.props.children === first.t('firstAdoption')))
   let release
   let notify
   const entered = new Promise(resolve => { notify = resolve })
@@ -2448,7 +2492,7 @@ test('owner Apply checks and uses an observation before another slot can Preview
     events.push('other-preview')
     return await originalPreview(...args)
   }
-  const applying = first.controller.apply()
+  const applying = first.controller.apply({ firstUse: 'confirmFirstPull' })
   await entered
   const previewing = second.controller.preview({ silent: false })
   await Promise.race([previewing, new Promise(resolve => setImmediate(resolve))])

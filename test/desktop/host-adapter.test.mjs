@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -164,6 +164,31 @@ test('the Host adapter assembles the trusted inventory from real service shapes'
   assert.deepEqual(adapter.facts.roots, { 'dsh-home': fixture.dshHome, 'agents-home': fixture.agentsHome })
 })
 
+test('a Profile declaration must resolve to the exact managed slot directory', async () => {
+  const fixture = await makeFixture({ patch: [
+    '- insert:', '    - id: own-old', '      name: dsh-old-bundle', '',
+  ].join('\n') })
+  const live = makeLiveHost(fixture)
+  const services = makeAdapterServices(fixture, live)
+  const own = { entryId: 'include:own-old', moduleName: 'dsh-old-bundle', enabled: true, fiberPhase: 'active' }
+  const inventoryList = services.pluginInventory.list
+  services.pluginInventory.list = async () => ({ entries: [...(await inventoryList()).entries, own] })
+  const listPlugins = services.pluginManager.listPlugins
+  services.pluginManager.listPlugins = async () => [...await listPlugins(), { ...own, patchId: 'own-old' }]
+  const loadEntries = services.loader.entries
+  const baseUrl = pathToFileURL(join(fixture.dshHome, 'other', 'package.json')).href
+  services.loader.entries = () => [...loadEntries(), { id: own.entryId, options: { id: 'own-old', name: own.moduleName },
+    parent: { tree: { ctx: { baseUrl } } } }]
+  const packageOf = services.pluginPackages.packageOf
+  services.pluginPackages.packageOf = (module, anchor) => anchor === baseUrl
+    ? { name: module, version: '1.0.0', dir: fixture.dshHome }
+    : packageOf(module, anchor)
+  const adapter = makeAdapter(fixture, live, { services })
+  const inventory = await adapter.readInventory()
+  assert.equal(inventory.rows.some((row) => row.id === 'own-old'), false)
+  assert.equal(inventory.rowOmissions.some((row) => row.reason === 'row-slot-ambiguous' && row.slot === 'dsh-old-bundle'), true)
+})
+
 test('the Host adapter refuses unvalidated facts and missing services', async () => {
   const fixture = await makeFixture()
   const live = makeLiveHost(fixture)
@@ -236,7 +261,7 @@ test('a managed row that is turned off stays captured and comes back in order wh
 
   const off = await adapter.readInventory()
   assert.deepEqual(off.rowOrder, [])
-  assert.deepEqual(off.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: true, config: { enabled: true, deviceWidget: 'keep-me' } }])
+  assert.deepEqual(off.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, origin: 'bundle', moduleName: 'dsh-old-bundle', disabled: true, config: { enabled: true, deviceWidget: 'keep-me' } }])
   const configsOff = await adapter.pluginConfigs()
   const oldConfig = configsOff.find((config) => config.id === 'old-plugin')
   assert.equal(oldConfig.config.deviceWidget, 'keep-me')
@@ -246,7 +271,7 @@ test('a managed row that is turned off stays captured and comes back in order wh
   oldEntry.options.disabled = false
   const on = await adapter.readInventory()
   assert.deepEqual(on.rowOrder, ['old-plugin'])
-  assert.deepEqual(on.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, disabled: false, config: { enabled: true, deviceWidget: 'keep-me' } }])
+  assert.deepEqual(on.rows, [{ id: 'old-plugin', entryId: 'entry:old-plugin', slot: 'dsh-old-bundle', name: 'dsh-old-bundle', managed: true, origin: 'bundle', moduleName: 'dsh-old-bundle', disabled: false, config: { enabled: true, deviceWidget: 'keep-me' } }])
   const configsOn = await adapter.pluginConfigs()
   assert.equal(configsOn.find((config) => config.id === 'old-plugin').disabled, false)
 })
@@ -315,7 +340,7 @@ test('npm-aliased dependencies map their real module back to the profile depende
   const inventory = await adapter.readInventory()
   const plugin = inventory.plugins.find((entry) => entry.name === 'dsh-alias-bundle')
   assert.deepEqual(plugin.source, { kind: 'registry', name: 'dsh-new-bundle', version: '2.0.0', alias: 'dsh-alias-bundle' })
-  assert.deepEqual(inventory.rows, [{ id: 'alias-row', entryId: 'entry:alias', slot: 'dsh-alias-bundle', name: 'dsh-alias-bundle', managed: true, disabled: false }])
+  assert.deepEqual(inventory.rows, [{ id: 'alias-row', entryId: 'entry:alias', slot: 'dsh-alias-bundle', name: 'dsh-alias-bundle', managed: true, origin: 'bundle', moduleName: 'dsh-new-bundle', disabled: false }])
   assert.deepEqual(inventory.rowOrder, ['alias-row'])
 })
 
@@ -434,6 +459,103 @@ test('Git sources refuse raw whitespace, control characters, auth, query, fragme
   ]) {
     assert.equal(sourceFromDependencySpec(spec, 'repo'), null, spec)
   }
+})
+
+test('tagged HTTPS tarball specs retain the exact slot and require content verification', () => {
+  for (const [slot, url] of [
+    ['managed-slot', 'https://127.0.0.1:43121/releases/app.tgz'],
+    ['@fixture/managed-slot', 'https://packages.example/releases/app.tar.gz'],
+  ]) {
+    const source = { kind: 'tarball', url, requiresContentVerification: true }
+    assert.deepEqual(sourceFromDependencySpec(`${slot}@${url}`, slot), { ...source, alias: slot })
+    assert.deepEqual(sourceFromDependencySpec(url, slot), source)
+    assert.equal(sourceFromDependencySpec(`${slot}@${url}`, 'different-slot'), null)
+  }
+})
+
+test('tagged and bare remote tarball specs reject ambiguous authorities, credentials, queries and fragments', () => {
+  const slot = 'managed-slot'
+  for (const url of [
+    '//packages.example/app.tgz',
+    'http://packages.example/app.tgz',
+    'ftp://packages.example/app.tar.gz',
+    'https:packages.example/app.tgz',
+    'https:///packages.example/app.tgz',
+    'https://packages.example.tgz',
+    'https://packages.example:invalid/app.tgz',
+    'https://packages.example/app.tgz?download=1',
+    'https://packages.example/download?file=app.tgz',
+    'https://packages.example/app.tgz?',
+    'https://packages.example/download#app.tgz',
+    'https://packages.example/app.tgz#',
+    'https://fixture:password@packages.example/app.tgz',
+    'https://@packages.example/app.tgz',
+    'https://packages.example\\app.tgz',
+    'https://packages.example/app .tgz',
+    'https://packages.example/app\t.tgz',
+    'https://packages.example/app.zip',
+  ]) {
+    for (const spec of [url, `${slot}@${url}`]) {
+      assert.equal(sourceFromDependencySpec(spec, slot), null, spec)
+    }
+  }
+  const url = 'https://packages.example/1.0.0.tgz'
+  for (const invalidSlot of ['INVALID-slot', '.hidden', 'not/a/slot', 'x'.repeat(215)]) {
+    assert.equal(sourceFromDependencySpec(`${invalidSlot}@${url}`, invalidSlot), null)
+  }
+  assert.equal(sourceFromDependencySpec(`${slot}@file:/tmp/app.tgz`, slot), null)
+})
+
+test('Host inventory captures an aliased tagged tarball with its loaded bytes and row slot', async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const slot = 'dsh-old-bundle'
+  const name = '@deepseek-ai/dsh-agent-instructions'
+  const url = 'https://packages.example/agent-instructions-1.0.0.tgz'
+  const profile = JSON.parse(await fixture.file('package.json'))
+  profile.dependencies[slot] = url
+  await fixture.write('package.json', JSON.stringify(profile))
+  const installedDir = join(fixture.profileDir, 'node_modules', slot)
+  const installedManifest = JSON.parse(await readFile(join(installedDir, 'package.json'), 'utf8'))
+  await fixture.write(`node_modules/${slot}/package.json`, JSON.stringify({ ...installedManifest, name }))
+
+  const adapter = makeAdapter(fixture, makeLiveHost(fixture))
+  const inventory = await adapter.readInventory()
+  const installed = inventory.plugins.find(plugin => plugin.slot === slot)
+  assert.equal(installed.loadedOriginVerified, true)
+  const snapshot = await captureSnapshot({ ...fixture, inventory, dshVersion: RELEASE.version })
+  const pkg = snapshot.items.find(item => item.key === `plugin:${slot}`)
+  assert.deepEqual(pkg?.value, { name, slot, version: '1.0.0',
+    source: { kind: 'tarball', url, requiresContentVerification: true, alias: slot },
+    contentFingerprint: await hashPackageTree(installedDir) })
+  const row = snapshot.items.find(item => item.key === `plugin-row:old-plugin#${name}`)
+  assert.deepEqual(row?.value, { name, disabled: false, slot })
+})
+
+test('a proven installation-owned row does not publish coverage for its canonical plugin name', async (t) => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const live = makeLiveHost(fixture)
+  const services = makeAdapterServices(fixture, live)
+  const name = '@deepseek-ai/dsh-agent-instructions'
+  const patchId = 'agent-instructions'
+  const entryId = `include:${patchId}`
+  const builtinRow = { entryId, moduleName: name, enabled: true, fiberPhase: 'active' }
+  const { listBundles, listPlugins } = services.pluginManager
+  const { list } = services.pluginInventory
+  services.pluginManager.listBundles = async () => (await listBundles()).map(bundle => bundle.name === '@deepseek-ai/dsh-base'
+    ? { ...bundle, rows: [...bundle.rows, { rowId: patchId, entryId, moduleName: name }] } : bundle)
+  services.pluginManager.listPlugins = async () => [...await listPlugins(), { ...builtinRow, patchId }]
+  services.pluginInventory.list = async () => ({ entries: [...(await list()).entries, builtinRow] })
+  services.configEditor = { ...services.configEditor, entries: () => [
+    ...live.configEditor.entries(), { id: entryId, options: { id: patchId, name, config: { maxBytes: 20_000 } } },
+  ] }
+  const adapter = makeAdapter(fixture, live, { services })
+  const inventory = await adapter.readInventory()
+  const pluginConfigs = await adapter.pluginConfigs(inventory)
+  const snapshot = await captureSnapshot({ ...fixture, inventory, pluginConfigs, dshVersion: RELEASE.version })
+  assert.equal(snapshot.items.some(item => item.key.includes(`#${name}`)), false)
+  assert.deepEqual(snapshot.omissions.filter(omission => omission.scope === name), [])
 })
 
 test('R3-1 loaded origin needs a real Loader entry for every required row', async () => {

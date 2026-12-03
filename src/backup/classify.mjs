@@ -3,7 +3,8 @@ import { promisify } from 'node:util';
 import { SnapshotError, snapshotFromEntries } from '../snapshot/index.mjs';
 import { inspectSealHeader, SEAL_LIMITS, SEAL_PARAMETERS, SealError } from '../vault/seal.mjs';
 import { ZipError, readZip } from '../vault/zip.mjs';
-import { inspectSnapshotMetadata, inspectSnapshotSource, SNAPSHOT_SCHEMA } from './shape.mjs';
+import { SyncError } from '../sync/errors.mjs';
+import { inspectSnapshotMetadata, inspectSnapshotSource, MAX_SNAPSHOT_ITEMS, SNAPSHOT_SCHEMA } from './shape.mjs';
 import { digestPrefix, parseVersionId, sha256Hex } from './versions.mjs';
 
 export const SEAL_MAGIC = 'DSHSEAL1';
@@ -70,7 +71,7 @@ async function unsealAsync(buffer, passphrase) {
  * and retention: envelope size/magic, seal authentication, ZIP limits, full
  * snapshot layout/fingerprints and bounded source/omission/stat metadata.
  */
-export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
+export async function inspectBackupEnvelope(bytes, { passphrase, decodeSnapshot = snapshotFromEntries } = {}) {
   if (!Buffer.isBuffer(bytes) && !(bytes instanceof Uint8Array)) {
     return malformed('INVALID_ARCHIVE_INPUT', 'archive bytes must be a Buffer or Uint8Array');
   }
@@ -107,6 +108,7 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
   }
 
   const manifestEntry = entries.find((entry) => entry.path === 'snapshot.json');
+  let backupCoverage;
   if (manifestEntry !== undefined) {
     let rawManifest;
     try {
@@ -117,18 +119,23 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
     if (rawManifest === null || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
       return malformed('INVALID_MANIFEST', 'snapshot.json root must be an object');
     }
-    if (Object.prototype.hasOwnProperty.call(rawManifest, 'omissions')
-      && !Array.isArray(rawManifest.omissions)) {
+    const hasBackupCoverage = Object.hasOwn(rawManifest, 'backupCoverage');
+    if ((Object.hasOwn(rawManifest, 'omissions') || hasBackupCoverage) && !Array.isArray(rawManifest.omissions)) {
       return malformed('INVALID_METADATA', 'explicit snapshot omissions must be an array');
     }
+    if (hasBackupCoverage) backupCoverage = rawManifest.backupCoverage;
   }
 
   let snapshot;
   try {
-    snapshot = await snapshotFromEntries(entries);
+    snapshot = await decodeSnapshot(entries);
   } catch (error) {
     if (error instanceof SnapshotError) return malformed(error.code, error.message);
+    if (error instanceof SyncError) return malformed(error.details.reason ?? error.code, error.message);
     throw error;
+  }
+  if (snapshot.items.length > MAX_SNAPSHOT_ITEMS) {
+    return malformed('INVALID_MANIFEST', 'snapshot item count is out of bounds');
   }
   if (snapshot.schema !== SNAPSHOT_SCHEMA) {
     return malformed('INVALID_MANIFEST', 'snapshot schema is not supported');
@@ -137,7 +144,9 @@ export async function inspectBackupEnvelope(bytes, { passphrase } = {}) {
   if (!source.ok) {
     return malformed('INVALID_SOURCE', `snapshot source is invalid: ${source.reason}`);
   }
-  const metadata = inspectSnapshotMetadata(snapshot, entries);
+  const portableEntries = snapshot.replica === undefined ? entries : entries.filter(entry => entry.path !== 'replica.json');
+  if (backupCoverage !== undefined) snapshot = { ...snapshot, backupCoverage };
+  const metadata = inspectSnapshotMetadata(snapshot, portableEntries);
   if (!metadata.ok) {
     return malformed('INVALID_METADATA', `snapshot metadata is invalid: ${metadata.reason}`);
   }

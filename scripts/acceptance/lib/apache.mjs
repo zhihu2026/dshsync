@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { pickLoopbackPort } from './webdav.mjs'
+import { pickLoopbackPort, readDavPutCounts } from './webdav.mjs'
 
 export const APACHE_IMAGE = 'local/webdav:2.4.69'
 const CONTAINER_PORT = 8080
@@ -23,7 +23,9 @@ LoadModule dav_fs_module modules/mod_dav_fs.so
 LoadModule dav_lock_module modules/mod_dav_lock.so
 LoadModule dir_module modules/mod_dir.so
 LoadModule mime_module modules/mod_mime.so
+LoadModule log_config_module modules/mod_log_config.so
 ErrorLog /proc/self/fd/2
+CustomLog /usr/local/apache2/logs/acceptance-requests.log "%m %U %>s"
 LogLevel warn
 PidFile /usr/local/apache2/logs/httpd.pid
 DavLockDB /var/www/DavLock
@@ -62,6 +64,8 @@ export async function startStockApache({ run, port }) {
   const config = join(directory, 'conf')
   mkdirSync(data, { recursive: true, mode: 0o700 })
   mkdirSync(config, { recursive: true, mode: 0o700 })
+  const requestLog = join(config, 'acceptance-requests.log')
+  writeFileSync(requestLog, '', { mode: 0o600 })
   const username = `fixture-${randomBytes(8).toString('hex')}`
   const password = randomBytes(24).toString('base64url')
   const htpasswd = docker(['run', '--rm', '--entrypoint', 'htpasswd', APACHE_IMAGE, '-nb', username, password]).trim()
@@ -73,6 +77,7 @@ export async function startStockApache({ run, port }) {
     '-p', `127.0.0.1:${String(chosenPort)}:${String(CONTAINER_PORT)}`,
     '-v', `${join(config, 'httpd.conf')}:/usr/local/apache2/conf/httpd.conf:ro`,
     '-v', `${join(config, 'htpasswd')}:/usr/local/apache2/conf/htpasswd:ro`,
+    '-v', `${requestLog}:/usr/local/apache2/logs/acceptance-requests.log`,
     '-v', `${data}:/var/www`,
     APACHE_IMAGE])
 
@@ -85,6 +90,7 @@ export async function startStockApache({ run, port }) {
     namespace: run.namespace,
     containerName: name,
     request: options => apacheRequest(apache, options),
+    putCounts: path => readDavPutCounts(requestLog, path),
     stop: async () => {
       try { docker(['stop', '--time', '3', name], { stdio: 'ignore' }) } catch { /* already gone */ }
       try { docker(['rm', '-f', name], { stdio: 'ignore' }) } catch { /* --rm already removed it */ }
@@ -116,7 +122,7 @@ function basicAuth(username, password) {
   return 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')
 }
 
-async function apacheRequest(apache, { method, path, body, headers = {} }) {
+async function apacheRequest(apache, { method, path, body, headers = {}, timeoutMs = 30_000 }) {
   const response = await fetch(`${apache.origin}${path}`, {
     method,
     headers: {
@@ -124,7 +130,7 @@ async function apacheRequest(apache, { method, path, body, headers = {} }) {
       ...headers,
     },
     body,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   const bytes = method === 'HEAD' ? null : Buffer.from(await response.arrayBuffer())
   return { status: response.status, headers: response.headers, etag: response.headers.get('etag'), bytes }

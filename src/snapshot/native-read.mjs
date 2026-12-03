@@ -6,7 +6,7 @@ const BINARY = join(dirname(fileURLToPath(import.meta.url)), 'native', 'anchor-r
 const MAX_REQUEST_BYTES = 65536;
 const MAX_STDERR_BYTES = 4096;
 const TIMEOUT_MS = 10_000;
-const MAX_FIELDS = 9224;
+const MAX_FIELDS = 9225;
 const ID_PATTERN = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/;
 const REASONS = new Set([
   'approved-directory-unavailable',
@@ -42,7 +42,7 @@ function encodeRequest({ anchor, anchorIdentity, directories, leaf, maxFileBytes
   if (!Array.isArray(denyIdentities) || denyIdentities.length > 1024
     || !denyIdentities.every(validId)) return undefined;
 
-  const fields = [anchor, anchorIdentity, String(directories.length)];
+  const fields = ['read-mtime', anchor, anchorIdentity, String(directories.length)];
   for (const directory of directories) {
     if (directory === null || typeof directory !== 'object'
       || !validComponent(directory.name) || !validId(directory.identity)) return undefined;
@@ -67,13 +67,17 @@ function parseOutcome(code, stdout, stderr, maxFileBytes, totalBytes) {
     if (match === null || !REASONS.has(match[1])) return { reason: 'anchored-read-unavailable' };
     return { reason: match[1] };
   }
-  const match = /^\s*OK mode=([0-7]{1,4}) size=([0-9]+)\s*$/.exec(stderr);
+  const match = /^\s*OK mode=([0-7]{1,4}) size=([0-9]+)(?: mtime_sec=(-?[0-9]+) mtime_nsec=([0-9]{1,9}))?\s*$/.exec(stderr);
   if (match === null) return { reason: 'read-failed' };
   const mode = Number.parseInt(match[1], 8);
   const size = Number(match[2]);
   if (!Number.isSafeInteger(size) || size !== stdout.length
     || size > maxFileBytes || size > totalBytes) return { reason: 'read-failed' };
-  return { bytes: stdout, mode, size };
+  const mtimeMs = Number(match[3]) * 1000 + Math.floor(Number(match[4]) / 1000000);
+  return {
+    bytes: stdout, mode, size,
+    ...(Number.isSafeInteger(mtimeMs) && mtimeMs > 0 ? { mtimeMs } : {}),
+  };
 }
 
 

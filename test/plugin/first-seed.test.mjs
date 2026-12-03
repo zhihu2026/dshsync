@@ -26,7 +26,10 @@ test('follow mode with an empty remote requires an explicit Two-way switch', () 
 })
 
 test('bidirectional mode allows the explicit seed', () => {
-  const fact = firstSeedOf({ plan: plan({ status: 'ready', mode: 'bidirectional' }) }, 'bidirectional')
+  const fact = firstSeedOf({
+    plan: plan({ status: 'ready', mode: 'bidirectional' }),
+    confirmation: { kind: 'initialize-publish', seedRequired: true, requiredInput: 'seed' },
+  }, 'bidirectional')
   assert.deepEqual(fact, {
     code: 'first-seed-bidirectional',
     serverEmpty: true,
@@ -44,6 +47,18 @@ test('the fact is absent when the remote is non-empty or the plan cannot proceed
   assert.equal(firstSeedOf({ plan: plan({ status: 'conflict' }) }, 'follow-server'), null)
   assert.equal(firstSeedOf({}, 'follow-server'), null)
   assert.equal(firstSeedOf({ plan: null }, 'follow-server'), null)
+})
+
+test('a two-way preview that cannot publish does not grant first-seed permission', () => {
+  assert.equal(firstSeedOf({
+    plan: plan({ mode: 'bidirectional' }),
+    confirmation: { kind: null, seedRequired: false, requiredInput: null },
+  }, 'bidirectional'), null)
+  assert.equal(firstSeedOf({
+    status: 'blocked',
+    plan: plan({ status: 'ready', mode: 'bidirectional' }),
+    confirmation: { kind: 'initialize-publish', seedRequired: true },
+  }, 'bidirectional'), null)
 })
 
 test('deriving the fact never changes the configured mode', () => {

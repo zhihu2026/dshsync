@@ -76,14 +76,14 @@ function endpointMatching(endpoints, pattern, exclude) {
 }
 
 /** The owner-authenticated RPC surface for one isolated instance. */
-export function createProductRpc({ client, contract }) {
+export function createProductRpc({ client, contract, timeoutMs }) {
   if (contract?.installed !== true) throw new ProductRpcError('DSHSYNC_NOT_INSTALLED', 'dshsync is not installed')
   const noInput = new Set(contract.noInput)
   const call = async (method, args = {}) => {
     if (!contract.endpoints.includes(method)) {
       throw new ProductRpcError('gateway/bad-request', `endpoint ${method} is not in the installed contract`)
     }
-    const response = await client.call(`dshSync/${method}`, {}, { payload: rpcPayload(method, args, noInput.has(method)) })
+    const response = await client.call(`dshSync/${method}`, {}, { payload: rpcPayload(method, args, noInput.has(method)), timeoutMs })
     if (response.status !== 200) {
       throw new ProductRpcError(`rpc/http-${String(response.status)}`, `dshSync/${method} returned HTTP ${String(response.status)}`, response)
     }

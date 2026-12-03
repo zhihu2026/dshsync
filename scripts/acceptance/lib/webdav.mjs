@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -31,11 +31,37 @@ util.get_file_etag = _content_etag
 
 config = json.loads(sys.argv[1])
 app = WsgiDAVApp(config)
-server = wsgi.Server((config["host"], config["port"]), app, numthreads=10)
+request_log = sys.argv[2]
+
+
+def observe(environ, start_response):
+    def respond(status, headers, exc_info=None):
+        if environ.get("REQUEST_METHOD") == "PUT":
+            with open(request_log, "a", encoding="utf8") as handle:
+                handle.write("PUT " + environ["PATH_INFO"] + " " + status[:3] + "\\n")
+        return start_response(status, headers, exc_info)
+    return app(environ, respond)
+
+
+server = wsgi.Server((config["host"], config["port"]), observe, numthreads=1)
 server.prepare()
 print("READY " + str(server.bind_addr[1]), flush=True)
 server.serve()
 `
+
+export function readDavPutCounts(logPath, path) {
+  let attempted = 0
+  let succeeded = 0
+  const prefix = `PUT ${path} `
+  for (const line of readFileSync(logPath, 'utf8').split('\n')) {
+    if (!line.startsWith(prefix)) continue
+    const code = line.slice(prefix.length)
+    if (!/^\d{3}$/u.test(code)) continue
+    attempted += 1
+    if (code.startsWith('2')) succeeded += 1
+  }
+  return { attempted, succeeded }
+}
 
 /** Pick a concrete free loopback port before binding the DAV server. */
 export async function pickLoopbackPort() {
@@ -68,7 +94,7 @@ function basicAuth(username, password) {
   return 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')
 }
 
-async function davRequest(dav, { method, path, body, headers = {} }) {
+async function davRequest(dav, { method, path, body, headers = {}, timeoutMs = 30_000 }) {
   const response = await fetch(`${dav.origin}${path}`, {
     method,
     headers: {
@@ -76,7 +102,7 @@ async function davRequest(dav, { method, path, body, headers = {} }) {
       ...headers,
     },
     body,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   const bytes = method === 'HEAD' ? null : Buffer.from(await response.arrayBuffer())
   return { status: response.status, headers: response.headers, etag: response.headers.get('etag'), bytes }
@@ -97,6 +123,8 @@ export async function startTestDav({ run, port, namespace = run.namespace }) {
   const serverFile = join(run.paths.davConfig, 'dav_server.py')
   writeFileSync(serverFile, SERVER_SCRIPT, { mode: 0o600 })
   const configFile = join(run.paths.davConfig, 'dav_config.json')
+  const requestLog = join(run.paths.davConfig, 'acceptance-requests.log')
+  writeFileSync(requestLog, '', { mode: 0o600 })
   writeFileSync(configFile, JSON.stringify({
     host: '127.0.0.1',
     port: chosenPort,
@@ -114,7 +142,7 @@ export async function startTestDav({ run, port, namespace = run.namespace }) {
     logging: { enable: false },
   }, null, 2), { mode: 0o600 })
 
-  const child = spawn(join(VENV, 'bin', 'python'), ['-u', serverFile, readText(configFile)], {
+  const child = spawn(join(VENV, 'bin', 'python'), ['-u', serverFile, readText(configFile), requestLog], {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let output = ''
@@ -138,6 +166,7 @@ export async function startTestDav({ run, port, namespace = run.namespace }) {
     password,
     child,
     request: options => davRequest(dav, options),
+    putCounts: path => readDavPutCounts(requestLog, path),
     stop: async () => {
       if (child.exitCode !== null) return
       child.kill('SIGTERM')

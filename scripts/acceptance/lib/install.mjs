@@ -1,11 +1,58 @@
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { installCommandArguments, removeCommandArguments } from './fixture-package.mjs'
+import { waitForProductStatus } from './owner.mjs'
 
 const run = promisify(execFile)
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+
+export function readPackageArtifact(tarball) {
+  const path = realpathSync(tarball)
+  const manifest = JSON.parse(execFileSync('tar', ['-xOzf', path, 'package/package.json']))
+  const match = /^0\.1\.(\d+)(?:-[0-9A-Za-z.-]+)?$/u.exec(manifest.version)
+  if (manifest.name !== 'dshsync' || match === null) throw new Error('expected a dshsync 0.1.x installable tarball')
+  return {
+    path,
+    version: manifest.version,
+    formatVersion: Number(match[1]) < 4 ? 1 : 2,
+    packageSha256: sha256(readFileSync(path)),
+  }
+}
+
+export function verifyInstalledArtifact(contract, artifact) {
+  if (contract?.name !== 'dshsync' || contract.version !== artifact.version) {
+    throw new Error(`expected installed dshsync ${artifact.version}; observed ${String(contract?.version)}`)
+  }
+  const files = ['package.json', 'src/plugin/service.mjs', 'src/client/client.js', 'src/sync/index.mjs', 'src/snapshot/native/anchor-read']
+  if (artifact.formatVersion === 2) files.push('src/plan/replica.mjs')
+  if (sha256(readFileSync(artifact.path)) !== artifact.packageSha256) throw new Error('tarball changed after its initial SHA-256 check')
+  for (const file of files) {
+    const packaged = execFileSync('tar', ['-xOzf', artifact.path, `package/${file}`], { maxBuffer: 8 * 1024 * 1024 })
+    if (!readFileSync(join(contract.packageDir, file)).equals(packaged)) throw new Error(`installed ${file} differs from the tarball`)
+  }
+  return { version: contract.version, packageSha256: artifact.packageSha256, installed: true }
+}
+
+export async function waitForInstalledService(rpcForTimeout, artifact, hostId) {
+  return waitForProductStatus({ hostId: `${hostId} dshsync ${artifact.version}`, read: async timeoutMs => {
+    const rpc = rpcForTimeout(timeoutMs)
+    const status = await rpc.status()
+    if (status.coordinator?.available !== true) {
+      const detail = status.coordinator?.message ?? status.coordinator?.reason ?? 'unknown'
+      throw new Error(`${hostId} dshsync ${artifact.version} coordinator unavailable: ${detail}`)
+    }
+    const backup = await rpc.call('backupStatus')
+    const format = Object.hasOwn(backup, 'import') ? 2 : 1
+    if (format !== artifact.formatVersion) {
+      throw Object.assign(new Error(`expected protocol ${artifact.formatVersion}, running protocol ${format}`), { code: 'old-service-running' })
+    }
+    return status
+  } })
+}
 
 export class InstallError extends Error {
   constructor(code, message, details = {}) {

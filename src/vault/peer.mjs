@@ -165,7 +165,7 @@ function validateVersion(version) {
 
 export function createPeerRegistry(options = {}) {
   const { store, passphrase, pairedDeviceIds = [] } = options;
-  if (!store
+  if (!store || (store.formatVersion !== undefined && store.formatVersion !== 1)
     || typeof store.putPeer !== 'function'
     || typeof store.readPeer !== 'function'
     || typeof store.listPeerIds !== 'function') {

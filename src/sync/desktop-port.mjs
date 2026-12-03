@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { SyncError } from './errors.mjs';
-import { normalizeOmissions } from './omissions.mjs';
+import { isPluginIdentity, normalizeOmission, normalizeOmissions, OMISSION_SUBJECT } from './omissions.mjs';
 
 /**
  * The Host reports a contribution row whose id it could not resolve as a raw
@@ -45,6 +45,37 @@ function boundaryOmissions(records) {
       }
       : record
   )));
+}
+
+function logicalOmissionIdentity(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 1024
+    && !value.startsWith('~') && !/[/\\:\u0000-\u001f\u007f]/u.test(value) && value !== '$';
+}
+
+function replicaExclusions(records) {
+  const exclusions = new Map();
+  for (const record of records) {
+    const { category, subject, reason } = normalizeOmission(record);
+    if (category !== 'plugin' || subject !== OMISSION_SUBJECT.NONE) continue;
+    const slot = isPluginIdentity(record.slot) ? record.slot : undefined;
+    const scope = [record.scope, record.name, slot].find(isPluginIdentity);
+    if (scope === undefined) continue;
+    const entry = { category, subject, scope, ...(slot === undefined ? {} : { slot }), reason };
+    if (reason === 'row-excluded' || reason === 'device-local-row') {
+      const id = record.rowId ?? record.path;
+      if (!logicalOmissionIdentity(id)) continue;
+      entry.rowId = id;
+    } else if (reason === 'device-local-field' || reason === 'secret-field' || reason === 'protected-field') {
+      const field = record.field ?? record.path;
+      if (!logicalOmissionIdentity(field)) continue;
+      entry.field = field;
+    } else if (reason !== 'built-in-not-portable') {
+      continue;
+    }
+    const key = JSON.stringify([reason, scope, slot, entry.rowId, entry.field]);
+    exclusions.set(key, entry);
+  }
+  return [...exclusions.values()];
 }
 
 function clone(value) {
@@ -141,15 +172,8 @@ function orderFromItems(items) {
 }
 
 function rowUnsetForRemovedSetting(item) {
-  const prefix = 'plugin-config:';
-  if (!item?.key?.startsWith(prefix)) return null;
-  const rest = item.key.slice(prefix.length);
-  const first = rest.indexOf('#');
-  const last = rest.lastIndexOf('#');
-  if (first <= 0 || last <= first + 1) return null;
-  let rowId;
-  try { rowId = decodeURIComponent(rest.slice(0, first)); } catch { return null; }
-  return { rowId, field: rest.slice(last + 1) };
+  const parsed = parsePluginKey(item.key);
+  return parsed?.kind === 'config' ? { rowId: parsed.id, field: parsed.field } : null;
 }
 
 function stableStringify(value) {
@@ -258,15 +282,18 @@ export function buildDesktopPort(options = {}) {
       ...(Array.isArray(extraCapture.omissions) ? extraCapture.omissions : []),
       ...(typeof omissions === 'function' ? await omissions() : (omissions ?? [])),
     ];
+    const observedOmissions = Array.isArray(snapshot.omissions) ? snapshot.omissions : [];
     return {
       items: snapshot.items,
       dshVersion: snapshot.source?.dshVersion ?? dshVersion,
       omissions: boundaryOmissions([
-        ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
+        ...observedOmissions,
         ...(Array.isArray(extraOmissions) ? extraOmissions : []),
       ]),
+      replicaOmissions: replicaExclusions(observedOmissions),
       absentKeys: null,
       source: snapshot.source,
+      ...(snapshot.editTimes === undefined ? {} : { editTimes: snapshot.editTimes }),
       snapshot: snapshot !== null && typeof snapshot === 'object' && Array.isArray(snapshot.omissions)
         ? { ...snapshot, omissions: normalizeOmissions(snapshot.omissions) }
         : snapshot,
@@ -331,7 +358,7 @@ export function buildDesktopPort(options = {}) {
       .filter((item) => item.kind === 'plugin' && !remainingKeys.has(item.key))
       .flatMap((item) => {
         const name = item.key.startsWith('plugin:') ? item.key.slice('plugin:'.length) : item.value?.name;
-        const installed = installedFacts.find((entry) => entry.slot === name || entry.name === name);
+        const installed = installedFacts.find((entry) => (entry.slot ?? entry.name) === name);
         if (!installed) return [];
         return [{
           slot: installed.slot ?? name,
@@ -344,20 +371,27 @@ export function buildDesktopPort(options = {}) {
       .filter(approvedPackageActions);
     const removedSlots = new Set(packageRemovals.map((entry) => entry.slot));
     const targetRows = effectiveTarget?.rows ?? [];
+    const scope = approvedScope(request);
     const removedRows = new Set();
     const removedSettings = new Set();
-    if (removedSlots.size > 0) {
-      const settingsByRow = Map.groupBy(current.items.filter((item) => parsePluginKey(item.key)), (item) => parsePluginKey(item.key).id);
-      const targetById = Map.groupBy(targetRows, (row) => row.id);
-      const survivingRows = new Set(resultItems.map((item) => parsePluginKey(item.key)?.id));
-      for (const [id, [row, ...duplicates]] of targetById) {
-        if (duplicates.length > 0 || row.managed !== true || !removedSlots.has(row.slot) || survivingRows.has(id)) continue;
-        const rowKey = `plugin-row:${encodeURIComponent(id)}#${row.name}`;
-        const settings = settingsByRow.get(id) ?? [];
-        if (!settings.some((item) => item.key === rowKey) || settings.some((item) => parsePluginKey(item.key).plugin !== row.name)) continue;
-        removedRows.add(id);
-        for (const item of settings) removedSettings.add(item.key);
-      }
+    const rowDeletes = [];
+    const settingsByRow = Map.groupBy(current.items.filter((item) => parsePluginKey(item.key)), (item) => parsePluginKey(item.key).id);
+    const targetById = Map.groupBy(targetRows, (row) => row.id);
+    const survivingRows = new Set(resultItems.map((item) => parsePluginKey(item.key)?.id));
+    for (const [id, [row, ...duplicates]] of targetById) {
+      if (duplicates.length > 0 || row.managed !== true || survivingRows.has(id)) continue;
+      if (row.origin !== 'profile' && !removedSlots.has(row.slot)) continue;
+      const rowKey = `plugin-row:${encodeURIComponent(id)}#${row.name}`;
+      const settings = settingsByRow.get(id) ?? [];
+      if (!settings.some((item) => item.key === rowKey) || settings.some((item) => parsePluginKey(item.key).plugin !== row.name)) continue;
+      if (!scope.empty && !scope.enablement.some((entry) => entry.id === id && entry.plugin === row.name)) continue;
+      if (row.origin === 'profile') rowDeletes.push({ id, name: row.name, slot: row.slot });
+      removedRows.add(id);
+      for (const item of settings) removedSettings.add(item.key);
+    }
+    for (const row of targetRows) {
+      if (row.origin !== 'profile' || !removedSlots.has(row.slot) || removedRows.has(row.id)) continue;
+      return { status: 'rejected', code: 'row-removal-incomplete', reason: '卸载涉及未批准移除的 Profile 实例。' };
     }
     const unsupported = (request.actions ?? []).find((action) => action.action === 'delete'
       && (action.kind === 'order' || (action.kind === 'setting' && action.key.startsWith('plugin-row:')
@@ -380,7 +414,6 @@ export function buildDesktopPort(options = {}) {
     } catch (error) {
       return { status: 'rejected', code: 'projection-invalid', reason: error.message, details: { source: error.code ?? null } };
     }
-    const scope = approvedScope(request);
     const rowEffects = scopedRowEffects(projected.configs ?? {}, scope);
     const scopedRefusals = scopeRefusals(projected, scope);
     if (scopedRefusals.length > 0) {
@@ -497,8 +530,10 @@ export function buildDesktopPort(options = {}) {
       : Array.isArray(projectedOrders?.rows?.requested)
         ? projectedOrders.rows.requested
         : [];
+    const profileOrder = rowsPresent && (effectiveTarget?.canWriteProfileRows === true || targetRows.some((row) => row.origin === 'profile'
+      || (bundlesPresent && row.origin === 'bundle')));
     const rowEnablementChange = rowEffects.applied.some((entry) => entry.field === 'disabled' && entry.changed === true);
-    if (rowsPresent && !rowEnablementChange) {
+    if (rowsPresent && !profileOrder && !rowEnablementChange) {
       return {
         status: 'rejected',
         code: 'unsupported-effect',
@@ -519,7 +554,10 @@ export function buildDesktopPort(options = {}) {
             : resultOrder?.bundles ?? [],
           managedSlots,
         } : {}),
-        ...(rowsPresent ? { rows: managedIds } : {}),
+        ...(rowsPresent ? {
+          rows: managedIds,
+          ...(profileOrder ? { effectiveRows: projectedOrders.rows.effective } : {}),
+        } : {}),
       }
       : null;
     if (orderInvariant && order === null) {
@@ -555,6 +593,7 @@ export function buildDesktopPort(options = {}) {
         changes: rowEffects.changes,
         applied: rowEffects.applied,
         unset: rowsUnset,
+        ...(rowDeletes.length === 0 ? {} : { deletes: rowDeletes }),
         blocked: false,
       },
       order,
@@ -566,6 +605,7 @@ export function buildDesktopPort(options = {}) {
       approvals: request.approvals ?? approvals ?? { builds: [] },
       affected: request.affected ?? [],
       target: effectiveTarget,
+      ...(policy === undefined ? {} : { portablePolicy: policy }),
     };
     return { status: 'ready', m5Request, requestSummary: {
       writes: writes.length,
@@ -679,6 +719,7 @@ export function buildDesktopPort(options = {}) {
     ...(typeof transaction.localDigest === 'function' ? { localDigest: () => transaction.localDigest() } : {}),
     ...(typeof transaction.status === 'function' ? { status: () => transaction.status() } : {}),
     ...(typeof transaction.recover === 'function' ? { recover: (options) => transaction.recover(options) } : {}),
+    ...(typeof transaction.undo === 'function' ? { undo: (options) => transaction.undo(options) } : {}),
     ...(typeof transaction.beginSyncAttempt === 'function' ? { beginSyncAttempt: (attempt) => transaction.beginSyncAttempt(attempt) } : {}),
     ...(typeof transaction.retireSyncAttempt === 'function' ? { retireSyncAttempt: (attempt) => transaction.retireSyncAttempt(attempt) } : {}),
     ...(typeof transaction.acknowledgeSyncAttempt === 'function' ? { acknowledgeSyncAttempt: (attempt) => transaction.acknowledgeSyncAttempt(attempt) } : {}),
@@ -747,6 +788,7 @@ export function createDesktopPort(options = {}) {
       protectedPackages: inventory.protectedPackages ?? facts.protectedPackages ?? [],
       excludePackages: inventory.excludePackages ?? facts.excludePackages ?? [],
       providerRoutes: inventory.providerRoutes ?? facts.providerRoutes ?? [],
+      ...(hostAdapter.host?.profilePatch === undefined ? {} : { canWriteProfileRows: true }),
       ...(Array.isArray(inventory.bundleOrder) ? { bundleOrder: inventory.bundleOrder } : {}),
       ...(Array.isArray(inventory.rowOrder) ? { rowOrder: inventory.rowOrder } : {}),
       ...(typeof target === 'function' ? await target(inventory) : target ?? {}),

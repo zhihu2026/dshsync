@@ -14,10 +14,21 @@ export function createBackupScheduler({
   let handle = null
   let running = false
   let disposed = false
+  let current = null
   async function run() {
     if (disposed || running) return
     running = true
-    try { await tick() } catch { /* service records the bounded failure */ } finally { running = false }
+    current = (async () => {
+      try {
+        await tick()
+      } catch {
+        /* service records the bounded failure */
+      } finally {
+        running = false
+        current = null
+      }
+    })()
+    await current
   }
   return {
     configure({ enabled }) {
@@ -34,6 +45,7 @@ export function createBackupScheduler({
     dispose() {
       disposed = true
       this.stop()
+      return current !== null ? current : Promise.resolve()
     },
   }
 }

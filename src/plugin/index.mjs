@@ -10,7 +10,8 @@
  */
 
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { createEditObserver } from './edit-observer.mjs'
 import { hostBootId } from './boot.mjs'
 import { mountDecision, readDesktopRuntime, readRuntimeVersion } from './desktop.mjs'
 import { createLocalSettings, coordinatorSettingsOf, localSettingsPatchFromCoordinator } from './settings.mjs'
@@ -85,6 +86,7 @@ export async function apply(ctx, config = {}) {
     version: config.runtimeVersion ?? runtime?.version ?? await readRuntimeVersion(),
     hostProtocolVersion: config.hostProtocolVersion ?? runtime?.hostProtocolVersion ?? null,
   }
+  let editObserver
   const ports = await loadDesktopPort({
     ctx,
     profile,
@@ -93,7 +95,14 @@ export async function apply(ctx, config = {}) {
     approvedSourceRoots: settings.get().approvedSourceRoots,
     hostCwd: process.cwd(),
     hostHome: homedir(),
-    capture: () => ({ approvedSourceRoots: settings.get().approvedSourceRoots, hostCwd: process.cwd(), hostHome: homedir() }),
+    capture: () => {
+      const fileWatch = editObserver?.fileWatch
+      return {
+        approvedSourceRoots: settings.get().approvedSourceRoots,
+        hostCwd: process.cwd(), hostHome: homedir(),
+        ...(fileWatch === undefined ? {} : { fileWatch, privatePaths: [resolve(stateDir)] }),
+      }
+    },
   })
   desktop.hostAdapterAvailable = ports.available
   desktop.hostAdapterReason = ports.reason
@@ -151,6 +160,7 @@ export async function apply(ctx, config = {}) {
     settings, secrets, desktop, coordinator, stateDir, scheduler: null,
     backupModule,
     vaultModule,
+    desktopPort: ports.port,
     backupCaptureOptions,
     dshVersion: desktop.version,
     runningHostProvider: ports.available && typeof ports.hostAdapter?.readInventory === 'function'
@@ -175,11 +185,31 @@ export async function apply(ctx, config = {}) {
   service.backupScheduler = backupScheduler
   service.configureScheduler(settings.get())
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => async () => {
-      await scheduler.dispose()
-      backupScheduler.dispose()
-      await coordinator.coordinator?.dispose?.()
-    }, 'dshsync: coordinator and follow scheduler disposal')
+    ctx.effect(() => {
+      const updateSettings = settings.update
+      if (ports.available && typeof coordinator.coordinator?.observeLocal === 'function') {
+        editObserver = createEditObserver({
+          ctx,
+          observeLocal: () => coordinator.coordinator.observeLocal(),
+          onError: () => ctx.logger?.warn?.('dshsync: local edit scan failed'),
+        })
+        settings.update = async patch => {
+          const updated = await updateSettings(patch)
+          editObserver?.configure(updated)
+          return updated
+        }
+        editObserver.configure(settings.get())
+      }
+      return async () => {
+        const observer = editObserver
+        editObserver = undefined
+        settings.update = updateSettings
+        await observer?.dispose()
+        await scheduler.dispose()
+        await backupScheduler.dispose()
+        await coordinator.coordinator?.dispose?.()
+      }
+    }, 'dshsync: edit observer, schedulers and coordinator disposal')
   }
   await service.armBackupTimer()
   // An async Cordis plugin must return void; the Service registers itself in its constructor.

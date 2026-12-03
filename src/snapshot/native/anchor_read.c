@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #define MAX_REQUEST 65536
-#define MAX_FIELDS 9224
+#define MAX_FIELDS 9225
 #define MAX_COMPONENT 255
 #define MAX_DIRS 4096
 #define MAX_DENY 1024
@@ -136,7 +136,19 @@ static int open_chain(const char *anchor, uint64_t anchor_dev, uint64_t anchor_i
   return current;
 }
 
-static int run_read(const char *fields[], int count) {
+static int trustworthy_mtime(int fd, const struct stat *before) {
+  struct stat after;
+  return fstat(fd, &after) == 0
+    && before->st_size == after.st_size
+    && before->st_mode == after.st_mode
+    && before->st_nlink == after.st_nlink
+    && before->st_mtimespec.tv_sec == after.st_mtimespec.tv_sec
+    && before->st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+    && before->st_ctimespec.tv_sec == after.st_ctimespec.tv_sec
+    && before->st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec;
+}
+
+static int run_read(const char *fields[], int count, int include_mtime) {
   if (count < 8) fail("unavailable");
   int index = 0;
   const char *anchor = fields[index++];
@@ -196,7 +208,12 @@ static int run_read(const char *fields[], int count) {
     free(payload);
   }
   fflush(stdout);
-  fprintf(stderr, "OK mode=%o size=%llu\n", (unsigned)(st.st_mode & 07777), (unsigned long long)st.st_size);
+  fprintf(stderr, "OK mode=%o size=%llu", (unsigned)(st.st_mode & 07777), (unsigned long long)st.st_size);
+  if (include_mtime && trustworthy_mtime(file, &st)) {
+    fprintf(stderr, " mtime_sec=%lld mtime_nsec=%ld",
+            (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+  }
+  fputc('\n', stderr);
   close(file);
   close(current);
   return 0;
@@ -286,7 +303,9 @@ int main(void) {
     position += (size_t)(nul - field) + 1;
   }
   if (count == 0) fail("unavailable");
-  int result = strcmp(fields[0], "list") == 0 ? run_list(fields, count) : run_read(fields, count);
+  int include_mtime = strcmp(fields[0], "read-mtime") == 0;
+  int result = strcmp(fields[0], "list") == 0
+    ? run_list(fields, count) : run_read(fields + include_mtime, count - include_mtime, include_mtime);
   free(request);
   return result;
 }

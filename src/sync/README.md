@@ -16,7 +16,18 @@
 | `state.mjs` | 设备本地状态（内存/文件原子写），只保存非敏感协调状态。 |
 | `defaults.mjs` | 运行时动态加载 `../plan`、`../vault`、`../snapshot`，供宿主门面使用。 |
 
-## 宿主门面（M7 契约）
+## 0.1.4 的 WebDAV 协议
+
+生产入口 `createSyncCoordinator` 在选定的 WebDAV 文件夹中使用固定文件 `dshsync.seal`。一个文件夹对应一个同步空间。初次发布有条件地创建文件，后续发布以先前读取的版本为条件覆盖同一路径。`connect({})` 校验连接、口令、空间标识和 DSH 版本，本机生成的设备 ID 用于标记编辑来源。
+
+- 已有服务器备份时，`preview()` 列出将下载、替换和从本机移除的内容。使用该预览的 `revision` 和 `confirmFirstPull: true` 调用 `apply()`，只收取所选范围，并保留撤销副本。新空间首次发布使用 `seed: true`。自动任务等待用户完成首次确认。
+- `observeLocal()` 记录已采用分类的本机编辑。手动操作和 `automaticTick()` 共用合并与事务逻辑。`replica-coordinator.mjs` 管理各分类已采用的基线和待发布的编辑，`src/plan/replica.mjs` 计算编辑的因果关系、删除对旧代的影响及最终顺序。
+- 一份 v2 `.seal` 内含可移植的 `snapshot.json`、对应文件与 `replica.json`。`documents.mjs` 的 `decodeSyncArchive()` 校验归档、分类范围和账本投影。已生效的修订与已发布的修订分别记录在 `syncProgress` 中，Desktop 等待重启时仍显示待应用。
+- 新连接默认 `bidirectional`，间隔 3 分钟。仅跟随模式读取远端内容。首次升级还会读取同一空间的 v1 服务器修订，旧事务按原协议恢复。单文件恢复走 `import-file.mjs`，文件恢复记录独立于在线采用基线。
+
+以下章节保留 v1 协议和各阶段的历史契约，供旧事务恢复、迁移和回归测试使用。0.1.4 的首次操作与默认值见上文。
+
+## v1 宿主门面（M7 契约）
 
 ```js
 const coordinator = await createSyncCoordinator({

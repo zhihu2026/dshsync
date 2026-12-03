@@ -10,6 +10,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { SYNC_BACKUP_PATH } from '../sync/defaults.mjs'
 import { canonicalEndpoint } from './webdav-collection.mjs'
 
 /** Credential record scope. */
@@ -27,7 +28,7 @@ export const BACKUP_PASS_KEY = 'dshsync/backup-passphrase'
 /** Shared default vault identifier; never device-unique. */
 export const DEFAULT_VAULT_ID = 'default'
 
-/** Actual vault namespace grammar (M2 contract). */
+/** Identifier grammar for an encrypted sync space. */
 export const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/
 
 /** A refused secret-store operation. */
@@ -159,7 +160,7 @@ export function createSecretStore({ credentials }) {
         const sameCredential = existing !== undefined && canonicalExisting === baseUrl && existingUser === username
           && (existing.vaultId ?? DEFAULT_VAULT_ID) === vaultId && existing.password === nextPassword
         const bindingId = sameCredential && isBindingId(existing.bindingId) ? [...existing.bindingId] : [...randomBytes(16)]
-        resolved = { baseUrl, username, password: nextPassword, vaultId, bindingId, namespace: `dshsync/v1/${vaultId}/`, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
+        resolved = { baseUrl, username, password: nextPassword, vaultId, bindingId, namespace: SYNC_BACKUP_PATH, ...(input?.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) }
         const storedBaseUrl = existingUrl !== undefined && !bindingChanged ? existingUrl : baseUrl
         return { kind: 'grant', payload: { ...resolved, baseUrl: storedBaseUrl } }
       })
@@ -178,7 +179,7 @@ export function createSecretStore({ credentials }) {
         username: payload.username,
         password: payload.password,
         vaultId,
-        namespace: `dshsync/v1/${vaultId}/`,
+        namespace: SYNC_BACKUP_PATH,
         ...(isBindingId(payload.bindingId) ? { bindingId: [...payload.bindingId] } : {}),
         ...(payload.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
       }
@@ -192,6 +193,7 @@ export function createSecretStore({ credentials }) {
       const passphrase = await readPayload(PASS_KEY)
       const backupPassphrase = await readPayload(BACKUP_PASS_KEY)
       const webdav = await readPayload(WEBDAV_KEY)
+      const vaultId = typeof webdav?.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID
       let displayedBaseUrl = webdav?.baseUrl
       try { displayedBaseUrl = normalizeBaseUrl(displayedBaseUrl) } catch { /* Keep an invalid saved address visible for correction. */ }
       const described = {
@@ -203,8 +205,8 @@ export function createSecretStore({ credentials }) {
             configured: true,
             baseUrl: displayedBaseUrl,
             username: webdav.username,
-            vaultId: typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID,
-            namespace: `dshsync/v1/${typeof webdav.vaultId === 'string' && webdav.vaultId.length > 0 ? webdav.vaultId : DEFAULT_VAULT_ID}/`,
+            vaultId,
+            namespace: SYNC_BACKUP_PATH,
             ...(isBindingId(webdav.bindingId) ? { bindingId: [...webdav.bindingId] } : {}),
             ...(webdav.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}),
           },

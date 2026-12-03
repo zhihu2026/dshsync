@@ -134,6 +134,9 @@ export async function snapshotFromEntries(entries) {
       throw invalid('each archive entry needs a path');
     }
     assertSafeRelativePath(entry.path);
+    if (entry.type !== undefined && entry.type !== 'file') {
+      throw invalid(`archive entry ${entry.path} must be a file`);
+    }
     if (byPath.has(entry.path)) throw invalid(`duplicate archive entry: ${entry.path}`);
     if (!Buffer.isBuffer(entry.data) && !(entry.data instanceof Uint8Array)) {
       throw invalid(`archive entry ${entry.path} has no bytes`);
@@ -162,7 +165,7 @@ export async function snapshotFromEntries(entries) {
     throw new SnapshotError('INVALID_MANIFEST', 'snapshot source metadata is missing');
   }
   const files = validateItems(manifest.items);
-  if (!Array.isArray(manifest.omissions ?? [])) {
+  if (manifest.omissions !== undefined && !Array.isArray(manifest.omissions)) {
     throw new SnapshotError('INVALID_MANIFEST', 'snapshot omissions must be an array');
   }
 

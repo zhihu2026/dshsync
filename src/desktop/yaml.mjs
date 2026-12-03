@@ -863,7 +863,8 @@ export function normalizeOrder(order) {
   const rows = Array.isArray(order.rowIds) ? order.rowIds.map(String)
     : Array.isArray(order.rows) ? order.rows.map(String) : []
   const managedSlots = Array.isArray(order.managedSlots) ? order.managedSlots.map(normalizeName) : undefined
-  return { bundles, rows, ...(managedSlots === undefined ? {} : { managedSlots }) }
+  return { bundles, rows, ...(managedSlots === undefined ? {} : { managedSlots }),
+    ...(order.effectiveRows === undefined ? {} : { effectiveRows: order.effectiveRows }) }
 }
 
 function normalizeName(value) {

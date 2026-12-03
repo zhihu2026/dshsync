@@ -510,6 +510,7 @@ function serializableScope(omission) {
  */
 export function archiveOmission(record) {
   const omission = normalizeOmission(record);
+  if (omission.reason === 'work-limit') return { category: 'global', scope: '$', reason: omission.reason };
   const category = omission.category;
   if (typeof category !== 'string' || !OMISSION_CATEGORIES.has(category)) return null;
   const reason = typeof omission.reason === 'string' ? omission.reason : null;

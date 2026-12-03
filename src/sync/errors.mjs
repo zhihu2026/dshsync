@@ -20,6 +20,11 @@ const VAULT_CODES = {
     code: 'conditional-write-unsupported',
     message: '服务器不支持同步所需的条件写入，已停止以避免覆盖。',
   },
+  PROBE_CLEANUP_FAILED: {
+    code: 'probe-cleanup-failed',
+    message: '无法确认服务器上的本机探针文件已清理。已保留待清理记录，连接和权限恢复后可重试。',
+    retryable: true,
+  },
   INVALID_HEAD: { code: 'head-invalid', message: '服务器上的同步指针无效，需要显式修复。' },
   HEAD_NOT_INVALID: { code: 'head-valid', message: '服务器同步指针正常，不允许上传修复。' },
   HEAD_CONFLICT: { code: 'remote-changed', message: '服务器同步指针在修复过程中被其他设备修改。' },

@@ -1,7 +1,10 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:https'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { packFixturePackage } from './fixture-package.mjs'
 
 /**
@@ -36,7 +39,54 @@ export function buildManagedWrapper({
   return { directory, name: 'acceptance-managed-agent-instructions', version, realName, realVersion, rowId, field, value }
 }
 
-/** Pack the wrapper and serve its tarball over a test-only local HTTPS origin. */
+export const managedReplicaModule = '@deepseek-ai/dsh-agent-instructions'
+export const managedReplicaSlot = 'acceptance-p27-instructions'
+export const managedReplicaRows = Object.freeze(['p27-inherited', 'p27-own-a', 'p27-own-b'])
+export const managedReplicaDefaults = Object.freeze({ maxBytes: 20_000, maxSourceBytes: 4_000 })
+
+export function buildManagedReplicaBundle({ asar, directory, version }) {
+  const path = ['dsh', 'node_modules', ...managedReplicaModule.split('/')]
+  const original = JSON.parse(asar.read([...path, 'package.json']))
+  const moduleBytes = asar.read([...path, 'lib', 'index.js'])
+  const license = asar.read([...path, 'LICENSE'])
+  assert.equal(original.name, managedReplicaModule)
+  assert.equal(original.version, '0.2.2-rc.5', 'managed replica bundle requires the exact packaged rc.5 module')
+  assert.ok(moduleBytes?.length > 0, 'packaged instruction module is missing')
+  mkdirSync(join(directory, 'lib'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(directory, 'lib', 'index.js'), moduleBytes, { mode: 0o644 })
+  if (license) writeFileSync(join(directory, 'LICENSE'), license, { mode: 0o644 })
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({
+    name: original.name, version, description: 'Acceptance bundle containing the unmodified rc.5 instruction module',
+    type: 'module', main: 'lib/index.js', files: ['lib/index.js', 'cordis.patch.yml'],
+    license: original.license, dependencies: original.dependencies, peerDependencies: original.peerDependencies,
+    engines: { dsh: '0.2.2-rc.5' }, dsh: { bundle: { platforms: ['darwin'], patch: './cordis.patch.yml' } },
+  }, null, 2) + '\n', { mode: 0o644 })
+  writeFileSync(join(directory, 'cordis.patch.yml'), `- insert:\n    - id: ${managedReplicaRows[0]}\n      name: ${managedReplicaSlot}\n      config:\n        maxBytes: ${managedReplicaDefaults.maxBytes}\n        maxSourceBytes: ${managedReplicaDefaults.maxSourceBytes}\n`, { mode: 0o644 })
+  return { directory, name: original.name, version, moduleSha256: createHash('sha256').update(moduleBytes).digest('hex') }
+}
+
+const runPnpm = promisify(execFile)
+
+export async function runManagedReplicaPackageManager(host, args, env) {
+  const runtime = join(host.appPath, 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies')
+  try {
+    await runPnpm(join(runtime, 'node', 'bin', 'node'), [join(runtime, 'pnpm', 'bin', 'pnpm.mjs'), ...args], {
+      cwd: host.profilePath, timeout: 120_000, env: { ...process.env, ...env, npm_config_ignore_scripts: 'true' },
+    })
+  } catch (error) {
+    throw new Error(`${host.id} bundled pnpm ${args[0]} failed: ${String(error.stdout || error.stderr || error.code).slice(-600)}`, { cause: error })
+  }
+}
+
+export function verifyManagedReplicaRows(hostId, rows, { order, disabled }, observedOrder = rows.filter(row => row.enabled).map(row => row.id)) {
+  assert.deepEqual(rows.map(row => row.id).sort(), [...order, ...disabled].sort(), `${hostId} managed rows`)
+  assert.deepEqual(observedOrder, order, `${hostId} Loader order`)
+  for (const row of rows) {
+    if (disabled.includes(row.id)) assert.ok(!row.enabled && row.fiberPhase !== 'active', `${hostId} disabled row ${row.id} is active`)
+    else assert.ok(row.enabled && row.fiberPhase === 'active', `${hostId} enabled row ${row.id} has no active fiber`)
+  }
+}
+
 /** Serve one or more exact tarballs over a test-only local HTTPS origin. */
 export async function startManagedHttpsOrigin({ run, files }) {
   const destination = join(run.root, 'managed-https')
@@ -56,10 +106,17 @@ export async function startManagedHttpsOrigin({ run, files }) {
   void firstTarball
   const key = readFileSync(keyPath)
   const cert = readFileSync(certPath)
+  const blocked = new Set()
+  const refused = new Map()
   const server = createServer({ key, cert }, (request, response) => {
-    const tarball = served.get(request.url ?? '')
+    const path = request.url ?? ''
+    const tarball = served.get(path)
     if (tarball === undefined) {
       response.writeHead(404); response.end(); return
+    }
+    if (blocked.has(path)) {
+      refused.set(path, (refused.get(path) ?? 0) + 1)
+      response.writeHead(403); response.end(); return
     }
     response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(readFileSync(tarball).length) })
     createReadStream(tarball).pipe(response)
@@ -71,7 +128,13 @@ export async function startManagedHttpsOrigin({ run, files }) {
     certPath,
     urlFor: path => `https://127.0.0.1:${String(port)}${path}`,
     url: `https://127.0.0.1:${String(port)}${[...served.keys()][0]}`,
-    stop: () => new Promise(resolve => server.close(resolve)),
+    refuse: (path, enabled) => {
+      if (!served.has(path)) throw new Error('cannot change availability of an unknown fixture path')
+      if (enabled) blocked.add(path)
+      else blocked.delete(path)
+    },
+    refusedRequests: path => refused.get(path) ?? 0,
+    stop: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections() }),
   }
 }
 

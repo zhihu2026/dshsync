@@ -1,8 +1,10 @@
-import { mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants as fsConstants } from 'node:fs';
-import { randomBytes } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { lstat, mkdir, open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { replaceFileDurable, syncDirectory } from '../backup/atomic.mjs';
 import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
+import { boundedLimit, copyState, createStatePayloads, readSizedFile, sameFile } from './state-payloads.mjs';
 
 export const STATE_VERSION = 1;
 export const STATE_MAX_BYTES = 256 * 1024 * 1024;
@@ -11,6 +13,30 @@ const OPERATION_KINDS = new Set(['apply', 'follow', 'undo', 'restore', 'restoreU
 const REMOTE_PHASES = new Set(['remote-pending', 'remote-committed']);
 const LOCAL_PHASES = new Set(['local-pending', 'local-unknown']);
 const LOCAL_ONLY_KINDS = new Set(['undo', 'restoreUndo']);
+const REPLICA_CATEGORIES = new Set(['instruction', 'plugin', 'skill']);
+const holdingObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validRevision = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+const optionalRevision = (value) => value === null || validRevision(value);
+const validSeal = (value) => typeof value === 'string' && value.length > 0
+  && value.length <= STATE_MAX_BYTES && value.length % 4 === 0;
+const validSealRecord = (value) => holdingObject(value) && validRevision(value.revision) && validSeal(value.seal);
+
+function validReplicaSync(sync) {
+  return holdingObject(sync) && typeof sync.vaultId === 'string' && typeof sync.deviceId === 'string'
+    && (sync.connectionId === null || typeof sync.connectionId === 'string')
+    && holdingObject(sync.adopted) && holdingObject(sync.bases) && holdingObject(sync.pending)
+    && Object.entries(sync.adopted).every(([category, revision]) => REPLICA_CATEGORIES.has(category)
+      && validRevision(revision) && Object.hasOwn(sync.bases, revision))
+    && Object.entries(sync.bases).every(([revision, replica]) => validRevision(revision) && holdingObject(replica))
+    && Object.entries(sync.pending).every(([category, replica]) => Object.hasOwn(sync.adopted, category) && holdingObject(replica))
+    && (sync.pendingBases === undefined || (holdingObject(sync.pendingBases)
+      && Object.entries(sync.pendingBases).every(([category, revision]) => Object.hasOwn(sync.pending, category)
+        && validRevision(revision) && Object.hasOwn(sync.bases, revision))))
+    && optionalRevision(sync.appliedRevision) && optionalRevision(sync.remoteRevision) && optionalRevision(sync.legacyRevision)
+    && optionalRevision(sync.publishedRevision ?? null)
+    && (sync.lastVerifiedSeal == null || validSealRecord(sync.lastVerifiedSeal))
+    && (sync.installFailure === null || typeof sync.installFailure === 'string');
+}
 
 function validSyncAttempt(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -66,6 +92,9 @@ export function normalizeState(value) {
     throw new StateError('STATE_CORRUPTED', 'coordinator state must be an object');
   }
   if (value.version !== STATE_VERSION) throw new StateError('STATE_VERSION_UNSUPPORTED', 'coordinator state version is not supported');
+  if (value.replicaSync != null && !validReplicaSync(value.replicaSync)) {
+    throw new StateError('STATE_CORRUPTED', 'durable replica state is corrupted');
+  }
   if (value.operation !== null && value.operation !== undefined) {
     const operation = value.operation;
     if (typeof operation !== 'object' || Array.isArray(operation)
@@ -123,6 +152,11 @@ export function normalizeState(value) {
       && (!operation.remoteBefore || typeof operation.remoteBefore !== 'object' || Array.isArray(operation.remoteBefore))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable remote operation lacks its observed head');
     }
+    if ((operation.target?.seal !== undefined && (!validRevision(operation.target.revisionId) || !validSeal(operation.target.seal)))
+      || (operation.replicaSeal !== undefined && (!operation.replicaAdoption || !validSealRecord(operation.replicaSeal)))
+      || (operation.replicaPublishedEvents !== undefined && typeof operation.replicaPublishedEvents !== 'boolean')) {
+      throw new StateError('OPERATION_WAL_INVALID', 'durable replica publication record is corrupted');
+    }
     if (operation.phase === 'remote-committed'
       && (!operation.committed || typeof operation.committed.revision !== 'string'
         || operation.committed.revision !== operation.target.revisionId
@@ -143,6 +177,17 @@ export function normalizeState(value) {
       && (!Array.isArray(operation.excludedKeys)
         || operation.excludedKeys.some((key) => typeof key !== 'string' || key.length === 0))) {
       throw new StateError('OPERATION_WAL_INVALID', 'durable operation excludedKeys are corrupted');
+    }
+    if (operation.replicaAdoption !== undefined) {
+      const adoption = operation.replicaAdoption;
+      if (!holdingObject(adoption) || !holdingObject(adoption.replica)
+        || !Array.isArray(adoption.categories) || !adoption.categories.every((category) => REPLICA_CATEGORIES.has(category))
+        || typeof adoption.legacy !== 'boolean'
+        || !['pending', 'dispatched'].includes(operation.replicaDispatch)
+        || !Array.isArray(operation.requestedCategories)
+        || !operation.requestedCategories.every((category) => REPLICA_CATEGORIES.has(category))) {
+        throw new StateError('OPERATION_WAL_INVALID', 'durable replica adoption is corrupted');
+      }
     }
   }
   if (value.desktopAttemptRelease !== undefined && value.desktopAttemptRelease !== null
@@ -200,12 +245,15 @@ export function createMemoryStateStore(initial = null) {
   };
 }
 
-export async function createFileStateStore({ directory }) {
+export async function createFileStateStore({ directory, limits = {} }) {
   if (typeof directory !== 'string' || directory.length === 0) {
     throw new TypeError('a state directory is required');
   }
   const file = join(directory, STATE_FILE);
   const lockFile = join(directory, '.coordinator.lock');
+  const maxManifestBytes = boundedLimit(limits.maxManifestBytes, STATE_MAX_BYTES, 'maxManifestBytes');
+  const payloads = createStatePayloads({ directory, limits, fail(code, message) { throw new StateError(code, message); } });
+  const ownership = new AsyncLocalStorage();
 
   async function withExclusive(work) {
     if (process.platform !== 'darwin' || typeof fsConstants.O_NOFOLLOW !== 'number') {
@@ -222,49 +270,116 @@ export async function createFileStateStore({ directory }) {
       }
       throw new StateError('STATE_LOCK_INVALID', 'coordinator lock is unavailable');
     }
+    const token = { active: true, writes: Promise.resolve() };
     try {
       const info = await handle.stat();
       if (!info.isFile() || (info.mode & 0o077) !== 0
         || (typeof process.getuid === 'function' && info.uid !== process.getuid())) {
         throw new StateError('STATE_LOCK_INVALID', 'coordinator lock must be a private regular file');
       }
-      return await work();
+      return await ownership.run(token, work);
+    } finally {
+      token.active = false;
+      await token.writes;
+      await handle.close();
+    }
+  }
+
+  async function readManifest() {
+    let handle;
+    try {
+      handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      if (error.code === 'ELOOP') throw new StateError('STATE_CORRUPTED', 'coordinator state is a symbolic link');
+      throw error;
+    }
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile()) throw new StateError('STATE_CORRUPTED', 'coordinator state is not a regular file');
+      if (info.size > BigInt(maxManifestBytes)) throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
+      const bytes = await readSizedFile(handle, info.size);
+      const ended = await handle.stat({ bigint: true });
+      // A concurrent rename unlinks the open inode and changes its ctime without changing its bytes.
+      const replaced = ended.nlink === 0n && info.size === ended.size && info.mtimeNs === ended.mtimeNs;
+      if (bytes === null || (!sameFile(info, ended) && !replaced)) {
+        throw new StateError('STATE_CORRUPTED', 'coordinator state changed while it was read');
+      }
+      const value = JSON.parse(bytes.toString('utf8'));
+      return { info, value };
+    } catch (error) {
+      if (error instanceof SyntaxError) throw new StateError('STATE_CORRUPTED', 'coordinator state is not valid JSON');
+      throw error;
     } finally {
       await handle.close();
     }
   }
 
   async function read() {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const manifest = await readManifest();
+      if (manifest === null) return createInitialState();
+      try {
+        return normalizeState((await payloads.openState(manifest.value)).value);
+      } catch (error) {
+        if (!['STATE_PAYLOAD_MISSING', 'STATE_PAYLOAD_INVALID'].includes(error.code)) throw error;
+        const current = await lstat(file, { bigint: true }).catch((failure) => {
+          if (failure.code === 'ENOENT') return null;
+          throw failure;
+        });
+        if (current === null || current.dev === manifest.info.dev && current.ino === manifest.info.ino) throw error;
+      }
+    }
+    throw new StateError('STATE_BUSY', 'coordinator state changed during payload recovery');
+  }
+
+  async function writeLocked(next) {
+    const normalized = normalizeState(next);
+    const previous = await readManifest();
+    const retained = (await payloads.openState(previous?.value, false)).references;
+    // A previous writer might have renamed the index before its directory fsync failed.
+    if (await payloads.exists()) {
+      await syncDirectory(directory);
+      await payloads.sweep(retained);
+    }
+    const outgoing = payloads.session();
+    let replacing = false;
     try {
-      const info = await stat(file);
-      if (info.size > STATE_MAX_BYTES) {
+      const detached = await outgoing.detach(normalized);
+      const serialized = `${JSON.stringify(detached, null, 2)}\n`;
+      if (Buffer.byteLength(serialized, 'utf8') > maxManifestBytes) {
         throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
       }
-      const bytes = await readFile(file, 'utf8');
-      return normalizeState(JSON.parse(bytes));
+      await outgoing.flush();
+      replacing = true;
+      await replaceFileDurable(file, serialized);
     } catch (error) {
-      if (error && error.code === 'ENOENT') return createInitialState();
-      if (error instanceof SyntaxError) throw new StateError('STATE_CORRUPTED', 'coordinator state is not valid JSON');
+      // A directory fsync can fail after rename. Keep both reference sets when the index may have switched.
+      if (!replacing) await payloads.sweep(retained).catch(() => {});
       throw error;
     }
+    outgoing.commit();
+    await payloads.sweep(outgoing.references).catch(() => {});
+    return copyState(normalized);
   }
 
-  async function write(next) {
-    const normalized = normalizeState(next);
-    await mkdir(dirname(file), { recursive: true });
-    const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
-    if (Buffer.byteLength(serialized, 'utf8') > STATE_MAX_BYTES) {
-      throw new StateError('STATE_TOO_LARGE', 'coordinator state exceeds the retention limit');
-    }
-    const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
-    await writeFile(temp, serialized, { mode: 0o600 });
-    await rename(temp, file);
-    return clone(normalized);
+  function queueWrite(work) {
+    const token = ownership.getStore();
+    if (!token?.active) return withExclusive(() => queueWrite(work));
+    const write = token.writes.then(work);
+    token.writes = write.then(() => undefined, () => undefined);
+    return write;
   }
 
-  async function clear() {
-    const current = await read();
-    return write(createInitialState({ deviceId: current.deviceId, vaultId: current.vaultId }));
+  function write(next) {
+    return queueWrite(() => writeLocked(next));
+  }
+
+  function clear() {
+    return queueWrite(async () => {
+      const current = await read();
+      return writeLocked(createInitialState({ deviceId: current.deviceId, vaultId: current.vaultId }));
+    });
   }
 
   return { file, read, write, clear, withExclusive };

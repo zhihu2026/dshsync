@@ -94,7 +94,7 @@ function responseTable() {
       summary: { added: 1, updated: 0, removed: 0, kept: 0, conflicts: 1, localOnly: 0 },
       digests: { base: 'b', local: 'l', remote: 'r' },
     },
-    confirmation: { required: ['seed'], seedRequired: true, kind: 'initialize-publish', headGeneration: 'hg-1', tag: 'tag-1' },
+    confirmation: { required: false, headGeneration: 'hg-1', tag: 'tag-1' },
     localOnly: [{ key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' }],
   }
   return {
@@ -229,7 +229,6 @@ test('the wire wrapper sends one named input argument per Host method', async ()
     } },
   }])
   injectedController.selectConflict('plugin:beta', 'remote')
-  injectedController.setSeed(true)
   await injectedController.apply()
   const applyCall = payloads.find(([, endpoint]) => endpoint === 'dshSync/apply')
   assert.equal(applyCall[2].args.input.revision, 'rev-1')
@@ -290,17 +289,16 @@ test('category changes persist device-locally and refresh the silent preview', a
   assert.equal(calls[1][1].silent, true)
 })
 
-test('apply sends revision, explicit seed and conflict choices; restart pending is not success', async () => {
+test('ordinary Apply sends the revision and conflict choices while a restart remains pending', async () => {
   const { controller, calls } = harness()
   await controller.load()
   controller.selectConflict('plugin:beta', 'remote')
-  controller.setSeed(true)
   calls.length = 0
   await controller.apply()
   const [method, args] = calls.find(([name]) => name === 'apply')
   assert.equal(method, 'apply')
   assert.equal(args.revision, 'rev-1')
-  assert.equal(args.seed, true)
+  assert.equal(args.seed, false)
   assert.deepEqual(args.choices, [{ key: 'plugin:beta', choice: 'remote' }])
   const snapshot = controller.getSnapshot()
   assert.equal(snapshot.notice.kind, 'pending')
@@ -320,7 +318,6 @@ test('a blocked apply notice shows safe refusal codes, never a path or value', a
   }
   await controller.load()
   controller.selectConflict('plugin:beta', 'remote')
-  controller.setSeed(true)
   await controller.apply()
   const notice = controller.getSnapshot().notice
   assert.equal(notice.kind, 'error')
@@ -350,9 +347,9 @@ function harnessWithPreview(preview, statusOverrides = {}) {
   return { plugin, controller, calls }
 }
 
-function renderNodes(controller) {
+function renderNodes(controller, t = key => key) {
   const { Page } = loadPlugin().__test
-  const tree = Page({ t: (key) => key, controller })
+  const tree = Page({ t, controller })
   const nodes = []
   const walk = (node) => {
     if (node === null || node === undefined) return
@@ -366,12 +363,33 @@ function renderNodes(controller) {
   return { tree, nodes }
 }
 
+test('Sync now reads and applies when the current preview was consumed', async () => {
+  const { controller, calls, table } = harness()
+  table.status.transaction = { state: 'confirmed' }
+  table.status.sync.transaction = table.status.transaction
+  table.status.settings = { ...table.status.settings, follow: false, autoIntervalMinutes: 0 }
+  table.preview = { plan: { status: 'noop', mode: 'follow-server', revision: 'rev-open', firstJoin: false, conflicts: [] } }
+  await controller.load()
+  table.status.preview = { valid: false, invalidated: true, observationId: null }
+  await controller.refreshStatus()
+  assert.equal(controller.getSnapshot().preview, null)
+  table.preview.plan = { ...table.preview.plan, status: 'ready', revision: 'rev-fresh' }
+  table.apply = { status: 'applied' }
+  calls.length = 0
+  await clickButton(controller, renderNodes(controller).nodes.find(node => node.type === 'Button' && node.props.children === 'apply'))
+  const actions = calls.filter(([method]) => ['preview', 'apply'].includes(method))
+  assert.deepEqual(actions.map(([method]) => method), ['preview', 'apply'])
+  assert.equal(actions[1][1].revision, 'rev-fresh')
+  assert.equal(actions[1][1].confirmFirstPull, false)
+  assert.equal(actions[1][1].seed, false)
+})
+
 test('a pending write leaves preview and recovery available but disables immediate sync', async () => {
   const status = responseTable().status
   const preview = { plan: { status: 'ready', revision: 'rev-pull', items: [], conflicts: [] } }
   for (const state of ['unknown', 'pending', 'restart-required', 'confirmed']) {
     const transaction = { state, reason: null, restartRequired: state === 'restart-required' }
-    const { controller } = harnessWithPreview(preview, { sync: { ...status.sync, transaction } })
+    const { controller } = harnessWithPreview(preview, { transaction, sync: { ...status.sync, transaction } })
     await controller.load()
     const { nodes } = renderNodes(controller)
     const button = label => nodes.find(node => node.type === 'Button' && node.props.children === label)
@@ -381,7 +399,7 @@ test('a pending write leaves preview and recovery available but disables immedia
   }
 })
 
-test('a follow-mode empty server shows the switch requirement and no seed switch', async () => {
+test('a receive-only device waiting for the initial server backup cannot publish', async () => {
   const preview = {
     plan: { status: 'noop', mode: 'follow-server', revision: 'rev-wait', firstJoin: true, items: [], conflicts: [], summary: { total: 0, push: 0 }, digests: { base: null, local: 'l', remote: null } },
     confirmation: { required: false, kind: 'waiting-for-initial-snapshot', waitingForInitialSnapshot: true, seedRequired: false },
@@ -392,13 +410,12 @@ test('a follow-mode empty server shows the switch requirement and no seed switch
   await controller.load()
   const { tree, nodes } = renderNodes(controller)
   assert.ok(JSON.stringify(tree).includes('firstSeedModeRequired'), 'the mode requirement is visible')
-  assert.equal(nodes.some(node => node.type === 'Switch' && node.props.label === 'seed'), false, 'no seed switch in follow mode')
+  assert.equal(nodes.some(node => node.type === 'Button' && node.props.children === 'seed'), false)
   assert.equal(calls.some(([method]) => method === 'apply'), false)
-  assert.equal(controller.getSnapshot().seed, false)
   assert.equal(controller.getSnapshot().data.settings.mode, 'follow-server', 'the configured mode stays unchanged')
 })
 
-test('a bidirectional empty server shows the explicit seed switch and applies it', async () => {
+test('a bidirectional empty server only publishes on the explicit initial backup button', async () => {
   const preview = {
     plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-seed', firstJoin: true, items: [{ key: 'file:AGENTS.md', kind: 'instruction', action: 'push' }], conflicts: [], summary: { total: 1, push: 1 }, digests: { base: null, local: 'l', remote: null } },
     confirmation: { required: true, kind: 'initialize-publish', seedRequired: true, requiredInput: 'seed', headGeneration: 'hg-2', tag: 'tag-2' },
@@ -407,17 +424,187 @@ test('a bidirectional empty server shows the explicit seed switch and applies it
   const { controller, calls } = harnessWithPreview(preview, {
     mode: 'bidirectional',
     settings: { ...responseTable().status.settings, mode: 'bidirectional' },
+    transaction: { state: 'confirmed' },
   })
   await controller.load()
   const { tree, nodes } = renderNodes(controller)
   assert.equal(JSON.stringify(tree).includes('firstSeedModeRequired'), false)
-  assert.ok(nodes.some(node => node.type === 'Switch' && node.props.label === 'seed'), 'the explicit seed switch is shown')
-  controller.setSeed(true)
-  calls.length = 0
-  await controller.apply()
+  assert.equal(calls.some(([method]) => method === 'apply'), false)
+  const seed = nodes.find(node => node.type === 'Button' && node.props.children === 'seed')
+  assert.ok(seed, 'initial publication has an explicit button')
+  await clickButton(controller, seed)
   const applyCall = calls.find(([method]) => method === 'apply')
   assert.equal(applyCall[1].seed, true)
+  assert.equal(applyCall[1].confirmFirstPull, false)
   assert.equal(applyCall[1].revision, 'rev-seed')
+})
+
+function clickButton(controller, button) {
+  assert.ok(button, 'the action is visible')
+  assert.notEqual(button.props.disabled, true, 'the action is enabled')
+  return new Promise((resolve, reject) => {
+    let busy = false
+    const timer = setTimeout(() => { unsubscribe(); reject(new Error('action did not finish')) }, 2000)
+    const unsubscribe = controller.subscribe(() => {
+      if (controller.getSnapshot().busy !== null) busy = true
+      else if (busy) { clearTimeout(timer); unsubscribe(); resolve() }
+    })
+    button.props.onClick()
+  })
+}
+
+test('a manual first import shows replacement and removal counts and only sends local adoption consent', async () => {
+  const preview = {
+    plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-adopt', firstJoin: true, firstJoinAuthority: 'server',
+      items: [{ key: 'instruction:existing', action: 'pull', overwritesLocal: true }], conflicts: [],
+      summary: { pull: 2, deleteLocal: 1, overwritesLocal: 2, push: 0 }, digests: { base: null, local: 'l', remote: 'r' } },
+    confirmation: { kind: 'first-join-server-authority', requiredInput: 'confirmFirstPull', firstPullConfirmationRequired: true },
+  }
+  const status = responseTable().status
+  const { controller, calls } = harnessWithPreview(preview, {
+    settings: { ...status.settings, mode: 'bidirectional', follow: false, autoIntervalMinutes: 0 },
+    transaction: { state: 'confirmed' },
+    sync: { ...status.sync, writeStrategy: 'unsupported', transaction: { state: 'confirmed' } },
+  })
+  await controller.load()
+  const { tree, nodes } = renderNodes(controller, key => key === 'firstImportImpact' ? 'Replace {replaced}, remove {removed}' : key)
+  assert.match(JSON.stringify(tree), /Replace 1, remove 1/u)
+  assert.equal(nodes.some(node => node.type === 'Switch' && node.props.label === 'firstAdoption'), false)
+  assert.equal(calls.some(([method]) => method === 'apply'), false)
+  const adopt = nodes.find(node => node.type === 'Button' && node.props.children === 'firstAdoption')
+  await clickButton(controller, adopt)
+  assert.deepEqual(calls.find(([method]) => method === 'apply')[1], {
+    revision: 'rev-adopt', choices: [], seed: false, confirmFirstPull: true, expectedObservationId: Array(16).fill(1),
+  })
+})
+
+test('a first-publication CAS refusal previews the winner without a second write', async () => {
+  const { controller, calls, table } = harness()
+  const seed = {
+    plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-seed', firstJoin: true, conflicts: [], digests: { remote: null } },
+    confirmation: { kind: 'initialize-publish', requiredInput: 'seed', seedRequired: true },
+  }
+  table.status = { ...table.status, mode: 'bidirectional', settings: { ...table.status.settings, mode: 'bidirectional' },
+    sync: { ...table.status.sync, transaction: { state: 'confirmed' } }, transaction: { state: 'confirmed' } }
+  table.preview = seed
+  await controller.load()
+  table.preview = {
+    plan: { ...seed.plan, revision: 'rev-winner', firstJoinAuthority: 'server', digests: { remote: 'winner' }, summary: { pull: 1 } },
+    confirmation: { kind: 'first-join-server-authority', requiredInput: 'confirmFirstPull', firstPullConfirmationRequired: true },
+  }
+  table.apply = { ...table.preview, status: 'blocked', code: 'confirmation-required' }
+  await clickButton(controller, renderNodes(controller).nodes.find(node => node.type === 'Button' && node.props.children === 'seed'))
+  assert.equal(calls.filter(([method]) => method === 'apply').length, 1)
+  assert.equal(controller.getSnapshot().preview.plan.revision, 'rev-winner')
+  assert.ok(renderNodes(controller).nodes.some(node => node.type === 'Button' && node.props.children === 'firstAdoption'))
+})
+
+test('sync progress shows both revisions and gives a recovery action after remote publication', async () => {
+  const { controller, table } = harness()
+  table.status.sync = {
+    ...table.status.sync, transaction: { state: 'pending', reason: 'local-write-pending' },
+    syncProgress: { phase: 'pending-local', remoteRevision: 'server-r2', appliedRevision: 'this-r1', code: 'local-write-pending' },
+  }
+  table.status.transaction = table.status.sync.transaction
+  await controller.load()
+  const labels = {
+    syncProgressRemotePending: 'Server published, local application pending',
+    syncProgressRemotePendingHint: 'Recover the pending local application',
+    syncProgressRevisions: 'Server {remote} · Applied {applied}',
+  }
+  const { tree, nodes } = renderNodes(controller, key => labels[key] ?? key)
+  const text = JSON.stringify(tree)
+  assert.match(text, /Server published, local application pending/u)
+  assert.match(text, /Recover the pending local application/u)
+  assert.match(text, /server-r2/u)
+  assert.match(text, /this-r1/u)
+  assert.match(text, /local-write-pending/u)
+  assert.equal(nodes.find(node => node.type === 'Button' && node.props.children === 'recover').props.disabled, false)
+})
+
+test('legacy archive cleanup status is a read-only hint', async () => {
+  const { controller, calls, table } = harness()
+  const hints = [
+    ['legacy-cleanup-pending', 'legacyCleanupPending', 'Old server files await cleanup.'],
+    ['legacy-cleanup-unproven-files', 'legacyCleanupRetained', 'Some old server files were kept.'],
+    ['legacy-cleanup-source-changed', 'legacyCleanupSourceChanged', 'The legacy sync space changed.'],
+    ['legacy-cleanup-conditional-delete-unsupported', 'legacyCleanupDeleteUnsupported', 'Conditional delete was refused.'],
+  ]
+  for (const [code, labelKey, label] of hints) {
+    table.status.sync = { ...table.status.sync, code }
+    await controller.load()
+    const { nodes } = renderNodes(controller, key => key === labelKey ? label : key)
+    assert.ok(nodes.some(node => node.props.role === 'status' && node.props.children === label))
+    assert.ok(nodes.every(node => node.type !== 'Button' || node.props.children !== label))
+  }
+  assert.ok(calls.every(([method]) => ['status', 'preview', 'backupStatus'].includes(method)))
+})
+
+test('single-file preview and confirmation are usable without a configured backup directory or WebDAV', async () => {
+  const { controller, calls, table } = harness()
+  table.status = { ...table.status, coordinator: { available: false }, secrets: { webdav: { configured: false }, passphrase: { configured: false } } }
+  table.backupImportPreview = { ok: true, status: 'ready', confirmationTag: 'confirm-a', preview: { itemCount: 4, fileCount: 3 }, summary: { added: 1, replaced: 2, removed: 1, skipped: 0 } }
+  table.backupImportApply = { status: 'applied', undoTag: 'undo-a' }
+  table.backupImportUndo = { status: 'undone' }
+  await controller.load()
+  const labels = { backupImportImpact: 'Add {added}, replace {replaced}, remove {removed}' }
+  const rendered = () => renderNodes(controller, key => labels[key] ?? key)
+  const select = label => rendered().nodes.find(node => node.type === 'Button' && node.props.children === label)
+  const path = '/tmp/owned-one.seal'
+  controller.setDraft('backupImportPath', path)
+  controller.setDraft('backupImportPassphrase', PASS_DRAFT)
+  await clickButton(controller, select('backupPreview'))
+  assert.deepEqual(calls.find(([method]) => method === 'backupImportPreview'), ['backupImportPreview', { path, passphrase: PASS_DRAFT }])
+  assert.equal(calls.some(([method]) => method === 'backupImportApply'), false)
+  assert.match(JSON.stringify(rendered().tree), /Add 1, replace 2, remove 1/u)
+  assert.equal(JSON.stringify(rendered().tree).includes(PASS_DRAFT), false)
+  await clickButton(controller, select('backupImportApply'))
+  assert.deepEqual(calls.find(([method]) => method === 'backupImportApply'), ['backupImportApply', { confirmationTag: 'confirm-a' }])
+  await clickButton(controller, select('backupImportUndo'))
+  assert.deepEqual(calls.find(([method]) => method === 'backupImportUndo'), ['backupImportUndo', { undoTag: 'undo-a' }])
+  assert.equal(select('backupImportUndo'), undefined)
+})
+
+test('a restart-pending file import exposes recovery immediately', async () => {
+  const { controller, table } = harness()
+  table.status.coordinator.available = false
+  table.status.transaction = { state: 'confirmed' }
+  table.status.sync = null
+  table.backupImportPreview = { ok: true, status: 'ready', confirmationTag: 'confirm-next', preview: { itemCount: 1, fileCount: 1 } }
+  table.backupImportApply = { ok: false, status: 'pending', code: 'restart-pending', transaction: { state: 'pending', restartRequired: true } }
+  await controller.load()
+  controller.setDraft('backupImportPath', '/tmp/owned.dshbackup')
+  await controller.previewBackupImport()
+  const select = label => renderNodes(controller).nodes.find(node => node.type === 'Button' && node.props.children === label)
+  await clickButton(controller, select('backupImportApply'))
+  assert.equal(controller.getSnapshot().notice.kind, 'pending')
+  assert.equal(select('recover').props.disabled, false)
+})
+
+test('a freshly opened page offers undo for the retained file import receipt', async () => {
+  const { controller, calls, table } = harness()
+  table.backupStatus.import = { status: 'applied', ok: true, undoTag: 'retained-file-import' }
+  table.backupImportUndo = { status: 'undone', ok: true }
+  await controller.load()
+  const undo = renderNodes(controller).nodes.find(node => node.type === 'Button' && node.props.children === 'backupImportUndo')
+  await clickButton(controller, undo)
+  assert.deepEqual(calls.find(([method]) => method === 'backupImportUndo'), ['backupImportUndo', { undoTag: 'retained-file-import' }])
+})
+
+test('changing the single-file path disarms the old import confirmation', async () => {
+  const { controller, calls, table } = harness()
+  table.backupStatus.available = true
+  table.backupImportPreview = { ok: true, confirmationTag: 'confirm-a', preview: { itemCount: 1, fileCount: 1 } }
+  await controller.load()
+  controller.setDraft('backupImportPath', '/tmp/owned-one.dshbackup')
+  await controller.previewBackupImport()
+  const select = () => renderNodes(controller).nodes.find(node => node.type === 'Button' && node.props.children === 'backupImportApply')
+  const oldButton = select()
+  assert.ok(oldButton)
+  controller.setDraft('backupImportPath', '/tmp/owned-two.dshbackup')
+  assert.equal(select(), undefined)
+  oldButton.props.onClick()
+  assert.equal(calls.some(([method]) => method === 'backupImportApply'), false)
 })
 
 test('restore and repair send the validated head generation and opaque tag', async () => {
@@ -483,7 +670,7 @@ test('the page renders DSH controls, password fields and restart guidance', asyn
   assert.ok(nodes.some(node => node.type === 'Switch'))
   assert.ok(nodes.some(node => node.type === 'SegmentedControl'))
   const passwordInputs = nodes.filter(node => node.type === 'Input' && node.props.type === 'password')
-  assert.equal(passwordInputs.length, 2, 'WebDAV password and passphrase are separate secret inputs')
+  assert.deepEqual(passwordInputs.map(node => node.props['aria-label']), ['password', 'passphrase', 'backupImportPassphrase'])
   assert.equal(JSON.stringify(tree).includes(DAV_PASSWORD), false)
   assert.ok(JSON.stringify(tree).includes('restart'))
 })
@@ -506,7 +693,9 @@ test('the connection page shows LAN HTTP approval, namespace help and saved-secr
   }
   walk(tree)
   const text = JSON.stringify(tree)
-  assert.ok(text.includes('namespaceHint'), 'the dedicated DSHSYNC directory help is visible')
+  assert.ok(text.includes('namespaceHint'), 'the single-file help is visible')
+  assert.ok(text.includes('http://192.168.233.200:8080/dshsync.seal'))
+  assert.doesNotMatch(text, /dshsync\/v[12]\//u)
   assert.ok(text.includes('passwordSaved'), 'the saved WebDAV password state is shown without the value')
   assert.ok(text.includes('passphraseSaved'), 'the saved passphrase state is shown without the value')
   assert.ok(text.includes('allowedPrivateEndpoints'))
@@ -522,7 +711,7 @@ test('the connection page shows LAN HTTP approval, namespace help and saved-secr
   assert.equal(calls.some(([method]) => method === 'saveWebDav'), false)
 })
 
-test('the backup section renders image-1 options, bounded statuses and import preview without apply', async () => {
+test('the backup section renders settings and bounded versions before any import is armed', async () => {
   const { plugin, controller, table } = harness()
   table.backupStatus = {
     available: true,
@@ -540,7 +729,7 @@ test('the backup section renders image-1 options, bounded statuses and import pr
   const { Page } = plugin.__test
   const tree = Page({ t: key => key, controller })
   const text = JSON.stringify(tree)
-  for (const key of ['backupHeading', 'backupChooseFolder', 'backupPassphraseSaved', 'backupFrequency', 'backupRetain', 'backupNow', 'backupVersions', 'backupImportPath', 'backupPreview', 'backupNoApply']) {
+  for (const key of ['backupHeading', 'backupChooseFolder', 'backupPassphraseSaved', 'backupFrequency', 'backupRetain', 'backupNow', 'backupVersions', 'backupImportPath', 'backupPreview', 'backupPreviewHint']) {
     assert.ok(text.includes(key), `${key} is visible`)
   }
   const nodes = []
@@ -902,8 +1091,108 @@ test('a valid no-change WebDAV preview omits the absent confirmation and retains
   assert.ok(nodes.some(node => node.props.children === 'planNoop'))
   assert.ok(!nodes.some(node => node.props.children === 'null'))
 
-  table.preview = responseTable().preview
-  table.preview.confirmation.needsInitialPublication = true
+  table.preview = {
+    plan: { status: 'noop', mode: 'follow-server', revision: 'rev-first', firstJoin: true, items: [], conflicts: [] },
+    confirmation: { required: true, requiredInput: 'confirmFirstPull', firstPullConfirmationRequired: true },
+  }
   await controller.preview()
-  assert.ok(renderNodes(controller).nodes.some(node => node.props.children === 'initialize-publish · initialize'))
+  assert.ok(renderNodes(controller).nodes.some(node => node.type === 'Button' && node.props.children === 'firstAdoption'))
+})
+
+test('follow toggle recovers from interval=0 deadlock and settings edits stay silent before WebDAV/passphrase setup', async () => {
+  const { controller, calls, table } = harness()
+  table.preview = new Error('not configured')
+  let settings = { ...table.status.settings, follow: false, autoIntervalMinutes: 0 }
+  const customCall = async (method, args) => {
+    calls.push([method, args])
+    if (method === 'status') return { ...table.status, settings, secrets: { passphrase: { configured: false }, webdav: { configured: false } } }
+    if (method === 'backupStatus') return table.backupStatus
+    if (method === 'preview') throw Object.assign(new Error('口令缺失。'), { code: 'dshsync/passphrase' })
+    if (method === 'follow') {
+      if (args.enabled && args.intervalMinutes === 0) return { enabled: false, intervalMinutes: 0, mode: settings.mode }
+      settings = { ...settings, follow: args.enabled, autoIntervalMinutes: args.intervalMinutes }
+      return { status: 'blocked', code: 'passphrase', enabled: args.enabled, intervalMinutes: args.intervalMinutes, mode: settings.mode }
+    }
+    if (method === 'updateSettings') {
+      settings = { ...settings, ...args, ...(args.autoIntervalMinutes === 0 && args.follow === undefined ? { follow: false } : {}) }
+      return { settings, status: { ...table.status, settings } }
+    }
+    return table[method]
+  }
+  const ctrl = loadPlugin().__test.createController({ call: customCall })
+  await ctrl.load()
+  calls.length = 0
+
+  await ctrl.setFollow(true)
+  const followCall = calls.find(([m]) => m === 'follow')
+  assert.deepEqual(followCall[1], { enabled: true, intervalMinutes: 3 })
+  assert.equal(ctrl.getSnapshot().data.settings.follow, true)
+  assert.equal(ctrl.getSnapshot().data.settings.autoIntervalMinutes, 3)
+
+  await ctrl.setMode('bidirectional')
+  assert.equal(ctrl.getSnapshot().notice, null, 'unconfigured preview error must not surface as a settings save failure')
+  assert.equal(ctrl.getSnapshot().data.settings.mode, 'bidirectional')
+
+  await ctrl.setInterval(0)
+  assert.equal(ctrl.getSnapshot().data.settings.follow, false)
+  await ctrl.setInterval(15)
+  assert.equal(ctrl.getSnapshot().data.settings.follow, true)
+  assert.equal(ctrl.getSnapshot().data.settings.autoIntervalMinutes, 15)
+})
+
+test('backup error hides empty-list claim, failed import omits zero counts, and unsupported write strategy disables apply and repair', async () => {
+  const { controller, table } = harness()
+  table.status.sync.writeStrategy = 'unsupported'
+  table.status.sync.capabilities = { reasons: ['weak-etag'] }
+  table.preview = {
+    plan: { status: 'ready', mode: 'bidirectional', revision: 'rev-ready', items: [], conflicts: [] },
+    observation: { planRevision: 'rev-ready', headGeneration: 'hg-1', confirmationTag: 'tag-1' },
+    confirmation: { required: false },
+    localOnly: [
+      { key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' },
+      { key: 'plugin-config:alpha#theme', label: 'Theme', reason: 'local-override', action: 'resumeFollow' },
+    ],
+  }
+  table.backupStatus = {
+    available: true,
+    directoryConfigured: true,
+    directoryName: 'BrokenBackups',
+    passphraseConfigured: true,
+    versions: [],
+    error: { code: 'INVALID_SETTINGS_FILE', message: 'Backup settings cannot be read from this folder' },
+  }
+  table.backupImportPreview = { ok: false, code: 'WRONG_PASSPHRASE', issues: ['bad passphrase'], preview: null }
+  await controller.load()
+  controller.setRepairConfirmed(true)
+  controller.setDraft('backupImportPath', '/tmp/test.dshbackup')
+  await controller.previewBackupImport()
+
+  const { tree, nodes } = renderNodes(controller)
+  const text = JSON.stringify(tree)
+  assert.ok(text.includes('backupErrorTitle'))
+  assert.ok(text.includes('INVALID_SETTINGS_FILE'))
+  assert.equal(text.includes('backupEmpty'), false)
+  assert.ok(text.includes('WRONG_PASSPHRASE'))
+  assert.equal(text.includes('0 items'), false)
+  assert.equal(nodes.some(n => n.type === 'Button' && n.props.children === 'refollow'), false)
+  assert.equal(nodes.some(n => n.type === 'Button' && n.props.children === 'resumeFollow'), true)
+  assert.equal(nodes.find(n => n.type === 'Button' && n.props.children === 'apply').props.disabled, true)
+  assert.equal(nodes.find(n => n.type === 'Button' && n.props.children === 'repair').props.disabled, true)
+})
+
+test('overlapping controller.run calls retain busy until all operations settle', async () => {
+  let releaseFirst
+  let releaseSecond
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  const secondGate = new Promise(resolve => { releaseSecond = resolve })
+  const { controller } = harness()
+  const p1 = controller.run('first', () => firstGate)
+  const p2 = controller.run('second', () => secondGate)
+  assert.notEqual(controller.getSnapshot().busy, null)
+  releaseFirst()
+  await p1
+  assert.notEqual(controller.getSnapshot().busy, null, 'busy stays active while second run is still pending')
+  releaseSecond()
+  await p2
+  assert.equal(controller.getSnapshot().busy, null)
 })

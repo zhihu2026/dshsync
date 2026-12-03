@@ -206,7 +206,7 @@ test('a wrong passphrase on a fresh device keeps the state file byte-identical',
     desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
     settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
     secrets: { passphrase: async () => 'incorrect passphrase', webdav: async () => ({ baseUrl: world.server.url, vaultId: world.vaultId }) },
-    ports: { state: stateStore },
+    ports: { state: stateStore, desktop: world.desktops[DEVICE_B] },
   });
   const before = JSON.stringify(stateStore.snapshot());
   const result = await coordinator.syncNow({});
@@ -214,71 +214,61 @@ test('a wrong passphrase on a fresh device keeps the state file byte-identical',
   assert.equal(JSON.stringify(stateStore.snapshot()), before, 'a refused passphrase must not rewrite the state file');
 });
 
-test('a peer version mismatch keeps the state file byte-identical', { skip: SKIP }, async (t) => {
+test('a snapshot version mismatch keeps the state file byte-identical', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
-  await world.registerVersion(DEVICE_B, '0.2.3-rc.6');
-  const initial = createInitialState({ deviceId: DEVICE_B });
-  initial.vaultId = world.vaultId;
-  initial.pairedDeviceIds = world.paired;
-  initial.baseRevisionId = (await world.stores[DEVICE_B].readHead()).head.revision;
-  initial.connectionId = null;
-  const stateStore = createMemoryStateStore(initial);
+  const version = '0.2.3-rc.6';
+  const desktop = world.desktops[DEVICE_B];
+  desktop.setDshVersion(version);
+  const stateStore = createMemoryStateStore(createInitialState({ deviceId: DEVICE_B }));
   const coordinator = await createSyncCoordinator({
     profileDir: '/tmp/profile', stateDir: '/tmp/state',
-    desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
+    desktop: { version, hostProtocolVersion: 1 },
     settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
     secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: world.server.url, vaultId: world.vaultId }) },
-    ports: { state: stateStore },
+    ports: { state: stateStore, desktop },
   });
   const before = JSON.stringify(stateStore.snapshot());
   const result = await coordinator.syncNow({});
-  assert.equal(result.code, 'peer-version-mismatch', JSON.stringify(result));
+  assert.equal(result.code, 'snapshot-version-mismatch', JSON.stringify(result));
   assert.equal(JSON.stringify(stateStore.snapshot()), before, 'a refused version gate must not rewrite the state file');
 });
 
 test('rebinding to another vault clears the category history', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
-  await bootstrap(world);
+  const remote = fileItem('skill', 'agents-home', 'remote/SKILL.md', 'server content');
+  const seeded = await world.publishDirect({ items: [remote.item], blobs: new Map([[remote.item.value.contentDigest, remote.blob]]) });
+  assert.equal(seeded.status, 'applied');
   const stateStore = createMemoryStateStore(createInitialState({ deviceId: DEVICE_B }));
-  const ports = {
-    plan: PLAN_PORT,
-    store: world.stores[DEVICE_B],
-    peers: world.peerRegistries[DEVICE_B],
-    snapshots: SNAPSHOT_PORT,
-    documents: DOCUMENTS_PORT,
-    desktop: world.desktops[DEVICE_B],
-    state: stateStore,
-  };
+  const ports = { desktop: world.desktops[DEVICE_B], state: stateStore };
   const first = await createSyncCoordinator({
     profileDir: '/tmp/profile', stateDir: '/tmp/state',
     desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
-    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin'] }), update: async () => {} },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['skill'] }), update: async () => {} },
     secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: world.server.url, vaultId: world.vaultId }) },
     ports,
   });
-  const connected = await first.connect({ pairWith: [DEVICE_A, DEVICE_B] });
+  const connected = await first.connect();
   assert.equal(connected.vaultId, world.vaultId, JSON.stringify(connected));
-  world.desktops[DEVICE_B].setItem(settingItem(COLOR, 'red'));
   const preview = await first.preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
   const adopted = await first.apply({ revision: preview.observation.planRevision, confirmFirstPull: true });
   assert.equal(adopted.status, 'applied', JSON.stringify(adopted));
-  assert.ok((await stateStore.read()).categoryBases, 'the first adoption records a category history');
+  assert.equal((await stateStore.read()).replicaSync.adopted.skill, seeded.revisionId);
 
   const second = await createSyncCoordinator({
     profileDir: '/tmp/profile', stateDir: '/tmp/state',
     desktop: { version: world.versions[DEVICE_B], hostProtocolVersion: 1 },
-    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['plugin'] }), update: async () => {} },
+    settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3, categories: ['skill'] }), update: async () => {} },
     secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: world.server.url, vaultId: 'vault-sync-b' }) },
     ports,
   });
-  const rebound = await second.connect({ pairWith: [DEVICE_A, DEVICE_B] });
+  const rebound = await second.connect();
   assert.equal(rebound.vaultId, 'vault-sync-b', JSON.stringify(rebound));
   const state = await stateStore.read();
-  assert.equal(state.categoryBases, null, 'a new vault must not keep the old category history');
+  assert.equal(state.replicaSync, undefined, 'a new vault must not keep the old category history');
   const next = await second.preview({});
-  assert.notEqual(next.code, 'base-revision-missing', JSON.stringify(next));
+  assert.equal(next.confirmation?.kind, 'waiting-for-initial-snapshot', JSON.stringify(next));
 });
 
 test('an empty category scope records no common history and no rejoin', { skip: SKIP }, async (t) => {

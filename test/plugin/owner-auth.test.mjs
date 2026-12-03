@@ -69,6 +69,8 @@ test('every public action is a declared Remote endpoint with an owner-only surfa
     'backupList',
     'backupExport',
     'backupImportPreview',
+    'backupImportApply',
+    'backupImportUndo',
     'backupVerifyVersion',
   ])
   for (const marker of descriptor.methods) {
@@ -79,14 +81,13 @@ test('every public action is a declared Remote endpoint with an owner-only surfa
   assert.equal(/remoteAccess\s*\.\s*(register|allow)/.test(source), false, 'the plugin must not widen the default-deny policy')
 })
 
-test('a non-owner remote caller is refused before any coordinator work', async () => {
+test('a non-owner remote caller is refused on every declared endpoint before any coordinator work', async () => {
   const { service, coordinator } = await makeService({
     invocation: { peer: { principal: { kind: 'agent' } } },
   })
-  await assert.rejects(
-    () => service.status(),
-    (error) => error.code === 'dshsync/owner-only',
-  )
+  for (const method of REMOTE_ENDPOINTS) {
+    await assert.rejects(() => service[method]({}), { code: 'dshsync/owner-only' }, method)
+  }
   assert.deepEqual(coordinator.calls, [])
 })
 
@@ -101,7 +102,9 @@ test('owner and local in-process calls proceed', async () => {
 test('status exposes desktop identity, redacted secrets and device version guidance', async () => {
   const { service } = await makeService()
   await service.savePassphrase({ passphrase: PASSPHRASE })
-  await service.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
+  const saved = await service.saveWebDav({ baseUrl: 'https://dav.example.test', collection: 'dav', username: 'alice', password: DAV_PASSWORD })
+  assert.equal(saved.baseUrl, 'https://dav.example.test/dav')
+  assert.equal(saved.namespace, 'dshsync.seal')
 
   const status = await service.status()
   assert.equal(status.desktop.profile, 'desktop')
@@ -113,7 +116,7 @@ test('status exposes desktop identity, redacted secrets and device version guida
   assert.ok(Array.isArray(bindingId) && bindingId.length === 16 && bindingId.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255))
   assert.deepEqual({ ...status.secrets, webdav }, {
     passphrase: { configured: true },
-    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
+    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync.seal' },
   })
   assert.equal(status.sync.devices.length, 2)
   assert.equal(status.sync.upgradeFirst, null)

@@ -18,6 +18,7 @@ window.__ModuleLoader__.load({
     const SERVICE = 'dshSync'
     const INTERVALS = [0, 3, 15, 30, 60]
     const CATEGORIES = ['plugins', 'instructions', 'skills']
+    const SYNC_FILE_NAME = 'dshsync.seal'
 
     // BEGIN GENERATED ENDPOINT TOOLS
     const endpoint = (function createEndpointTools() {
@@ -121,7 +122,15 @@ window.__ModuleLoader__.load({
       tab: 'DSHSYNC 同步',
       title: 'DSHSYNC 同步',
       intro: '在 macOS Desktop 之间同步插件、指令与技能；口令和 WebDAV 登录只留在本机。',
-      statusHeading: '状态',
+      domainSyncTitle: '多设备云端同步（WebDAV）',
+      domainSyncDesc: '保存连接与口令，选择同步范围，然后预览或执行同步。',
+      domainBackupTitle: '本机备份与文件导入',
+      domainBackupDesc: '定时保存本机加密备份，也可从单个备份文件恢复。',
+      readinessConn: 'WebDAV 连接',
+      readinessPassphrase: '密封口令',
+      connSubServer: 'WebDAV 服务器与目录',
+      connSubPassphrase: '快照密封口令',
+      statusHeading: '同步总览',
       desktop: '运行环境',
       desktopValue: '{profile} · {platform} · {version}',
       unsupported: '此页面只在 macOS Desktop 中可用。',
@@ -140,21 +149,24 @@ window.__ModuleLoader__.load({
       transactionPending: '应用事务待确认：{reason}',
       transactionUnknown: '应用事务结果未知：{reason}，请刷新或重新打开后再确认。',
       restart: '打包版 rc.5 没有重启 RPC；请退出 DeepSeek Harness 并重新打开以应用更改。',
-      connHeading: '连接',
+      connHeading: '连接与口令',
       connIntro: '密码绑定服务地址与用户名；两者任一改变都需要重新录入密码。',
       baseUrl: '服务地址',
       collection: '备份文件夹',
-      collectionHint: '服务器上存放备份的文件夹名称；服务地址与文件夹名共同决定实际写入位置。',
-      collectionDestination: '实际写入位置',
+      collectionHint: '服务地址和备份文件夹共同确定同步文件地址。',
+      collectionDestination: '待保存的同步文件地址',
       provisionCollection: '创建此文件夹',
-      connectAndProvision: '连接并创建备份文件夹',
-      connectionNextSteps: '连接已保存。请确认服务器文件夹已创建，保存本机密封口令，并与另一台设备配对。',
+      connectAndProvision: '保存并创建备份文件夹',
+      connectionNextSteps: '保存密封口令后，就可以连接同步空间。',
+      connectSync: '连接已保存的同步空间',
+      reconnectSync: '切换到已保存的同步空间',
+      connectSyncHint: '连接后会读取当前备份。首次导入或发布需要你在预览后确认。',
       provisionCollectionOk: '服务器上的备份文件夹已就绪。',
       provisionCollectionExists: '服务器上的备份文件夹已存在，已确认可用。',
       username: '用户名',
-      vaultId: '同步目录标识',
-      vaultIdHint: '默认 default，共用同一 WebDAV 目录；多组同步可用不同的安全标识。',
-      namespaceHint: 'DSHSYNC 专用目录：实际写入位置下的 dshsync/v1/<标识>/；与 Magpie 的 magpie 文件夹分开，不会写入其目录。',
+      vaultId: '同步空间标识',
+      vaultIdHint: '默认标识为 default。连接已有空间时请使用原标识。多个同步空间使用不同的备份文件夹。',
+      namespaceHint: '每个备份文件夹对应一个同步空间。同步更新时覆盖同一个 dshsync.seal 文件。',
       privateHttpHint: '私有局域网 HTTP 必须在本机逐端点显式允许；HTTPS 与 127.0.0.1 不需要。',
       allowPrivateEndpoint: '允许此局域网明文地址',
       allowedPrivateEndpoints: '已允许的明文局域网地址',
@@ -163,8 +175,8 @@ window.__ModuleLoader__.load({
       endpointAllowed: '此明文局域网地址已在本机允许。',
       passwordSaved: '已保存；留空表示沿用，输入新值替换。',
       passphraseSaved: '已保存；留空表示沿用，输入新值替换。',
-      namespace: '目录命名空间',
-      copyNamespace: '复制命名空间',
+      namespace: '已保存的同步文件地址',
+      copyNamespace: '复制文件地址',
       password: 'WebDAV 密码',
       passwordBound: '密码已绑定 {baseUrl}（{username}）；修改地址或用户名后需重新输入。',
       saveConnection: '保存连接',
@@ -173,13 +185,15 @@ window.__ModuleLoader__.load({
       savePassphrase: '保存口令',
       forgetPassphrase: '移除口令',
       localNote: '以下内容仅本机保留，不进入快照：口令、WebDAV 登录、登录态与私有 Profile。',
-      syncHeading: '同步行为',
+      syncHeading: '同步行为与范围',
       mode: '模式',
-      modeFollow: '跟随服务器',
+      modeFollow: '仅跟随服务器',
       modeTwoWay: '双向同步',
-      follow: '跟随服务器（自动轮询）',
+      modeHint: '仅跟随服务器时只下载更新。双向同步合并已选范围内的两端变更。',
+      follow: '自动定时轮询',
       interval: '自动间隔',
       intervalOff: '关',
+      intervalHint: '按固定间隔自动执行同步；存在未解决冲突或首次使用待确认时自动跳过。',
       categories: '同步分类',
       categoryPlugins: '插件与配置',
       categoryInstructions: '指令（AGENTS.md）',
@@ -188,6 +202,7 @@ window.__ModuleLoader__.load({
       backupHeading: '本地加密备份',
       backupIntro: '独立于 WebDAV 的本机备份；使用单独的备份口令，不会上传服务器。',
       backupUnavailable: '此安装包未包含本地备份模块。',
+      backupErrorTitle: '本地备份状态异常',
       backupFolder: '备份文件夹',
       backupChooseFolder: '选择文件夹',
       backupPickerUnavailable: '文件夹选择器不可用。请输入已有文件夹的绝对路径。',
@@ -210,10 +225,14 @@ window.__ModuleLoader__.load({
       backupExportDirectoryPathRequired: '请输入以「/」开头的导出文件夹绝对路径。',
       backupVerify: '验证版本',
       backupOlder: '加载更早版本',
-      backupImportPath: '导入文件（绝对路径）',
-      backupPreview: '校验导入',
-      backupPreviewHint: '只读取并校验文件，不写入；应用导入仍需后续明确确认的 Desktop 事务。',
-      backupNoApply: '导入只做校验预览，不会自动应用。',
+      backupImportHeading: '从备份文件导入',
+      backupImportPath: '备份文件绝对路径',
+      backupImportPassphrase: '一次性导入口令（可留空）',
+      backupPreview: '预览文件导入',
+      backupPreviewHint: '支持 .seal 和 .dshbackup。留空会使用对应的已保存口令。预览后可确认覆盖所选本机内容。',
+      backupImportImpact: '新增 {added} 项，替换 {replaced} 项，移除 {removed} 项，跳过 {skipped} 项。',
+      backupImportApply: '用备份文件覆盖本机',
+      backupImportUndo: '撤销文件导入',
       backupStatusOk: '可用',
       backupStatusLocked: '其他备份口令',
       backupStatusForeign: '其他 DSH 版本',
@@ -239,59 +258,115 @@ window.__ModuleLoader__.load({
       sideRemote: '服务器侧',
       excluded: '未参与',
       summary: '摘要计数',
+      summaryTotal: '总计',
+      summaryPull: '拉取',
+      summaryPush: '推送',
+      summaryConflicts: '冲突',
+      summaryExcluded: '排除',
       writeStrategyUnsupported: '此 WebDAV 服务器既不支持强 ETag CAS 也不支持写锁，写入已禁用：{reasons}',
-      previewHeading: '预览与冲突',
+      previewHeading: '同步预览',
       preview: '预览',
-      previewHint: '预览只读，不会写入本机或服务器。',
+      previewHint: '预览会读取本机和服务器状态。',
       planReady: '可应用',
       planConflict: '有冲突',
       planBlocked: '已阻止',
       planNoop: '无变化',
       planStale: '预览已过期',
-      firstJoin: '首次加入：服务器快照将替换本机；本机独有内容会先备份。',
-      firstPullConfirm: '首次采用服务器快照需要显式确认；确认后本机独有内容会先备份。',
-      seed: '首次发布本机状态',
-      firstAdoption: '采用服务器快照',
+      firstImportImpact: '所选范围将替换 {replaced} 项、移除 {removed} 项。',
+      firstPullConfirm: '从服务器导入后，可通过「撤销上次同步」恢复被替换或移除的本机内容。',
+      seed: '用本机创建初始备份',
+      firstAdoption: '从服务器导入并覆盖本机',
       recover: '恢复未完成的同步',
-      recoverHint: '仅在存在待确认或结果未知的写入时可用；由协调器核对服务器与本机状态后继续或回滚，不会重复上传。',
-      upgradePeerFirst: '请先升级 {device}：对端版本较低，升级并重新同步前本机不会继续自动同步。',
-      upgradeSelfRow: '请先升级本机',
-      upgradePeerRow: '需先升级 {device}',
-      versionUnknown: '两端版本不一致或无法比较；请确认运行同一版本后再同步。',
-      firstSeedModeRequired: '服务器快照为空。跟随模式只读取；若要把本机状态首次上传，请把模式切换为双向，重新预览后在此显式确认发布。本页不会替你更改模式。',
+      recoverHint: '恢复会核对服务器和本机的事务状态，再尝试继续或回滚。',
+      versionMismatch: '此 DSH 版本（{local}）与归档中的版本（{remote}）不兼容。请使用兼容版本重新预览。',
+      firstSeedModeRequired: '服务器还没有初始备份。可以等待其他设备发布。如需用本机创建，切换到双向同步后重新预览。',
+      seedHint: '同步空间为空。确认后会将本机所选范围上传为初始备份。',
+      syncProgressLabel: '同步进度',
+      syncProgressFirstImport: '等待首次导入',
+      syncProgressFirstImportHint: '预览服务器备份并确认覆盖所选范围。',
+      syncProgressEmpty: '等待初始备份',
+      syncProgressEmptyHint: '双向同步设备可以预览并确认创建初始备份。',
+      syncProgressOffline: '离线待同步',
+      syncProgressOfflineHint: '检查网络与服务器连接。恢复连接后可重新预览。',
+      syncProgressLocalPending: '有待同步的变更',
+      syncProgressLocalPendingHint: '可以重新预览并立即同步，或等待下一次自动同步。',
+      syncProgressRemotePending: '服务器已发布，等待本机应用',
+      syncProgressRemotePendingHint: '选择「恢复未完成的同步」，继续应用已发布的修订。',
+      syncProgressInstallFailed: '安装失败',
+      syncProgressInstallFailedHint: '检查插件来源和安装错误。修复后恢复未完成的同步，或重新预览。',
+      syncProgressRestart: '等待重启',
+      syncProgressRestartHint: '退出并重新打开 DeepSeek Harness，再刷新状态或恢复未完成的同步。',
+      syncProgressSynced: '已同步',
+      syncProgressBlocked: '同步已暂停',
+      syncProgressBlockedHint: '根据错误检查口令、客户端版本或服务器备份，然后刷新状态并重新预览。',
+      syncProgressRevisions: '服务器 {remote} · 本机已应用 {applied}',
+      legacyCleanupPending: '服务器仍有旧版备份文件待清理。',
+      legacyCleanupRetained: '部分旧版文件仍保留在服务器上，因为无法确认归属或安全删除条件。',
+      legacyCleanupSourceChanged: '旧版同步空间有变动，剩余文件已保留。',
+      legacyCleanupDeleteUnsupported: '服务器未通过条件删除验证，旧版文件已保留。',
+      legacyCleanupFixedChanged: '固定备份已经变化，剩余的旧版文件已保留。',
+      legacyCleanupLimitExceeded: '旧版文件超出清理上限，仍保留在服务器上。',
       deviceLocal: '仅本机',
       conflictsHeading: '需要选择',
       conflictLocal: '用本机',
       conflictRemote: '用服务器',
       conflictDelete: '删除',
       digest: '摘要',
-      previewEmpty: '还没有预览；点击“预览”读取服务器状态。',
+      previewEmpty: '可通过预览查看将要同步的变更。',
       actionsHeading: '操作',
+      actionsRecoveryGroup: '恢复与回滚',
       apply: '立即同步',
-      applyHint: '只有预览为“可应用”且冲突都已选择时才能执行。',
+      applyHint: '立即同步会读取两端最新状态。',
+      resolveConflictsHint: '请选择冲突项的处理方式。',
       undo: '撤销上次同步',
       restore: '从服务器恢复',
       restoreUndo: '撤销该恢复',
       repair: '上传修复',
       repairConfirm: '我确认保留远端旧对象并上传修复快照',
       repairHint: '服务器数据无效时，只有显式上传修复才会写入；远端旧对象会保留。',
-      devicesHeading: '设备',
-      devicesIntro: '每台设备用本机保留的设备 ID 配对；版本不一致时先升级提示中的设备。',
-      deviceId: '设备 ID',
-      deviceVersion: '版本',
-      deviceCurrent: '本机',
-      deviceTrusted: '已认证',
-      upgradeFirst: '请先升级设备：{device}',
-      pairWith: '配对设备 ID（逗号分隔）',
-      pair: '建立配对',
       noticeOk: '已完成：{message}',
       noticeError: '失败：{message}',
-      noticeConnectionSavedCreateFailed: '连接已保存，但服务器文件夹创建或验证失败：{message}。请检查后重试“创建此文件夹”。',
+      noticeConnectionSaved: 'WebDAV 连接已保存。',
+      noticeConnectionRemoved: 'WebDAV 连接已移除。',
+      noticePassphraseSaved: '密封口令已保存。',
+      noticePassphraseRemoved: '密封口令已移除。',
+      noticePreviewRequired: '执行同步前请先运行预览。',
+      noticePlanNotReady: '当前计划状态为「{status}」，未执行任何改动。',
+      noticePreviewChanged: '预览或连接已变更，同步前请重新预览。',
+      noticeResolveConflicts: '请先为所有冲突项选择处理方式。',
+      noticeFirstUseConfirm: '请在预览后选择对应的首次操作。',
+      noticeInitialBackupExists: '服务器已有初始备份。请核对影响后确认从服务器导入。',
+      noticeStatusVerifyPending: '同步已返回结果，但当前连接状态暂未核实；请刷新后再继续。',
+      noticeConnectionChangedRefresh: '连接已变更；请刷新后再继续。',
+      noticeConnectionOrPreviewChanged: '连接或预览已变更；请重新预览。',
+      noticeNoUndo: '当前没有可撤销的同步记录。',
+      noticeRestoreNeedsPreview: '请先运行预览，使恢复绑定到已校验的观察快照。',
+      noticePreviewOrConnChanged: '预览或连接已变更；请重新预览。',
+      noticeRestoreNoHead: '当前预览没有可用于恢复的远端版本标识。',
+      noticeNoInvalidHead: '当前没有需要修复的损坏远端数据。',
+      noticeConfirmInvalidHead: '上传修复前请先勾选确认当前损坏状态。',
+      noticeNoNamespace: '当前没有可复制的同步文件地址。',
+      noticeNamespaceCopied: '已复制同步文件地址。',
+      noticeClipboardUnavailable: '剪贴板不可用，请手动选中文件地址复制。',
+      noticeSourceRootRequired: '请输入绝对路径的技能库目录。',
+      noticeSourceRootDuplicate: '该技能来源目录已在批准列表中。',
+      noticeSelectOverride: '请选择需要重新跟随的字段。',
+      noticePrivateLanRequired: '请先输入私有局域网 http:// IPv4 地址后再允许。',
+      noticeBackupFolderSaved: '备份文件夹已保存。',
+      noticeBackupPassphraseSaved: '备份口令已保存。',
+      noticeBackupPassphraseRemoved: '备份口令已移除。',
+      noticeBackupVerified: '备份版本校验通过。',
+      noticeImportPathRequired: '请输入 .seal 或 .dshbackup 文件的绝对路径。',
+      noticeImportValidationFailed: '导入校验失败（{code}）。',
+      noticeConnectNeedsCredentials: '请先保存 WebDAV 连接与密封口令。',
+      noticeConnected: '同步空间已连接。',
+      noticeConnectionSavedCreateFailed: '连接已保存，但服务器文件夹创建或验证失败：{message}。请检查后重试「创建此文件夹」。',
       noticeLanAllowed: '已允许此局域网地址。',
       noticeLanRemoved: '已移除该局域网地址的允许。',
       noticePending: '已提交，等待确认：{message}',
       noticeUnknown: '结果未知：{message}',
       noticeStale: '预览已过期，请重新预览。',
+      noticeSyncChangedAgain: '同步期间检测到新的变更。请稍后再次点击「立即同步」。',
       busy: '处理中…',
       unknown: '未知',
     }
@@ -300,6 +375,14 @@ window.__ModuleLoader__.load({
       tab: 'DSHSYNC sync',
       title: 'DSHSYNC sync',
       intro: 'Sync plugins, instructions and skills between macOS Desktop devices; passphrases and WebDAV logins stay on this device.',
+      domainSyncTitle: 'Multi-device Cloud Sync (WebDAV)',
+      domainSyncDesc: 'Save the connection and passphrase, choose what to sync, then preview or run sync.',
+      domainBackupTitle: 'Local Backups and File Import',
+      domainBackupDesc: 'Keep scheduled encrypted backups on this device or restore from a single backup file.',
+      readinessConn: 'WebDAV',
+      readinessPassphrase: 'Sealing passphrase',
+      connSubServer: 'WebDAV server and folder',
+      connSubPassphrase: 'Snapshot sealing passphrase',
       statusHeading: 'Status',
       desktop: 'Runtime',
       desktopValue: '{profile} · {platform} · {version}',
@@ -319,21 +402,24 @@ window.__ModuleLoader__.load({
       transactionPending: 'Application transaction pending: {reason}',
       transactionUnknown: 'Application outcome unknown: {reason}; refresh or reopen before treating it as done.',
       restart: 'Packaged rc.5 has no restart RPC; quit and reopen DeepSeek Harness to apply changes.',
-      connHeading: 'Connection',
+      connHeading: 'Connection and passphrase',
       connIntro: 'The password is bound to the base URL and username; changing either requires entering it again.',
       baseUrl: 'Base URL',
       collection: 'Backup folder',
-      collectionHint: 'The folder on the server that holds the backups; the server address and this name together decide where files are written.',
-      collectionDestination: 'Actual destination',
+      collectionHint: 'The server address and backup folder determine the sync file URL.',
+      collectionDestination: 'Unsaved sync file URL',
       provisionCollection: 'Create this folder',
-      connectAndProvision: 'Connect and create the backup folder',
-      connectionNextSteps: 'The connection is saved. Confirm the server folder exists, save the device-local seal passphrase, and pair the second device.',
+      connectAndProvision: 'Save and create the backup folder',
+      connectionNextSteps: 'Save the sealing passphrase to connect to the sync space.',
+      connectSync: 'Connect to saved sync space',
+      reconnectSync: 'Switch to saved sync space',
+      connectSyncHint: 'Connecting reads the current backup. Confirm the first import or publication after previewing it.',
       provisionCollectionOk: 'The backup folder on the server is ready.',
       provisionCollectionExists: 'The backup folder already exists on the server and is confirmed usable.',
       username: 'Username',
-      vaultId: 'Vault identifier',
-      vaultIdHint: 'Default `default` shares the WebDAV folder; use another safe identifier for a separate sync group.',
-      namespaceHint: 'Dedicated DSHSYNC directory: `dshsync/v1/<id>/` under the actual destination; separate from Magpie’s `magpie` folder and never written into it.',
+      vaultId: 'Sync space ID',
+      vaultIdHint: 'The default ID is default. Use the original ID to join an existing sync space. Use a different backup folder for each space.',
+      namespaceHint: 'Each backup folder holds one sync space. Updates overwrite the same dshsync.seal file.',
       privateHttpHint: 'Plain-HTTP private-LAN needs an explicit per-endpoint approval on this device; HTTPS and 127.0.0.1 do not.',
       allowPrivateEndpoint: 'Allow this LAN plain-HTTP endpoint',
       allowedPrivateEndpoints: 'Allowed plain-HTTP LAN endpoints',
@@ -342,8 +428,8 @@ window.__ModuleLoader__.load({
       endpointAllowed: 'This plain-HTTP LAN endpoint is approved on this device.',
       passwordSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
       passphraseSaved: 'Saved; leave empty to reuse, enter a new value to replace.',
-      namespace: 'Namespace',
-      copyNamespace: 'Copy namespace',
+      namespace: 'Saved sync file URL',
+      copyNamespace: 'Copy file URL',
       password: 'WebDAV password',
       passwordBound: 'Password bound to {baseUrl} ({username}); re-enter it after changing either.',
       saveConnection: 'Save connection',
@@ -352,13 +438,15 @@ window.__ModuleLoader__.load({
       savePassphrase: 'Save passphrase',
       forgetPassphrase: 'Remove passphrase',
       localNote: 'Kept only on this device and never snapshotted: passphrase, WebDAV login, login state and private profiles.',
-      syncHeading: 'Sync behavior',
+      syncHeading: 'Sync behavior and scope',
       mode: 'Mode',
-      modeFollow: 'Follow server',
+      modeFollow: 'Follow server only',
       modeTwoWay: 'Two-way',
-      follow: 'Follow the server (automatic polling)',
+      modeHint: 'Follow server only downloads updates. Two-way merges changes from both sides within the selected scope.',
+      follow: 'Automatic sync',
       interval: 'Automatic interval',
       intervalOff: 'Off',
+      intervalHint: 'Runs automatic sync ticks at the chosen interval; skips when conflicts or first-use confirmations are pending.',
       categories: 'Sync categories',
       categoryPlugins: 'Plugins and config',
       categoryInstructions: 'Instructions (AGENTS.md)',
@@ -367,6 +455,7 @@ window.__ModuleLoader__.load({
       backupHeading: 'Local encrypted backup',
       backupIntro: 'Device-local backup, independent of WebDAV; it uses a separate backup passphrase and never uploads.',
       backupUnavailable: 'This package does not include the local backup module.',
+      backupErrorTitle: 'Local backup status error',
       backupFolder: 'Backup folder',
       backupChooseFolder: 'Choose folder',
       backupPickerUnavailable: 'The directory picker is unavailable. Enter the absolute path of an existing folder.',
@@ -389,10 +478,14 @@ window.__ModuleLoader__.load({
       backupExportDirectoryPathRequired: 'Enter an absolute export folder path starting with /.',
       backupVerify: 'Verify version',
       backupOlder: 'Load older versions',
-      backupImportPath: 'Import file (absolute path)',
-      backupPreview: 'Validate import',
-      backupPreviewHint: 'Read-only validation; applying an import still needs a later explicit Desktop transaction.',
-      backupNoApply: 'Import is validation-only and never applied automatically.',
+      backupImportHeading: 'Import from a backup file',
+      backupImportPath: 'Absolute path to backup file',
+      backupImportPassphrase: 'One-time import passphrase (optional)',
+      backupPreview: 'Preview file import',
+      backupPreviewHint: 'Supports .seal and .dshbackup. Leave the passphrase blank to use the corresponding saved passphrase. Preview the changes before confirming the import.',
+      backupImportImpact: 'Add {added}, replace {replaced}, remove {removed}, skip {skipped}.',
+      backupImportApply: 'Overwrite this device from backup file',
+      backupImportUndo: 'Undo file import',
       backupStatusOk: 'Usable',
       backupStatusLocked: 'Other passphrase',
       backupStatusForeign: 'Other DSH build',
@@ -418,59 +511,115 @@ window.__ModuleLoader__.load({
       sideRemote: 'Server side',
       excluded: 'Excluded',
       summary: 'Summary',
+      summaryTotal: 'Total',
+      summaryPull: 'Pull',
+      summaryPush: 'Push',
+      summaryConflicts: 'Conflicts',
+      summaryExcluded: 'Excluded',
       writeStrategyUnsupported: 'This WebDAV server proves neither strong-ETag CAS nor write locks; writes are disabled: {reasons}',
-      previewHeading: 'Preview and conflicts',
+      previewHeading: 'Sync preview',
       preview: 'Preview',
-      previewHint: 'Preview is read-only and writes neither locally nor remotely.',
+      previewHint: 'Preview reads the current device and server state.',
       planReady: 'Ready',
       planConflict: 'Conflicts',
       planBlocked: 'Blocked',
       planNoop: 'No changes',
       planStale: 'Preview is stale',
-      firstJoin: 'First join: the server snapshot replaces this device; local-only content is backed up first.',
-      firstPullConfirm: 'Adopting the existing server snapshot needs explicit confirmation; local-only content is backed up first.',
-      seed: 'Publish this device state for the first time',
-      firstAdoption: 'Adopt the server snapshot',
-      recover: 'Recover the unfinished sync',
-      recoverHint: 'Available only while a write is pending or its outcome is unknown; the coordinator verifies the server and local state before continuing or rolling back, and never uploads twice.',
-      upgradePeerFirst: 'Ask {device} to upgrade first: the peer is on an older release and automatic sync stays paused until both match.',
-      upgradeSelfRow: 'Upgrade this device first',
-      upgradePeerRow: '{device} must upgrade first',
-      versionUnknown: 'The two versions differ or cannot be compared; confirm both devices run the same release.',
-      firstSeedModeRequired: 'The server snapshot is empty. Follow mode only reads; to publish this device state for the first time, switch Mode to Two-way, preview again, then confirm the seed here. The configured mode is not changed for you.',
+      firstImportImpact: 'Replace {replaced}, remove {removed} within the selected scope.',
+      firstPullConfirm: 'Use Undo last sync to recover content replaced or removed by the server import.',
+      seed: 'Create the initial backup from this device',
+      firstAdoption: 'Import from server and overwrite this device',
+      recover: 'Recover unfinished sync',
+      recoverHint: 'Recovery checks the server and device transaction before resuming or rolling back.',
+      versionMismatch: 'This DSH version ({local}) is incompatible with the archive version ({remote}). Use a compatible version and preview again.',
+      firstSeedModeRequired: 'The server is waiting for its initial backup. Wait for another device to publish, or switch to Two-way and preview again to create it here.',
+      seedHint: 'The sync space is empty. Confirm to upload the selected content as the initial backup.',
+      syncProgressLabel: 'Sync progress',
+      syncProgressFirstImport: 'First import pending',
+      syncProgressFirstImportHint: 'Preview the server backup and confirm which selected content it will overwrite.',
+      syncProgressEmpty: 'Waiting for the initial backup',
+      syncProgressEmptyHint: 'A device in Two-way mode can preview and confirm the initial backup.',
+      syncProgressOffline: 'Offline, sync pending',
+      syncProgressOfflineHint: 'Check the network and server connection, then preview again once connected.',
+      syncProgressLocalPending: 'Changes pending sync',
+      syncProgressLocalPendingHint: 'Preview and sync now or wait for the next automatic sync.',
+      syncProgressRemotePending: 'Server published, local application pending',
+      syncProgressRemotePendingHint: 'Select Recover unfinished sync to apply the published revision to this device.',
+      syncProgressInstallFailed: 'Installation failed',
+      syncProgressInstallFailedHint: 'Check the plugin source and installation error. After fixing it, recover unfinished sync or preview again.',
+      syncProgressRestart: 'Restart pending',
+      syncProgressRestartHint: 'Quit and reopen DeepSeek Harness, then refresh or recover unfinished sync.',
+      syncProgressSynced: 'Synced',
+      syncProgressBlocked: 'Sync paused',
+      syncProgressBlockedHint: 'Use the error to check the passphrase, client version or server backup, then refresh and preview again.',
+      syncProgressRevisions: 'Server {remote} · Applied on this device {applied}',
+      legacyCleanupPending: 'Old backup files are still awaiting cleanup on the server.',
+      legacyCleanupRetained: 'Some old files remain on the server because their ownership or safe deletion could not be verified.',
+      legacyCleanupSourceChanged: 'The legacy sync space changed. Its remaining files were kept.',
+      legacyCleanupDeleteUnsupported: 'The server did not pass conditional deletion checks. Old files were kept.',
+      legacyCleanupFixedChanged: 'The current backup changed. Remaining old files were kept.',
+      legacyCleanupLimitExceeded: 'The legacy files exceed the cleanup limit and remain on the server.',
       deviceLocal: 'device-local',
       conflictsHeading: 'Choose',
       conflictLocal: 'Keep local',
       conflictRemote: 'Use server',
       conflictDelete: 'Delete',
       digest: 'Digest',
-      previewEmpty: 'No preview yet; run Preview to read the server state.',
+      previewEmpty: 'Use Preview to review the changes before syncing.',
       actionsHeading: 'Actions',
+      actionsRecoveryGroup: 'Recovery & rollback',
       apply: 'Sync now',
-      applyHint: 'Only a ready preview with every conflict resolved can be applied.',
+      applyHint: 'Sync now reads the latest state on both sides.',
+      resolveConflictsHint: 'Choose an option for each conflict.',
       undo: 'Undo last sync',
       restore: 'Restore from server',
       restoreUndo: 'Undo that restore',
       repair: 'Upload repair',
       repairConfirm: 'I confirm the old remote object is preserved and a repair snapshot is uploaded',
       repairHint: 'When remote data is invalid, only an explicit upload repair writes; the old remote object is preserved.',
-      devicesHeading: 'Devices',
-      devicesIntro: 'Pair each device by its locally retained device ID; upgrade the named device first when versions differ.',
-      deviceId: 'Device ID',
-      deviceVersion: 'Version',
-      deviceCurrent: 'This device',
-      deviceTrusted: 'Authenticated',
-      upgradeFirst: 'Upgrade this device first: {device}',
-      pairWith: 'Device IDs to pair (comma separated)',
-      pair: 'Pair',
       noticeOk: 'Done: {message}',
       noticeError: 'Failed: {message}',
+      noticeConnectionSaved: 'WebDAV connection saved',
+      noticeConnectionRemoved: 'WebDAV connection removed',
+      noticePassphraseSaved: 'Passphrase saved',
+      noticePassphraseRemoved: 'Passphrase removed',
+      noticePreviewRequired: 'Run Preview before syncing',
+      noticePlanNotReady: 'The plan is {status}; nothing was applied',
+      noticePreviewChanged: 'The preview or connection changed; run Preview again before syncing',
+      noticeResolveConflicts: 'Choose an option for every conflict before syncing',
+      noticeFirstUseConfirm: 'Preview the changes and choose the corresponding first-use action.',
+      noticeInitialBackupExists: 'An initial backup is now on the server. Review the changes and confirm the server import.',
+      noticeStatusVerifyPending: 'Sync returned a result, but the current connection status could not be verified; refresh before continuing.',
+      noticeConnectionChangedRefresh: 'The connection changed; refresh before continuing.',
+      noticeConnectionOrPreviewChanged: 'The connection or preview changed; run Preview again.',
+      noticeNoUndo: 'There is no recorded change to undo',
+      noticeRestoreNeedsPreview: 'Run Preview first so the restore binds to a validated observation',
+      noticePreviewOrConnChanged: 'The preview or connection changed; run Preview again',
+      noticeRestoreNoHead: 'The preview has no validated head generation to restore',
+      noticeNoInvalidHead: 'There is no invalid remote head to repair',
+      noticeConfirmInvalidHead: 'Confirm the current invalid head before uploading a repair',
+      noticeNoNamespace: 'There is no sync file URL to copy',
+      noticeNamespaceCopied: 'Sync file URL copied',
+      noticeClipboardUnavailable: 'Clipboard is unavailable. Select and copy the file URL manually.',
+      noticeSourceRootRequired: 'Enter an absolute library directory',
+      noticeSourceRootDuplicate: 'That source root is already approved',
+      noticeSelectOverride: 'Choose a local override to re-follow',
+      noticePrivateLanRequired: 'Enter a private-LAN http:// IPv4 address before approving it',
+      noticeBackupFolderSaved: 'Backup folder saved',
+      noticeBackupPassphraseSaved: 'Backup passphrase saved',
+      noticeBackupPassphraseRemoved: 'Backup passphrase removed',
+      noticeBackupVerified: 'Backup version verified',
+      noticeImportPathRequired: 'Enter the absolute path to a .seal or .dshbackup file.',
+      noticeImportValidationFailed: 'Import validation failed ({code}).',
+      noticeConnectNeedsCredentials: 'Save the WebDAV connection and sealing passphrase first.',
+      noticeConnected: 'Connected to the sync space.',
       noticeConnectionSavedCreateFailed: 'Connection saved, but the server folder could not be created or verified: {message}. Check the error and retry Create this folder.',
       noticeLanAllowed: 'The LAN endpoint is allowed on this device.',
       noticeLanRemoved: 'The LAN endpoint permission was removed.',
       noticePending: 'Submitted, awaiting confirmation: {message}',
       noticeUnknown: 'Outcome unknown: {message}',
       noticeStale: 'Preview is stale; run Preview again.',
+      noticeSyncChangedAgain: 'The sync state kept changing. Wait a moment and select Sync now again.',
       busy: 'Working…',
       unknown: 'unknown',
     }
@@ -478,20 +627,64 @@ window.__ModuleLoader__.load({
     const dictionaries = { zh, en }
 
     const STYLE = `
-      .dshsync-page { display: flex; flex-direction: column; gap: 18px; max-width: 820px; color: var(--dsw-alias-label-primary); }
-      .dshsync-page h2, .dshsync-page h3 { margin: 0; }
-      .dshsync-section { display: flex; flex-direction: column; gap: 10px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); padding: 14px; }
+      .dshsync-page { container-type: inline-size; display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: 760px; color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif); }
+      .dshsync-page *, .dshsync-page *::before, .dshsync-page *::after { box-sizing: border-box; }
+      .dshsync-page h2, .dshsync-page h3, .dshsync-page h4 { margin: 0; }
+      .dshsync-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+      .dshsync-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 2px; }
+      .dshsync-topbar-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 260px; }
+      .dshsync-topbar-title h2 { font-size: 16px; font-weight: 600; line-height: 22px; color: var(--dsw-alias-label-primary); }
+      .dshsync-topbar-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+      .dshsync-busy-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.04)); font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .dshsync-domain-head { display: flex; flex-direction: column; gap: 2px; padding: 10px 2px 0; }
+      .dshsync-domain-head-title { font-size: 13px; font-weight: 600; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+      .dshsync-domain-head-desc { margin: 0; font-size: 12px; line-height: 17px; color: var(--dsw-alias-label-tertiary); }
+      .dshsync-section { display: flex; flex-direction: column; gap: 12px; border: 0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4)); border-radius: var(--dsw-radius-xl, 20px); background: var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2)); padding: 16px 18px; }
+      .dshsync-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+      .dshsync-section-head h3 { font-size: 15px; font-weight: 600; line-height: 22px; color: var(--dsw-alias-label-primary); }
+      .dshsync-section h4 { font-size: 13px; font-weight: 500; line-height: 20px; color: var(--dsw-alias-label-primary); }
+      .dshsync-divider { height: 0; border: 0; border-top: 0.5px solid var(--dsw-alias-border-l2); margin: 2px 0; }
+      .dshsync-subsection { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+      .dshsync-subpanel { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); }
+      .dshsync-readiness-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .dshsync-readiness-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); min-width: 0; }
+      .dshsync-readiness-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dshsync-form-grid-2 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(150px, 1fr); gap: 10px 12px; }
+      .dshsync-form-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 12px; }
+      .dshsync-inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+      .dshsync-inline-form > .dshsync-field { flex: 1 1 240px; }
+      .dshsync-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: none; }
+      .dshsync-setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 0.5px solid var(--dsw-alias-border-l2); }
+      .dshsync-setting-row:first-of-type { padding-top: 2px; border-top: 0; }
+      .dshsync-setting-text { display: flex; flex-direction: column; gap: 2px; min-width: 180px; flex: 1 1 220px; }
+      .dshsync-setting-title { font-size: 13px; font-weight: 500; line-height: 20px; color: var(--dsw-alias-label-primary); }
+      .dshsync-setting-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .dshsync-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-      .dshsync-field { display: flex; flex-direction: column; gap: 4px; min-width: 220px; flex: 1 1 220px; }
-      .dshsync-field > span { font-size: 12px; color: var(--dsw-alias-label-secondary); }
-      .dshsync-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-      .dshsync-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 20px; }
-      .dshsync-item { display: flex; gap: 8px; align-items: center; justify-content: space-between; font-size: 13px; }
-      .dshsync-notice { border-radius: var(--dsw-radius-md); padding: 8px 10px; font-size: 13px; }
-      .dshsync-notice[data-kind='ok'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2f9e44) 12%, transparent); }
-      .dshsync-notice[data-kind='pending'], .dshsync-notice[data-kind='stale'] { background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, #d29922) 14%, transparent); }
-      .dshsync-notice[data-kind='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 12%, transparent); }
-      .dshsync-mono { font-family: var(--dsw-font-mono, ui-monospace); font-size: 12px; }
+      .dshsync-row-between { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+      .dshsync-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1 1 180px; }
+      .dshsync-field > span { font-size: 12px; font-weight: 500; line-height: 16px; color: var(--dsw-alias-label-secondary); }
+      .dshsync-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+      .dshsync-codebar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); }
+      .dshsync-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; }
+      .dshsync-list-item { padding: 8px 12px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); }
+      .dshsync-item { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; font-size: 13px; min-width: 0; }
+      .dshsync-toggle-group { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+      .dshsync-toggle-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); font-size: 13px; }
+      .dshsync-stats-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .dshsync-stat-pill { display: inline-flex; align-items: baseline; gap: 6px; padding: 5px 10px; border-radius: var(--dsw-radius-sm, 8px); background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.03)); border: 0.5px solid var(--dsw-alias-border-l2); font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .dshsync-stat-pill strong { font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+      .dshsync-confirm-box { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: var(--dsw-radius-md, 12px); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 10%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 35%, transparent); }
+      .dshsync-alert { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--dsw-radius-md, 12px); font-size: 12px; line-height: 18px; }
+      .dshsync-alert[data-kind='warn'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 10%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 32%, transparent); color: var(--dsw-alias-label-primary); }
+      .dshsync-alert[data-kind='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 10%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 32%, transparent); color: var(--dsw-alias-label-primary); }
+      .dshsync-notice { border-radius: var(--dsw-radius-md, 12px); padding: 10px 12px; font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
+      .dshsync-notice[data-kind='ok'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2f9e44) 11%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #2f9e44) 30%, transparent); }
+      .dshsync-notice[data-kind='pending'], .dshsync-notice[data-kind='stale'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 12%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 34%, transparent); }
+      .dshsync-notice[data-kind='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 11%, transparent); border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d1242f) 32%, transparent); }
+      .dshsync-mono { font-family: var(--ds-font-family-code, 'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; word-break: break-word; }
+      @container (max-width: 600px) {
+        .dshsync-readiness-grid, .dshsync-form-grid-2, .dshsync-form-grid-3 { grid-template-columns: minmax(0, 1fr); }
+      }
     `
 
     function ensureStyles() {
@@ -549,7 +742,7 @@ window.__ModuleLoader__.load({
       if ((left?.configured === true) !== (right?.configured === true)) return false
       if (left?.configured !== true) return true
       if (isOpaqueId(left.bindingId) || isOpaqueId(right.bindingId)) return sameOpaqueId(left.bindingId, right.bindingId)
-      return true
+      return left.baseUrl === right.baseUrl && left.username === right.username && (left.vaultId ?? 'default') === (right.vaultId ?? 'default')
     }
 
     function undoRevisionOf(data) {
@@ -560,7 +753,61 @@ window.__ModuleLoader__.load({
       return typeof data?.undoRevision === 'string' && data.undoRevision.length > 0 ? data.undoRevision : null
     }
 
-    const NO_INPUT = new Set(['status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
+    function hasSyncCredentials(data) {
+      return data?.secrets?.webdav?.configured === true && data?.secrets?.passphrase?.configured === true
+    }
+
+    function savedBackupUrl(webdav) {
+      if (webdav?.configured !== true || typeof webdav.baseUrl !== 'string' || webdav.baseUrl.includes('[redacted]')) return null
+      try { return `${endpoint.canonicalEndpoint(webdav.baseUrl)}/${SYNC_FILE_NAME}` } catch { return null }
+    }
+
+    function firstUseOf(preview, mode = preview?.plan?.mode) {
+      const confirmation = preview?.confirmation
+      const plan = preview?.plan
+      if (confirmation?.firstPullConfirmationRequired === true || confirmation?.requiredInput === 'confirmFirstPull') return 'confirmFirstPull'
+      if (mode === 'bidirectional' && plan?.firstJoin === true && plan.digests?.remote === null
+        && (confirmation?.seedRequired === true || confirmation?.requiredInput === 'seed')) return 'seed'
+      return null
+    }
+
+    function firstImportImpact(plan) {
+      const items = plan.items ?? []
+      const removed = plan.summary?.deleteLocal ?? items.filter(item => item.action === 'delete-local').length
+      const replaced = plan.summary?.overwritesLocal === undefined
+        ? items.filter(item => item.action === 'pull' && (item.overwritesLocal === true || item.previousLocal != null)).length
+        : Math.max(0, plan.summary.overwritesLocal - removed)
+      return { replaced, removed }
+    }
+
+    const PROGRESS_STAGES = {
+      'first-import': 'syncProgressFirstImport',
+      offline: 'syncProgressOffline',
+      'pending-local': 'syncProgressLocalPending',
+      'install-failed': 'syncProgressInstallFailed',
+      'restart-pending': 'syncProgressRestart',
+      synced: 'syncProgressSynced',
+    }
+
+    function progressStage(progress, transaction) {
+      if (progress.phase === 'pending-local' && typeof progress.remoteRevision === 'string'
+        && progress.remoteRevision !== progress.appliedRevision && ['pending', 'unknown'].includes(transaction?.state)) {
+        return 'syncProgressRemotePending'
+      }
+      if (progress.phase === 'first-import') {
+        if (progress.code != null && progress.code !== 'confirmation-required' && progress.code !== 'waiting-for-initial-snapshot') {
+          return 'syncProgressBlocked'
+        }
+        if (progress.remoteRevision == null) return 'syncProgressEmpty'
+      }
+      return PROGRESS_STAGES[progress.phase] ?? 'syncProgressBlocked'
+    }
+
+    function syncProgressOf(snapshot) {
+      return snapshot.preview?.syncProgress ?? snapshot.data?.sync?.syncProgress ?? snapshot.data?.syncProgress
+    }
+
+    const NO_INPUT = new Set(['status', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult', 'recover', 'backupStatus', 'backupNow', 'backupForgetPassphrase'])
 
     function rpcCall(ctx, method, args) {
       const payload = NO_INPUT.has(method) ? { args: {} } : { args: { input: args ?? {} } }
@@ -604,18 +851,20 @@ window.__ModuleLoader__.load({
         draftBindingId: null,
         draftApproval: null,
         maskedConnectionFields: [],
-        drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', pairWith: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupDirectory: '', backupExportDirectory: '', backupImportPath: '' },
+        drafts: { baseUrl: '', collection: 'dsh备份', username: '', password: '', passphrase: '', sourceRoot: '', vaultId: '', backupPassphrase: '', backupDirectory: '', backupExportDirectory: '', backupImportPath: '', backupImportPassphrase: '' },
         backup: null,
         backupPickerUnavailable: false,
         backupPreview: null,
+        backupImportUndoTag: null,
         conflicts: {},
         resolvedChoices: null,
-        seed: false,
         repairConfirmed: false,
         consentKey: null,
         repairConsentKey: null,
       }
       const listeners = new Set()
+      let activeRuns = 0
+      let backupImportDraftRevision = 0
       const publish = (patch) => {
         state = { ...state, ...patch }
         for (const listener of listeners) listener()
@@ -683,9 +932,7 @@ window.__ModuleLoader__.load({
 
       function reconcileConsent() {
         if (state.preview === null) {
-          if (state.consentKey !== null || state.repairConsentKey !== null) {
-            publish({ consentKey: null, conflicts: {}, resolvedChoices: null, seed: false, repairConsentKey: null, repairConfirmed: false })
-          }
+          if (state.consentKey !== null || state.repairConsentKey !== null) resetConsent()
           return
         }
         const key = observationKey()
@@ -695,10 +942,8 @@ window.__ModuleLoader__.load({
           patch.consentKey = key
           patch.conflicts = {}
           patch.resolvedChoices = null
-          patch.seed = false
-          patch.repairConsentKey = repairKey
-          patch.repairConfirmed = false
-        } else if (repairKey !== state.repairConsentKey) {
+        }
+        if (key !== state.consentKey || repairKey !== state.repairConsentKey) {
           patch.repairConsentKey = repairKey
           patch.repairConfirmed = false
         }
@@ -706,10 +951,10 @@ window.__ModuleLoader__.load({
       }
 
       function resetConsent() {
-        publish({ conflicts: {}, resolvedChoices: null, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+        publish({ conflicts: {}, resolvedChoices: null, repairConfirmed: false, consentKey: null, repairConsentKey: null })
       }
       function clearPreviewConsent() {
-        publish({ preview: null, conflicts: {}, resolvedChoices: null, seed: false, repairConfirmed: false, consentKey: null, repairConsentKey: null })
+        publish({ preview: null, conflicts: {}, resolvedChoices: null, repairConfirmed: false, consentKey: null, repairConsentKey: null })
       }
 
       function clearReceipts(data) {
@@ -734,17 +979,19 @@ window.__ModuleLoader__.load({
       function reconcileSavedConnection(saved, drafts, expected) {
         const data = state.data
         const bindingChanged = saved.bindingChanged !== false
+        clearPreviewConsent()
         if (data !== null) {
           const next = bindingChanged ? clearReceipts(data) : data
           const sync = bindingChanged && next.sync != null
-            ? { ...next.sync, connected: false, paired: false, remote: null }
+            ? { ...next.sync, connected: false, connectionChanged: next.sync.connected === true || next.sync.connectionChanged === true, remote: null, syncProgress: null, version: null }
             : next.sync
           publish({ data: {
             ...next,
             sync,
+            ...(bindingChanged ? { syncProgress: null } : {}),
             lanApprovals: Array.isArray(next.lanApprovals) ? next.lanApprovals.map(approval => ({ ...approval, active: sameOpaqueId(approval.id, saved.activeApprovalId) })) : next.lanApprovals,
             preview: { valid: false, invalidated: true, planRevision: null, headGeneration: null },
-            secrets: { ...next.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: saved.namespace ?? `dshsync/v1/${saved.vaultId ?? 'default'}/`, ...(isOpaqueId(saved.bindingId) ? { bindingId: [...saved.bindingId] } : {}), ...(saved.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) } },
+            secrets: { ...next.secrets, webdav: { configured: true, baseUrl: saved.baseUrl, username: saved.username, vaultId: saved.vaultId ?? 'default', namespace: SYNC_FILE_NAME, ...(isOpaqueId(saved.bindingId) ? { bindingId: [...saved.bindingId] } : {}), ...(saved.allowInsecureHttp === true ? { allowInsecureHttp: true } : {}) } },
           } })
         }
         publish({
@@ -753,7 +1000,6 @@ window.__ModuleLoader__.load({
           maskedConnectionFields: [],
           ...(bindingChanged ? { collection: null } : {}),
         })
-        clearPreviewConsent()
       }
 
       function reconcileAuthority(data) {
@@ -770,11 +1016,7 @@ window.__ModuleLoader__.load({
         const status = result?.status !== null && typeof result?.status === 'object' ? result.status : null
         const settings = status?.settings ?? settingsOverride ?? result?.settings ?? data.settings
         const lanApprovals = Array.isArray(status?.lanApprovals) ? status.lanApprovals : data.lanApprovals
-        const next = { ...data, ...status, settings, mode: settings.mode, lanApprovals }
-        publish({ data: next })
-        reconcileAuthority(next)
-        reconcilePreviewValidity(next)
-        reconcileConsent()
+        adoptOwnerStatus({ ...data, ...status, settings, mode: settings.mode, lanApprovals })
       }
 
       function reconcilePreviewValidity(data) {
@@ -799,8 +1041,11 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function adoptOwnerStatus(data) {
-        publish({ data })
+      function adoptOwnerStatus(data, patch = {}) {
+        const previous = state.data
+        if (previous !== null && (!sameSavedBinding(previous?.secrets?.webdav, data?.secrets?.webdav)
+          || previous?.sync?.deviceId !== data?.sync?.deviceId)) clearPreviewConsent()
+        publish({ ...patch, data })
         reconcileAuthority(data)
         reconcilePreviewValidity(data)
         reconcileConsent()
@@ -829,6 +1074,40 @@ window.__ModuleLoader__.load({
           return { expectedHeadGeneration: remote.headGeneration, confirmationTag: tag }
         }
         return null
+      }
+
+      function sameSyncTarget(data) {
+        return sameSavedBinding(data?.secrets?.webdav, state.data?.secrets?.webdav)
+          && data?.sync?.deviceId === state.data?.sync?.deviceId
+      }
+
+      async function refreshAfterStaleApply(firstUse, data) {
+        await controller.refreshStatus()
+        if (firstUse === null || !sameSyncTarget(data)) return
+        try {
+          const preview = await controller.preview({ fresh: true, silent: false })
+          const nextAction = firstUseOf(preview, state.data?.settings?.mode)
+          if (nextAction !== null) {
+            const code = firstUse === 'seed' && nextAction === 'confirmFirstPull' ? 'noticeInitialBackupExists' : 'noticeFirstUseConfirm'
+            publish({ notice: { kind: 'pending', code, message: en[code] } })
+          }
+        } catch { /* The old first-use confirmation remains disarmed. */ }
+      }
+
+      async function readBackupStatus() {
+        const backup = await call('backupStatus')
+        const undoTag = backup?.import?.undoTag
+        publish({ backup, ...(backup?.import ? { backupImportUndoTag: typeof undoTag === 'string' && undoTag !== '' ? undoTag : null } : {}) })
+      }
+
+      function recordFileImportOutcome(result, status, patch = {}) {
+        const data = state.data
+        const transaction = result?.transaction
+        publish({
+          ...patch,
+          ...(data !== null && transaction != null ? { data: { ...data, transaction } } : {}),
+          notice: noticeForStatus(status, result),
+        })
       }
 
       async function resolveBackupDirectory(draftField, requiredNotice) {
@@ -862,12 +1141,16 @@ window.__ModuleLoader__.load({
           return () => { listeners.delete(listener) }
         },
         setDraft(field, value) {
-          const changesBinding = ['baseUrl', 'collection', 'username', 'password', 'vaultId'].includes(field) && state.drafts[field] !== value
-          publish({ drafts: { ...state.drafts, [field]: value }, maskedConnectionFields: state.maskedConnectionFields.filter(entry => entry !== field), ...(changesBinding ? { draftBindingId: null } : {}) })
-        },
-        setSeed(value) {
-          if (state.consentKey === null) return
-          publish({ seed: value === true })
+          const changed = state.drafts[field] !== value
+          const changesBinding = changed && ['baseUrl', 'collection', 'username', 'password', 'vaultId'].includes(field)
+          const changesImport = changed && ['backupImportPath', 'backupImportPassphrase'].includes(field)
+          if (changesImport) backupImportDraftRevision += 1
+          publish({
+            drafts: { ...state.drafts, [field]: value },
+            maskedConnectionFields: state.maskedConnectionFields.filter(entry => entry !== field),
+            ...(changesBinding ? { draftBindingId: null } : {}),
+            ...(changesImport ? { backupPreview: null } : {}),
+          })
         },
         setRepairConfirmed(value) {
           if (value === true && repairConsentKeyOf() === null) return
@@ -882,6 +1165,7 @@ window.__ModuleLoader__.load({
         },
 
         async run(key, operation, options = {}) {
+          activeRuns += 1
           publish({ busy: key, notice: options.preserveNotice === true ? state.notice : null })
           try {
             await operation()
@@ -891,7 +1175,8 @@ window.__ModuleLoader__.load({
             }
             publish({ notice: { kind: 'error', code: 'noticeError', params: { message: error?.message ?? String(error) }, message: error?.message ?? String(error) } })
           } finally {
-            publish({ busy: null })
+            activeRuns = Math.max(0, activeRuns - 1)
+            if (activeRuns === 0) publish({ busy: null })
           }
         },
 
@@ -899,12 +1184,9 @@ window.__ModuleLoader__.load({
           publish({ phase: 'loading', error: null })
           try {
             const data = await call('status')
-            publish({ phase: 'ready', data })
-            reconcileAuthority(data)
-            reconcilePreviewValidity(data)
-            reconcileConsent()
+            adoptOwnerStatus(data, { phase: 'ready' })
             seedDrafts(data)
-            try { publish({ backup: await call('backupStatus') }) } catch { publish({ backup: { available: false, reason: 'backup-unavailable' } }) }
+            try { await readBackupStatus() } catch { publish({ backup: { available: false, reason: 'backup-unavailable' } }) }
           } catch (error) {
             publish({ phase: 'error', error: error?.message ?? String(error) })
             return
@@ -921,26 +1203,23 @@ window.__ModuleLoader__.load({
         async refreshStatus() {
           return await controller.run('refresh', async () => {
             const data = await call('status')
-            publish({ phase: 'ready', data, error: null })
-            reconcileAuthority(data)
-            reconcilePreviewValidity(data)
-            reconcileConsent()
+            adoptOwnerStatus(data, { phase: 'ready', error: null })
             seedDrafts(data)
-            try { publish({ backup: await call('backupStatus') }) } catch { /* keep previous bounded state */ }
+            try { await readBackupStatus() } catch { /* keep previous bounded state */ }
           }, { preserveNotice: true })
         },
 
-        async preview({ silent = false } = {}) {
+        async preview({ silent = false, fresh = false } = {}) {
           const data = state.data
           const binding = data?.secrets?.webdav
           const payload = {
             silent,
             categories: data?.settings?.categories ?? { plugins: true, instructions: true, skills: true },
-            mode: data?.settings?.mode ?? 'follow-server',
+            mode: data?.settings?.mode ?? 'bidirectional',
             ...(isOpaqueId(binding?.bindingId) ? { expectedBindingId: [...binding.bindingId] } : {}),
           }
-          if (typeof state.preview?.observation?.planRevision === 'string') payload.planRevision = state.preview.observation.planRevision
-          if (typeof state.preview?.observation?.headGeneration === 'string') payload.expectedHeadGeneration = state.preview.observation.headGeneration
+          if (!fresh && typeof state.preview?.observation?.planRevision === 'string') payload.planRevision = state.preview.observation.planRevision
+          if (!fresh && typeof state.preview?.observation?.headGeneration === 'string') payload.expectedHeadGeneration = state.preview.observation.headGeneration
           clearPreviewConsent()
           const stale = () => {
             clearPreviewConsent()
@@ -985,7 +1264,7 @@ window.__ModuleLoader__.load({
               vaultId: drafts.vaultId.trim() === '' ? 'default' : drafts.vaultId.trim(),
             })
             reconcileSavedConnection(result, drafts, expected)
-            publish({ notice: { kind: 'ok', message: 'WebDAV connection saved' } })
+            publish({ notice: { kind: 'ok', code: 'noticeConnectionSaved', message: 'WebDAV connection saved' } })
           })
         },
 
@@ -1017,9 +1296,14 @@ window.__ModuleLoader__.load({
                 expectedUrl: expected,
                 expectedBindingId: [...saved.bindingId],
               })
+              const created = result?.created === true
               publish({
                 collection: result,
-                notice: { kind: 'ok', message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable' },
+                notice: {
+                  kind: 'ok',
+                  code: created ? 'provisionCollectionOk' : 'provisionCollectionExists',
+                  message: created ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable',
+                },
               })
             } catch (error) {
               const raw = error?.message ?? String(error)
@@ -1039,13 +1323,47 @@ window.__ModuleLoader__.load({
               expectedUrl,
               expectedBindingId: [...state.draftBindingId],
             })
+            const created = result?.created === true
             publish({
               collection: result,
               notice: {
                 kind: 'ok',
-                message: result?.created === true ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable',
+                code: created ? 'provisionCollectionOk' : 'provisionCollectionExists',
+                message: created ? 'The backup folder on the server is ready' : 'The backup folder already exists on the server and is confirmed usable',
               },
             })
+          })
+        },
+
+        async connect() {
+          if (state.busy !== null) return
+          await controller.run('connect', async () => {
+            const displayed = state.data
+            if (!hasSyncCredentials(displayed)) {
+              publish({ notice: { kind: 'error', code: 'noticeConnectNeedsCredentials', message: en.noticeConnectNeedsCredentials } })
+              return
+            }
+            clearPreviewConsent()
+            const binding = displayed.secrets.webdav
+            const verify = async () => {
+              const expectedData = state.data
+              const status = await call('status')
+              if (state.data === expectedData) adoptOwnerStatus(status)
+              if (state.data !== status || !hasSyncCredentials(status) || !sameSavedBinding(binding, status.secrets.webdav)) {
+                publish({ notice: { kind: 'stale', code: 'noticeConnectionChangedRefresh', message: en.noticeConnectionChangedRefresh } })
+                return false
+              }
+              return true
+            }
+            if (!await verify()) return
+            const result = await call('connect', {})
+            if (!await verify()) return
+            if (['blocked', 'failed', 'pending', 'unknown'].includes(result?.status)) {
+              publish({ notice: noticeForStatus(result.status, result) })
+              return
+            }
+            publish({ notice: { kind: 'ok', code: 'noticeConnected', message: en.noticeConnected } })
+            await controller.preview({ silent: true })
           })
         },
 
@@ -1056,14 +1374,14 @@ window.__ModuleLoader__.load({
             const data = state.data
             if (data !== null) {
               const next = clearReceipts(data)
-              const sync = next.sync == null ? next.sync : { ...next.sync, connected: false, paired: false, remote: null, devices: [], upgradeFirst: null }
-              publish({ data: { ...next, sync, lanApprovals: Array.isArray(next.lanApprovals) ? next.lanApprovals.map(approval => ({ ...approval, active: false })) : next.lanApprovals, secrets: { ...next.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
+              const sync = next.sync == null ? next.sync : { ...next.sync, connected: false, connectionChanged: false, remote: null, syncProgress: null, version: null }
+              publish({ data: { ...next, sync, syncProgress: null, lanApprovals: Array.isArray(next.lanApprovals) ? next.lanApprovals.map(approval => ({ ...approval, active: false })) : next.lanApprovals, secrets: { ...next.secrets, webdav: result.webdav ?? { configured: false } } }, drafts: { ...state.drafts, password: '' } })
               clearPreviewConsent()
               reconcileConsent()
             } else {
               publish({ drafts: { ...state.drafts, password: '' } })
             }
-            publish({ notice: { kind: 'ok', message: 'WebDAV connection removed' } })
+            publish({ notice: { kind: 'ok', code: 'noticeConnectionRemoved', message: 'WebDAV connection removed' } })
           })
         },
 
@@ -1075,7 +1393,7 @@ window.__ModuleLoader__.load({
               publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: true } } } })
             }
             clearPreviewConsent()
-            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase saved' } })
+            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', code: 'noticePassphraseSaved', message: 'Passphrase saved' } })
           })
         },
 
@@ -1087,52 +1405,42 @@ window.__ModuleLoader__.load({
               publish({ data: { ...data, secrets: { ...data.secrets, passphrase: result.passphrase ?? { configured: false } } } })
             }
             clearPreviewConsent()
-            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', message: 'Passphrase removed' } })
+            publish({ drafts: { ...state.drafts, passphrase: '' }, notice: { kind: 'ok', code: 'noticePassphraseRemoved', message: 'Passphrase removed' } })
           })
         },
 
-        async apply() {
-          await controller.run('apply', async () => {
+        async apply({ firstUse = null, consentKey = state.consentKey, fresh = false } = {}) {
+          if (state.busy !== null) return
+          const applyObservation = async key => {
             const plan = state.preview?.plan
-            if (plan === undefined || plan === null) {
-              publish({ notice: { kind: 'error', message: 'Run Preview before syncing' } })
+            if (plan == null) {
+              publish({ notice: { kind: 'error', code: 'noticePreviewRequired', message: en.noticePreviewRequired } })
               return
             }
-            const confirmation = state.preview?.confirmation ?? {}
-            const modeBlocked = state.preview?.firstSeed?.modeChangeRequired === true
-            const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
-            const seedRequired = confirmation.seedRequired === true
-              || confirmation.requiredInput === 'seed'
-              || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0))
-            const confirmableNoop = plan.status === 'noop' && firstPull
-            if (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop) {
-              publish({ notice: { kind: 'error', message: `The plan is ${plan.status}; nothing was applied` } })
+            if (!isOpaqueId(state.preview?.observationId) || key !== state.consentKey || observationKey() !== state.consentKey) {
+              publish({ notice: { kind: 'stale', code: 'noticePreviewChanged', message: en.noticePreviewChanged } })
               return
             }
-            if (!isOpaqueId(state.preview?.observationId) || observationKey() !== state.consentKey) {
-              publish({ notice: { kind: 'error', message: 'The preview or connection changed; run Preview again before syncing' } })
-              resetConsent()
+            const required = firstUseOf(state.preview, state.data?.settings?.mode)
+            if (firstUse !== required || (plan.firstJoin === true && required === null && plan.status !== 'conflict')) {
+              publish({ notice: { kind: 'error', code: 'noticeFirstUseConfirm', message: en.noticeFirstUseConfirm } })
+              return
+            }
+            if (plan.status !== 'ready' && plan.status !== 'conflict' && plan.status !== 'noop') {
+              publish({ notice: { kind: 'error', code: 'noticePlanNotReady', params: { status: plan.status }, message: `The plan is ${plan.status}; nothing was applied` } })
               return
             }
             const planConflicts = plan.conflicts ?? []
             const missingChoice = planConflicts.some(conflict => state.conflicts[conflict.key] === undefined)
             if (missingChoice) {
-              publish({ notice: { kind: 'error', message: 'Choose an option for every conflict before syncing' } })
-              return
-            }
-            if (modeBlocked) {
-              publish({ notice: { kind: 'error', message: 'The server snapshot is empty. Follow mode only reads; switch Mode to Two-way, preview again, then confirm the seed.' } })
-              return
-            }
-            if ((seedRequired || firstPull) && state.seed !== true) {
-              publish({ notice: { kind: 'error', message: 'First use needs the explicit confirmation shown in the preview' } })
+              publish({ notice: { kind: 'error', code: 'noticeResolveConflicts', message: en.noticeResolveConflicts } })
               return
             }
             const choices = Array.isArray(state.resolvedChoices)
               ? state.resolvedChoices
               : planConflicts.map(conflict => ({ key: conflict.key, choice: state.conflicts[conflict.key] }))
-            const seed = seedRequired && state.seed === true
-            const confirmFirstPull = firstPull && state.seed === true
+            const seed = firstUse === 'seed'
+            const confirmFirstPull = firstUse === 'confirmFirstPull'
             const applyRevision = state.preview?.observation?.planRevision ?? plan.revision
             const observationId = [...state.preview.observationId]
             const applyData = state.data
@@ -1140,19 +1448,19 @@ window.__ModuleLoader__.load({
             try {
               result = await call('apply', { revision: applyRevision, choices, seed, confirmFirstPull, expectedObservationId: observationId })
             } catch (error) {
-              if (error?.code === 'DSHSYNC_RECONNECT_REQUIRED' || error?.code === 'stale-preview') {
+              if (['DSHSYNC_RECONNECT_REQUIRED', 'stale-preview', 'dshsync/stale-preview'].includes(error?.code)) {
                 clearPreviewConsent()
-                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The preview is no longer valid; run Preview again.' } })
-                await controller.refreshStatus()
-                return
+                publish({ notice: { kind: 'stale', code: 'noticeStale', message: en.noticeStale } })
+                return applyData
               }
               throw error
             }
-            if (result?.status === 'stale-preview') {
+            const seedRace = seed && (result?.status === 'conflict-remote'
+              || (result?.code === 'confirmation-required' && firstUseOf(result) === 'confirmFirstPull'))
+            if (result?.status === 'stale-preview' || seedRace) {
               clearPreviewConsent()
-              publish({ notice: noticeForStatus(result.status, result) })
-              await controller.refreshStatus()
-              return
+              publish({ notice: noticeForStatus('stale-preview', result) })
+              return applyData
             }
             const willAdoptPlan = result?.status !== 'applied' && result?.status !== 'noop' && result?.plan != null
             if (result?.status === 'applied' || result?.status === 'noop' || willAdoptPlan) {
@@ -1162,12 +1470,12 @@ window.__ModuleLoader__.load({
               } catch {
                 clearPreviewConsent()
                 if (state.data === applyData) publish({ data: clearReceipts(state.data) })
-                publish({ notice: { kind: 'pending', message: 'Sync returned a result, but the current connection status could not be verified; refresh before continuing.' } })
+                publish({ notice: { kind: 'pending', code: 'noticeStatusVerifyPending', message: 'Sync returned a result, but the current connection status could not be verified; refresh before continuing.' } })
                 return
               }
               if (state.data !== applyData) {
                 clearPreviewConsent()
-                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The connection changed; refresh before continuing.' } })
+                publish({ notice: { kind: 'stale', code: 'noticeConnectionChangedRefresh', params: {}, message: 'The connection changed; refresh before continuing.' } })
                 return
               }
               const validBinding = sameSavedBinding(applyData?.secrets?.webdav, status?.secrets?.webdav)
@@ -1177,7 +1485,7 @@ window.__ModuleLoader__.load({
               adoptOwnerStatus(status)
               if (!validBinding || (willAdoptPlan && (ownerPreview?.valid !== true || ownerPreview?.invalidated === true || !validRevision || !sameOpaqueId(observationId, ownerPreview?.observationId)))) {
                 clearPreviewConsent()
-                publish({ notice: { kind: 'stale', code: 'noticeStale', params: {}, message: 'The connection or preview changed; run Preview again.' } })
+                publish({ notice: { kind: 'stale', code: 'noticeConnectionOrPreviewChanged', params: {}, message: 'The connection or preview changed; run Preview again.' } })
                 return
               }
             }
@@ -1192,6 +1500,7 @@ window.__ModuleLoader__.load({
                 observation: result.observation,
                 observationId,
                 confirmation: result.confirmation,
+                firstSeed: result.firstSeed,
                 localOnly: result.localOnly,
                 status: result.status,
                 code: result.code,
@@ -1202,7 +1511,6 @@ window.__ModuleLoader__.load({
                 consentKey: observationKey(nextPreview),
                 conflicts: {},
                 resolvedChoices: choices,
-                seed: false,
                 repairConfirmed: false,
               })
             } else {
@@ -1214,6 +1522,28 @@ window.__ModuleLoader__.load({
                 publish({ data: { ...data, transaction: result.transaction } })
               }
             }
+          }
+          await controller.run('apply', async () => {
+            if (!fresh || firstUse !== null) {
+              const expired = await applyObservation(consentKey)
+              if (expired) await refreshAfterStaleApply(firstUse, expired)
+              return
+            }
+            const target = state.data
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const preview = await controller.preview({ fresh: true })
+              if (!sameSyncTarget(target)) return
+              if (preview !== null) {
+                if (firstUseOf(preview, state.data?.settings?.mode) !== null || preview.plan?.firstJoin === true) {
+                  publish({ notice: null })
+                  return
+                }
+                if (!await applyObservation(state.consentKey)) return
+                await controller.refreshStatus()
+                if (!sameSyncTarget(target)) return
+              }
+            }
+            publish({ notice: { kind: 'stale', code: 'noticeSyncChangedAgain', message: en.noticeSyncChangedAgain } })
           })
         },
 
@@ -1222,7 +1552,7 @@ window.__ModuleLoader__.load({
             const data = state.data
             const revision = undoRevisionOf(data)
             if (typeof revision !== 'string' || revision.length === 0) {
-              publish({ notice: { kind: 'error', message: 'There is no recorded change to undo' } })
+              publish({ notice: { kind: 'error', code: 'noticeNoUndo', message: 'There is no recorded change to undo' } })
               return
             }
             const result = await call('undo', { revision })
@@ -1239,17 +1569,17 @@ window.__ModuleLoader__.load({
         async restore() {
           await controller.run('restore', async () => {
             if (state.preview?.plan === undefined || state.preview?.plan === null) {
-              publish({ notice: { kind: 'error', message: 'Run Preview first so the restore binds to a validated observation' } })
+              publish({ notice: { kind: 'error', code: 'noticeRestoreNeedsPreview', message: 'Run Preview first so the restore binds to a validated observation' } })
               return
             }
             if (observationKey() !== state.consentKey) {
-              publish({ notice: { kind: 'error', message: 'The preview or connection changed; run Preview again' } })
+              publish({ notice: { kind: 'error', code: 'noticePreviewOrConnChanged', message: 'The preview or connection changed; run Preview again' } })
               resetConsent()
               return
             }
             const binding = bindingOf()
             if (binding === null) {
-              publish({ notice: { kind: 'error', message: 'The preview has no validated head generation to restore' } })
+              publish({ notice: { kind: 'error', code: 'noticeRestoreNoHead', message: 'The preview has no validated head generation to restore' } })
               return
             }
             let result
@@ -1305,7 +1635,7 @@ window.__ModuleLoader__.load({
         async recover() {
           await controller.run('recover', async () => {
             const result = await call('recover', {})
-            publish({ notice: noticeForStatus(result?.status === 'applied' ? 'applied' : result?.status, result) })
+            publish({ notice: noticeForStatus(result?.status === 'undone' ? 'applied' : result?.status, result) })
             clearPreviewConsent()
             await controller.refreshStatus()
           })
@@ -1315,11 +1645,11 @@ window.__ModuleLoader__.load({
           await controller.run('repair', async () => {
             const binding = repairBindingOf()
             if (binding === null) {
-              publish({ notice: { kind: 'error', message: 'There is no invalid remote head to repair' } })
+              publish({ notice: { kind: 'error', code: 'noticeNoInvalidHead', message: 'There is no invalid remote head to repair' } })
               return
             }
             if (state.repairConsentKey === null || state.repairConsentKey !== repairConsentKeyOf() || state.repairConfirmed !== true) {
-              publish({ notice: { kind: 'error', message: 'Confirm the current invalid head before uploading a repair' } })
+              publish({ notice: { kind: 'error', code: 'noticeConfirmInvalidHead', message: 'Confirm the current invalid head before uploading a repair' } })
               return
             }
             const result = await call('repairRemote', binding)
@@ -1341,21 +1671,21 @@ window.__ModuleLoader__.load({
                 : { ...data.settings, categories: { ...data.settings.categories, [category]: value } }
               reconcileApprovalUpdate(result, settings)
             }
-            await controller.preview({ silent: true })
+            try { await controller.preview({ silent: true }) } catch { /* Local setting saved; ignore unready silent preview error. */ }
           })
         },
 
         async copyNamespace() {
-          const text = state.data?.secrets?.webdav?.namespace
-          if (typeof text !== 'string' || text.length === 0) {
-            publish({ notice: { kind: 'error', message: 'There is no WebDAV namespace to copy' } })
+          const url = savedBackupUrl(state.data?.secrets?.webdav)
+          if (url === null) {
+            publish({ notice: { kind: 'error', code: 'noticeNoNamespace', message: en.noticeNoNamespace } })
             return
           }
           try {
-            await navigator.clipboard.writeText(text)
-            publish({ notice: { kind: 'ok', message: 'Namespace copied' } })
+            await navigator.clipboard.writeText(url)
+            publish({ notice: { kind: 'ok', code: 'noticeNamespaceCopied', message: en.noticeNamespaceCopied } })
           } catch {
-            publish({ notice: { kind: 'error', message: 'Clipboard is unavailable; select the namespace text instead' } })
+            publish({ notice: { kind: 'error', code: 'noticeClipboardUnavailable', message: en.noticeClipboardUnavailable } })
           }
         },
 
@@ -1363,12 +1693,12 @@ window.__ModuleLoader__.load({
           await controller.run('addSourceRoot', async () => {
             const path = state.drafts.sourceRoot.trim()
             if (path.length === 0) {
-              publish({ notice: { kind: 'error', message: 'Enter an absolute library directory' } })
+              publish({ notice: { kind: 'error', code: 'noticeSourceRootRequired', message: 'Enter an absolute library directory' } })
               return
             }
             const current = state.data?.settings?.approvedSourceRoots ?? []
             if (current.includes(path)) {
-              publish({ notice: { kind: 'error', message: 'That source root is already approved' } })
+              publish({ notice: { kind: 'error', code: 'noticeSourceRootDuplicate', message: 'That source root is already approved' } })
               return
             }
             const roots = [...current, path]
@@ -1381,7 +1711,7 @@ window.__ModuleLoader__.load({
               reconcileApprovalUpdate(result, settings)
               publish({ drafts: { ...state.drafts, sourceRoot: '' } })
             }
-            await controller.preview({ silent: true })
+            try { await controller.preview({ silent: true }) } catch { /* Local setting saved; ignore unready silent preview error. */ }
           })
         },
 
@@ -1397,19 +1727,21 @@ window.__ModuleLoader__.load({
                 : { ...data.settings, approvedSourceRoots: roots }
               reconcileApprovalUpdate(result, settings)
             }
-            await controller.preview({ silent: true })
+            try { await controller.preview({ silent: true }) } catch { /* Local setting saved; ignore unready silent preview error. */ }
           })
         },
 
         async setInterval(intervalMinutes) {
           await controller.run('setInterval', async () => {
-            const result = await call('updateSettings', { autoIntervalMinutes: intervalMinutes })
+            const wasOff = state.data?.settings?.autoIntervalMinutes === 0 && intervalMinutes > 0
+            const patch = wasOff ? { autoIntervalMinutes: intervalMinutes, follow: true } : { autoIntervalMinutes: intervalMinutes }
+            const result = await call('updateSettings', patch)
             const data = state.data
             if (data !== null) {
-              const settings = result?.settings ?? { ...data.settings, autoIntervalMinutes: intervalMinutes, follow: intervalMinutes === 0 ? false : data.settings.follow }
+              const settings = result?.settings ?? { ...data.settings, autoIntervalMinutes: intervalMinutes, follow: intervalMinutes === 0 ? false : (wasOff ? true : data.settings.follow) }
               reconcileApprovalUpdate(result, settings)
             }
-            await controller.preview({ silent: true })
+            try { await controller.preview({ silent: true }) } catch { /* Local setting saved; ignore unready silent preview error. */ }
           })
         },
 
@@ -1421,13 +1753,14 @@ window.__ModuleLoader__.load({
               const settings = result?.settings ?? { ...data.settings, mode }
               reconcileApprovalUpdate(result, settings)
             }
-            await controller.preview({ silent: true })
+            try { await controller.preview({ silent: true }) } catch { /* Local setting saved; ignore unready silent preview error. */ }
           })
         },
 
         async setFollow(enabled) {
           await controller.run('setFollow', async () => {
-            const intervalMinutes = state.data?.settings?.autoIntervalMinutes ?? 3
+            const currentInterval = state.data?.settings?.autoIntervalMinutes ?? 3
+            const intervalMinutes = enabled && currentInterval === 0 ? 3 : currentInterval
             let result
             try {
               result = await call('follow', { enabled, intervalMinutes })
@@ -1436,7 +1769,9 @@ window.__ModuleLoader__.load({
             }
             const data = state.data
             if (data !== null) {
-              publish({ data: { ...data, settings: { ...data.settings, follow: result.enabled }, mode: result.mode ?? data.settings.mode } })
+              const nextFollow = typeof result?.enabled === 'boolean' ? result.enabled : (enabled && intervalMinutes !== 0)
+              const nextInterval = typeof result?.intervalMinutes === 'number' ? result.intervalMinutes : intervalMinutes
+              publish({ data: { ...data, settings: { ...data.settings, follow: nextFollow, autoIntervalMinutes: nextInterval }, mode: result?.mode ?? data.settings.mode } })
             }
           })
         },
@@ -1444,7 +1779,7 @@ window.__ModuleLoader__.load({
         async resumeFollow(key) {
           await controller.run('resumeFollow', async () => {
             if (typeof key !== 'string' || key.length === 0) {
-              publish({ notice: { kind: 'error', message: 'Choose a local override to re-follow' } })
+              publish({ notice: { kind: 'error', code: 'noticeSelectOverride', message: 'Choose a local override to re-follow' } })
               return
             }
             const result = await call('resumeFollow', { key })
@@ -1467,7 +1802,7 @@ window.__ModuleLoader__.load({
             // child URL, so the page must approve that same URL.
             const endpoint = plainHttpEndpointOf(effectiveDestination(state) ?? '')
             if (endpoint === null) {
-              publish({ notice: { kind: 'error', message: 'Enter a private-LAN http:// IPv4 address before approving it' } })
+              publish({ notice: { kind: 'error', code: 'noticePrivateLanRequired', message: 'Enter a private-LAN http:// IPv4 address before approving it' } })
               return
             }
             const result = await call('updateSettings', { approvePlainHttpEndpoint: endpoint })
@@ -1503,10 +1838,7 @@ window.__ModuleLoader__.load({
         },
 
         async refreshBackup() {
-          await controller.run('refreshBackup', async () => {
-            const result = await call('backupStatus')
-            publish({ backup: result })
-          }, { preserveNotice: true })
+          await controller.run('refreshBackup', readBackupStatus, { preserveNotice: true })
         },
 
         async chooseBackupFolder() {
@@ -1514,21 +1846,21 @@ window.__ModuleLoader__.load({
             const path = await resolveBackupDirectory('backupDirectory', 'backupDirectoryPathRequired')
             if (path === null) return
             const result = await call('backupSetDirectory', { path })
-            publish({ backup: result, notice: { kind: 'ok', message: 'Backup folder saved' } })
+            publish({ backup: result, notice: { kind: 'ok', code: 'noticeBackupFolderSaved', message: 'Backup folder saved' } })
           }, { preserveNotice: true })
         },
 
         async saveBackupPassphrase() {
           await controller.run('saveBackupPassphrase', async () => {
             const result = await call('backupSavePassphrase', { passphrase: state.drafts.backupPassphrase })
-            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', message: 'Backup passphrase saved' } })
+            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', code: 'noticeBackupPassphraseSaved', message: 'Backup passphrase saved' } })
           })
         },
 
         async forgetBackupPassphrase() {
           await controller.run('forgetBackupPassphrase', async () => {
             const result = await call('backupForgetPassphrase')
-            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', message: 'Backup passphrase removed' } })
+            publish({ backup: result, drafts: { ...state.drafts, backupPassphrase: '' }, notice: { kind: 'ok', code: 'noticeBackupPassphraseRemoved', message: 'Backup passphrase removed' } })
           })
         },
 
@@ -1540,7 +1872,7 @@ window.__ModuleLoader__.load({
               frequency,
               retain: current.retain ?? 7,
             })
-            publish({ backup: result, notice: { kind: 'ok', message: 'Backup settings saved' } })
+            publish({ backup: result, notice: { kind: 'ok', code: 'backupSaved', message: 'Backup settings saved.' } })
           })
         },
 
@@ -1552,14 +1884,15 @@ window.__ModuleLoader__.load({
               frequency: current.frequency ?? 'off',
               retain,
             })
-            publish({ backup: result, notice: { kind: 'ok', message: 'Backup settings saved' } })
+            publish({ backup: result, notice: { kind: 'ok', code: 'backupSaved', message: 'Backup settings saved.' } })
           })
         },
 
         async backupNow() {
           await controller.run('backupNow', async () => {
             const result = await call('backupNow')
-            publish({ backup: result, notice: { kind: 'ok', message: `Backup complete (${result?.run?.id ?? 'new version'})` } })
+            const id = result?.run?.id ?? 'new version'
+            publish({ backup: result, notice: { kind: 'ok', code: 'backupRunDone', params: { id }, message: `Backup complete (${id})` } })
           })
         },
 
@@ -1586,7 +1919,7 @@ window.__ModuleLoader__.load({
               ? existing.map(entry => entry.id === result.verified?.id ? { ...entry, ...result.verified } : entry)
               : [result.verified, ...existing]
             publish({ backup: { ...baseBackup, versions: nextRows }, notice: result.verified?.status === 'ok'
-              ? { kind: 'ok', message: 'Backup version verified' }
+              ? { kind: 'ok', code: 'noticeBackupVerified', message: 'Backup version verified' }
               : { kind: 'error', message: result.verified?.reason ?? result.verified?.status ?? 'Backup version is not usable' } })
           })
         },
@@ -1596,44 +1929,59 @@ window.__ModuleLoader__.load({
             const destinationDir = await resolveBackupDirectory('backupExportDirectory', 'backupExportDirectoryPathRequired')
             if (destinationDir === null) return
             const result = await call('backupExport', { id, destinationDir })
-            publish({ notice: { kind: 'ok', message: `Exported ${result.filename} (${result.sizeBytes} bytes)` } })
+            publish({ notice: { kind: 'ok', code: 'backupExportDone', params: { filename: result.filename, size: result.sizeBytes }, message: `Exported ${result.filename} (${result.sizeBytes} bytes)` } })
           }, { preserveNotice: true })
         },
 
         async previewBackupImport() {
+          if (state.busy !== null) return
           await controller.run('previewBackupImport', async () => {
             const path = state.drafts.backupImportPath.trim()
-            if (path.length === 0) {
-              publish({ notice: { kind: 'error', message: 'Enter the absolute path of an encrypted backup file' } })
+            if (!path.startsWith('/') || !/\.(seal|dshbackup)$/iu.test(path)) {
+              publish({ notice: { kind: 'error', code: 'noticeImportPathRequired', message: en.noticeImportPathRequired } })
               return
             }
-            const result = await call('backupImportPreview', { path })
-            publish({ backupPreview: result, notice: result.ok === true
-              ? { kind: 'ok', message: `Validation: ${result.preview?.itemCount ?? 0} items / ${result.preview?.fileCount ?? 0} files` }
-              : { kind: 'error', message: result.code ?? 'Import validation failed' } })
+            const passphrase = state.drafts.backupImportPassphrase
+            const revision = backupImportDraftRevision
+            publish({ backupPreview: null, drafts: { ...state.drafts, backupImportPassphrase: '' } })
+            let result
+            try {
+              result = await call('backupImportPreview', { path, ...(passphrase === '' ? {} : { passphrase }) })
+            } catch (error) {
+              result = { ok: false, code: error?.code }
+            }
+            if (revision !== backupImportDraftRevision) return
+            if (result?.ok === true) publish({ backupPreview: result })
+            else {
+              const code = result?.code ?? 'unknown'
+              publish({ backupPreview: result, notice: { kind: 'error', code: 'noticeImportValidationFailed', params: { code }, message: code } })
+            }
           })
         },
 
-        async pairDevice() {
-          await controller.run('pairDevice', async () => {
-            const own = state.data?.sync?.deviceId
-            const others = state.drafts.pairWith.split(/[,\s]+/).map(value => value.trim()).filter(Boolean)
-            if (others.length === 0 || typeof own !== 'string' || own.length === 0) {
-              publish({ notice: { kind: 'error', message: 'Enter the other device ID; this device ID alone cannot establish a pair' } })
-              return
-            }
-            const pairWith = [...new Set([own, ...others])]
+        async applyBackupImport(confirmationTag) {
+          if (state.busy !== null || state.backupPreview?.ok !== true || typeof confirmationTag !== 'string'
+            || confirmationTag.length === 0 || state.backupPreview.confirmationTag !== confirmationTag) return
+          await controller.run('applyBackupImport', async () => {
+            publish({ backupPreview: null })
             clearPreviewConsent()
-            const result = await call('connect', { pairWith })
-            if (result?.paired !== true) {
-              publish({ notice: { kind: 'error', message: result?.code ?? result?.status ?? 'Device pairing was not confirmed' } })
-              await controller.refreshStatus()
-              return
-            }
-            if (state.data !== null) {
-              publish({ drafts: { ...state.drafts, pairWith: '' }, notice: { kind: 'ok', message: 'Device pairing confirmed' } })
-              await controller.refreshStatus()
-            }
+            const result = await call('backupImportApply', { confirmationTag })
+            const status = result?.status ?? (result?.ok === true ? 'applied' : 'failed')
+            const applied = status === 'applied' || status === 'restored'
+            const undoTag = typeof result?.undoTag === 'string' && result.undoTag.length > 0 ? result.undoTag : null
+            recordFileImportOutcome(result, applied ? 'applied' : status,
+              applied || undoTag !== null ? { backupImportUndoTag: undoTag } : {})
+          })
+        },
+
+        async undoBackupImport(undoTag) {
+          if (state.busy !== null || typeof undoTag !== 'string' || undoTag.length === 0 || undoTag !== state.backupImportUndoTag) return
+          await controller.run('undoBackupImport', async () => {
+            publish({ backupPreview: null, backupImportUndoTag: null })
+            clearPreviewConsent()
+            const result = await call('backupImportUndo', { undoTag })
+            const status = result?.status ?? (result?.ok === true ? 'undone' : 'failed')
+            recordFileImportOutcome(result, status === 'undone' ? 'applied' : status)
           })
         },
 
@@ -1644,10 +1992,17 @@ window.__ModuleLoader__.load({
     }
 
     function createPage({ React, primitives }) {
-      const { Button, Input, Switch, SegmentedControl, Tag } = primitives
+      const { Button, Input, Switch, SegmentedControl, Tag, StateDot } = primitives
 
-      function Field({ label, children }) {
-        return h('label', { className: 'dshsync-field' }, h('span', null, label), children)
+      function Field({ label, hideLabel = false, children }) {
+        return h('label', { className: 'dshsync-field' }, h('span', hideLabel ? { className: 'dshsync-sr-only' } : null, label), children)
+      }
+
+      function formatBytes(bytes) {
+        if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '0 B'
+        if (bytes < 1024) return `${bytes} B`
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB (${bytes} B)`
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB (${bytes} B)`
       }
 
       function renderNotice(snapshot, t) {
@@ -1656,6 +2011,20 @@ window.__ModuleLoader__.load({
           ? tr(t, snapshot.notice.code, snapshot.notice.params)
           : snapshot.notice.message
         return h('div', { className: 'dshsync-notice', 'data-kind': snapshot.notice.kind, role: 'status' }, text)
+      }
+
+      function renderSyncProgress(progress, transaction, t) {
+        if (typeof progress?.phase !== 'string') return null
+        const stage = progressStage(progress, transaction)
+        const guidance = stage === 'syncProgressSynced' ? null : t(`${stage}Hint`)
+        return h('div', { className: 'dshsync-subpanel', role: 'status', 'aria-label': t('syncProgressLabel') },
+          h('div', { className: 'dshsync-row' },
+            h('strong', null, t(stage)),
+            typeof progress.code === 'string' && progress.code !== '' ? h('span', { className: 'dshsync-mono' }, progress.code) : null),
+          h('p', { className: 'dshsync-hint dshsync-mono' }, tr(t, 'syncProgressRevisions', {
+            remote: progress.remoteRevision ?? t('unknown'), applied: progress.appliedRevision ?? t('unknown'),
+          })),
+          guidance === null ? null : h('p', { className: 'dshsync-hint' }, guidance))
       }
 
       function renderStatus(snapshot, t, controller) {
@@ -1668,32 +2037,63 @@ window.__ModuleLoader__.load({
         const lastRestore = data.lastRestore ?? null
         const webdav = data.secrets?.webdav
         const passphrase = data.secrets?.passphrase
+        const version = sync?.version
+        const cleanupCode = sync?.code
+        const cleanupLabels = {
+          'legacy-cleanup-pending': 'legacyCleanupPending',
+          'legacy-cleanup-source-changed': 'legacyCleanupSourceChanged',
+          'legacy-cleanup-conditional-delete-unsupported': 'legacyCleanupDeleteUnsupported',
+          'legacy-cleanup-fixed-backup-changed': 'legacyCleanupFixedChanged',
+          'legacy-cleanup-limit-exceeded': 'legacyCleanupLimitExceeded',
+        }
+        const legacyCleanupHint = cleanupCode?.startsWith?.('legacy-cleanup-')
+          ? t(cleanupLabels[cleanupCode] ?? 'legacyCleanupRetained') : null
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('statusHeading')),
-          h('div', { className: 'dshsync-row' },
-            h(Tag, { tone: desktop.supported ? 'success' : 'danger' }, tr(t, 'desktopValue', { profile: desktop.profile ?? t('unknown'), platform: desktop.platform ?? t('unknown'), version: desktop.version ?? t('unknown') })),
-            h(Tag, { tone: webdav?.configured ? 'success' : 'warning' }, `${t('connection')}: ${webdav?.configured ? t('configured') : t('missing')}`),
-            h(Tag, { tone: passphrase?.configured ? 'success' : 'warning' }, `${t('passphrase')}: ${passphrase?.configured ? t('configured') : t('missing')}`),
-            h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.refreshStatus() } }, t('refresh'))),
-          desktop.supported === false ? h('p', { className: 'dshsync-hint' }, t('unsupported')) : null,
-          data.coordinator?.available === false
-            ? h('p', { className: 'dshsync-hint' }, tr(t, 'coordinatorUnavailable', { reason: data.coordinator.reason ?? t('unknown') }))
+          h('div', { className: 'dshsync-section-head' },
+            h('h3', null, t('statusHeading')),
+            h('div', { className: 'dshsync-row' },
+              h(Tag, { tone: desktop.supported ? 'success' : 'danger' }, tr(t, 'desktopValue', { profile: desktop.profile ?? t('unknown'), platform: desktop.platform ?? t('unknown'), version: desktop.version ?? t('unknown') })),
+              h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.refreshStatus() } }, t('refresh')))),
+          h('div', { className: 'dshsync-readiness-grid' },
+            h('div', { className: 'dshsync-readiness-item' },
+              h('span', { className: 'dshsync-readiness-label' },
+                StateDot ? h(StateDot, { tone: webdav?.configured ? 'success' : 'warning' }) : null,
+                t('readinessConn')),
+              h(Tag, { tone: webdav?.configured ? 'success' : 'warning' }, webdav?.configured ? t('configured') : t('missing'))),
+            h('div', { className: 'dshsync-readiness-item' },
+              h('span', { className: 'dshsync-readiness-label' },
+                StateDot ? h(StateDot, { tone: passphrase?.configured ? 'success' : 'warning' }) : null,
+                t('readinessPassphrase')),
+              h(Tag, { tone: passphrase?.configured ? 'success' : 'warning' }, passphrase?.configured ? t('configured') : t('missing')))),
+          renderSyncProgress(syncProgressOf(snapshot), transaction, t),
+          legacyCleanupHint === null ? null : h('p', { className: 'dshsync-hint', role: 'status' }, legacyCleanupHint),
+          typeof sync?.deviceId === 'string'
+            ? h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('deviceId')} · ${sync.deviceId}`)
             : null,
-          last !== null
-            ? h('div', { className: 'dshsync-item' },
-              h('span', null, `${t('lastResult')}: ${last.status}${last.code !== undefined ? ` · ${last.code}` : ''}${last.message !== undefined ? ` · ${last.message}` : ''}${last.replacement !== undefined ? ` · ${t('replacement')} ${JSON.stringify(last.replacement)}` : ''}`),
-              h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.clearLastResult() } }, t('clear')))
-            : h('p', { className: 'dshsync-hint' }, t('noResult')),
-          lastRestore !== null ? h('p', { className: 'dshsync-hint' }, `${t('lastRestore')}: ${lastRestore.status} (${lastRestore.revision ?? t('unknown')})`) : null,
+          version?.equal === false && typeof version.local === 'string' && typeof version.remote === 'string'
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, tr(t, 'versionMismatch', { local: version.local, remote: version.remote }))
+            : null,
+          desktop.supported === false
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'error' }, h('span', null, t('unsupported')))
+            : null,
+          data.coordinator?.available === false
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, h('span', null, tr(t, 'coordinatorUnavailable', { reason: data.coordinator.reason ?? t('unknown') })))
+            : null,
           transaction?.state === 'pending'
-            ? h('p', { className: 'dshsync-hint' }, tr(t, 'transactionPending', { reason: transaction.reason ?? t('unknown') }))
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, h('span', null, tr(t, 'transactionPending', { reason: transaction.reason ?? t('unknown') })))
             : null,
           transaction?.state === 'unknown'
-            ? h('p', { className: 'dshsync-hint' }, tr(t, 'transactionUnknown', { reason: transaction.reason ?? t('unknown') }))
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, h('span', null, tr(t, 'transactionUnknown', { reason: transaction.reason ?? t('unknown') })))
             : null,
-          transaction?.restartRequired === true || transaction?.state === 'pending'
-            ? h('p', { className: 'dshsync-hint' }, t('restart'))
-            : null)
+          transaction?.restartRequired === true
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, h('span', null, t('restart')))
+            : null,
+          last !== null
+            ? h('div', { className: 'dshsync-codebar' },
+              h('span', { className: 'dshsync-hint' }, `${t('lastResult')}: ${last.status}${last.code !== undefined ? ` · ${last.code}` : ''}${last.message !== undefined ? ` · ${last.message}` : ''}${last.replacement !== undefined ? ` · ${t('replacement')} ${JSON.stringify(last.replacement)}` : ''}`),
+              h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.clearLastResult() } }, t('clear')))
+            : h('p', { className: 'dshsync-hint' }, t('noResult')),
+          lastRestore !== null ? h('p', { className: 'dshsync-hint' }, `${t('lastRestore')}: ${lastRestore.status} (${lastRestore.revision ?? t('unknown')})`) : null)
       }
 
       function renderConnection(snapshot, t, controller) {
@@ -1709,26 +2109,30 @@ window.__ModuleLoader__.load({
           && approvals.some(approval => sameOpaqueId(approval?.id, snapshot.draftApproval.id))
         const savedProof = sameOpaqueId(snapshot.draftBindingId, webdav?.bindingId) && approvals.some(approval => approval?.active === true)
         const needsPlainApproval = draftPlain !== null && !draftProof && !savedProof
+        const hasRedactedTypedRemoval = draftPlain !== null && approvals.some(approval => approval.endpoint.includes('[redacted]'))
+        const showLanPanel = approvals.length > 0 || needsPlainApproval || hasRedactedTypedRemoval
+        const destination = effectiveDestination(snapshot)
+        const draftBackupUrl = destination === null ? null : `${destination}/${SYNC_FILE_NAME}`
+        const savedUrl = savedBackupUrl(webdav)
+        const connectionChanged = data?.sync?.connectionChanged === true || data?.sync?.code === 'connection-changed'
+        const canConnect = hasSyncCredentials(data) && data?.coordinator?.available === true
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('connHeading')),
+          h('div', { className: 'dshsync-section-head' },
+            h('h3', null, t('connHeading'))),
           h('p', { className: 'dshsync-hint' }, t('connIntro')),
-          webdav?.configured ? h('p', { className: 'dshsync-hint' }, tr(t, 'passwordBound', { baseUrl: webdav.baseUrl, username: webdav.username })) : null,
-          webdav?.allowInsecureHttp === true ? h('p', { className: 'dshsync-hint' }, t('endpointAllowed')) : null,
-          h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
-          webdav?.configured ? h('div', { className: 'dshsync-row' },
-            h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('namespace')}: ${webdav.namespace ?? `dshsync/v1/${webdav.vaultId ?? 'default'}/`}`),
-            h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.copyNamespace() } }, t('copyNamespace'))) : null,
-          h('p', { className: 'dshsync-hint' }, t('namespaceHint')),
-          h('div', { className: 'dshsync-row' },
+          h('h4', null, t('connSubServer')),
+          h('div', { className: 'dshsync-form-grid-2' },
             h(Field, { label: t('baseUrl') }, h(Input, {
               value: snapshot.drafts.baseUrl, 'aria-label': t('baseUrl'), autoComplete: 'url',
+              placeholder: 'https://dav.example.com/dav',
               onChange: event => controller.setDraft('baseUrl', event.target.value),
             })),
             h(Field, { label: t('collection') }, h(Input, {
               value: snapshot.drafts.collection, 'aria-label': t('collection'), autoComplete: 'off',
               placeholder: 'dsh备份',
               onChange: event => controller.setDraft('collection', event.target.value),
-            })),
+            }))),
+          h('div', { className: 'dshsync-form-grid-3' },
             h(Field, { label: t('username') }, h(Input, {
               value: snapshot.drafts.username, 'aria-label': t('username'), autoComplete: 'username',
               onChange: event => controller.setDraft('username', event.target.value),
@@ -1738,63 +2142,75 @@ window.__ModuleLoader__.load({
               placeholder: webdav?.configured ? '••••••••' : '',
               onChange: event => controller.setDraft('password', event.target.value),
             })),
-            webdav?.configured === true && snapshot.drafts.password === '' ? h('p', { className: 'dshsync-hint' }, t('passwordSaved')) : null,
             h(Field, { label: t('vaultId') }, h(Input, {
               value: snapshot.drafts.vaultId, 'aria-label': t('vaultId'), placeholder: 'default',
               onChange: event => controller.setDraft('vaultId', event.target.value),
             }))),
-          h('p', { className: 'dshsync-hint' }, t('collectionHint')),
-          effectiveDestination(snapshot) === null
-            ? null
-            : h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('collectionDestination')}: ${effectiveDestination(snapshot)}`),
-          // A saved connection is not a working sync: the seal passphrase and
-          // a paired second device are still required.
-          webdav?.configured === true && (passphrase?.configured !== true || data?.sync?.paired !== true)
-            ? h('p', { className: 'dshsync-hint' }, t('connectionNextSteps'))
-            : null,
-          h('div', { className: 'dshsync-row' },
-            h(Button, { variant: 'primary', onClick: () => { void controller.connectAndProvision() } }, t('connectAndProvision')),
-            h(Button, { variant: 'outline', onClick: () => { void controller.provisionCollection() } }, t('provisionCollection'))),
-          h('p', { className: 'dshsync-hint' }, t('vaultIdHint')),
-          h('div', { className: 'dshsync-section' },
-            h('h4', null, t('allowedPrivateEndpoints')),
-            approvals.length === 0
-              ? h('p', { className: 'dshsync-hint' }, t('privateHttpHint'))
-              : h('ul', { className: 'dshsync-list' },
-                ...approvals.map((approval, index) => h('li', { key: index },
-                  h('div', { className: 'dshsync-item' },
-                    h('span', { className: 'dshsync-mono' }, approval.endpoint),
-                    h(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      disabled: !isOpaqueId(approval.id) || approval.active === true,
-                      onClick: () => { void controller.removePlainHttpApproval(approval.id) },
-                    }, t('removeEndpoint')))))),
-            draftPlain !== null && approvals.some(approval => approval.endpoint.includes('[redacted]'))
-              ? h(Button, {
-                variant: 'outline',
-                onClick: () => { void controller.removePlainHttpEndpoint(draftPlain) },
-              }, t('removeTypedEndpoint'))
-              : null,
-            needsPlainApproval
-              ? h('div', { className: 'dshsync-row' },
-                h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
-                h(Button, { variant: 'outline', onClick: () => { void controller.approvePlainHttpEndpoint() } }, t('allowPrivateEndpoint')))
-              : null),
-          h('div', { className: 'dshsync-row' },
-            h(Button, { variant: 'primary', onClick: () => { void controller.saveConnection() } }, t('saveConnection')),
-            h(Button, { variant: 'outline', onClick: () => { void controller.forgetConnection() } }, t('forgetConnection'))),
-          h('p', { className: 'dshsync-hint' }, t('passphraseHint')),
-          h('div', { className: 'dshsync-row' },
-            h(Field, { label: t('passphrase') }, h(Input, {
-              value: snapshot.drafts.passphrase, type: 'password', 'aria-label': t('passphrase'), autoComplete: 'new-password',
-              placeholder: passphrase?.configured ? '••••••••' : '',
-              onChange: event => controller.setDraft('passphrase', event.target.value),
-            })),
+          webdav?.configured === true && snapshot.drafts.password === '' ? h('p', { className: 'dshsync-hint' }, t('passwordSaved')) : null,
+          h('p', { className: 'dshsync-hint' }, `${t('collectionHint')} ${t('vaultIdHint')}`),
+          draftBackupUrl === null && savedUrl === null
+            ? h('p', { className: 'dshsync-hint' }, t('namespaceHint'))
+            : h('div', { className: 'dshsync-subpanel' },
+              draftBackupUrl === null || draftBackupUrl === savedUrl ? null
+                : h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('collectionDestination')} · ${draftBackupUrl}`),
+              savedUrl === null ? null : h('div', { className: 'dshsync-row-between' },
+                h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('namespace')} · ${savedUrl}`),
+                h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.copyNamespace() } }, t('copyNamespace'))),
+              h('p', { className: 'dshsync-hint' }, t('namespaceHint'))),
+          webdav?.configured ? h('p', { className: 'dshsync-hint' }, tr(t, 'passwordBound', { baseUrl: webdav.baseUrl, username: webdav.username })) : null,
+          webdav?.allowInsecureHttp === true ? h('p', { className: 'dshsync-hint' }, t('endpointAllowed')) : null,
+          showLanPanel
+            ? h('div', { className: 'dshsync-subpanel' },
+              h('h4', null, t('allowedPrivateEndpoints')),
+              approvals.length === 0
+                ? null
+                : h('ul', { className: 'dshsync-list' },
+                  ...approvals.map((approval, index) => h('li', { key: index, className: 'dshsync-list-item' },
+                    h('div', { className: 'dshsync-item' },
+                      h('span', { className: 'dshsync-mono' }, approval.endpoint),
+                      h(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        disabled: !isOpaqueId(approval.id) || approval.active === true,
+                        onClick: () => { void controller.removePlainHttpApproval(approval.id) },
+                      }, t('removeEndpoint')))))),
+              hasRedactedTypedRemoval
+                ? h(Button, {
+                  size: 'sm',
+                  variant: 'outline',
+                  onClick: () => { void controller.removePlainHttpEndpoint(draftPlain) },
+                }, t('removeTypedEndpoint'))
+                : null,
+              needsPlainApproval
+                ? h('div', { className: 'dshsync-row-between' },
+                  h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
+                  h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.approvePlainHttpEndpoint() } }, t('allowPrivateEndpoint')))
+                : null)
+            : h('p', { className: 'dshsync-hint' }, t('privateHttpHint')),
+          h('div', { className: 'dshsync-row-between' },
+            h('div', { className: 'dshsync-row' },
+              h(Button, { variant: 'primary', onClick: () => { void controller.connectAndProvision() } }, t('connectAndProvision')),
+              h(Button, { variant: 'outline', onClick: () => { void controller.saveConnection() } }, t('saveConnection')),
+              h(Button, { variant: 'outline', onClick: () => { void controller.provisionCollection() } }, t('provisionCollection'))),
+            h(Button, { variant: 'ghost', onClick: () => { void controller.forgetConnection() } }, t('forgetConnection'))),
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('connSubPassphrase')),
+            h('p', { className: 'dshsync-hint' }, t('passphraseHint')),
+            h('div', { className: 'dshsync-inline-form' },
+              h(Field, { label: t('passphrase') }, h(Input, {
+                value: snapshot.drafts.passphrase, type: 'password', 'aria-label': t('passphrase'), autoComplete: 'new-password',
+                placeholder: passphrase?.configured ? '••••••••' : '',
+                onChange: event => controller.setDraft('passphrase', event.target.value),
+              })),
+              h('div', { className: 'dshsync-inline-actions' },
+                h(Button, { variant: 'primary', onClick: () => { void controller.savePassphrase() } }, t('savePassphrase')),
+                h(Button, { variant: 'outline', onClick: () => { void controller.forgetPassphrase() } }, t('forgetPassphrase')))),
             passphrase?.configured === true && snapshot.drafts.passphrase === '' ? h('p', { className: 'dshsync-hint' }, t('passphraseSaved')) : null,
-            h(Button, { variant: 'primary', onClick: () => { void controller.savePassphrase() } }, t('savePassphrase')),
-            h(Button, { variant: 'outline', onClick: () => { void controller.forgetPassphrase() } }, t('forgetPassphrase'))),
-          h('p', { className: 'dshsync-hint' }, t('localNote')))
+            webdav?.configured === true && !hasSyncCredentials(data) ? h('p', { className: 'dshsync-hint' }, t('connectionNextSteps')) : null,
+            h('div', { className: 'dshsync-row' },
+              h(Button, { variant: 'outline', disabled: !canConnect || snapshot.busy !== null, onClick: () => { void controller.connect() } }, t(connectionChanged ? 'reconnectSync' : 'connectSync'))),
+            canConnect ? h('p', { className: 'dshsync-hint' }, t('connectSyncHint')) : null,
+            h('p', { className: 'dshsync-hint' }, t('localNote'))))
       }
 
       function renderSync(snapshot, t, controller) {
@@ -1804,53 +2220,64 @@ window.__ModuleLoader__.load({
         const categoryKeys = { plugins: 'categoryPlugins', instructions: 'categoryInstructions', skills: 'categorySkills' }
         return h('section', { className: 'dshsync-section' },
           h('h3', null, t('syncHeading')),
-          h('div', { className: 'dshsync-row' },
-            h('span', null, t('mode')),
-            h(SegmentedControl, {
-              id: 'dshsync-mode', value: settings.mode, label: t('mode'),
-              options: [{ value: 'follow-server', label: t('modeFollow') }, { value: 'bidirectional', label: t('modeTwoWay') }],
-              onChange: value => { void controller.setMode(value) },
-            })),
-          h('div', { className: 'dshsync-row' },
-            h(Switch, { checked: settings.follow, label: t('follow'), onChange: value => { void controller.setFollow(value) } }),
-            h('span', null, t('follow')),
-            h('span', null, t('interval')),
-            h(SegmentedControl, {
-              id: 'dshsync-interval', value: String(settings.autoIntervalMinutes), label: t('interval'),
-              options: INTERVALS.map(minutes => ({ value: String(minutes), label: minutes === 0 ? t('intervalOff') : String(minutes) })),
-              onChange: value => { void controller.setInterval(Number(value)) },
-            })),
-          h('h4', null, t('categories')),
-          h('div', { className: 'dshsync-row' },
-            ...CATEGORIES.map(category => h('div', { className: 'dshsync-row', key: category },
-              h(Switch, { checked: settings.categories[category], label: t(categoryKeys[category]), onChange: value => { void controller.setCategory(category, value) } }),
-              h('span', null, t(categoryKeys[category]))))),
-          h('p', { className: 'dshsync-hint' }, t('categoriesHint')),
-          h('h4', null, t('sourceRootsHeading')),
-          h('p', { className: 'dshsync-hint' }, t('sourceRootsIntro')),
-          settings.approvedSourceRoots !== undefined && settings.approvedSourceRoots.length > 0
-            ? h('ul', { className: 'dshsync-list' }, ...settings.approvedSourceRoots.map(root => h('li', { key: root },
-              h('div', { className: 'dshsync-item' },
-                h('span', { className: 'dshsync-mono' }, root),
-                h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.removeSourceRoot(root) } }, t('sourceRootsRemove'))))))
-            : null,
-          h('div', { className: 'dshsync-row' },
-            h(Field, { label: t('sourceRootsHeading') }, h(Input, {
-              value: snapshot.drafts.sourceRoot,
-              'aria-label': t('sourceRootsHeading'),
-              placeholder: t('sourceRootPlaceholder'),
-              onChange: event => controller.setDraft('sourceRoot', event.target.value),
-            })),
-            h(Button, { variant: 'outline', onClick: () => { void controller.addSourceRoot() } }, t('sourceRootsAdd'))),
-          h('h4', null, t('localOnlyHeading')),
-          snapshot.preview?.localOnly !== undefined && snapshot.preview.localOnly.length > 0
-            ? h('ul', { className: 'dshsync-list' }, ...snapshot.preview.localOnly.map(entry => h('li', { key: entry.key },
-              h('div', { className: 'dshsync-item' },
-                h('span', null, `${entry.label ?? entry.key} — ${entry.reason ?? t('deviceLocal')}`),
-                (entry.action === 'resumeFollow' || entry.reason === 'local-override')
-                  ? h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.resumeFollow(entry.key) } }, t('resumeFollow'))
-                  : h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.preview({ silent: true }) } }, t('refollow'))))))
-            : h('p', { className: 'dshsync-hint' }, t('localNote')))
+          h('div', { className: 'dshsync-setting-row' },
+            h('div', { className: 'dshsync-setting-text' },
+              h('span', { className: 'dshsync-setting-title' }, t('mode')),
+              h('p', { className: 'dshsync-hint' }, t('modeHint'))),
+            h('div', { className: 'dshsync-setting-control' },
+              h(SegmentedControl, {
+                id: 'dshsync-mode', value: settings.mode, label: t('mode'),
+                options: [{ value: 'follow-server', label: t('modeFollow') }, { value: 'bidirectional', label: t('modeTwoWay') }],
+                onChange: value => { void controller.setMode(value) },
+              }))),
+          h('div', { className: 'dshsync-setting-row' },
+            h('div', { className: 'dshsync-setting-text' },
+              h('div', { className: 'dshsync-row' },
+                h(Switch, { checked: settings.follow, label: t('follow'), onChange: value => { void controller.setFollow(value) } }),
+                h('span', { className: 'dshsync-setting-title' }, t('follow'))),
+              h('p', { className: 'dshsync-hint' }, t('intervalHint'))),
+            h('div', { className: 'dshsync-setting-control' },
+              h('span', { className: 'dshsync-hint' }, t('interval')),
+              h(SegmentedControl, {
+                id: 'dshsync-interval', value: String(settings.autoIntervalMinutes), label: t('interval'),
+                options: INTERVALS.map(minutes => ({ value: String(minutes), label: minutes === 0 ? t('intervalOff') : `${minutes}m` })),
+                onChange: value => { void controller.setInterval(Number(value)) },
+              }))),
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('categories')),
+            h('div', { className: 'dshsync-toggle-group' },
+              ...CATEGORIES.map(category => h('div', { className: 'dshsync-toggle-pill', key: category },
+                h(Switch, { checked: settings.categories[category], label: t(categoryKeys[category]), onChange: value => { void controller.setCategory(category, value) } }),
+                h('span', null, t(categoryKeys[category]))))),
+            h('p', { className: 'dshsync-hint' }, t('categoriesHint'))),
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('sourceRootsHeading')),
+            h('p', { className: 'dshsync-hint' }, t('sourceRootsIntro')),
+            settings.approvedSourceRoots !== undefined && settings.approvedSourceRoots.length > 0
+              ? h('ul', { className: 'dshsync-list' }, ...settings.approvedSourceRoots.map(root => h('li', { key: root, className: 'dshsync-list-item' },
+                h('div', { className: 'dshsync-item' },
+                  h('span', { className: 'dshsync-mono' }, root),
+                  h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.removeSourceRoot(root) } }, t('sourceRootsRemove'))))))
+              : null,
+            h('div', { className: 'dshsync-inline-form' },
+              h(Field, { label: t('sourceRootsHeading'), hideLabel: true }, h(Input, {
+                value: snapshot.drafts.sourceRoot,
+                'aria-label': t('sourceRootsHeading'),
+                placeholder: t('sourceRootPlaceholder'),
+                onChange: event => controller.setDraft('sourceRoot', event.target.value),
+              })),
+              h('div', { className: 'dshsync-inline-actions' },
+                h(Button, { variant: 'outline', onClick: () => { void controller.addSourceRoot() } }, t('sourceRootsAdd'))))),
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('localOnlyHeading')),
+            snapshot.preview?.localOnly !== undefined && snapshot.preview.localOnly.length > 0
+              ? h('ul', { className: 'dshsync-list' }, ...snapshot.preview.localOnly.map(entry => h('li', { key: entry.key, className: 'dshsync-list-item' },
+                h('div', { className: 'dshsync-item' },
+                  h('span', null, `${entry.label ?? entry.key} — ${entry.reason ?? t('deviceLocal')}`),
+                  (entry.action === 'resumeFollow' || entry.reason === 'local-override')
+                    ? h(Button, { size: 'sm', variant: 'ghost', onClick: () => { void controller.resumeFollow(entry.key) } }, t('resumeFollow'))
+                    : h(Tag, { tone: 'neutral' }, t('deviceLocal'))))))
+              : h('p', { className: 'dshsync-hint' }, t('localNote'))))
       }
 
       function sideList(entries, label, t) {
@@ -1861,18 +2288,25 @@ window.__ModuleLoader__.load({
             `${entry.key} · ${entry.action}${entry.fingerprint !== undefined ? ` · ${entry.fingerprint}` : ''}`))))
       }
 
-      function renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller) {
-        const confirmation = snapshot.preview?.confirmation ?? {}
-        const firstSeed = snapshot.preview?.firstSeed
-        const modeBlocked = firstSeed?.modeChangeRequired === true
-        const waiting = confirmation.waitingForInitialSnapshot === true
-        const seedRequired = !modeBlocked && (confirmation.seedRequired === true
-          || confirmation.requiredInput === 'seed'
-          || (plan.firstJoin === true && (plan.firstJoinAuthority === 'local' || (plan.summary?.push ?? 0) > 0)))
-        const firstPull = !modeBlocked && (confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull')
-        const firstUse = !waiting && !modeBlocked && typeof confirmation.kind === 'string'
-          ? h('p', { className: 'dshsync-hint' }, `${confirmation.kind}${confirmation.needsInitialPublication === true ? ' · initialize' : ''}`)
-          : null
+      function renderSummaryPills(summary, t) {
+        if (summary === undefined || summary === null) return null
+        const stats = []
+        if (summary.total !== undefined) stats.push([t('summaryTotal'), summary.total])
+        if (summary.pull !== undefined) stats.push([t('summaryPull'), summary.pull])
+        if (summary.push !== undefined) stats.push([t('summaryPush'), summary.push])
+        if (summary.conflicts !== undefined) stats.push([t('summaryConflicts'), summary.conflicts])
+        if (summary.excluded !== undefined) stats.push([t('summaryExcluded'), summary.excluded])
+        if (stats.length === 0) {
+          return h('p', { className: 'dshsync-hint' }, `${t('summary')} ${JSON.stringify(summary)}`)
+        }
+        return h('div', { className: 'dshsync-stats-row' },
+          ...stats.map(([label, value]) => h('span', { key: label, className: 'dshsync-stat-pill' },
+            label, h('strong', null, String(value)))))
+      }
+
+      function renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, itemList, conflictList) {
+        const waiting = snapshot.preview?.firstSeed?.modeChangeRequired === true
+          || snapshot.preview?.confirmation?.waitingForInitialSnapshot === true
         const excluded = plan.excluded !== undefined && plan.excluded.length > 0
           ? h('div', null,
             h('h4', null, t('excluded')),
@@ -1882,33 +2316,25 @@ window.__ModuleLoader__.load({
           ? h('p', { className: 'dshsync-hint dshsync-mono' },
             `${t('digest')} base=${plan.digests.base ?? t('unknown')} · local=${plan.digests.local ?? t('unknown')} · remote=${plan.digests.remote ?? t('unknown')}`)
           : null
-        const summary = plan.summary !== undefined
-          ? h('p', { className: 'dshsync-hint' }, `${t('summary')} ${JSON.stringify(plan.summary)}`)
-          : null
-        return h('div', { className: 'dshsync-section' },
+        const hasSides = (plan.sides?.local?.length ?? 0) > 0 || (plan.sides?.remote?.length ?? 0) > 0
+        return h('div', { className: 'dshsync-subpanel' },
           h('div', { className: 'dshsync-row' },
             h(Tag, { tone: statusTone }, statusLabel),
-            h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`),
-            (seedRequired || firstPull)
-              ? h('div', { className: 'dshsync-row' },
-                h(Switch, { checked: snapshot.seed, label: seedRequired ? t('seed') : t('firstAdoption'), onChange: value => controller.setSeed(value) }),
-                h('span', null, seedRequired ? t('seed') : t('firstAdoption')))
-              : null),
-          firstUse,
-          modeBlocked || waiting
-            ? h('p', { className: 'dshsync-hint' }, t('firstSeedModeRequired'))
-            : (seedRequired || firstPull) ? h('p', { className: 'dshsync-hint' }, seedRequired ? t('firstJoin') : t('firstPullConfirm')) : null,
-          (snapshot.preview?.guidance?.message !== undefined && !modeBlocked && !waiting)
+            h(Tag, { tone: 'quiet' }, `${t('digest')} ${plan.revision ?? t('unknown')}`)),
+          waiting ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, t('firstSeedModeRequired')) : null,
+          (snapshot.preview?.guidance?.message !== undefined && !waiting)
             ? h('p', { className: 'dshsync-hint' }, snapshot.preview.guidance.message)
             : null,
-          summary,
+          renderSummaryPills(plan.summary, t),
+          conflictList,
           digests,
-          h('div', { className: 'dshsync-section' },
-            sideList(plan.sides?.local, t('sideLocal'), t),
-            sideList(plan.sides?.remote, t('sideRemote'), t)),
+          hasSides
+            ? h('div', { className: 'dshsync-subsection' },
+              sideList(plan.sides?.local, t('sideLocal'), t),
+              sideList(plan.sides?.remote, t('sideRemote'), t))
+            : null,
           itemList,
-          excluded,
-          conflictList)
+          excluded)
       }
 
       function renderPreview(snapshot, t, controller) {
@@ -1932,12 +2358,12 @@ window.__ModuleLoader__.load({
           ...items.map(item => h('li', { key: item.key, className: 'dshsync-mono' },
             `${item.key} · ${item.category ?? item.kind} · ${item.action}${item.fingerprint !== undefined ? ` · ${item.fingerprint}` : ''}${deviceLocalKeys.has(item.key) ? ` · ${t('deviceLocal')}` : ''}`)))
         const conflicts = plan?.conflicts ?? []
-        const conflictList = conflicts.length === 0 ? null : h('div', null,
+        const conflictList = conflicts.length === 0 ? null : h('div', { className: 'dshsync-subsection' },
           h('h4', null, t('conflictsHeading')),
           h('ul', { className: 'dshsync-list' },
             ...conflicts.map((conflict) => {
               const labels = { local: t('conflictLocal'), remote: t('conflictRemote'), delete: t('conflictDelete') }
-              return h('li', { key: conflict.key },
+              return h('li', { key: conflict.key, className: 'dshsync-list-item' },
                 h('div', { className: 'dshsync-item' },
                   h('span', { className: 'dshsync-mono' }, `${conflict.key} · ${conflict.reason}`),
                   h('div', { className: 'dshsync-row' },
@@ -1949,68 +2375,91 @@ window.__ModuleLoader__.load({
                     }, labels[choice])))))
             })))
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('previewHeading')),
-          h('p', { className: 'dshsync-hint' }, t('previewHint')),
-          h('div', { className: 'dshsync-row' },
+          h('div', { className: 'dshsync-section-head' },
+            h('h3', null, t('previewHeading')),
             h(Button, {
               variant: 'primary',
               onClick: () => { void controller.run('preview', () => controller.preview({ silent: false })) },
             }, t('preview'))),
+          h('p', { className: 'dshsync-hint' }, t('previewHint')),
           preview === null
             ? h('p', { className: 'dshsync-hint' }, t('previewEmpty'))
-            : plan === undefined
-              ? h('div', { className: 'dshsync-section' },
-                h(Tag, { tone: statusTone }, statusLabel),
+            : plan == null
+              ? h('div', { className: 'dshsync-subpanel' },
+                h('div', { className: 'dshsync-row' }, h(Tag, { tone: statusTone }, statusLabel)),
                 preview.code !== undefined ? h('p', { className: 'dshsync-hint dshsync-mono' }, `${preview.operation ?? 'preview'} · ${preview.code}`) : null,
                 preview.message !== undefined ? h('p', { className: 'dshsync-hint' }, preview.message) : null,
                 preview.guidance?.message !== undefined ? h('p', { className: 'dshsync-hint' }, preview.guidance.message) : null)
-              : renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, deviceLocalKeys, itemList, conflictList, controller))
+              : renderPlanDetails(snapshot, t, plan, statusTone, statusLabel, itemList, conflictList))
       }
 
-      function renderActions(snapshot, t, controller) {
-        const preview = snapshot.preview
+      function renderActions(snapshot, t, controller, firstImpactId) {
+        const { data, preview } = snapshot
         const plan = preview?.plan
-        const conflictsUnresolved = (plan?.conflicts ?? []).some(conflict => snapshot.conflicts[conflict.key] === undefined)
-        const confirmation = snapshot.preview?.confirmation ?? {}
-        const firstPull = confirmation.firstPullConfirmationRequired === true || confirmation.requiredInput === 'confirmFirstPull'
-        const confirmableNoop = plan?.status === 'noop' && firstPull
-        const transaction = snapshot.data?.sync?.transaction ?? snapshot.data?.transaction
+        const sync = data?.sync
+        const writeUnsupported = (sync?.writeStrategy ?? data?.writeStrategy) === 'unsupported'
+        const conflicts = plan?.conflicts ?? []
+        const conflictsUnresolved = conflicts.some(conflict => snapshot.conflicts[conflict.key] === undefined)
+        const mode = data?.settings?.mode
+        const firstUse = firstUseOf(preview, mode)
+        const progress = syncProgressOf(snapshot)
+        const needsFirstUse = firstUse !== null || (plan == null ? progress?.phase === 'first-import' : plan.firstJoin === true && plan.status !== 'conflict')
+        const hasServerSnapshot = plan?.digests?.remote != null || progress?.remoteRevision != null
+        const applyLabel = firstUse === 'confirmFirstPull' ? 'firstAdoption'
+          : firstUse === 'seed' ? 'seed'
+            : !needsFirstUse ? 'apply' : hasServerSnapshot ? 'firstAdoption' : mode === 'bidirectional' ? 'seed' : null
+        const transaction = data?.transaction ?? sync?.transaction
         const recoverAvailable = transaction?.state !== undefined && transaction.state !== 'confirmed'
-        const applyDisabled = recoverAvailable || plan === undefined || plan === null || !isOpaqueId(preview?.observationId) || conflictsUnresolved
-          || (plan.status !== 'ready' && plan.status !== 'conflict' && !confirmableNoop)
-        const undoRevision = undoRevisionOf(snapshot.data)
+        const needsRemoteWrite = applyLabel === 'seed' || (applyLabel === 'apply' && mode !== 'follow-server')
+        const canConfirmFirstUse = firstUse !== null && isOpaqueId(preview?.observationId) && ['ready', 'noop'].includes(plan?.status)
+        const canSyncNow = hasSyncCredentials(data) && data?.coordinator?.available === true
+          && sync?.connectionChanged !== true && sync?.code !== 'connection-changed'
+        const applyDisabled = (writeUnsupported && needsRemoteWrite) || recoverAvailable || snapshot.busy !== null || conflictsUnresolved
+          || (needsFirstUse ? !canConfirmFirstUse : !canSyncNow)
+        const undoRevision = undoRevisionOf(data)
         const restoreBinding = controller.bindingOf()
-        const restoreAvailable = restoreBinding !== null
+        const restoreAvailable = restoreBinding !== null && !needsFirstUse
         const restoreUndoAvailable = snapshot.data?.sync?.restoreAvailable === false
           ? false
           : typeof snapshot.data?.sync?.restoreRevision === 'string'
             || typeof snapshot.data?.lastRestore?.restoreRevision === 'string'
             || typeof snapshot.data?.lastRestore?.undoRevision === 'string'
         const invalid = snapshot.data?.sync?.remote?.invalid
-        const actions = h('div', { className: 'dshsync-row' },
-          h(Button, { variant: 'primary', disabled: applyDisabled, onClick: () => { void controller.apply() } }, t('apply')),
-          h(Button, { variant: 'outline', disabled: !(typeof undoRevision === 'string'), onClick: () => { void controller.undo() } }, t('undo')),
-          h(Button, { variant: 'outline', disabled: !restoreAvailable, onClick: () => { void controller.restore() } }, t('restore')),
-          h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')),
-          h(Button, { variant: 'outline', disabled: !recoverAvailable, onClick: () => { void controller.recover() } }, t('recover')))
-
-        const repairPanel = invalid === null || typeof invalid !== 'object' || Array.isArray(invalid) ? null : h('div', { className: 'dshsync-section' },
+        const repairPanel = invalid === null || typeof invalid !== 'object' || Array.isArray(invalid) ? null : h('div', { className: 'dshsync-confirm-box' },
           h('p', { className: 'dshsync-hint' }, t('repairHint')),
-          h('div', { className: 'dshsync-row' },
-            h(Switch, { checked: snapshot.repairConfirmed, label: t('repairConfirm'), onChange: value => controller.setRepairConfirmed(value) }),
-            h('span', null, t('repairConfirm')),
-            h(Button, { variant: 'outline', disabled: !snapshot.repairConfirmed, onClick: () => { void controller.repair() } }, t('repair'))))
+          h('div', { className: 'dshsync-row-between' },
+            h('div', { className: 'dshsync-row' },
+              h(Switch, { checked: snapshot.repairConfirmed, label: t('repairConfirm'), onChange: value => controller.setRepairConfirmed(value) }),
+              h('span', null, t('repairConfirm'))),
+            h(Button, { variant: 'outline', disabled: writeUnsupported || !snapshot.repairConfirmed, onClick: () => { void controller.repair() } }, t('repair'))))
 
-        const writeStrategy = snapshot.data?.sync?.writeStrategy ?? snapshot.data?.writeStrategy
-        const unsupported = writeStrategy === 'unsupported'
-          ? h('p', { className: 'dshsync-hint' }, `${t('writeStrategyUnsupported')} ${JSON.stringify(snapshot.data?.sync?.capabilities?.reasons ?? [])}`)
+        const unsupported = writeUnsupported
+          ? h('div', { className: 'dshsync-alert', 'data-kind': 'error' }, h('span', null, `${t('writeStrategyUnsupported')} ${JSON.stringify(snapshot.data?.sync?.capabilities?.reasons ?? [])}`))
           : null
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('actionsHeading')),
-          h('p', { className: 'dshsync-hint' }, t('applyHint')),
+          h('div', { className: 'dshsync-section-head' },
+            h('h3', null, t('actionsHeading')),
+            h('div', { className: 'dshsync-row' },
+              applyLabel === null ? null : h(Button, {
+                variant: 'primary', disabled: Boolean(applyDisabled), 'aria-describedby': firstUse === null ? undefined : firstImpactId,
+                onClick: () => { void controller.apply({ firstUse, consentKey: snapshot.consentKey, fresh: applyLabel === 'apply' && conflicts.length === 0 }) },
+              }, t(applyLabel)),
+              h(Button, { variant: 'outline', disabled: !(typeof undoRevision === 'string'), onClick: () => { void controller.undo() } }, t('undo')))),
+          firstUse === 'confirmFirstPull'
+            ? h('div', { id: firstImpactId, className: 'dshsync-confirm-box' },
+              h('strong', null, tr(t, 'firstImportImpact', firstImportImpact(plan))),
+              h('p', { className: 'dshsync-hint' }, t('firstPullConfirm')))
+            : firstUse === 'seed'
+              ? h('p', { id: firstImpactId, className: 'dshsync-hint' }, t('seedHint'))
+              : needsFirstUse ? null : h('p', { className: 'dshsync-hint' }, t(conflictsUnresolved ? 'resolveConflictsHint' : 'applyHint')),
           unsupported,
-          actions,
-          recoverAvailable ? h('p', { className: 'dshsync-hint' }, t('recoverHint')) : null,
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('actionsRecoveryGroup')),
+            h('div', { className: 'dshsync-row' },
+              h(Button, { variant: 'outline', disabled: !restoreAvailable, onClick: () => { void controller.restore() } }, t('restore')),
+              h(Button, { variant: 'outline', disabled: !restoreUndoAvailable, onClick: () => { void controller.restoreUndo() } }, t('restoreUndo')),
+              h(Button, { variant: 'outline', disabled: !recoverAvailable, onClick: () => { void controller.recover() } }, t('recover'))),
+            recoverAvailable ? h('p', { className: 'dshsync-hint' }, t('recoverHint')) : null),
           repairPanel)
       }
 
@@ -2028,145 +2477,130 @@ window.__ModuleLoader__.load({
           ok: t('backupStatusOk'), locked: t('backupStatusLocked'), foreign: t('backupStatusForeign'),
           corrupt: t('backupStatusCorrupt'), unclassified: t('backupStatusUnclassified'),
         }
+        const statusTones = { ok: 'success', unclassified: 'warning', locked: 'danger', foreign: 'warning', corrupt: 'danger' }
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('backupHeading')),
+          h('div', { className: 'dshsync-section-head' },
+            h('h3', null, t('backupHeading')),
+            h(Button, { variant: 'outline', disabled: backup.directoryConfigured !== true || backup.passphraseConfigured !== true, onClick: () => { void controller.backupNow() } }, t('backupNow'))),
           h('p', { className: 'dshsync-hint' }, t('backupIntro')),
-          h('div', { className: 'dshsync-row' },
-            h('span', null, backup.directoryConfigured === true ? `${t('backupFolder')}: ${backup.directoryName ?? ''}` : t('backupNotConfigured')),
-            snapshot.backupPickerUnavailable ? null
-              : h(Button, { variant: 'outline', onClick: () => { void controller.chooseBackupFolder() } }, t('backupChooseFolder'))),
+          backup.error
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'error' },
+              h('strong', null, t('backupErrorTitle')),
+              h('span', { className: 'dshsync-mono' }, `${backup.error.code ?? 'error'} · ${backup.error.message ?? ''}`))
+            : null,
+          h('div', { className: 'dshsync-setting-row' },
+            h('div', { className: 'dshsync-setting-text' },
+              h('span', { className: 'dshsync-setting-title' }, backup.directoryConfigured === true ? `${t('backupFolder')}: ${backup.directoryName ?? ''}` : t('backupNotConfigured'))),
+            h('div', { className: 'dshsync-setting-control' },
+              snapshot.backupPickerUnavailable ? null
+                : h(Button, { variant: 'outline', onClick: () => { void controller.chooseBackupFolder() } }, t('backupChooseFolder')))),
           snapshot.backupPickerUnavailable
-            ? h('div', { className: 'dshsync-row' },
+            ? h('div', { className: 'dshsync-inline-form' },
               h(Field, { label: t('backupDirectoryPath') }, h(Input, {
                 value: snapshot.drafts.backupDirectory, 'aria-label': t('backupDirectoryPath'),
                 placeholder: '/absolute/path/to/folder',
                 onChange: event => controller.setDraft('backupDirectory', event.target.value),
               })),
-              h(Button, { variant: 'primary', onClick: () => { void controller.chooseBackupFolder() } }, t('backupSaveDirectory')))
+              h('div', { className: 'dshsync-inline-actions' },
+                h(Button, { variant: 'primary', onClick: () => { void controller.chooseBackupFolder() } }, t('backupSaveDirectory'))))
             : null,
-          h('div', { className: 'dshsync-row' },
+          h('div', { className: 'dshsync-inline-form' },
             h(Field, { label: t('backupPassphrase') }, h(Input, {
               value: snapshot.drafts.backupPassphrase, type: 'password', 'aria-label': t('backupPassphrase'), autoComplete: 'new-password',
               placeholder: backup.passphraseConfigured === true ? '••••••••' : '',
               onChange: event => controller.setDraft('backupPassphrase', event.target.value),
             })),
-            backup.passphraseConfigured === true && snapshot.drafts.backupPassphrase === '' ? h('p', { className: 'dshsync-hint' }, t('backupPassphraseSaved')) : null,
-            h(Button, { variant: 'primary', onClick: () => { void controller.saveBackupPassphrase() } }, t('backupSavePassphrase')),
-            h(Button, { variant: 'outline', onClick: () => { void controller.forgetBackupPassphrase() } }, t('backupForgetPassphrase'))),
-          h('div', { className: 'dshsync-row' },
-            h('span', null, t('backupFrequency')),
+            h('div', { className: 'dshsync-inline-actions' },
+              h(Button, { variant: 'primary', onClick: () => { void controller.saveBackupPassphrase() } }, t('backupSavePassphrase')),
+              h(Button, { variant: 'outline', onClick: () => { void controller.forgetBackupPassphrase() } }, t('backupForgetPassphrase')))),
+          backup.passphraseConfigured === true && snapshot.drafts.backupPassphrase === '' ? h('p', { className: 'dshsync-hint' }, t('backupPassphraseSaved')) : null,
+          h('div', { className: 'dshsync-setting-row' },
+            h('span', { className: 'dshsync-setting-title' }, t('backupFrequency')),
             h(SegmentedControl, {
               id: 'dshsync-backup-frequency', value: settings.frequency ?? 'off', label: t('backupFrequency'),
               options: [{ value: 'off', label: t('intervalOff') }, { value: '1h', label: '1h' }, { value: '6h', label: '6h' }, { value: '1d', label: '1d' }, { value: '1w', label: '1w' }],
               onChange: value => { void controller.setBackupFrequency(value) },
             })),
-          h('div', { className: 'dshsync-row' },
-            h('span', null, t('backupRetain')),
+          h('div', { className: 'dshsync-setting-row' },
+            h('span', { className: 'dshsync-setting-title' }, t('backupRetain')),
             h(SegmentedControl, {
               id: 'dshsync-backup-retain', value: String(settings.retain ?? 7), label: t('backupRetain'),
               options: [3, 7, 14, 30].map(value => ({ value: String(value), label: String(value) })),
               onChange: value => { void controller.setBackupRetain(Number(value)) },
-            }),
-            h(Button, { variant: 'outline', disabled: backup.directoryConfigured !== true || backup.passphraseConfigured !== true, onClick: () => { void controller.backupNow() } }, t('backupNow'))),
+            })),
           backup.schedule?.verificationRequired === true
-            ? h('p', { className: 'dshsync-hint' }, t('backupVerificationNeeded'))
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'warn' }, h('span', null, t('backupVerificationNeeded')))
             : backup.schedule?.nextDueAt !== undefined && backup.schedule?.nextDueAt !== null
               ? h('p', { className: 'dshsync-hint' }, tr(t, 'backupNextDue', { time: backup.schedule.nextDueAt }))
               : null,
-          h('h4', null, t('backupVersions')),
-          snapshot.backupPickerUnavailable
-            ? h(Field, { label: t('backupExportDirectoryPath') }, h(Input, {
-              value: snapshot.drafts.backupExportDirectory, 'aria-label': t('backupExportDirectoryPath'),
-              placeholder: '/absolute/path/to/folder',
-              onChange: event => controller.setDraft('backupExportDirectory', event.target.value),
-            }))
-            : null,
-          versions.length === 0
-            ? h('p', { className: 'dshsync-hint' }, t('backupEmpty'))
-            : h('ul', { className: 'dshsync-list' }, ...versions.map(entry => h('li', { key: entry.id ?? 'unknown' },
-              h('div', { className: 'dshsync-item' },
-                h('span', { className: 'dshsync-mono' }, `${entry.createdAtIso ?? ''} · ${String(entry.sizeBytes ?? 0)} · ${statusLabels[entry.status] ?? entry.status}`),
-                h('div', { className: 'dshsync-row' },
-                  entry.status === 'unclassified'
-                    ? h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.verifyBackupVersion(entry.id) } }, t('backupVerify'))
-                    : null,
-                  h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport'))))))),
-          (backup.versionsTotal ?? versions.length) > versions.length
-            ? h('div', { className: 'dshsync-row' },
-              h(Button, { variant: 'outline', onClick: () => { void controller.loadOlderBackupVersions() } }, t('backupOlder')))
-            : null,
-          h('h4', null, t('backupImportPath')),
-          h('div', { className: 'dshsync-row' },
-            h(Field, { label: t('backupImportPath') }, h(Input, {
-              value: snapshot.drafts.backupImportPath, 'aria-label': t('backupImportPath'),
-              placeholder: '/absolute/path/to/file.dshbackup',
-              onChange: event => controller.setDraft('backupImportPath', event.target.value),
-            })),
-            h(Button, { variant: 'outline', onClick: () => { void controller.previewBackupImport() } }, t('backupPreview'))),
-          h('p', { className: 'dshsync-hint' }, t('backupPreviewHint')),
-          h('p', { className: 'dshsync-hint' }, t('backupNoApply')),
-          snapshot.backupPreview === null || snapshot.backupPreview === undefined ? null : h('p', { className: 'dshsync-hint' },
-            `${snapshot.backupPreview.ok === true ? 'OK' : snapshot.backupPreview.code ?? 'FAILED'} · ${snapshot.backupPreview.preview?.itemCount ?? 0} items · ${snapshot.backupPreview.preview?.fileCount ?? 0} files`))
+          h('div', { className: 'dshsync-subsection' },
+            h('h4', null, t('backupVersions')),
+            snapshot.backupPickerUnavailable
+              ? h(Field, { label: t('backupExportDirectoryPath') }, h(Input, {
+                value: snapshot.drafts.backupExportDirectory, 'aria-label': t('backupExportDirectoryPath'),
+                placeholder: '/absolute/path/to/folder',
+                onChange: event => controller.setDraft('backupExportDirectory', event.target.value),
+              }))
+              : null,
+            versions.length === 0
+              ? (backup.error ? null : h('p', { className: 'dshsync-hint' }, t('backupEmpty')))
+              : h('ul', { className: 'dshsync-list' }, ...versions.map(entry => h('li', { key: entry.id ?? 'unknown', className: 'dshsync-list-item' },
+                h('div', { className: 'dshsync-item' },
+                  h('span', { className: 'dshsync-mono' }, `${entry.createdAtIso ?? ''} · ${formatBytes(entry.sizeBytes ?? 0)}${entry.dshVersion ? ` · ${entry.dshVersion}` : ''}`),
+                  h('div', { className: 'dshsync-row' },
+                    h(Tag, { tone: statusTones[entry.status] ?? 'neutral' }, statusLabels[entry.status] ?? entry.status),
+                    entry.status === 'unclassified'
+                      ? h(Button, { size: 'sm', variant: 'outline', onClick: () => { void controller.verifyBackupVersion(entry.id) } }, t('backupVerify'))
+                      : null,
+                    h(Button, { size: 'sm', variant: 'outline', disabled: entry.status !== 'ok', onClick: () => { void controller.exportBackupVersion(entry.id) } }, t('backupExport'))))))),
+            (backup.versionsTotal ?? versions.length) > versions.length
+              ? h('div', { className: 'dshsync-row' },
+                h(Button, { variant: 'outline', onClick: () => { void controller.loadOlderBackupVersions() } }, t('backupOlder')))
+              : null))
       }
 
-      function renderDevices(snapshot, t, controller) {
-        const sync = snapshot.data?.sync
-        if (sync === null || sync === undefined) return null
-        const devices = sync.devices ?? []
-        const comparison = sync.version?.comparison
-        const lower = sync.version?.lowerDevice
-        const remoteVersion = sync.version?.remote
-        const peer = devices.find(device => device.current !== true
-          && device.trusted === true
-          && typeof device.version === 'string'
-          && device.version === remoteVersion)
-        const peerName = peer?.name ?? peer?.id
-        const localLower = lower === 'local' && typeof comparison === 'number' && comparison < 0
-        const remoteLower = lower === 'remote' && typeof comparison === 'number' && comparison > 0
-          && typeof peerName === 'string'
-        const identityDifference = sync.version?.equal === false
-          && typeof comparison === 'number' && comparison === 0
-        const unknownDirection = sync.upgradeFirst === true && !localLower && !remoteLower
-        const upgrade = localLower
-          ? h('p', { className: 'dshsync-hint' }, t('upgradeSelfRow'))
-          : remoteLower
-            ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradePeerFirst', { device: peerName }))
-            : identityDifference || unknownDirection
-              ? h('p', { className: 'dshsync-hint' }, t('versionUnknown'))
-              : typeof sync.upgradeFirst === 'string'
-                ? h('p', { className: 'dshsync-hint' }, tr(t, 'upgradeFirst', { device: sync.upgradeFirst }))
-                : null
-        const deviceRows = devices.map((device) => {
-          const tags = []
-          if (device.current === true) tags.push(h(Tag, { key: 'current', tone: 'info' }, t('deviceCurrent')))
-          if (localLower && device.current === true) tags.push(h(Tag, { key: 'upgrade-self', tone: 'warning' }, t('upgradeSelfRow')))
-          if (remoteLower && device === peer) tags.push(h(Tag, { key: 'upgrade-peer', tone: 'warning' }, tr(t, 'upgradePeerRow', { device: peerName })))
-          if (device.trusted === true) tags.push(h(Tag, { key: 'trusted', tone: 'success' }, t('deviceTrusted')))
-          return h('li', { key: device.id },
-            h('div', { className: 'dshsync-item' },
-              h('span', { className: 'dshsync-mono' }, `${device.name ?? device.id} · ${device.id} · ${t('deviceVersion')} ${device.version ?? t('unknown')}`),
-              h('div', { className: 'dshsync-row' }, ...tags)))
-        })
-        const pairing = h('div', { className: 'dshsync-row' },
-          h(Field, { label: t('pairWith') }, h(Input, {
-            value: snapshot.drafts.pairWith,
-            'aria-label': t('pairWith'),
-            onChange: event => controller.setDraft('pairWith', event.target.value),
-          })),
-          h(Button, { variant: 'outline', onClick: () => { void controller.pairDevice() } }, t('pair')))
+      function renderBackupImport(snapshot, t, controller) {
+        const result = snapshot.backupPreview
+        const preview = result?.preview
+        const summary = result?.summary
+        const confirmationTag = result?.ok === true ? result.confirmationTag : null
+        const undoTag = snapshot.backupImportUndoTag
+        const busy = snapshot.busy !== null
         return h('section', { className: 'dshsync-section' },
-          h('h3', null, t('devicesHeading')),
-          h('p', { className: 'dshsync-hint' }, t('devicesIntro')),
-          h('p', { className: 'dshsync-hint dshsync-mono' }, `${t('deviceId')}: ${sync.deviceId ?? t('unknown')}`),
-          upgrade,
-          h('ul', { className: 'dshsync-list' }, ...deviceRows),
-          pairing)
+          h('h3', null, t('backupImportHeading')),
+          h('p', { className: 'dshsync-hint' }, t('backupPreviewHint')),
+          h('div', { className: 'dshsync-form-grid-2' },
+            h(Field, { label: t('backupImportPath') }, h(Input, {
+              value: snapshot.drafts.backupImportPath, 'aria-label': t('backupImportPath'),
+              placeholder: '/absolute/path/to/file.seal',
+              onChange: event => controller.setDraft('backupImportPath', event.target.value),
+            })),
+            h(Field, { label: t('backupImportPassphrase') }, h(Input, {
+              value: snapshot.drafts.backupImportPassphrase, type: 'password', 'aria-label': t('backupImportPassphrase'), autoComplete: 'new-password',
+              onChange: event => controller.setDraft('backupImportPassphrase', event.target.value),
+            }))),
+          h('div', { className: 'dshsync-row' },
+            h(Button, { variant: 'outline', disabled: busy, onClick: () => { void controller.previewBackupImport() } }, t('backupPreview')),
+            typeof undoTag === 'string' ? h(Button, { variant: 'outline', disabled: busy, onClick: () => { void controller.undoBackupImport(undoTag) } }, t('backupImportUndo')) : null),
+          result?.status === 'blocked' || result?.ok === false
+            ? h('div', { className: 'dshsync-alert', 'data-kind': 'error' },
+              h('span', { className: 'dshsync-mono' }, [result.code, ...(result.issues ?? [])].filter(Boolean).join(' · ')))
+            : null,
+          preview == null ? null : h('div', { className: 'dshsync-subpanel' },
+            h('p', { className: 'dshsync-hint' }, tr(t, 'backupPreviewDone', { items: preview.itemCount, files: preview.fileCount })),
+            summary == null ? null : h('p', { className: 'dshsync-hint' }, tr(t, 'backupImportImpact', { ...summary, skipped: summary.skipped ?? 0 })),
+            typeof confirmationTag === 'string' && confirmationTag !== ''
+              ? h('div', { className: 'dshsync-row' }, h(Button, {
+                variant: 'primary', disabled: busy, onClick: () => { void controller.applyBackupImport(confirmationTag) },
+              }, t('backupImportApply')))
+              : null))
       }
 
       function Page(props) {
         const t = props.t
         const controller = props.controller
         const snapshot = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+        const firstImpactId = React.useId()
         React.useEffect(() => {
           if (controller.getSnapshot().data === null && controller.getSnapshot().phase === 'loading') {
             void controller.load()
@@ -2182,16 +2616,30 @@ window.__ModuleLoader__.load({
             h(Button, { onClick: () => { void controller.load() } }, t('refresh')))
         }
         return h('div', { className: 'dshsync-page' },
-          h('h2', null, t('title')),
-          h('p', { className: 'dshsync-hint' }, t('intro')),
+          h('div', { className: 'dshsync-topbar' },
+            h('div', { className: 'dshsync-topbar-title' },
+              h('h2', { className: 'dshsync-sr-only' }, t('title')),
+              h('p', { className: 'dshsync-hint' }, t('intro'))),
+            snapshot.busy !== null
+              ? h('div', { className: 'dshsync-topbar-actions' },
+                h('span', { className: 'dshsync-busy-pill', role: 'status' },
+                  StateDot ? h(StateDot, { tone: 'info' }) : null,
+                  t('busy')))
+              : null),
           renderNotice(snapshot, t),
           renderStatus(snapshot, t, controller),
+          h('div', { className: 'dshsync-domain-head' },
+            h('span', { className: 'dshsync-domain-head-title' }, t('domainSyncTitle')),
+            h('p', { className: 'dshsync-domain-head-desc' }, t('domainSyncDesc'))),
           renderConnection(snapshot, t, controller),
-          renderBackup(snapshot, t, controller),
           renderSync(snapshot, t, controller),
           renderPreview(snapshot, t, controller),
-          renderActions(snapshot, t, controller),
-          renderDevices(snapshot, t, controller))
+          renderActions(snapshot, t, controller, firstImpactId),
+          h('div', { className: 'dshsync-domain-head' },
+            h('span', { className: 'dshsync-domain-head-title' }, t('domainBackupTitle')),
+            h('p', { className: 'dshsync-domain-head-desc' }, t('domainBackupDesc'))),
+          renderBackup(snapshot, t, controller),
+          renderBackupImport(snapshot, t, controller))
       }
 
       return Page

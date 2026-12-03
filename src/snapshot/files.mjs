@@ -1,6 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeRelativePath,
   blobRef,
@@ -288,6 +288,24 @@ function validComponentName(name) {
 
 const MAX_LIST_BYTES = 65536;
 
+function recordWatchDirectory(state, category, directory, identity, matchName) {
+  if (!state.fileWatch?.categories.includes(category)) return;
+  const { privateRoots, privateIdentities } = state;
+  if (privateIdentities.uncertain || privateIdentities.identities.has(identity)
+    || privateBoundaryReason(directory, privateRoots) !== undefined
+    || credentialPathReason(directory) !== undefined) return;
+  const existing = state.watchDirectories.get(directory);
+  if (existing !== undefined) {
+    if (existing.identity === identity) existing.matchers.push(matchName);
+    return;
+  }
+  const matchers = [matchName];
+  const accepts = (name) => validComponentName(name) && !EXCLUDED_FILES.has(name)
+    && credentialPathReason(name) === undefined && matchers.some((match) => match(name))
+    && privateBoundaryReason(join(directory, name), privateRoots) === undefined;
+  state.watchDirectories.set(directory, { directory, identity, accepts, matchers });
+}
+
 export function resolveScopedBinding(scopedBindings, explicitBindings, scopeKey, rootReal, realPath) {
   const exact = explicitBindings.get(rootReal);
   if (exact !== undefined && isWithin(exact.anchor, realPath)) return exact;
@@ -538,6 +556,11 @@ async function captureFile(state, options) {
   };
   state.blobs.set(contentDigest, bytes);
   state.items.push(item);
+  if (read.mtimeMs !== undefined) state.editTimes[item.key] = read.mtimeMs;
+  recordWatchDirectory(
+    state, category, dirname(realPath), observed.directories.at(-1)?.identity ?? observed.anchorIdentity,
+    (name) => name === observed.leaf.name,
+  );
   state.fileCount += 1;
   state.totalBytes += bytes.length;
   return true;
@@ -573,6 +596,7 @@ async function captureSkillTree(state, options) {
     }
     entries = listing.entries;
   }
+  recordWatchDirectory(state, SNAPSHOT_CATEGORIES.SKILL, directoryReal, admittedIdentity, () => true);
 
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
@@ -739,6 +763,8 @@ async function captureSkillRoot(state, options) {
     addOmission(state, SNAPSHOT_CATEGORIES.SKILL, rootId, '$', rootListing.reason);
     return;
   }
+  recordWatchDirectory(state, SNAPSHOT_CATEGORIES.SKILL, rootReal, identityKey(info),
+    (name) => options.skipSystem !== true || name !== '.system');
   const entries = rootListing.entries;
   for (const entry of entries) {
     if (state.outputExhausted || state.workExhausted) break;
@@ -1026,15 +1052,22 @@ export async function captureGlobalFiles(options) {
   }
   const policy = options.policy ?? createPortablePolicy();
   const limits = resolveLimits(policy, options.limits);
+  const fileWatch = typeof options.fileWatch?.onTargets === 'function' && Array.isArray(options.fileWatch.categories)
+    ? options.fileWatch : undefined;
   if (options.privateBoundaryIncomplete === true) {
+    fileWatch?.onTargets([]);
     return {
       items: [],
       blobs: new Map(),
+      editTimes: {},
       omissions: [{ category: 'global', scope: '$', reason: 'private-boundary-unavailable' }],
       stats: { fileCount: 0, totalBytes: 0 },
     };
   }
-  const approved = await canonicalApprovedRoots(options.approvedSourceRoots);
+  const approved = await canonicalApprovedRoots(options.approvedSourceRoots).catch((error) => {
+    fileWatch?.onTargets([]);
+    throw error;
+  });
   const approvedRoots = approved.roots;
   const explicitBindings = approved.bindings;
   const directoryIdentities = new Map();
@@ -1044,6 +1077,7 @@ export async function captureGlobalFiles(options) {
   const state = {
     items: [],
     blobs: new Map(),
+    editTimes: {},
     omissions: [],
     paths: new Set(),
     activeDirectories: new Set(),
@@ -1056,6 +1090,8 @@ export async function captureGlobalFiles(options) {
     directoryIdentities,
     privateRoots,
     privateIdentities,
+    fileWatch,
+    watchDirectories: new Map(),
     limits,
     fileCount: 0,
     totalBytes: 0,
@@ -1126,6 +1162,10 @@ export async function captureGlobalFiles(options) {
       continue;
     }
     const homeAdmission = { canonicalPath: homeReal, binding: selection.binding };
+    recordWatchDirectory(state, SNAPSHOT_CATEGORIES.INSTRUCTION, homeReal, homeIdentity.identity,
+      (name) => name === 'AGENTS.md');
+    recordWatchDirectory(state, SNAPSHOT_CATEGORIES.SKILL, homeReal, homeIdentity.identity,
+      (name) => name === 'skills');
     await captureInstruction(state, { rootId: home.rootId, homeAdmission });
     await captureSkillRoot(state, {
       rootId: home.rootId,
@@ -1135,12 +1175,18 @@ export async function captureGlobalFiles(options) {
     });
   }
 
+  if (fileWatch !== undefined) {
+    fileWatch.onTargets([...state.watchDirectories.values()].map(({ directory, identity, accepts }) => ({
+      directory, identity, accepts,
+    })));
+  }
   state.items.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
   state.omissions.sort((left, right) => `${left.category}\u0000${left.scope}\u0000${left.path ?? ''}\u0000${left.reason}`
     .localeCompare(`${right.category}\u0000${right.scope}\u0000${right.path ?? ''}\u0000${right.reason}`));
   return {
     items: state.items,
     blobs: state.blobs,
+    editTimes: state.editTimes,
     omissions: state.omissions,
     stats: { fileCount: state.fileCount, totalBytes: state.totalBytes },
   };

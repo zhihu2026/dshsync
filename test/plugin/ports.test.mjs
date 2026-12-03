@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { loadDesktopPort } from '../../src/plugin/ports.mjs'
 
 function facts(overrides = {}) {
@@ -82,7 +85,7 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.equal(adapterInput.profileContext, base.profile)
   assert.equal(adapterInput.dshVersion, '0.2.2-rc.5')
   assert.equal(adapterInput.hostProtocolVersion, 4)
-  assert.equal(adapterInput.hmr, false)
+  assert.equal(adapterInput.hmr(), undefined)
   assert.deepEqual(adapterInput.roots, { 'dsh-home': '/tmp/home', 'agents-home': adapterInput.roots['agents-home'] })
   assert.ok(Array.isArray(adapterInput.excludePackages))
   assert.equal(adapterInput.hostCwd, '/tmp/host-cwd')
@@ -109,6 +112,37 @@ test('the real Host facts are passed through M5 adapter and M6 createDesktopPort
   assert.equal(portInput.hostHome, '/tmp/host-home')
   assert.equal(typeof portInput.capture, 'function')
   assert.deepEqual(await portInput.capture(), { approvedSourceRoots: [base.approvedSourceRoots[0]], hostCwd: '/tmp/host-cwd', hostHome: '/tmp/host-home' })
+})
+
+test('the existing Desktop port sees HMR when the provider becomes active', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dshsync-desktop-port-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const atomicWrite = join(dir, 'node_modules', '@deepseek-ai', 'dsh-atomic-write')
+  await mkdir(atomicWrite, { recursive: true })
+  await writeFile(join(atomicWrite, 'index.js'), '')
+  const base = facts({
+    profile: { dir, home: dir, patchPath: join(dir, 'cordis.patch.yml'), installAnchor: join(dir, 'package.json'),
+      packageManager: { command: join(dir, 'pnpm') } },
+  })
+  const get = base.ctx.get
+  get('pluginManager').installBundle = async () => {}
+  get('configEditor').edit = async () => {}
+  let hmr
+  base.ctx.get = key => key === 'hmr' ? hmr : get(key)
+
+  const { available, hostAdapter, error } = await loadDesktopPort(base)
+  assert.equal(available, true, error?.stack)
+  const { host } = hostAdapter.transactionOptions({ stageRoot: join(dir, 'stage') })
+  assert.equal(host.hmr, false)
+  assert.equal(host.profilePatch, undefined)
+
+  hmr = { runExclusive: async task => task(), reconcileProfile: async () => ({}) }
+  assert.equal(host.hmr, true)
+  assert.equal(typeof host.profilePatch?.replace, 'function')
+
+  hmr = undefined
+  assert.equal(host.hmr, false)
+  assert.equal(host.profilePatch, undefined)
 })
 
 test('missing host services or dependency modules are explicit unavailable facts, not fake ports', async () => {

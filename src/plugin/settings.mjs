@@ -52,10 +52,10 @@ export function coordinatorSettingsOf(settings) {
 /** Sync modes. Follow mode converges to the server and never publishes. */
 export const MODES = Object.freeze(['follow-server', 'bidirectional'])
 
-/** Defaults: follow the server, all categories, every 3 minutes. */
+/** Defaults: two-way sync, all categories, every 3 minutes. */
 export const DEFAULT_SETTINGS = Object.freeze({
   version: 1,
-  mode: 'follow-server',
+  mode: 'bidirectional',
   follow: true,
   autoIntervalMinutes: 3,
   categories: Object.freeze({ plugins: true, instructions: true, skills: true }),

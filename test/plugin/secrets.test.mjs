@@ -41,7 +41,7 @@ test('passphrase and WebDAV login live only in the credential record store', asy
     username: 'alice',
     password: DAV_PASSWORD,
     vaultId: 'default',
-    namespace: 'dshsync/v1/default/',
+    namespace: 'dshsync.seal',
   })
 })
 
@@ -57,7 +57,7 @@ test('describe returns only configured flags and non-secret binding fields', asy
   assert.deepEqual({ ...described, webdav }, {
     passphrase: { configured: true },
     backupPassphrase: { configured: false },
-    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync/v1/default/' },
+    webdav: { configured: true, baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'default', namespace: 'dshsync.seal' },
   })
   const serialized = JSON.stringify(described)
   assert.equal(serialized.includes(PASSPHRASE), false)
@@ -79,7 +79,7 @@ test('the WebDAV password is bound to base URL and username', async () => {
 
   const { bindingId, ...unchanged } = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' })
   assertBindingId(bindingId)
-  assert.deepEqual(unchanged, { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD, vaultId: 'default', namespace: 'dshsync/v1/default/' })
+  assert.deepEqual(unchanged, { baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD, vaultId: 'default', namespace: 'dshsync.seal' })
 
   const second = 'dav-pass-2a9e44'
   const replaced = await secrets.saveWebDav({ baseUrl: 'https://other.example.test/dav', username: 'alice', password: second })
@@ -100,6 +100,36 @@ test('a fresh connection requires a password and URLs cannot embed credentials',
     () => secrets.saveWebDav({ baseUrl: 'ftp://dav.example.test/dav', username: 'alice', password: 'x' }),
     (error) => error instanceof SecretError && error.code === 'DSHSYNC_INVALID_WEBDAV_URL',
   )
+})
+
+test('a legacy namespace is displayed as the fixed filename and preserves the credential binding', async () => {
+  const credentials = createMemoryCredentials()
+  const secrets = createSecretStore({ credentials })
+  const baseUrl = 'https://dav.example.test/dav/%E5%A4%87%E4%BB%BD'
+  const storedBaseUrl = 'https://dav.example.test/dav/%e5%a4%87%e4%bb%bd'
+  const bindingId = Array.from({ length: 16 }, (_, index) => index)
+  const record = { kind: 'grant', payload: {
+    baseUrl: storedBaseUrl, username: 'alice', password: DAV_PASSWORD,
+    vaultId: 'team-alpha', bindingId, namespace: 'dshsync/v1/team-alpha/',
+  } }
+  credentials.records.set(WEBDAV_KEY, record)
+
+  assert.deepEqual(await secrets.readWebDav(), {
+    baseUrl, username: 'alice', password: DAV_PASSWORD,
+    vaultId: 'team-alpha', bindingId, namespace: 'dshsync.seal',
+  })
+  assert.equal((await secrets.readWebDav({ preserveStoredBaseUrl: true })).baseUrl, storedBaseUrl)
+  const described = await secrets.describe()
+  assert.equal(described.webdav.namespace, 'dshsync.seal')
+  assert.deepEqual(described.webdav.bindingId, bindingId)
+  assert.equal(JSON.stringify(described).includes(DAV_PASSWORD), false)
+  assert.equal(credentials.records.get(WEBDAV_KEY), record)
+
+  const saved = await secrets.saveWebDav({ baseUrl, username: 'alice' })
+  assert.deepEqual(saved.bindingId, bindingId)
+  assert.equal(saved.password, DAV_PASSWORD)
+  assert.equal(saved.namespace, 'dshsync.seal')
+  assert.equal((await secrets.readWebDav({ preserveStoredBaseUrl: true })).baseUrl, storedBaseUrl)
 })
 
 test('forget removes records and secretValues feeds redaction', async () => {
@@ -123,15 +153,18 @@ test('forget removes records and secretValues feeds redaction', async () => {
   assert.deepEqual(await secrets.secretValues(), [])
 })
 
-test('shared vault ids default to default, persist explicitly, and are never device-unique', async () => {
+test('the fixed filename is independent of the shared vault identifier', async () => {
   const credentials = createMemoryCredentials()
   const secrets = createSecretStore({ credentials })
   const first = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', password: DAV_PASSWORD })
   assert.equal(first.vaultId, 'default')
-  assert.equal(first.namespace, 'dshsync/v1/default/')
+  assert.equal(first.namespace, 'dshsync.seal')
 
   const explicit = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice', vaultId: 'team-alpha', password: DAV_PASSWORD })
   assert.equal(explicit.vaultId, 'team-alpha')
+  assert.equal(explicit.namespace, 'dshsync.seal')
+  assert.equal((await secrets.readWebDav()).namespace, 'dshsync.seal')
+  assert.equal((await secrets.describe()).webdav.namespace, 'dshsync.seal')
   const unchanged = await secrets.saveWebDav({ baseUrl: 'https://dav.example.test/dav', username: 'alice' })
   assert.equal(unchanged.vaultId, 'team-alpha', 'legacy/no-field updates preserve the stored identifier')
 

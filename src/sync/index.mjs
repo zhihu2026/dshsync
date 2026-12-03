@@ -1,17 +1,13 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { createLegacyCleanupAdapter } from './legacy-cleanup.mjs';
 import { SyncError, describeError } from './errors.mjs';
 import { createSyncEngine } from './engine.mjs';
 import { createSnapshotDocumentCodec } from './documents.mjs';
-import {
-  applySettingsPatch,
-  normalizeCategories,
-  normalizeMode,
-  normalizeSettings,
-  DEFAULT_SETTINGS,
-} from './settings.mjs';
-import { createFileStateStore, createMemoryStateStore, createInitialState, normalizeState, withStateExclusive } from './state.mjs';
-import { loadDefaultPorts } from './defaults.mjs';
-import { sha256Hex, sanitizeLastResult } from './observation.mjs';
+import { normalizeSettings, DEFAULT_SETTINGS } from './settings.mjs';
+import { createFileStateStore, createInitialState, normalizeState, withStateExclusive } from './state.mjs';
+import { loadDefaultPorts, migrationStore, publicationInspector, SYNC_BACKUP_PATH, SYNC_FORMAT_VERSION } from './defaults.mjs';
+import { localReplicaState } from './replica-coordinator.mjs';
+import { sha256Hex } from './observation.mjs';
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 
@@ -73,17 +69,6 @@ function pickPlan(ports) {
       itemCategory: source.itemCategory,
       digestOf: source.digestOf,
     },
-  };
-}
-
-function pickVault(ports) {
-  const source = ports.vault ?? ports;
-  return {
-    store: ports.store ?? source.createVaultStore,
-    transportFactory: ports.transportFactory ?? source.createWebDavTransport,
-    peersFactory: ports.peersFactory ?? source.createPeerRegistry,
-    packSnapshot: ports.packSnapshot ?? source.packSnapshot,
-    unpackSnapshot: ports.unpackSnapshot ?? source.unpackSnapshot,
   };
 }
 
@@ -156,26 +141,19 @@ function validateWebdav(webdav) {
   };
 }
 
-function normalizePairWith(pairWith, deviceId) {
-  const base = [deviceId];
-  if (pairWith === undefined || pairWith === null) return base;
-  const ids = Array.isArray(pairWith) ? pairWith : [pairWith];
-  const paired = [...base];
-  for (const id of ids) {
-    if (!isValidDeviceId(id)) throw new SyncError('invalid-config', `设备标识无效：${String(id)}`);
-    if (!paired.includes(id)) paired.push(id);
-  }
-  return paired.sort();
+function activeOperationState(state) {
+  return state.operation && state.operation.phase !== 'completed' ? state.operation : null;
 }
 
 function statusFromState(state, identity) {
   const settings = normalizeSettings(state.settings);
-  const transaction = state.localTransaction
-    ?? (state.pending
+  const pending = activeOperationState(state) ?? state.pending;
+  const transaction = state.localTransaction ?? pending?.transaction
+    ?? (pending
       ? {
-        state: state.pending.kind === 'remote-unknown' || state.pending.kind === 'local-unknown' ? 'unknown' : 'pending',
-        reason: state.pending.reason ?? state.pending.kind,
-        restartRequired: state.pending.transaction?.restartRequired === true,
+        state: ['remote-pending', 'remote-unknown', 'local-unknown'].includes(pending.phase ?? pending.kind) ? 'unknown' : 'pending',
+        reason: pending.reason ?? pending.phase ?? pending.kind,
+        restartRequired: false,
       }
       : { state: 'confirmed', reason: null, restartRequired: false });
   return {
@@ -192,7 +170,9 @@ function statusFromState(state, identity) {
     transaction,
     lastResult: state.lastResult,
     undoAvailable: state.undo !== null,
+    undoRevision: state.undo?.revision ?? null,
     restoreAvailable: state.restoreUndo !== null,
+    restoreRevision: state.restoreUndo?.revision ?? null,
     baseRevisionId: state.baseRevisionId ?? null,
     code: null,
   };
@@ -214,23 +194,37 @@ export async function createSyncCoordinator(input = {}) {
   requireSync(typeof secrets.webdav === 'function', 'secrets.webdav() is required');
 
   const providedPorts = input.ports && typeof input.ports === 'object' ? input.ports : null;
+  const injectedStore = providedPorts?.store;
+  const formatVersion = input.formatVersion ?? providedPorts?.formatVersion
+    ?? (injectedStore ? injectedStore.formatVersion ?? 1 : SYNC_FORMAT_VERSION);
+  requireSync(formatVersion === SYNC_FORMAT_VERSION || (injectedStore && formatVersion === 1), '无效的同步协议版本。');
+  requireSync(injectedStore?.formatVersion === undefined || injectedStore.formatVersion === formatVersion,
+    '同步协议与 WebDAV 存储版本不一致。');
+  const v2 = formatVersion === SYNC_FORMAT_VERSION;
   const stateStore = providedPorts?.state ?? await createFileStateStore({ directory: stateDir });
-  let state;
   await withStateExclusive(stateStore, async () => {
-    state = normalizeState(await stateStore.read());
+    const state = normalizeState(await stateStore.read());
+    let changed = false;
     if (!state.deviceId) {
       state.deviceId = `dev-${randomUUID()}`;
+      changed = true;
     }
-    if (!state.vaultId) state.vaultId = null;
-    const initialSettings = normalizeSettings({
-      ...(input.mode === undefined ? {} : { mode: input.mode }),
-      ...(typeof input.settings?.get === 'function' ? (await input.settings.get()) ?? {} : {}),
-    });
-    if (state.pairedDeviceIds.length === 0) state.pairedDeviceIds = [state.deviceId];
-    if (JSON.stringify(normalizeSettings(state.settings)) === JSON.stringify(normalizeSettings(DEFAULT_SETTINGS))) {
-      state.settings = initialSettings;
+    if (!v2 && state.pairedDeviceIds.length === 0) {
+      state.pairedDeviceIds = [state.deviceId];
+      changed = true;
     }
-    await stateStore.write(state);
+    const hasBinding = state.connectionId || state.vaultId || activeOperationState(state);
+    if ((!v2 || !hasBinding) && JSON.stringify(state.settings) === JSON.stringify(normalizeSettings(DEFAULT_SETTINGS))) {
+      const settings = normalizeSettings({
+        ...(input.mode === undefined ? {} : { mode: input.mode }),
+        ...(typeof input.settings?.get === 'function' ? (await input.settings.get()) ?? {} : {}),
+      });
+      if (JSON.stringify(state.settings) !== JSON.stringify(settings)) {
+        state.settings = settings;
+        changed = true;
+      }
+    }
+    if (changed) await stateStore.write(state);
   });
 
   let engine = null;
@@ -240,24 +234,50 @@ export async function createSyncCoordinator(input = {}) {
   let facadeTail = Promise.resolve();
 
   function connectionChange(current, ports) {
-    if (!ports.connectionId) return { kind: 'none' };
-    if (!current.connectionId) return activeOperationState(current) ? { kind: 'unbound-pending' } : { kind: 'unbound' };
-    if (current.connectionId === ports.connectionId) return { kind: 'same' };
-    if (activeOperationState(current)) return { kind: 'pending' };
-    return { kind: 'changed' };
+    const pending = activeOperationState(current);
+    const sameVault = !current.vaultId || current.vaultId === ports.vaultId;
+    if (ports.formatVersion === SYNC_FORMAT_VERSION && sameVault && current.protocol !== SYNC_FORMAT_VERSION) {
+      if (current.connectionId && current.connectionId === ports.legacyConnectionId) {
+        return pending ? 'legacy-pending' : 'upgrade';
+      }
+      if (!current.connectionId && !pending && (current.baseRevisionId || current.categoryBases)) return 'legacy-unbound';
+    }
+    if (sameVault && !current.connectionId) return pending ? 'unbound-pending' : 'unbound';
+    if (sameVault && current.connectionId === ports.connectionId) return 'same';
+    return pending ? 'pending' : 'changed';
   }
 
-  function resetForConnection(current, connectionId) {
-    current.connectionId = connectionId;
-    current.baseRevisionId = null;
-    current.categoryBases = null;
-    current.lastPreview = null;
-    current.undo = null;
-    current.restoreUndo = null;
-    current.rejoinCategories = [];
-    current.fieldOverrides = [];
-    current.lastResult = null;
-    current.operation = null;
+  function resetForConnection(current, ports, upgrading = false) {
+    const next = normalizeState({
+      ...createInitialState({ deviceId: current.deviceId }),
+      vaultId: ports.vaultId,
+      connectionId: ports.connectionId,
+      protocol: ports.formatVersion,
+      pairedDeviceIds: ports.formatVersion === 1 ? current.pairedDeviceIds : [],
+      settings: current.settings,
+      desktopAttemptRelease: current.desktopAttemptRelease,
+      ...(upgrading ? { undo: current.undo, restoreUndo: current.restoreUndo } : {}),
+    });
+    if (upgrading) {
+      const legacyRevision = [current.baseRevisionId, ...Object.values(current.categoryBases ?? {})]
+        .find((revision) => typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision));
+      if (legacyRevision) {
+        const identity = { connectionId: next.connectionId, deviceId: next.deviceId, vaultId: next.vaultId };
+        next.replicaSync = { ...localReplicaState(next, identity), legacyRevision };
+      }
+    }
+    return next;
+  }
+
+  function connectionError(change) {
+    if (change === 'legacy-pending') {
+      return new SyncError('legacy-recovery-required', '旧同步空间有未完成的事务，请先恢复。');
+    }
+    return new SyncError('connection-changed', '同步连接已改变，请使用原连接恢复未完成的事务，或重新连接后继续。');
+  }
+
+  function bindState(current, ports) {
+    return { ...current, vaultId: ports.vaultId, connectionId: ports.connectionId, protocol: ports.formatVersion };
   }
 
   /**
@@ -303,28 +323,6 @@ export async function createSyncCoordinator(input = {}) {
     }
   }
 
-  /**
-   * Mutating calls bind first: refused while a write is pending, reset when idle.
-   * The binding itself is committed by the engine once the passphrase and the
-   * peer version gates pass, so a rejected call leaves the state file intact.
-   */
-  async function bindConnection(current, ports) {
-    const change = connectionChange(current, ports);
-    if (change.kind === 'none' || change.kind === 'same') return current;
-    if (change.kind === 'pending' || change.kind === 'unbound-pending') {
-      throw new SyncError('connection-changed', '存在未绑定连接的未完成写操作；请先显式恢复或清除该状态。');
-    }
-    if (change.kind === 'changed') {
-      throw new SyncError('connection-changed', '同步连接已改变；请先执行 connect 完成显式重新绑定。');
-    }
-    if (change.kind === 'unbound') await verifyBoundPassphrase(current, ports);
-    return current;
-  }
-
-  function activeOperationState(state) {
-    return state.operation && state.operation.phase !== 'completed' ? state.operation : null;
-  }
-
   function facadeExclusive(work) {
     const run = facadeTail.then(work, work);
     facadeTail = run.then(() => undefined, () => undefined);
@@ -335,96 +333,86 @@ export async function createSyncCoordinator(input = {}) {
     return normalizeState(await stateStore.read());
   }
 
-  async function resolvePorts(current) {
+  async function resolvePorts(current, requestedWebdav = null) {
     const passphrase = await secrets.passphrase();
-    if (typeof passphrase !== 'string' || passphrase.length === 0) {
-      throw new SyncError('passphrase', '口令缺失。请在设备本机设置同步口令。');
+    requireSync(typeof passphrase === 'string' && passphrase.length > 0, '口令缺失。请在设备本机设置同步口令。', 'passphrase');
+    const deviceId = current.deviceId;
+    requireSync(isValidDeviceId(deviceId), '本机设备标识无效。');
+    const webdav = requestedWebdav ?? (injectedStore ? null : validateWebdav(await secrets.webdav()));
+    const vaultId = webdav?.vaultId ?? injectedStore?.vaultId ?? current.vaultId ?? deriveVaultId(webdav);
+    requireSync(DEVICE_ID_PATTERN.test(vaultId), '同步目录标识无效。', 'not-configured');
+    if (v2 && injectedStore?.vaultId) {
+      requireSync(injectedStore.vaultId === vaultId, '注入的 WebDAV 存储与连接的同步空间不一致。');
     }
-
-    if (providedPorts && providedPorts.store && providedPorts.peers && providedPorts.snapshots && providedPorts.documents) {
-      const planPorts = providedPorts.plan ?? (await loadDefaultPorts());
-      const signature = signatureOf({
-        variant: 'injected',
-        deviceId: current.deviceId,
-        vaultId: current.vaultId,
-        paired: current.pairedDeviceIds,
-      });
-      if (cachedPorts && cachedPorts.signature === signature) return cachedPorts;
-      const ports = {
-        plan: pickPlan({ plan: planPorts }).plan,
-        store: providedPorts.store,
-        peers: providedPorts.peers,
-        snapshots: providedPorts.snapshots,
-        documents: providedPorts.documents,
-        desktop: pickDesktop(providedPorts),
-        stateStore,
-        deviceId: current.deviceId,
-        vaultId: current.vaultId ?? providedPorts.store.vaultId,
-        connectionId: providedPorts.connectionId ?? sha256Hex(`${providedPorts.store.vaultId ?? current.vaultId ?? ''}\u0000${providedPorts.deviceId ?? current.deviceId ?? ''}`),
-        dshVersion: desktopVersion,
-        passphraseProvider: typeof providedPorts.passphrase === 'function' ? providedPorts.passphrase : async () => passphrase,
-        peerRecordVersion: providedPorts.peerRecordVersion ?? 1,
-        signature,
-      };
-      cachedPorts = ports;
-      return ports;
-    }
+    const endpoint = webdav ? canonicalEndpoint(webdav.baseUrl) : null;
+    const legacyConnectionId = injectedStore
+      ? providedPorts.legacyConnectionId ?? providedPorts.connectionId ?? sha256Hex(`${injectedStore.vaultId ?? vaultId}\u0000${providedPorts.deviceId ?? deviceId}`)
+      : sha256Hex(`${endpoint}\u0000${webdav.username ?? ''}\u0000${vaultId}`);
+    const connectionId = v2 ? sha256Hex(`${legacyConnectionId}\u0000${formatVersion}`) : legacyConnectionId;
+    const signature = signatureOf({
+      connectionId, vaultId, deviceId,
+      passwordDigest: sha256Hex(webdav?.password ?? ''),
+      passphraseDigest: sha256Hex(passphrase),
+      allowInsecureHttp: webdav?.allowInsecureHttp ?? false,
+      ...(!v2 ? { paired: current.pairedDeviceIds } : {}),
+    });
+    if (cachedPorts?.signature === signature) return cachedPorts;
 
     const defaults = await loadDefaultPorts();
-    const webdav = validateWebdav(await secrets.webdav());
-    const vaultId = webdav.vaultId ?? current.vaultId ?? deriveVaultId(webdav);
-    if (!DEVICE_ID_PATTERN.test(vaultId)) throw new SyncError('not-configured', '同步目录标识无效。');
-    const deviceId = current.deviceId;
-    if (!isValidDeviceId(deviceId)) throw new SyncError('invalid-config', '本机设备标识无效。');
-    const transport = (providedPorts?.transportFactory ?? defaults.createWebDavTransport)({
-      baseUrl: webdav.baseUrl,
-      ...(webdav.username === undefined ? {} : { username: webdav.username, password: webdav.password }),
-      ...(webdav.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
-      ...(providedPorts?.transportOptions ?? {}),
-    });
-    const store = defaults.createVaultStore({
-      transport,
-      vaultId,
-      deviceId,
-      ...(providedPorts?.storeOptions ?? {}),
-    });
-    const paired = current.pairedDeviceIds.includes(deviceId)
-      ? current.pairedDeviceIds
-      : [...current.pairedDeviceIds, deviceId];
-    const peers = defaults.createPeerRegistry({
-      store,
-      passphrase,
-      pairedDeviceIds: paired,
-    });
-    const snapshotModule = providedPorts?.snapshotModule ?? defaults.snapshotModule;
-    const snapshots = providedPorts?.snapshots ?? {
-      pack: defaults.packSnapshot,
-      unpack: defaults.unpackSnapshot,
-    };
-    const signature = signatureOf({
-      variant: 'default',
-      baseUrl: webdav.baseUrl,
-      username: webdav.username ?? '',
-      passwordDigest: sha256Hex(`${webdav.password ?? ''}`),
-      passphraseDigest: sha256Hex(passphrase),
-      vaultId,
-      deviceId,
-      paired,
-    });
-    if (cachedPorts && cachedPorts.signature === signature) return cachedPorts;
+    const snapshots = providedPorts?.snapshots ?? { pack: defaults.packSnapshot, unpack: defaults.unpackSnapshot };
+    const documents = pickDocuments(providedPorts ?? {}, providedPorts?.snapshotModule ?? defaults.snapshotModule);
+    const passphraseProvider = providedPorts?.passphrase ?? (async () => passphrase);
+    let store = injectedStore;
+    let inspectPublication;
+    let recoveryStore = providedPorts?.legacyStore ?? injectedStore?.legacyStore ?? null;
+    let cleanupLegacy;
+    if (!store) {
+      const transport = (providedPorts?.transportFactory ?? defaults.createWebDavTransport)({
+        ...(providedPorts?.transportOptions ?? {}),
+        baseUrl: webdav.baseUrl,
+        ...(webdav.username === undefined ? {} : { username: webdav.username, password: webdav.password }),
+        allowInsecureHttp: webdav.allowInsecureHttp,
+      });
+      const storeOptions = { ...providedPorts?.storeOptions, transport, vaultId, deviceId };
+      inspectPublication = publicationInspector({ snapshots, documents, passphraseProvider });
+      store = defaults.createVaultStore({
+        ...storeOptions, formatVersion,
+        probeStateDir: stateDir,
+        inspectPublication,
+      });
+      recoveryStore = defaults.createVaultStore({ ...storeOptions, formatVersion: 1 });
+      if (v2 && store.singleFile) {
+        cleanupLegacy = createLegacyCleanupAdapter({ ...storeOptions, store, recoveryStore, stateDir, snapshots, documents, passphraseProvider });
+      }
+    }
+    requireSync(recoveryStore?.formatVersion === undefined || recoveryStore.formatVersion === 1, '旧同步空间必须使用 v1 存储。');
+    const legacyStore = v2 ? migrationStore(recoveryStore) : null;
+    const engineStore = v2 ? new Proxy({ formatVersion, legacyStore }, {
+      get(overlay, property) {
+        if (Object.hasOwn(overlay, property)) return overlay[property];
+        const value = store[property];
+        return typeof value === 'function' ? value.bind(store) : value;
+      },
+    }) : store;
     const ports = {
-      plan: pickPlan({ plan: defaults }).plan,
-      store,
-      peers,
+      plan: pickPlan(providedPorts?.plan ? { plan: providedPorts.plan } : defaults).plan,
+      store: engineStore,
+      peers: providedPorts?.peers,
+      legacyStore,
+      recoveryStore,
+      cleanupLegacy,
+      createPeerRegistry: defaults.createPeerRegistry,
       snapshots,
-      documents: pickDocuments(providedPorts ?? {}, snapshotModule),
+      documents,
       desktop: pickDesktop(providedPorts ?? {}),
-      stateStore,
       deviceId,
       vaultId,
-      connectionId: sha256Hex(`${canonicalEndpoint(webdav.baseUrl)}\u0000${webdav.username ?? ''}\u0000${vaultId}`),
+      connectionId,
+      legacyConnectionId,
+      formatVersion,
       dshVersion: desktopVersion,
-      passphraseProvider: async () => passphrase,
+      passphraseProvider,
+      takePublicationDocument: inspectPublication?.takeDocument,
       peerRecordVersion: providedPorts?.peerRecordVersion ?? 1,
       signature,
     };
@@ -432,35 +420,73 @@ export async function createSyncCoordinator(input = {}) {
     return ports;
   }
 
-  async function getEngine(force = false, options = {}) {
-    if (disposed) throw new SyncError('disposed', '同步协调器已关闭。');
+  function scopedStateStore(ports) {
+    async function read() {
+      const current = await currentState();
+      const change = connectionChange(current, ports);
+      if (change === 'upgrade' || change === 'legacy-unbound') return resetForConnection(current, ports, true);
+      if (change === 'same' || change === 'unbound') return current;
+      throw connectionError(change);
+    }
+    return {
+      read,
+      async write(next) {
+        await read();
+        return stateStore.write(bindState(next, ports));
+      },
+      withExclusive: (work) => withStateExclusive(stateStore, work),
+    };
+  }
+
+  function makeEngine(ports) {
+    return createSyncEngine({
+      plan: ports.plan,
+      store: ports.store,
+      peers: ports.peers,
+      legacyStore: ports.legacyStore,
+      formatVersion: ports.formatVersion,
+      snapshots: ports.snapshots,
+      documents: ports.documents,
+      desktop: ports.desktop,
+      stateStore: scopedStateStore(ports),
+      deviceId: ports.deviceId,
+      vaultId: ports.vaultId,
+      dshVersion: ports.dshVersion,
+      passphraseProvider: ports.passphraseProvider,
+      takePublicationDocument: ports.takePublicationDocument,
+      peerRecordVersion: ports.peerRecordVersion,
+      connectionId: ports.connectionId,
+      firstJoinAuthority: ports.formatVersion === SYNC_FORMAT_VERSION ? 'server' : input.firstJoinAuthority ?? 'server',
+    });
+  }
+
+  async function getEngine(options = {}) {
+    requireSync(!disposed, '同步协调器已关闭。', 'disposed');
     const current = await currentState();
     const ports = await resolvePorts(current);
     const change = connectionChange(current, ports);
-    if (options.readOnly === true) {
-      if (change.kind === 'pending' || change.kind === 'changed' || change.kind === 'unbound-pending') {
-        throw new SyncError('connection-changed', '同步连接已改变；请重新连接后再预览或查看状态。');
-      }
-    } else {
-      await bindConnection(current, ports);
-    }
-    if (!engine || force || engineSignature !== ports.signature) {
-      engine = createSyncEngine({
-        plan: ports.plan,
-        store: ports.store,
-        peers: ports.peers,
-        snapshots: ports.snapshots,
-        documents: ports.documents,
-        desktop: ports.desktop,
-        stateStore,
-        deviceId: ports.deviceId,
-        vaultId: ports.vaultId,
-        dshVersion: ports.dshVersion,
-        passphraseProvider: ports.passphraseProvider,
-        peerRecordVersion: ports.peerRecordVersion,
-        connectionId: ports.connectionId ?? null,
-        firstJoinAuthority: input.firstJoinAuthority ?? 'server',
+    if (change === 'legacy-pending' && options.recover === true) {
+      requireSync(ports.recoveryStore, '缺少原连接的 v1 恢复端口。', 'legacy-recovery-required');
+      const peers = providedPorts?.legacyPeers ?? ports.createPeerRegistry({
+        store: ports.recoveryStore,
+        passphrase: await ports.passphraseProvider(),
+        pairedDeviceIds: current.pairedDeviceIds,
       });
+      return makeEngine({
+        ...ports, peers, store: ports.recoveryStore, legacyStore: null,
+        formatVersion: 1, connectionId: ports.legacyConnectionId,
+      });
+    }
+    if (change === 'legacy-unbound') {
+      requireSync(ports.legacyStore, '缺少用于验证上次同步的 v1 存储。');
+      await verifyBoundPassphrase(current, { ...ports, store: ports.legacyStore });
+    } else if (change === 'unbound' && options.readOnly !== true) {
+      await verifyBoundPassphrase(current, ports);
+    } else if (change !== 'same' && change !== 'upgrade' && change !== 'unbound') {
+      throw connectionError(change);
+    }
+    if (engine === null || engineSignature !== ports.signature) {
+      engine = makeEngine(ports);
       engineSignature = ports.signature;
     }
     return engine;
@@ -475,8 +501,16 @@ export async function createSyncCoordinator(input = {}) {
   async function status() {
     const current = await currentState();
     try {
-      const active = await getEngine(false, { readOnly: true });
-      return stamp(await active.status());
+      const active = await getEngine({ readOnly: true });
+      const result = await active.status();
+      if (result.code == null && current.protocol === SYNC_FORMAT_VERSION) {
+        if (current.legacyCleanup?.status === 'pending') result.code = 'legacy-cleanup-pending';
+        if (current.legacyCleanup?.status === 'retained') {
+          const reason = current.legacyCleanup.code;
+          result.code = typeof reason === 'string' && /^[a-z-]{1,40}$/.test(reason) ? `legacy-cleanup-${reason}` : 'legacy-cleanup-retained';
+        }
+      }
+      return stamp(result);
     } catch (error) {
       const code = describeError(error).code;
       const degraded = statusFromState(current, { dshVersion: desktopVersion, deviceId: current.deviceId, vaultId: current.vaultId });
@@ -486,9 +520,9 @@ export async function createSyncCoordinator(input = {}) {
     }
   }
 
-  async function connect(options = {}) {
+  async function connect() {
     try {
-      return await withStateExclusive(stateStore, () => connectWithState(options));
+      return await withStateExclusive(stateStore, connectWithState);
     } catch (error) {
       if (error?.code === 'STATE_BUSY') {
         return stamp({ status: 'blocked', operation: 'connect', code: 'coordinator-busy', message: '另一个同步操作正在使用本机状态，请稍后重试。' });
@@ -497,41 +531,15 @@ export async function createSyncCoordinator(input = {}) {
     }
   }
 
-  async function connectWithState(options = {}) {
-    requireSync(!disposed, '同步协调器已关闭。', 'disposed');
-    const current = await currentState();
-    const paired = normalizePairWith(options.pairWith, current.deviceId);
-    const passphrase = await secrets.passphrase();
-    if (typeof passphrase !== 'string' || passphrase.length === 0) {
-      throw new SyncError('passphrase', '口令缺失。');
-    }
-    const webdav = validateWebdav(await secrets.webdav());
-    const vaultId = webdav.vaultId ?? current.vaultId ?? deriveVaultId(webdav);
-    const nextState = normalizeState({
-      ...current,
-      vaultId,
-      pairedDeviceIds: paired,
-    });
-    const ports = await resolvePorts(nextState);
-    const change = connectionChange(nextState, ports);
-    if (change.kind === 'pending' || change.kind === 'unbound-pending') {
-      throw new SyncError('connection-changed', '同步连接已改变，且存在未完成的写操作；请先恢复或显式清除该连接状态。');
-    }
-    const vaultChanged = Boolean(current.vaultId) && current.vaultId !== vaultId;
-    if (change.kind === 'changed' || vaultChanged) resetForConnection(nextState, ports.connectionId);
-    else if (change.kind !== 'none') nextState.connectionId = ports.connectionId;
-    const store = ports.store;
-    const registry = ports.peers;
-    try {
-      if (typeof store.ensureNamespace !== 'function') {
-        throw new SyncError('invalid-config', 'vault store lacks explicit namespace initialization');
+  async function checkNamespace(store, create) {
+    if (create) {
+      try {
+        await store.ensureNamespace();
+      } catch (error) {
+        throw new SyncError('connection', '无法初始化 WebDAV 同步目录，请检查地址、账号与写入权限。', {
+          reason: describeError(error).code,
+        });
       }
-      await store.ensureNamespace();
-    } catch (error) {
-      const mapped = describeError(error);
-      throw new SyncError('connection', '无法初始化 WebDAV 同步目录，请检查地址、账号与写入权限。', {
-        reason: mapped.code,
-      });
     }
     const connection = await store.verifyConnection();
     if (!connection.ok || connection.namespaceReady !== true) {
@@ -539,56 +547,100 @@ export async function createSyncCoordinator(input = {}) {
         reason: connection.error?.code ?? (connection.namespaceReady === false ? 'namespace-not-ready' : null),
       });
     }
-    let writeStrategy = store.writeStrategy ?? null;
-    if (store.writeStrategy === null && typeof store.qualifyWriteStrategy === 'function') {
-      const qualification = await store.qualifyWriteStrategy();
-      writeStrategy = qualification?.strategy ?? null;
-      if (writeStrategy === 'unsupported') {
-        throw new SyncError('conditional-write-unsupported', '服务器不支持同步所需的写入策略，已停止。', {
-          reasons: qualification?.reasons ?? [],
+  }
+
+  async function checkReplicaConnection(current, ports, change) {
+    async function readHead(store) {
+      let observed;
+      try {
+        observed = await store.readHead({
+          allowMissingEtag: true,
+          ...(ports.takePublicationDocument && store === ports.store ? { retainDocument: true } : {}),
         });
+      } catch (error) {
+        if (error?.code === 'VAULT_MISMATCH') throw new SyncError('snapshot-vault-mismatch', '所选文件夹已有其他同步空间的备份。');
+        if (error?.code === 'INVALID_PUBLICATION') throw new SyncError('snapshot-format-unsupported', '服务器备份缺少有效的发布记录。');
+        const mapped = describeError(error);
+        if (mapped.code !== 'unexpected') throw new SyncError(mapped.code, mapped.message, mapped.details);
+        throw error;
       }
+      if (observed.invalid) throw new SyncError('head-invalid', '服务器备份无效。', { reason: observed.invalid.reason });
+      if (observed.spaceState === 'initializing') throw new SyncError('initialization-incomplete', '服务器初始备份尚未完成。');
+      if (observed.spaceState === 'missing-head') throw new SyncError('remote-snapshot-missing', '服务器同步空间缺少当前指针。');
+      return observed.head;
     }
-    const registration = await registry.register({
-      identity: { deviceId: current.deviceId },
-      version: providedPorts?.peerRecordVersion ?? 1,
-      dshVersion: desktopVersion,
-      displayName: input.desktop.name ?? null,
-    });
-    if (registration.status === 'unknown') {
-      return stamp({
-        status: 'pending',
-        code: 'peer-registration-unknown',
-        vaultId,
-        deviceId: current.deviceId,
-        paired: false,
-        devices: [],
-      });
+
+    let source = ports.store;
+    let head = await readHead(source);
+    if (!head && change === 'same' && current.replicaSync?.remoteRevision) {
+      throw new SyncError('remote-snapshot-missing', '服务器同步空间缺少当前备份文件。');
     }
-    if (registration.status === 'conflict') {
-      const listed = await registry.list();
-      const own = (listed.records ?? []).find((entry) => entry.record?.deviceId === current.deviceId);
-      if (!own || own.record.dshVersion !== desktopVersion) {
-        throw new SyncError('peer-registration-conflict', '设备记录在注册时被并发修改，请重试。');
+    if (!head && ports.legacyStore) {
+      source = ports.legacyStore;
+      head = await readHead(source);
+    }
+    if (!head) {
+      const usedLegacy = ['upgrade', 'legacy-unbound'].includes(change) && (current.baseRevisionId || current.categoryBases);
+      if (usedLegacy || (change === 'same' && current.replicaSync?.legacyRevision)) {
+        throw new SyncError('remote-snapshot-missing', '旧同步空间缺少当前指针。');
       }
+      await checkNamespace(ports.store, !ports.store.singleFile);
+      return;
     }
-    state = normalizeState({
-      ...nextState,
-      vaultId,
-      pairedDeviceIds: paired,
-      connectionId: ports.connectionId ?? nextState.connectionId ?? null,
-    });
-    await stateStore.write(state);
+
+    const revision = await source.readRevision(head.revision);
+    let document;
+    try {
+      const passphrase = await ports.passphraseProvider();
+      const inspected = source === ports.store ? ports.takePublicationDocument?.(revision.documentRead, passphrase) : null;
+      document = inspected && inspected.digest === head.revision && inspected.digest === sha256Hex(revision.bytes)
+        ? inspected.decoded
+        : await ports.documents.decode(await ports.snapshots.unpack(revision.bytes, passphrase));
+    } catch (error) {
+      const mapped = describeError(error);
+      throw new SyncError(mapped.code, mapped.message, mapped.details);
+    }
+    const replica = document.snapshot?.replica;
+    if (source === ports.store ? !replica || !Array.isArray(document.snapshot.categories) : replica != null) {
+      throw new SyncError('snapshot-format-unsupported', '服务器快照格式与同步空间不一致。');
+    }
+    let matchesVersion = false;
+    try {
+      matchesVersion = ports.plan.versionIdentity(ports.dshVersion) === ports.plan.versionIdentity(document.snapshot?.source?.dshVersion);
+    } catch { /* A snapshot without a valid source version cannot be adopted. */ }
+    if (!matchesVersion) throw new SyncError('snapshot-version-mismatch', '服务器快照与本机的 DSH 版本不一致。');
+  }
+
+  async function connectWithState() {
+    requireSync(!disposed, '同步协调器已关闭。', 'disposed');
+    const current = await currentState();
+    const ports = await resolvePorts(current, validateWebdav(await secrets.webdav()));
+    const change = connectionChange(current, ports);
+    if (['pending', 'unbound-pending', 'legacy-pending'].includes(change)) throw connectionError(change);
+    if (change === 'legacy-unbound') {
+      requireSync(ports.legacyStore, '缺少用于验证上次同步的 v1 存储。');
+      await verifyBoundPassphrase(current, { ...ports, store: ports.legacyStore });
+    }
+    if (v2) await checkReplicaConnection(current, ports, change);
+    else await checkNamespace(ports.store, true);
+
+    let next = bindState(current, ports);
+    if (change === 'changed') next = resetForConnection(current, ports);
+    if (change === 'upgrade' || change === 'legacy-unbound') next = resetForConnection(current, ports, true);
+    if (v2 && !activeOperationState(current) && typeof input.settings?.get === 'function') {
+      const savedSettings = await input.settings.get();
+      next.settings = normalizeSettings({ ...next.settings, ...savedSettings });
+    }
+    await stateStore.write(next);
     engine = null;
     engineSignature = null;
-    const active = await getEngine(true);
-    const deviceStatus = await active.devices();
     return stamp({
-      vaultId,
+      connected: true,
+      vaultId: ports.vaultId,
+      namespace: v2 ? ports.store.backupPath ?? SYNC_BACKUP_PATH : `${ports.store.namespace}/`,
       deviceId: current.deviceId,
-      paired: deviceStatus.paired,
-      devices: deviceStatus.devices,
-      writeStrategy,
+      formatVersion,
+      writeStrategy: ports.store.writeStrategy ?? null,
     });
   }
 
@@ -604,18 +656,10 @@ export async function createSyncCoordinator(input = {}) {
     }
     let active;
     try {
-      active = await getEngine(false, { readOnly: true });
+      active = await getEngine({ readOnly: true });
     } catch (error) {
-      const mapped = describeError(error);
-      if (mapped.code === 'connection-changed') {
-        return stamp({
-          status: 'blocked',
-          operation: 'preview',
-          code: 'connection-changed',
-          message: '同步连接已改变；请重新连接（connect）后再预览。',
-          connectionChanged: true,
-        });
-      }
+      const blocked = blockedResult('preview', error);
+      if (blocked) return blocked;
       throw error;
     }
     const result = await active.preview(options);
@@ -628,23 +672,64 @@ export async function createSyncCoordinator(input = {}) {
     return stamp(result);
   }
 
+  function blockedResult(operation, error) {
+    const { code, message } = describeError(error);
+    if (code === 'connection-changed') return stamp({ status: 'blocked', operation, code, message, connectionChanged: true });
+    if (['legacy-recovery-required', 'passphrase', 'base-revision-missing', 'base-revision-unreadable'].includes(code)) {
+      return stamp({ status: 'blocked', operation, code, message });
+    }
+    return null;
+  }
+
   async function guardMutation(operation, work) {
     try {
       return await work();
     } catch (error) {
-      const mapped = describeError(error);
-      if (mapped.code === 'connection-changed') {
-        return stamp({ status: 'blocked', operation, code: 'connection-changed', message: '同步连接已改变；请先 reconnect 后再继续。', connectionChanged: true });
-      }
-      if (mapped.code === 'passphrase') {
-        return stamp({ status: 'blocked', operation, code: 'passphrase', message: mapped.message });
-      }
+      const blocked = blockedResult(operation, error);
+      if (blocked) return blocked;
       throw error;
     }
   }
 
+  async function finishLegacyCleanup(result) {
+    if (!v2 || !['applied', 'noop'].includes(result.status) || result.syncProgress?.phase === 'first-import'
+      || result.transaction?.restartRequired === true || ['pending', 'unknown'].includes(result.transaction?.state)) return stamp(result);
+    try {
+      await withStateExclusive(stateStore, async () => {
+        const state = await currentState();
+        const proof = state.legacyCleanup;
+        if (proof?.status !== 'pending' || state.protocol !== SYNC_FORMAT_VERSION || state.settings.mode !== 'bidirectional'
+          || activeOperationState(state) || state.pending || (state.localTransaction && state.localTransaction.state !== 'confirmed')) return;
+        const sync = state.replicaSync;
+        if (sync?.connectionId !== state.connectionId || sync?.vaultId !== state.vaultId || sync?.deviceId !== state.deviceId
+          || ![proof.legacyRevision, proof.legacyHeadDigest, proof.publishedDigest].every((digest) => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest))
+          || typeof proof.probeId !== 'string' || !/^[a-f0-9-]{36}$/.test(proof.probeId)
+          || proof.adoptedRevision !== proof.publishedDigest || sync.appliedRevision !== proof.adoptedRevision
+          || sync.lastVerifiedSeal?.revision !== proof.publishedDigest || !Array.isArray(proof.adoptedCategories)
+          || proof.adoptedCategories.length === 0 || !proof.adoptedCategories.every((category) => sync.adopted[category] === proof.adoptedRevision)) return;
+        const ports = await resolvePorts(state);
+        if (connectionChange(state, ports) !== 'same' || !ports.cleanupLegacy) return;
+        const checkpoint = async (journal) => {
+          state.legacyCleanup = { ...proof, journal };
+          await stateStore.write(state);
+        };
+        const cleanup = await ports.cleanupLegacy(proof, checkpoint);
+        if (cleanup.status === 'completed' || cleanup.status === 'retained') {
+          const { journal, ...settled } = state.legacyCleanup;
+          await stateStore.write({ ...state, legacyCleanup: { ...settled, ...cleanup } });
+        }
+      });
+    } catch { /* Leave cleanup pending without changing the settled sync result. */ }
+    return stamp(result);
+  }
+
   async function apply(options = {}) {
-    return guardMutation('apply', () => getEngine().then((active) => active.apply(options)).then(stamp));
+    return guardMutation('apply', async () => {
+      const result = await (await getEngine()).apply(options);
+      if (options.confirmFirstPull === true || options.seed === true || result.plan?.firstJoin === true
+        || result.plan?.mode !== 'bidirectional') return stamp(result);
+      return finishLegacyCleanup(result);
+    });
   }
 
   async function follow(options = {}) {
@@ -668,7 +753,15 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function automaticTick(options = {}) {
-    return guardMutation('auto', () => getEngine().then((active) => active.automaticTick(options)).then(stamp));
+    return guardMutation('auto', async () => {
+      const result = await (await getEngine()).automaticTick(options);
+      if (options.mode === 'follow-server' || result.code != null) return stamp(result);
+      return finishLegacyCleanup(result);
+    });
+  }
+
+  async function observeLocal(options = {}) {
+    return guardMutation('observeLocal', () => getEngine().then((active) => active.observeLocal(options)).then(stamp));
   }
 
   async function undo(options = {}) {
@@ -696,7 +789,7 @@ export async function createSyncCoordinator(input = {}) {
   }
 
   async function recover(options = {}) {
-    return guardMutation('recover', () => getEngine().then((active) => active.recover(options)).then(stamp));
+    return guardMutation('recover', async () => finishLegacyCleanup(await (await getEngine({ recover: true })).recover(options)));
   }
 
   async function clearLastResult() {
@@ -725,6 +818,7 @@ export async function createSyncCoordinator(input = {}) {
     followOnce,
     automaticTick,
     autoSyncTick: automaticTick,
+    observeLocal,
     undo,
     resumeFollow,
     restore,

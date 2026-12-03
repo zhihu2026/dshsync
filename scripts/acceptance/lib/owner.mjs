@@ -1,3 +1,4 @@
+import { setTimeout as delayMs } from 'node:timers/promises'
 import { mintBrowserCookie } from './credentials.mjs'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -52,4 +53,21 @@ export function createOwnerClient({ instance, now = Date.now() }) {
 /** The plugin inventory is a shipped rc.5 owner RPC; using it proves the transport. */
 export async function readPluginInventory(client) {
   return client.callValue('pluginInventory/list')
+}
+
+export async function waitForProductStatus({ hostId, read, timeoutMs = 20_000, now = () => performance.now(), delay = delayMs }) {
+  const deadline = now() + timeoutMs
+  let error
+  do {
+    try {
+      return await read(Math.max(1, Math.min(3_000, Math.floor(deadline - now()))))
+    } catch (failure) {
+      const code = failure?.code ?? failure?.cause?.code ?? failure?.name
+      if (!['rpc/http-404', 'old-service-running', 'ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET', 'TimeoutError'].includes(code)) throw failure
+      error = failure
+    }
+    const remaining = deadline - now()
+    if (remaining > 0) await delay(Math.min(200, remaining))
+  } while (now() < deadline)
+  throw new Error(`${hostId} dshSync/status did not become ready (${error?.code ?? error?.cause?.code ?? error?.name})`, { cause: error })
 }

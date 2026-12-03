@@ -140,7 +140,7 @@ test('rejects a second exclusive lock and leaves the resource untouched', async 
 });
 
 test('rejects a stale preview even when size and second are unchanged', async (t) => {
-  const { server, dav } = await setup(t);
+  const { server, dav } = await setup(t, { clock: () => 1_800_000_000_000 });
   const baseline = Buffer.from('head-one');
   const sameLength = Buffer.from('head-two');
   assert.equal(baseline.length, sameLength.length);

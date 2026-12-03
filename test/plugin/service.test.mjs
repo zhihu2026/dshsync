@@ -34,7 +34,7 @@ test('preview is a silent read-only plan that never writes device settings', asy
   assert.equal(result.plan.revision, 'rev-1')
   assert.deepEqual(coordinator.calls[0], ['preview', {
     silent: true,
-    mode: 'follow-server',
+    mode: 'bidirectional',
     categories: ['plugin', 'instruction', 'skill'],
   }])
   assert.deepEqual(result.localOnly, [{ key: 'plugin-config:llm#apiKey', label: 'API key', reason: 'device-local-field' }])
@@ -118,7 +118,8 @@ test('apply forwards the preview revision, conflict choices and explicit seed, t
 })
 
 test('a follow-mode seed is refused before the coordinator and names the required mode', async () => {
-  const { service, coordinator } = await harness()
+  const { service, coordinator, settings } = await harness()
+  await settings.update({ mode: 'follow-server' })
   await assert.rejects(
     () => service.apply({ revision: 'rev-1', choices: [], seed: true }),
     (error) => error.code === 'DSHSYNC_SEED_REQUIRES_BIDIRECTIONAL'
@@ -147,6 +148,7 @@ test('follow preview carries the waiting fact; a new bidirectional preview allow
     },
   })
   const { service, settings } = await harness(coordinator)
+  await settings.update({ mode: 'follow-server' })
 
   const waiting = await service.preview({ silent: true })
   assert.equal(waiting.plan.status, 'noop')
@@ -213,6 +215,7 @@ test('pending and unknown application outcomes are not reported as success', asy
 
 test('follow persists the device-local interval and forwards it; 0 turns polling off', async () => {
   const { service, coordinator, settings } = await harness()
+  await settings.update({ mode: 'follow-server' })
   const followed = await service.follow({ enabled: true, intervalMinutes: 15 })
   assert.equal(followed.intervalMinutes, 15)
   assert.deepEqual(coordinator.calls[0], ['follow', { enabled: true, intervalMinutes: 15, mode: 'follow-server' }])
@@ -352,11 +355,15 @@ test('a sync-settings change requires a fresh preview before apply', async () =>
   )
 })
 
-test('the default preview sends follow-server mode and all three M6 categories', async () => {
+test('new connections default to two-way sync every three minutes with all three categories', async () => {
   const { service, coordinator } = await harness()
   await service.preview({ silent: true })
-  assert.equal(coordinator.calls[0][1].mode, 'follow-server')
+  assert.equal(coordinator.calls[0][1].mode, 'bidirectional')
   assert.deepEqual(coordinator.calls[0][1].categories, ['plugin', 'instruction', 'skill'])
+  const { settings } = await service.status()
+  assert.equal(settings.mode, 'bidirectional')
+  assert.equal(settings.follow, true)
+  assert.equal(settings.autoIntervalMinutes, 3)
 })
 
 test('an ordinary success with transaction:null persists across a settings reload', async () => {
@@ -500,7 +507,7 @@ test('a vault rebind clears cached ordinary and restore receipts and the preview
     },
     async connect(input) {
       this.calls.push(['connect', input])
-      return { vaultId: 'vault-2', deviceId: 'device-A', paired: true, devices: [] }
+      return { connected: true, formatVersion: 2, vaultId: 'vault-2', namespace: 'dshsync/v2/vault-2/', deviceId: 'device-A', paired: true, devices: [] }
     },
   })
   const { service, settings } = await harness(coordinator)
@@ -508,7 +515,8 @@ test('a vault rebind clears cached ordinary and restore receipts and the preview
   await service.apply({ revision: 'rev-1', choices: [], seed: false })
   await settings.recordLastRestore({ status: 'restored', restoreRevision: 'restore-before-rebind' })
   assert.equal(settings.get().undoRevision, 'undo-before-rebind')
-  await service.connect({})
+  const connected = await service.connect({})
+  assert.equal(connected.namespace, 'dshsync.seal')
   assert.equal(settings.get().undoRevision, null, 'a rebind drops the ordinary receipt cache')
   assert.equal(settings.get().lastRestore, null, 'a rebind drops the restore receipt cache')
   const status = await service.status()
@@ -548,4 +556,26 @@ test('every ordinary consuming action reports an invalid observation through one
   await service.preview({ silent: false })
   await service.recover()
   assert.equal((await service.status()).preview.valid, false, 'verified recovery consumption invalidates the observation')
+})
+
+test('follow persists device-local settings even when coordinator.follow is blocked or unconfigured', async () => {
+  const blocked = createFakeCoordinator({
+    async follow() { return { status: 'blocked', code: 'passphrase', message: '口令缺失' } },
+  })
+  const { service: s1, settings: st1 } = await harness(blocked)
+  const r1 = await s1.follow({ enabled: false, intervalMinutes: 15 })
+  assert.equal(r1.enabled, false)
+  assert.equal(r1.intervalMinutes, 15)
+  assert.equal(st1.get().follow, false)
+  assert.equal(st1.get().autoIntervalMinutes, 15)
+
+  const throwing = createFakeCoordinator({
+    async follow() { throw Object.assign(new Error('not configured'), { code: 'not-configured' }) },
+  })
+  const { service: s2, settings: st2 } = await harness(throwing)
+  const r2 = await s2.follow({ enabled: true, intervalMinutes: 30 })
+  assert.equal(r2.enabled, true)
+  assert.equal(r2.intervalMinutes, 30)
+  assert.equal(st2.get().follow, true)
+  assert.equal(st2.get().autoIntervalMinutes, 30)
 })

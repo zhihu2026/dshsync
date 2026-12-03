@@ -23,26 +23,19 @@ export function createRunRoot({ base = DEFAULT_BASE, clock = Date.now } = {}) {
   const root = realpathSync(mkdtempSync(join(base, PREFIX)))
   const runId = `${basename(root)}-${token}`
   const paths = {
-    homeA: join(root, 'instances', 'A', 'home'),
-    homeB: join(root, 'instances', 'B', 'home'),
-    agentsA: join(root, 'instances', 'A', 'agents'),
-    agentsB: join(root, 'instances', 'B', 'agents'),
-    userDataA: join(root, 'instances', 'A', 'user-data'),
-    userDataB: join(root, 'instances', 'B', 'user-data'),
-    workspaceA: join(root, 'instances', 'A', 'workspace'),
-    workspaceB: join(root, 'instances', 'B', 'workspace'),
-    cacheA: join(root, 'instances', 'A', 'cache'),
-    cacheB: join(root, 'instances', 'B', 'cache'),
-    logA: join(root, 'instances', 'A', 'desktop.log'),
-    logB: join(root, 'instances', 'B', 'desktop.log'),
     davData: join(root, 'dav', 'data'),
     davConfig: join(root, 'dav', 'config'),
     report: join(root, 'report.json'),
     markdown: join(root, 'report.md'),
   }
-  for (const key of ['instances', 'dav']) mkdirSync(join(root, key), { recursive: true, mode: 0o700 })
-  for (const key of ['homeA', 'homeB', 'agentsA', 'agentsB', 'userDataA', 'userDataB', 'workspaceA', 'workspaceB', 'cacheA', 'cacheB', 'davData', 'davConfig']) {
-    mkdirSync(paths[key], { recursive: true, mode: 0o700 })
+  const instanceDirectories = { home: 'home', agents: 'agents', userData: 'user-data', workspace: 'workspace', cache: 'cache' }
+  for (const id of ['A', 'B', 'C']) {
+    const instanceRoot = join(root, 'instances', id)
+    for (const [key, name] of Object.entries(instanceDirectories)) paths[key + id] = join(instanceRoot, name)
+    paths['log' + id] = join(instanceRoot, 'desktop.log')
+  }
+  for (const [key, path] of Object.entries(paths)) {
+    if (!['report', 'markdown'].includes(key) && !key.startsWith('log')) mkdirSync(path, { recursive: true, mode: 0o700 })
   }
   return { root, runId, namespace: namespaceForRun(runId), paths }
 }

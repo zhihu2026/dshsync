@@ -24,14 +24,15 @@ function methodOf(name) {
   return method
 }
 
-test('every Remote method is a default-free signature rc.5 SRC reflection accepts', () => {
-  assert.equal(REMOTE_ENDPOINTS.length, 29)
+test('every Remote method exposes the exact default-free signature rc.5 SRC reflection accepts', () => {
+  assert.equal(REMOTE_ENDPOINTS.length, 31)
+  const withoutInput = new Set([
+    'status', 'devices', 'forgetPassphrase', 'forgetWebDav', 'clearLastResult',
+    'recover', 'backupStatus', 'backupForgetPassphrase', 'backupNow',
+  ])
   for (const name of REMOTE_ENDPOINTS) {
-    const parameters = parameterList(methodOf(name))
-    assert.equal(parameters.includes('='), false, `${name} must not declare a default parameter (rc.5 rejects defaults)`)
-    if (name !== 'status' && name !== 'devices' && name !== 'forgetPassphrase' && name !== 'forgetWebDav' && name !== 'clearLastResult' && name !== 'recover' && name !== 'backupStatus' && name !== 'backupForgetPassphrase' && name !== 'backupNow' && name !== 'backupList') {
-      assert.ok(parameters.trim().length > 0, `${name} must declare its named input parameter`)
-    }
+    const parameters = parameterList(methodOf(name)).trim()
+    assert.equal(parameters, withoutInput.has(name) ? '' : 'input', `${name} must match the client RPC argument name and arity`)
   }
 })
 
@@ -39,6 +40,6 @@ test('every Remote method enforces the owner check before its body', () => {
   for (const name of REMOTE_ENDPOINTS) {
     const source = methodOf(name).toString()
     const body = source.slice(source.indexOf('{') + 1)
-    assert.match(body, /this\.owner\(\)/, `${name} must call this.owner() first`)
+    assert.match(body, /^\s*this\.owner\(\)/u, `${name} must call this.owner() first`)
   }
 })

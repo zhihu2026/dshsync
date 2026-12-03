@@ -101,7 +101,7 @@ function harness({ status = baseStatus(), previewResults = [preview()], previewE
   return { controller, calls }
 }
 
-test('a new preview generation invalidates conflict choices, seed and repair consent', async () => {
+test('a new preview generation invalidates conflict choices and repair consent', async () => {
   const previewTwo = preview({
     revision: 'rev-2',
     conflicts: [{ key: 'plugin:beta', kind: 'plugin', reason: 'same-item', choices: ['local', 'remote', 'delete'] }],
@@ -110,13 +110,11 @@ test('a new preview generation invalidates conflict choices, seed and repair con
   const { controller, calls } = harness({ previewResults: [preview(), previewTwo] })
   await controller.load()
   controller.selectConflict('plugin:beta', 'delete')
-  controller.setSeed(true)
   controller.setRepairConfirmed(true)
 
   await controller.preview()
   const snapshot = controller.getSnapshot()
   assert.deepEqual(snapshot.conflicts, {}, 'old conflict choices must not survive a new revision')
-  assert.equal(snapshot.seed, false, 'old seed confirmation must not survive a new revision')
   assert.equal(snapshot.repairConfirmed, false, 'old repair consent must not survive a new generation')
 
   calls.length = 0
@@ -160,15 +158,14 @@ test('restore requires a preview observation, not a status-level tag', async () 
 
 test('a changed vault identifier invalidates destructive consent even when base/user/revision repeat', async () => {
   const first = baseStatus()
-  const second = baseStatus({ secrets: { ...first.secrets, webdav: { ...first.secrets.webdav, vaultId: 'team-alpha', namespace: 'dshsync/v1/team-alpha/' } } })
+  const second = baseStatus({ secrets: { ...first.secrets, webdav: { ...first.secrets.webdav, vaultId: 'team-alpha', namespace: 'dshsync.seal' } } })
   let current = first
   const { controller, calls } = harness({ status: () => current })
   await controller.load()
   controller.selectConflict('plugin:beta', 'remote')
-  controller.setSeed(true)
   current = second
   await controller.refreshStatus()
-  assert.deepEqual(controller.getSnapshot().conflicts, {}, 'a vault change invalidates choices')
+  assert.equal(controller.getSnapshot().preview, null, 'a vault change disarms the previous preview')
   calls.length = 0
   await controller.apply()
   assert.equal(calls.some(([method]) => method === 'apply'), false)
@@ -183,12 +180,10 @@ test('a changed connection invalidates destructive consent even when the plan re
   const { controller, calls } = harness({ status: () => current })
   await controller.load()
   controller.selectConflict('plugin:beta', 'remote')
-  controller.setSeed(true)
 
   current = second
   await controller.refreshStatus()
-  assert.deepEqual(controller.getSnapshot().conflicts, {}, 'connection/device change invalidates choices')
-  assert.equal(controller.getSnapshot().seed, false)
+  assert.equal(controller.getSnapshot().preview, null, 'a connection/device change disarms the previous preview')
 
   calls.length = 0
   await controller.apply()

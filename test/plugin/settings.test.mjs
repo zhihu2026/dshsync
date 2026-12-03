@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   AUTO_INTERVALS,
@@ -9,19 +9,40 @@ import {
   createLocalSettings,
   SettingsError,
 } from '../../src/plugin/settings.mjs'
+import { normalizeSettings } from '../../src/sync/settings.mjs'
 import { tempDir } from './helpers.mjs'
 
-test('device-local defaults follow the server every 3 minutes with all categories on', async () => {
+test('new Desktop settings default to two-way every three minutes', async () => {
   const dir = await tempDir()
   const settings = createLocalSettings({ file: join(dir, 'settings.json') })
   await settings.load()
-  assert.equal(DEFAULT_SETTINGS.mode, 'follow-server')
-  assert.equal(DEFAULT_SETTINGS.follow, true)
-  assert.equal(DEFAULT_SETTINGS.autoIntervalMinutes, 3)
-  assert.deepEqual(DEFAULT_SETTINGS.categories, { plugins: true, instructions: true, skills: true })
-  assert.deepEqual(settings.get(), DEFAULT_SETTINGS)
+  const loaded = settings.get()
+  assert.equal(loaded.mode, 'bidirectional')
+  assert.equal(loaded.follow, true)
+  assert.equal(loaded.autoIntervalMinutes, 3)
+  assert.deepEqual(loaded.categories, { plugins: true, instructions: true, skills: true })
+  assert.deepEqual(loaded, DEFAULT_SETTINGS)
   assert.deepEqual(AUTO_INTERVALS, [0, 3, 15, 30, 60])
   assert.deepEqual(CATEGORIES, ['plugins', 'instructions', 'skills'])
+})
+
+test('the coordinator defaults to two-way every three minutes', () => {
+  assert.deepEqual(normalizeSettings(), {
+    mode: 'bidirectional', follow: true, intervalMinutes: 3, categories: ['instruction', 'plugin', 'skill'],
+  })
+})
+
+test('stored receive-only mode and disabled automatic sync survive loading', async () => {
+  const file = join(await tempDir(), 'settings.json')
+  await writeFile(file, JSON.stringify({ version: 1, mode: 'follow-server', follow: false, autoIntervalMinutes: 0 }))
+  const settings = createLocalSettings({ file })
+  const loaded = await settings.load()
+  assert.equal(loaded.mode, 'follow-server')
+  assert.equal(loaded.follow, false)
+  assert.equal(loaded.autoIntervalMinutes, 0)
+  assert.deepEqual(normalizeSettings({ mode: 'follow-server', follow: false, intervalMinutes: 15 }), {
+    mode: 'follow-server', follow: false, intervalMinutes: 15, categories: ['instruction', 'plugin', 'skill'],
+  })
 })
 
 test('settings persist atomically with owner-only permissions and survive reload', async () => {

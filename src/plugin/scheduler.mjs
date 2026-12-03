@@ -1,10 +1,7 @@
 /**
- * Device-local follow-server poll scheduler.
- *
- * M7 owns the user-visible interval (§ automatic interval 0/3/15/30/60); the
- * coordinator owns one pull-only poll (`followOnce`). This timer only decides
- * when to ask for that poll — it never performs sync work itself, never
- * publishes, and stops when the interval is off or the plugin unloads.
+ * Schedule one coordinator tick per configured interval. The coordinator reads
+ * the sync mode for each tick. A disabled interval or plugin disposal stops
+ * future ticks.
  * @module dshsync/plugin/scheduler
  */
 

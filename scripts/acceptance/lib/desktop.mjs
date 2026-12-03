@@ -29,11 +29,19 @@ export function assertPathsWithinRun({ run, paths }) {
 export function preseedWorkspace(instance) {
   const storages = join(instance.home, 'storages')
   mkdirSync(storages, { recursive: true, mode: 0o700 })
-  writeFileSync(join(storages, 'workspace.json'), JSON.stringify({
-    unit: { name: 'workspace', version: 2 },
-    global: { initialized: true, workspaceIds: ['ws-acceptance'], archivedSessionIds: [], pinnedSessionIds: [] },
-    tables: { workspaces: { 'ws-acceptance': { path: instance.workspace, title: 'acceptance-workspace', sessionIds: [] } } },
-  }, null, 2), { mode: 0o600 })
+  const storage = join(storages, 'workspace.json')
+  const timestamp = new Date().toISOString()
+  try {
+    writeFileSync(storage, JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, workspaceIds: ['ws-acceptance'], archivedSessionIds: [], pinnedSessionIds: [] },
+      tables: { workspaces: { 'ws-acceptance': {
+        path: instance.workspace, title: 'acceptance-workspace', sessionIds: [], createdAt: timestamp, updatedAt: timestamp,
+      } } },
+    }, null, 2), { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+  }
 }
 
 /** Describe one isolated Desktop instance; nothing here refers to the installed user profile. */
@@ -59,6 +67,9 @@ export function createInstance({ run, id, appPath = DEFAULT_APP }) {
 
 /** Start one instance as a direct binary launch so DSH_* environment reaches it. */
 export function launchInstance(instance) {
+  instance.hostPid = undefined
+  instance.hostPort = undefined
+  instance.credentialsSecret = undefined
   preseedWorkspace(instance)
   const logFd = openSync(instance.log, 'a', 0o600)
   const child = spawn(instance.binary, [
@@ -78,6 +89,7 @@ export function launchInstance(instance) {
   })
   closeSync(logFd)
   child.unref()
+  instance.stopped = false
   instance.mainPid = child.pid
   return instance
 }
@@ -139,6 +151,7 @@ function processAlive(pid) {
 
 /** Stop one instance (host first, then the shell) and remove its singleton lock residue. */
 export async function stopInstance(instance, { timeoutMs = 15_000 } = {}) {
+  if (instance.stopped === true) return instance
   for (const pid of [instance.hostPid, instance.mainPid]) {
     if (pid === undefined) continue
     try { process.kill(pid, 'SIGTERM') } catch { /* already gone */ }
@@ -195,12 +208,12 @@ export function assertDesktopIsolation(instances, { withinRoot } = {}) {
   return problems
 }
 
-/** Launch both instances, wait for both, and return them ready for assertions. */
-export async function launchIsolatedDesktops({ run, timeoutMs = 180_000, appPaths = [], makeInstance = createInstance, launch = launchInstance, wait = waitReady, stop = stopIsolatedDesktops } = {}) {
-  const instances = [
-    makeInstance({ run, id: 'A', appPath: appPaths[0] ?? DEFAULT_APP }),
-    makeInstance({ run, id: 'B', appPath: appPaths[1] ?? DEFAULT_APP }),
-  ]
+/** Launch isolated instances and return them after all Hosts answer. */
+export async function launchIsolatedDesktops({ run, timeoutMs = 180_000, ids = ['A', 'B'], appPaths = [], makeInstance = createInstance, launch = launchInstance, wait = waitReady, stop = stopIsolatedDesktops } = {}) {
+  if (ids.length < 2 || new Set(ids).size !== ids.length || ids.some(id => !['A', 'B', 'C'].includes(id))) {
+    throw new Error('isolated Desktop IDs must be distinct members of A, B, C')
+  }
+  const instances = ids.map((id, index) => makeInstance({ run, id, appPath: appPaths[index] ?? DEFAULT_APP }))
   try {
     for (const instance of instances) launch(instance)
     await Promise.all(instances.map(instance => wait(instance, { timeoutMs })))

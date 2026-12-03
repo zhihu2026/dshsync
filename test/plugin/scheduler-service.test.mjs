@@ -75,17 +75,26 @@ test('undo history survives noop polls and blocked undo, clears only on confirme
 })
 
 test('resumeFollow is a field-level Remote action and forwards key(s)', async () => {
-  assert.equal(REMOTE_ENDPOINTS.length, 29)
+  assert.equal(REMOTE_ENDPOINTS.length, 31)
   assert.ok(REMOTE_ENDPOINTS.includes('resumeFollow'))
-  const coordinator = automaticCoordinator({ async resumeFollow(input) { return { status: 'noop', released: input.keys ?? [input.key], code: 'resume-follow-queued' } } })
+  const coordinator = automaticCoordinator({ async resumeFollow(input) {
+    this.calls.push(['resumeFollow', input])
+    return { status: 'noop', released: input.keys ?? [input.key], code: 'resume-follow-queued' }
+  } })
   const { service } = await harness(coordinator)
   const result = await service.resumeFollow({ key: 'plugin-config:alpha#theme' })
   assert.equal(result.status, 'noop')
   assert.deepEqual(result.released, ['plugin-config:alpha#theme'])
+  const keys = ['plugin-config:alpha#theme', 'plugin-config:alpha#layout']
+  assert.deepEqual((await service.resumeFollow({ keys })).released, keys)
   await assert.rejects(
     () => service.resumeFollow({ key: '' }),
     (error) => error.code === 'DSHSYNC_INVALID_INPUT',
   )
+  assert.deepEqual(coordinator.calls, [
+    ['resumeFollow', { key: 'plugin-config:alpha#theme' }],
+    ['resumeFollow', { keys }],
+  ])
 })
 
 test('a coordinator status failure degrades the status DTO instead of failing the RPC', async () => {

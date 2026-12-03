@@ -17,6 +17,7 @@ import {
 import {
   assertCapturedSnapshotShape,
   assertDshVersion,
+  BACKUP_COVERAGE_VERSION,
   DESKTOP_PROFILE,
   inspectSnapshotMetadata,
   SOURCE_OS,
@@ -170,9 +171,13 @@ export async function createLocalBackupService(options = {}) {
   async function capturePortable(captureOptions) {
     const sanitized = sanitizeCaptureOptions(captureOptions, dshVersion);
     const captured = await captureSnapshot(sanitized);
-    const snapshot = serializeCapturedOmissions(captured);
+    const snapshot = { ...serializeCapturedOmissions(captured), backupCoverage: BACKUP_COVERAGE_VERSION };
     assertCapturedSnapshotShape(snapshot, { dshVersion });
     const entries = snapshotEntries(snapshot);
+    const [manifestEntry] = entries;
+    const manifest = JSON.parse(manifestEntry.data.toString('utf8'));
+    manifest.backupCoverage = snapshot.backupCoverage;
+    manifestEntry.data = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     const metadata = inspectSnapshotMetadata(snapshot, entries);
     if (!metadata.ok) {
       throw new BackupError('INVALID_SNAPSHOT', `captured snapshot metadata is invalid: ${metadata.reason}`, {

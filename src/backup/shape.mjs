@@ -1,6 +1,7 @@
 import { BackupError } from './errors.mjs';
 
 export const SNAPSHOT_SCHEMA = 'dshsync/snapshot@1';
+export const BACKUP_COVERAGE_VERSION = 1;
 export const DSH_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 export const DSH_VERSION_MAX_BYTES = 64;
 export const DESKTOP_PROFILE = 'desktop';
@@ -58,6 +59,10 @@ function boundedString(value, maxBytes) {
  * manifest; a present stats block must agree with those derived values.
  */
 export function inspectSnapshotMetadata(snapshot, entries) {
+  const coverage = snapshot.backupCoverage;
+  if (coverage !== undefined && coverage !== BACKUP_COVERAGE_VERSION) {
+    return { ok: false, reason: 'backup-coverage-version' };
+  }
   if (!Array.isArray(snapshot.omissions) || snapshot.omissions.length > MAX_SNAPSHOT_OMISSIONS) {
     return { ok: false, reason: 'omissions-bounds' };
   }
@@ -74,6 +79,10 @@ export function inspectSnapshotMetadata(snapshot, entries) {
     }
     if (omission.path !== undefined && !boundedString(omission.path, MAX_OMISSION_PATH)) {
       return { ok: false, reason: 'omission-path' };
+    }
+    if (coverage !== undefined && omission.reason === 'work-limit'
+      && (omission.category !== 'global' || omission.scope !== '$' || Object.hasOwn(omission, 'path'))) {
+      return { ok: false, reason: 'work-limit-scope' };
     }
   }
 

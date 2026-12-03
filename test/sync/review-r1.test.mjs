@@ -696,6 +696,7 @@ test('the real facade preserves a preview across an unchanged settings mirror an
   const initial = createInitialState({ deviceId: DEVICE_B });
   initial.vaultId = world.vaultId;
   initial.pairedDeviceIds = [DEVICE_A, DEVICE_B];
+  initial.settings.mode = 'follow-server';
   await stateStore.write(initial);
   const preview = await coordinator.preview({});
   assert.equal(preview.status, 'ready', JSON.stringify(preview));
@@ -1144,7 +1145,7 @@ test('an approval source-root change invalidates the preview proof even when byt
   assert.equal(stale.code, 'coverage-changed');
 });
 
-test('connect initializes the WebDAV namespace on an empty server before verifying it', { skip: SKIP }, async (t) => {
+test('connect observes an empty fixed v2 backup without writing WebDAV', { skip: SKIP }, async (t) => {
   const world = await setupWorld(t);
   await bootstrap(world);
   const port = world.server.port;
@@ -1158,11 +1159,14 @@ test('connect initializes the WebDAV namespace on an empty server before verifyi
     settings: { get: async () => ({ mode: 'follow-server', follow: true, intervalMinutes: 3 }), update: async () => {} },
     secrets: { passphrase: async () => world.passphrase, webdav: async () => ({ baseUrl: `http://127.0.0.1:${port}/`, username: 'u', password: 'p', vaultId: 'default' }) },
   });
-  const result = await coordinator.connect({ pairWith: [DEVICE_A] });
+  const before = world.server.requests.length;
+  const result = await coordinator.connect();
   assert.equal(result.vaultId, 'default');
-  assert.equal(world.server.collections.has('/dshsync/v1/default/'), true, 'connect must initialize the server namespace');
-  assert.equal(result.paired, false);
-  assert.equal(typeof result.devices.length, 'number');
+  assert.equal(result.formatVersion, 2);
+  assert.equal(result.namespace, 'dshsync.seal');
+  const requests = world.server.requests.slice(before);
+  assert.ok(requests.some(({ method, path }) => method === 'GET' && path === '/dshsync.seal'));
+  assert.ok(requests.every(({ method }) => ['GET', 'OPTIONS', 'PROPFIND'].includes(method)));
   const nullGeneration = await coordinator.preview({ expectedHeadGeneration: null });
   assert.deepEqual({ status: nullGeneration.status, code: nullGeneration.code }, { status: 'blocked', code: 'invalid-request' });
 });

@@ -1,9 +1,16 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, open } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { replaceFileDurable } from '../backup/atomic.mjs';
 import { inspectSealHeader, SealError } from './seal.mjs';
+import { createLatestStore, BACKUP_PATH } from './latest-store.mjs';
 import {
   DavLockError,
   acquireExclusiveLock,
   createIfAbsent,
+  davConditionalHeader,
   probeLockWrites,
   readUnderLock,
   releaseLock,
@@ -13,7 +20,6 @@ import {
 const VAULT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
 const REVISION_ID_PATTERN = /^[a-f0-9]{64}$/;
-const HEAD_FORMAT = 'dshsync.head/1';
 const HEAD_KEYS = Object.freeze(['format', 'generation', 'revision', 'parent', 'deviceId', 'createdAt']);
 const GENERATION_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -24,6 +30,9 @@ const WRITE_STRATEGIES = Object.freeze(['auto', 'etag', 'lock']);
 const REVISION_TOKEN_PATTERN = /^(?:etag|digest):/;
 const DEFAULT_LOCK_TIMEOUT_SECONDS = 120;
 const DEFAULT_REFRESH_LEAD_MS = 30000;
+const MAX_PROBE_RECORDS = 32;
+const MAX_PROBE_STATE_BYTES = 32 * 1024;
+const PROBE_PATH = /^\/\.dshsync-probe-[a-f0-9-]{36}(?:\.(?:probe|create)|-(?:[a-f0-9]{8}-[a-f0-9]{3}-(?:lock|create|missing|guard)|seed-lock)\.dav)$/u;
 const PROPFIND_BODY = Buffer.from(
   '<?xml version="1.0" encoding="utf-8"?>'
   + '<D:propfind xmlns:D="DAV:"><D:prop>'
@@ -61,6 +70,7 @@ function encodePathSegments(path) {
   if (typeof path !== 'string' || !path.startsWith('/')) {
     throw new DavError('INVALID_PATH', 'WebDAV path must be a string starting with /');
   }
+  if (path === '/') return '/';
   const trailingSlash = path.length > 1 && path.endsWith('/');
   const segments = path.split('/').slice(1);
   if (trailingSlash && segments.at(-1) === '') segments.pop();
@@ -466,7 +476,7 @@ function canonicalHref(rawHref, context = {}) {
   return canonical;
 }
 
-function parseMultiStatus(xml, context = {}) {
+export function parseMultiStatus(xml, context = {}) {
   const document = parseXmlTree(xml);
   const root = document.children.find((node) => node.local === 'multistatus' && node.ns === 'DAV:');
   if (!root) throw malformedDiscovery('DAV multistatus root was not found');
@@ -726,11 +736,11 @@ export function createWebDavTransport(options = {}) {
   };
 }
 
-function validateHeadValue(value) {
+export function validateHeadValue(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return 'not-an-object';
   }
-  if (typeof value.format !== 'string' || value.format !== HEAD_FORMAT) {
+  if (value.format !== 'dshsync.head/1') {
     return 'unsupported-format';
   }
   const keys = Object.keys(value);
@@ -804,6 +814,10 @@ export function createVaultStore(options = {}) {
   if (!transport || typeof transport.request !== 'function') {
     throw new VaultError('INVALID_OPTION', 'a WebDAV transport is required');
   }
+  const formatVersion = options.formatVersion === undefined ? 1 : options.formatVersion;
+  if (formatVersion !== 1 && formatVersion !== 2) {
+    throw new VaultError('INVALID_OPTION', 'formatVersion must be 1 or 2');
+  }
   const vaultId = validateVaultId(options.vaultId);
   const deviceId = options.deviceId === undefined || options.deviceId === null
     ? null
@@ -852,9 +866,10 @@ export function createVaultStore(options = {}) {
     }
   }
 
-  const namespace = `dshsync/v1/${vaultId}`;
+  const singleFile = formatVersion === 2;
+  const namespace = singleFile ? BACKUP_PATH : `dshsync/v1/${vaultId}`;
   const base = `/${namespace}`;
-  const paths = Object.freeze({
+  const paths = Object.freeze(singleFile ? { root: '/', backup: base, head: base } : {
     root: `${base}/`,
     head: `${base}/snapshots/head.json`,
     snapshots: `${base}/snapshots/`,
@@ -865,10 +880,10 @@ export function createVaultStore(options = {}) {
     quarantineRevisions: `${base}/quarantine/revisions/`,
     probe: `${base}/_probe/`,
   });
-  const namespaceDirectories = [
+  const namespaceDirectories = singleFile ? [] : [
     '/dshsync/',
     '/dshsync/v1/',
-    `${base}/`,
+    paths.root,
     paths.snapshots,
     paths.revisions,
     paths.history,
@@ -887,6 +902,13 @@ export function createVaultStore(options = {}) {
   }
 
   async function ensureNamespace() {
+    if (singleFile) {
+      const connection = await verifyConnection();
+      if (!connection.ok || !connection.namespaceReady) {
+        throw new DavError(connection.error?.code ?? 'NOT_FOUND', 'the configured WebDAV backup collection is unavailable');
+      }
+      return;
+    }
     for (const directory of namespaceDirectories) {
       const response = await transport.mkcol(directory);
       if (isSuccess(response.status) || response.status === 405) continue;
@@ -895,7 +917,8 @@ export function createVaultStore(options = {}) {
   }
 
   async function readRaw(path, readOptions = {}) {
-    const response = await transport.get(path);
+    const response = await transport.get(path, readOptions.maxResponseBytes === undefined
+      ? undefined : { maxResponseBytes: readOptions.maxResponseBytes });
     if (response.status === 404) return null;
     await requireSuccess(response, 'GET', path);
     if (response.status !== 200 || response.headers.get('content-range') !== null) {
@@ -912,7 +935,7 @@ export function createVaultStore(options = {}) {
       : null;
     const strong = isStrongEtag(rawEtag);
     const weak = typeof rawEtag === 'string' && rawEtag.startsWith('W/');
-    if (!strong && writeState?.strategy === 'etag') {
+    if (!strong && writeState?.strategy === 'etag' && readOptions.allowWeakForRead !== true) {
       throw new DavError('MISSING_ETAG', `server did not expose a strong ETag on the same GET for ${path}`, {
         path,
         etag: rawEtag,
@@ -1057,6 +1080,7 @@ export function createVaultStore(options = {}) {
 
   async function selectWriteStrategy() {
     if (writeState !== null) {
+      if (singleFile) await cleanupProbeResidue();
       return { strategy: writeState.strategy, capability: writeState.capability, reasons: [] };
     }
     if (writeSelection === null) {
@@ -1084,10 +1108,12 @@ export function createVaultStore(options = {}) {
         if (requestedStrategy === 'auto' && etagCapability.conditionalWrites) {
           return { strategy: 'etag', capability: etagCapability, reasons: [] };
         }
-        const lockCapability = await probeLockWrites(transport, {
-          probePrefix: paths.probe,
-          origin: transport.origin,
-        });
+        let lockCapability = singleFile
+          ? await withLatestProbe(probeLatestLockWrites)
+          : await probeLockWrites(transport, { probePrefix: paths.probe, origin: transport.origin });
+        if (singleFile && !lockCapability.supported && lockCapability.interrupted) {
+          lockCapability = await withLatestProbe(probeLatestLockWrites);
+        }
         if (lockCapability.supported) {
           return { strategy: 'lock', capability: lockCapability, reasons: [] };
         }
@@ -1172,16 +1198,80 @@ export function createVaultStore(options = {}) {
         digest: result.digest,
         revisionToken: `digest:${result.digest}`,
         reason: 'representation-collision',
+        ...(result.httpStatus === undefined ? {} : { httpStatus: result.httpStatus }),
       };
     }
+    if (result.status === 'precondition-failed') return result;
     if (result.status === 'denied' || result.status === 'failed') {
       throw davStatusError({ status: result.httpStatus }, 'PUT', path);
     }
-    return { status: 'unknown', reason: result.reason ?? 'write-outcome-unknown' };
+    return { status: 'unknown', reason: result.reason ?? 'write-outcome-unknown',
+      ...(result.httpStatus === undefined ? {} : { httpStatus: result.httpStatus }) };
+  }
+
+  async function requestWithUnlockRetry(method, path, options) {
+    if (method === 'UNLOCK') {
+      for (const wait of [25, 75]) {
+        try {
+          const response = await transport.request(method, path, options);
+          if (!isAmbiguousStatus(response.status)) return response;
+        } catch (error) {
+          if (!isAmbiguousError(error)) throw error;
+        }
+        await delay(wait);
+      }
+    }
+    return transport.request(method, path, options);
+  }
+
+  const lockWriteTransport = singleFile ? {
+    origin: transport.origin,
+    urlFor: (path) => transport.urlFor(path),
+    request: requestWithUnlockRetry,
+  } : transport;
+
+  function createUnderSeedLock(dav, path, body, lock) {
+    const conditional = davConditionalHeader(lock, dav.urlFor(path));
+    return createIfAbsent({
+      request(method, target, options) {
+        if (method !== 'PUT') return dav.request(method, target, options);
+        if (lock.remainingMs <= 0) throw new DavError('LOCK_EXPIRED', 'the creation lock expired before PUT');
+        return dav.request(method, target, { ...options, headers: { ...options.headers, If: conditional } });
+      },
+    }, path, body);
+  }
+
+  async function putLatestWithSeedLock(path, body) {
+    const acquired = await acquireExclusiveLock(lockWriteTransport, path, { timeoutSeconds: lockTimeoutSeconds, origin: transport.origin });
+    if (acquired.status === 'denied' || acquired.status === 'failed') {
+      throw davStatusError({ status: acquired.httpStatus }, 'LOCK', path);
+    }
+    if (acquired.status !== 'held') {
+      return { status: 'precondition-failed', reason: acquired.reason ?? `seed-lock-${acquired.status}` };
+    }
+    const { lock } = acquired;
+    let result;
+    try {
+      if (lock.lockNullCreated) return { status: 'unknown', reason: 'lock-null-created' };
+      const observed = await readUnderLock(transport, path);
+      if (observed.status === 'read') return { status: 'precondition-failed', reason: 'already-present' };
+      if (observed.status !== 'missing') return { status: 'unknown', reason: observed.reason ?? `seed-read-${observed.status}` };
+      const created = await createUnderSeedLock(transport, path, body, lock);
+      result = created.status === 'failed' && created.httpStatus === 423
+        ? { status: 'precondition-failed', reason: 'locked-by-other' }
+        : lockResult(created, path, body);
+      return result;
+    } finally {
+      const released = await releaseLock(lock);
+      if (result && released.status !== 'released' && released.status !== 'not-held') {
+        result.lockRelease = released.status;
+      }
+    }
   }
 
   async function putWithLock(path, body, expectation = {}) {
     if (expectation.create === true) {
+      if (singleFile && writeState.capability.seedLock) return putLatestWithSeedLock(path, body);
       const result = await createIfAbsent(transport, path, body);
       return lockResult(result, path, body);
     }
@@ -1199,7 +1289,7 @@ export function createVaultStore(options = {}) {
     if (pre.status !== 'read') {
       return { status: 'unknown', reason: pre.reason ?? `pre-read-${pre.status}` };
     }
-    const acquired = await acquireExclusiveLock(transport, path, {
+    const acquired = await acquireExclusiveLock(lockWriteTransport, path, {
       timeoutSeconds: lockTimeoutSeconds,
       origin: transport.origin,
       ifMatchExists: true,
@@ -1213,7 +1303,7 @@ export function createVaultStore(options = {}) {
       }
       if (acquired.status === 'unknown') {
         return {
-          status: 'unknown',
+          status: singleFile ? 'precondition-failed' : 'unknown',
           reason: acquired.reason ?? 'lock-outcome-unknown',
           ...(acquired.httpStatus !== undefined ? { httpStatus: acquired.httpStatus } : {}),
           ...(acquired.cleanup !== undefined ? { lockCleanup: acquired.cleanup } : {}),
@@ -1452,13 +1542,31 @@ export function createVaultStore(options = {}) {
     return result;
   }
 
+  async function missingHeadState() {
+    const [snapshots, history, revisions] = await Promise.all([
+      listCollection(paths.snapshots, { requireCollection: true }),
+      listCollection(paths.history, { requireCollection: true }),
+      listCollection(paths.revisions, { requireCollection: true }),
+    ]);
+    if (history.length > 1 || snapshots.some(({ href }) => href.endsWith('/head.json'))) return 'missing-head';
+    return revisions.length > 1 ? 'initializing' : 'empty';
+  }
+
   async function readHead(readOptions = {}) {
-    const raw = await readRaw(paths.head, readOptions);
+    const inspectMissing = readOptions.inspectMissing === true;
+    const options = inspectMissing ? { ...readOptions, allowMissingEtag: true } : readOptions;
+    const describeSpace = (spaceState) => inspectMissing ? { spaceState, empty: spaceState === 'empty' } : {};
+    let raw = await readRaw(paths.head, options);
     if (raw === null) {
-      return { head: null, etag: null, token: null, revisionToken: null, raw: null, invalid: null };
+      const spaceState = inspectMissing ? await missingHeadState() : 'empty';
+      if (spaceState !== 'empty') raw = await readRaw(paths.head, options);
+      if (raw === null) {
+        return { head: null, etag: null, token: null, revisionToken: null, raw: null, invalid: null, ...describeSpace(spaceState) };
+      }
     }
     if (raw.bytes.length > MAX_HEAD_BYTES) {
       return {
+        ...describeSpace('invalid'),
         head: null,
         etag: raw.etag,
         token: raw.token,
@@ -1479,6 +1587,7 @@ export function createVaultStore(options = {}) {
       parsed = JSON.parse(raw.bytes.toString('utf8'));
     } catch {
       return {
+        ...describeSpace('invalid'),
         head: null,
         etag: raw.etag,
         token: raw.token,
@@ -1497,6 +1606,7 @@ export function createVaultStore(options = {}) {
     const reason = validateHeadValue(parsed);
     if (reason !== null) {
       return {
+        ...describeSpace('invalid'),
         head: null,
         etag: raw.etag,
         token: raw.token,
@@ -1513,6 +1623,7 @@ export function createVaultStore(options = {}) {
       };
     }
     return {
+      ...describeSpace('ready'),
       head: parsed,
       etag: raw.etag,
       token: raw.token,
@@ -1523,7 +1634,7 @@ export function createVaultStore(options = {}) {
     };
   }
 
-  async function listCollection(path) {
+  async function listCollection(path, { requireCollection = false } = {}) {
     let response;
     try {
       response = await transport.propfind(path, '1', { maxResponseBytes: maxDiscoveryBytes });
@@ -1541,10 +1652,15 @@ export function createVaultStore(options = {}) {
     await requireSuccess(response, 'PROPFIND', path);
     const basePrefix = transport.basePath === '/' ? '' : transport.basePath.replace(/\/$/, '');
     const expectedPath = canonicalPathname(`${basePrefix}${path}`);
-    return parseMultiStatus(response.bytes.toString('utf8'), {
+    const entries = parseMultiStatus(response.bytes.toString('utf8'), {
       origin: transport.origin,
       expectedPath,
     });
+    if (requireCollection && (response.status !== 207
+      || !entries.some((entry) => entry.href === expectedPath && entry.collection))) {
+      throw new VaultError('DAV_DISCOVERY_INVALID', 'DAV response does not prove the requested collection', { path });
+    }
+    return entries;
   }
 
   async function listRevisions() {
@@ -1805,9 +1921,284 @@ export function createVaultStore(options = {}) {
     return result;
   }
 
+  const memoryProbes = new Map();
+  let probeTail = Promise.resolve();
+
+  async function withProbeJournal(work) {
+    const directory = options.probeStateDir;
+    if (directory === undefined) {
+      const result = probeTail.then(() => work(memoryProbes, async () => {}));
+      probeTail = result.catch(() => {});
+      return result;
+    }
+    if (typeof directory !== 'string' || directory.length === 0
+      || process.platform !== 'darwin' || typeof transport.urlFor !== 'function') {
+      throw new VaultError('PROBE_STATE_UNAVAILABLE', 'durable probe cleanup requires local macOS state and a bound DAV collection');
+    }
+    const binding = sha256Hex(Buffer.from(transport.urlFor('/')));
+    const base = resolve(directory, `dav-probes-${binding}`);
+    const state = `${base}.json`;
+    const privateFile = async (handle) => {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o077) !== 0 || info.uid !== process.getuid()) {
+        throw new VaultError('PROBE_STATE_INVALID', 'the probe cleanup journal must be a private regular file');
+      }
+      return info;
+    };
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    let lock;
+    try {
+      const exclusiveLock = 0x20; // O_EXLOCK on Darwin.
+      lock = await open(`${base}.lock`, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW
+        | constants.O_NONBLOCK | exclusiveLock, 0o600);
+    } catch (error) {
+      if (error?.code === 'EAGAIN' || error?.code === 'EWOULDBLOCK') {
+        throw new VaultError('PROBE_STATE_BUSY', 'probe qualification is already in progress');
+      }
+      throw error;
+    }
+    try {
+      await privateFile(lock);
+      let saved = [];
+      const handle = await open(state, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        .catch((error) => { if (error?.code !== 'ENOENT') throw error; });
+      if (handle !== undefined) {
+        try {
+          if ((await privateFile(handle)).size > MAX_PROBE_STATE_BYTES) throw new Error('state exceeds the limit');
+          const buffer = Buffer.alloc(MAX_PROBE_STATE_BYTES + 1);
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+          if (bytesRead > MAX_PROBE_STATE_BYTES) throw new Error('state exceeds the limit');
+          saved = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+        } catch {
+          throw new VaultError('PROBE_STATE_INVALID', 'the probe cleanup journal cannot be verified');
+        } finally {
+          await handle.close();
+        }
+      }
+      if (!Array.isArray(saved) || saved.length > MAX_PROBE_RECORDS || saved.some(record => !record
+        || typeof record.path !== 'string' || !PROBE_PATH.test(record.path)
+        || !Array.isArray(record.digests) || record.digests.length > 8
+        || !record.digests.every(digest => typeof digest === 'string' && REVISION_ID_PATTERN.test(digest)))) {
+        throw new VaultError('PROBE_STATE_INVALID', 'the probe cleanup journal is malformed');
+      }
+      const records = new Map(saved.map(record => [record.path, record]));
+      return await work(records, () => replaceFileDurable(state, Buffer.from(JSON.stringify([...records.values()]))));
+    } finally {
+      await lock.close();
+    }
+  }
+
+  function isRetryableProbeStatus(status) {
+    return status === undefined || isSuccess(status) || isAmbiguousStatus(status) || [404, 409, 412, 423].includes(status);
+  }
+
+  async function clearProbeFile({ path, digests }) {
+    const readProbe = async () => {
+      try {
+        const value = await readRaw(path, { allowMissingEtag: true, allowWeakForRead: true, maxResponseBytes: 1024 });
+        if (value === null || !digests.includes(value.digest)) return { status: 'gone' };
+        return { status: 'owned', value };
+      } catch (error) {
+        if (error?.code === 'RESPONSE_TOO_LARGE') return { status: 'gone' };
+        return { status: 'unknown', httpStatus: error?.status };
+      }
+    };
+    const removeProbe = async (headers, lock) => {
+      const veto = await transport.delete(path, { ...headers, 'If-Match': '"dshsync-probe-impossible-validator"' });
+      if (veto.status !== 412) return veto.status;
+      const verified = await readProbe();
+      if (verified.status !== 'owned') return verified.httpStatus;
+      if (lock ? lock.remainingMs <= 0 : verified.value.etag !== headers['If-Match']) return 412;
+      return (await transport.delete(path, headers)).status;
+    };
+
+    const observed = await readProbe();
+    if (observed.status !== 'owned') return observed;
+    let httpStatus;
+    try {
+      if (observed.value.strongEtag) {
+        httpStatus = await removeProbe({ 'If-Match': observed.value.etag });
+      } else {
+        const acquired = await acquireExclusiveLock(lockWriteTransport, path, {
+          ifMatchExists: true, timeoutSeconds: lockTimeoutSeconds, origin: transport.origin,
+        });
+        if (acquired.status === 'held') {
+          const { lock } = acquired;
+          try {
+            const current = await readProbe();
+            httpStatus = current.httpStatus;
+            if (!lock.lockNullCreated && current.status === 'owned' && lock.remainingMs > 0) {
+              httpStatus = await removeProbe({ If: davConditionalHeader(lock, transport.urlFor(path)) }, lock);
+            }
+          } finally {
+            await releaseLock(lock);
+          }
+        } else {
+          httpStatus = acquired.httpStatus;
+        }
+      }
+    } catch (error) {
+      httpStatus = error?.status;
+    }
+    const verified = await readProbe();
+    if (verified.status === 'gone') return verified;
+    return {
+      status: 'unknown',
+      httpStatus: isRetryableProbeStatus(httpStatus) ? verified.httpStatus ?? httpStatus : httpStatus,
+    };
+  }
+
+  async function clearPendingProbes(records, persist) {
+    const pending = new Map(records);
+    for (const backoff of [0, 100, 220, 480]) {
+      if (pending.size === 0) break;
+      if (backoff > 0) await delay(backoff + randomInt(backoff));
+      for (const [path, evidence] of pending) {
+        const result = await clearProbeFile(evidence);
+        if (result.status === 'gone') {
+          records.delete(path);
+          await persist();
+          pending.delete(path);
+        } else if (!isRetryableProbeStatus(result.httpStatus)) {
+          pending.delete(path);
+        }
+      }
+    }
+    if (records.size > 0) {
+      throw new VaultError('PROBE_CLEANUP_FAILED', 'could not verify cleanup of WebDAV probe files', {
+        path: records.keys().next().value, remaining: records.size,
+      });
+    }
+  }
+
+  function cleanupProbeResidue() {
+    return withProbeJournal(clearPendingProbes);
+  }
+
+  function withLatestProbe(work) {
+    return withProbeJournal(async (records, persist) => {
+      await clearPendingProbes(records, persist);
+      const target = async (path, bodies = []) => {
+        const existing = await transport.get(path, { maxResponseBytes: 1024 });
+        if (existing.status !== 404) throw davStatusError(existing, 'GET', path);
+        const evidence = { path, digests: bodies.map(sha256Hex) };
+        records.set(path, evidence);
+        await persist();
+        return evidence;
+      };
+      const remember = async (evidence, body) => {
+        const digest = sha256Hex(body);
+        if (!evidence.digests.includes(digest)) {
+          evidence.digests.push(digest);
+          await persist();
+        }
+      };
+      try {
+        return await work({ target, remember });
+      } finally {
+        await clearPendingProbes(records, persist);
+      }
+    });
+  }
+
+  async function probeConcurrentCreation(journal) {
+    const path = `/.dshsync-probe-${randomUUID()}.probe`;
+    const nonce = randomUUID();
+    const bodies = [Buffer.from(`${nonce}:create-a`), Buffer.from(`${nonce}:create-b`)];
+    await journal.target(path, bodies);
+    const results = await Promise.allSettled(bodies.map((body) => transport.put(path, body, { 'If-None-Match': '*' })));
+    const statuses = results.map((result) => result.status === 'fulfilled' ? result.value.status : null);
+    const winner = statuses.findIndex(isCompletedPutStatus);
+    if (winner === -1 || statuses[1 - winner] !== 412) return false;
+    const stored = await readRaw(path, { allowMissingEtag: true, allowWeakForRead: true });
+    return stored !== null && bytesEqual(stored.bytes, bodies[winner]);
+  }
+
+  async function probeSeedLock(dav) {
+    const path = '/seed-lock.dav';
+    const acquired = await acquireExclusiveLock(dav, path, { timeoutSeconds: lockTimeoutSeconds, origin: transport.origin });
+    if (acquired.status !== 'held') return false;
+    const { lock } = acquired;
+    try {
+      if (lock.lockNullCreated || (await readUnderLock(dav, path)).status !== 'missing') return false;
+      const ownerToken = /\(<([^<>]+)>\)$/.exec(davConditionalHeader(lock))?.[1];
+      let rejectedToken;
+      const contender = { ...dav, async request(method, target, requestOptions) {
+        const response = await dav.request(method, target, requestOptions);
+        if (method === 'LOCK' && isSuccess(response.status)) rejectedToken = response.headers.get('lock-token');
+        return response;
+      } };
+      const competing = await acquireExclusiveLock(contender, path, { timeoutSeconds: lockTimeoutSeconds, origin: transport.origin });
+      if (competing.status === 'held') await releaseLock(competing.lock);
+      else if (typeof rejectedToken === 'string' && /^<[A-Za-z0-9._:/-]{1,512}>$/.test(rejectedToken)
+        && rejectedToken !== `<${ownerToken}>`) {
+        await dav.request('UNLOCK', path, { headers: { 'Lock-Token': rejectedToken } });
+      }
+      if (competing.status !== 'locked') return false;
+      const body = Buffer.from(`${randomUUID()}:seed-lock-probe`);
+      const rejected = await dav.request('PUT', path, { headers: { 'If-None-Match': '*' }, body });
+      if (![412, 423].includes(rejected.status) || (await readUnderLock(dav, path)).status !== 'missing') return false;
+      return (await createUnderSeedLock(dav, path, body, lock)).status === 'created';
+    } finally {
+      await releaseLock(lock);
+    }
+  }
+
+  async function probeLatestLockWrites(journal) {
+    const prefix = `/.dshsync-probe-${randomUUID()}-`;
+    const mapped = (path) => `${prefix}${path.slice(1)}`;
+    const targets = new Map();
+    const probeLocks = new Map();
+    let interrupted = false;
+    const probeTransport = {
+      origin: transport.origin,
+      urlFor: (path) => transport.urlFor(mapped(path)),
+      async request(method, path, requestOptions) {
+        const target = mapped(path);
+        let evidence = targets.get(target);
+        const firstMutation = (method === 'LOCK' || method === 'PUT') && evidence === undefined;
+        if (firstMutation) {
+          evidence = await journal.target(target, method === 'PUT' ? [requestOptions.body] : []);
+          targets.set(target, evidence);
+        } else if (method === 'PUT') {
+          await journal.remember(evidence, requestOptions.body);
+        }
+        const response = await requestWithUnlockRetry(method, target, requestOptions);
+        if (isAmbiguousStatus(response.status)) interrupted = true;
+        if (method === 'LOCK' && (response.status === 200 || response.status === 201)) {
+          const token = response.headers.get('lock-token');
+          if (token !== null && /^<[a-z][a-z0-9+.-]*:[^<>\s]+>$/iu.test(token)) probeLocks.set(token, target);
+          if (firstMutation && response.status === 201) await journal.remember(evidence, Buffer.alloc(0));
+        }
+        if (method === 'UNLOCK' && [200, 204, 400, 404, 409].includes(response.status)) {
+          probeLocks.delete(requestOptions.headers['Lock-Token']);
+        }
+        return response;
+      },
+    };
+    try {
+      const capability = await probeLockWrites(probeTransport, {
+        probePrefix: '/', origin: transport.origin, cleanup: false, probeNonce: randomUUID(),
+      });
+      const seedLock = capability.supported && await probeSeedLock(probeTransport);
+      const supported = capability.supported && (seedLock || await probeConcurrentCreation(journal));
+      const reasons = capability.supported && !supported
+        ? [...capability.reasons, 'concurrent-create-not-enforced'] : capability.reasons;
+      return { ...capability, supported, reasons, seedLock, interrupted };
+    } finally {
+      for (const [token, target] of probeLocks) {
+        await requestWithUnlockRetry('UNLOCK', target, { headers: { 'Lock-Token': token } });
+      }
+    }
+  }
+
   async function probeConditionalWrites() {
     await ensureNamespace();
-    const probePath = `${paths.probe}${randomUUID()}.probe`;
+    return singleFile ? withLatestProbe(runEtagProbe) : runEtagProbe();
+  }
+
+  async function runEtagProbe(journal) {
+    const probePath = singleFile ? `/.dshsync-probe-${randomUUID()}.probe` : `${paths.probe}${randomUUID()}.probe`;
     const reasons = [];
     const wrongEtag = `"${'0'.repeat(64)}"`;
     let immutableCreate = false;
@@ -1845,6 +2236,11 @@ export function createVaultStore(options = {}) {
       update: Buffer.from('probe-4'),
       stale: Buffer.from('probe-5'),
     };
+    if (journal !== undefined) {
+      const nonce = Buffer.from(`${randomUUID()}:`);
+      for (const name of Object.keys(bodies)) bodies[name] = Buffer.concat([nonce, bodies[name]]);
+      await journal.target(probePath, Object.values(bodies));
+    }
 
     const requireUnchanged = async (label, expectedBytes, expectedEtag) => {
       try {
@@ -1906,13 +2302,19 @@ export function createVaultStore(options = {}) {
         }
       }
     } finally {
-      try {
-        await transport.delete(probePath);
-      } catch {
-        // Best-effort cleanup; the probe is isolated and never carries snapshot data.
+      if (!singleFile) {
+        try {
+          await transport.delete(probePath);
+        } catch {
+          // Best-effort cleanup; the probe is isolated and never carries snapshot data.
+        }
       }
     }
 
+    if (singleFile && reasons.length === 0 && strongEtags && !(await probeConcurrentCreation(journal))) {
+      immutableCreate = false;
+      reasons.push('concurrent-create-not-enforced');
+    }
     return {
       conditionalWrites: reasons.length === 0
         && create !== null
@@ -1944,11 +2346,11 @@ export function createVaultStore(options = {}) {
     }
   }
 
-  async function publish(publishOptions = {}) {
-    if (!Buffer.isBuffer(publishOptions.sealedBytes) && !(publishOptions.sealedBytes instanceof Uint8Array)) {
+  function checkedSealedBytes(input) {
+    if (!Buffer.isBuffer(input) && !(input instanceof Uint8Array)) {
       throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes must be a Buffer or Uint8Array');
     }
-    const sealedBytes = Buffer.from(publishOptions.sealedBytes);
+    const sealedBytes = Buffer.from(input);
     if (sealedBytes.length === 0) {
       throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes must not be empty');
     }
@@ -1973,6 +2375,27 @@ export function createVaultStore(options = {}) {
     if (header.ciphertextLength !== header.plaintextLength) {
       throw new VaultError('INVALID_SEALED_BYTES', 'sealedBytes has inconsistent envelope framing');
     }
+    return sealedBytes;
+  }
+
+  function makeHead(revision, parent, publisherDeviceId) {
+    const head = {
+      format: 'dshsync.head/1',
+      generation: randomUUID(),
+      revision,
+      parent,
+      deviceId: publisherDeviceId,
+      createdAt: now().toISOString(),
+    };
+    const invalid = validateHeadValue(head);
+    if (invalid !== null) throw new VaultError('INVALID_OPTION', `generated head is invalid: ${invalid}`);
+    const bytes = Buffer.from(JSON.stringify(head), 'utf8');
+    assertMetadataSize('head', bytes);
+    return { head, bytes };
+  }
+
+  async function publish(publishOptions = {}) {
+    const sealedBytes = checkedSealedBytes(publishOptions.sealedBytes);
     const publisherDeviceId = publishOptions.deviceId === undefined
       ? deviceId
       : publishOptions.deviceId;
@@ -1989,12 +2412,9 @@ export function createVaultStore(options = {}) {
     await ensureCapabilities();
     const current = await readHead();
     if (current.invalid !== null) {
-      throw new VaultError(
-        'INVALID_HEAD',
-        'the remote head is invalid; explicit repair is required',
-        { invalid: { ...current.invalid } },
-      );
+      throw new VaultError('INVALID_HEAD', 'the remote head is invalid; explicit repair is required', { invalid: { ...current.invalid } });
     }
+    const revisionId = sha256Hex(sealedBytes);
     if (expectedEtag !== undefined) {
       const expected = expectedEtag;
       if (!expectedTokenMatches(expected, current)) {
@@ -2012,7 +2432,6 @@ export function createVaultStore(options = {}) {
       }
     }
 
-    const revisionId = sha256Hex(sealedBytes);
     if (current.head !== null && current.head.revision === revisionId) {
       await readRevision(revisionId);
       const historyRecorded = await historyMatches(current.raw);
@@ -2027,20 +2446,7 @@ export function createVaultStore(options = {}) {
       };
     }
 
-    const head = {
-      format: HEAD_FORMAT,
-      generation: randomUUID(),
-      revision: revisionId,
-      parent: current.head === null ? null : current.head.revision,
-      deviceId: publisherDeviceId,
-      createdAt: now().toISOString(),
-    };
-    const invalidHead = validateHeadValue(head);
-    if (invalidHead !== null) {
-      throw new VaultError('INVALID_OPTION', `generated head is invalid: ${invalidHead}`);
-    }
-    const headBytes = Buffer.from(JSON.stringify(head), 'utf8');
-    assertMetadataSize('head', headBytes);
+    const { head, bytes: headBytes } = makeHead(revisionId, current.head?.revision ?? null, publisherDeviceId);
 
     const revision = await putImmutable(`${paths.revisions}${revisionId}.seal`, sealedBytes);
     if (revision.status === 'collision') {
@@ -2119,8 +2525,11 @@ export function createVaultStore(options = {}) {
       const propfind = await transport.propfind(paths.root, '0', {
         maxResponseBytes: maxDiscoveryBytes,
       });
-      if (isSuccess(propfind.status)) namespaceReady = true;
-      else if (propfind.status === 404 || propfind.status === 405) namespaceReady = false;
+      if (isSuccess(propfind.status)) {
+        namespaceReady = !singleFile || (propfind.status === 207 && verifyRequestedCollection(propfind.bytes.toString('utf8'), {
+          origin: transport.origin, basePath: transport.basePath, requestedPath: '/',
+        }).collection);
+      } else if (propfind.status === 404 || propfind.status === 405) namespaceReady = false;
       else throw davStatusError(propfind, 'PROPFIND', paths.root);
 
       return {
@@ -2794,12 +3203,21 @@ export function createVaultStore(options = {}) {
     });
   }
 
+  const limits = { maxRevisionBytes, maxMetadataBytes, maxDiscoveryBytes, lockTimeoutSeconds, refreshLeadMs };
+  if (singleFile) {
+    return createLatestStore({ vaultId, deviceId, paths, limits, inspectPublication: options.inspectPublication }, {
+      VaultError, validateRevisionId, validateDeviceId, checkedSealedBytes, readRaw, putMutable,
+      digestFromToken, expectedTokenMatches, ensureNamespace, verifyConnection, probeConditionalWrites,
+      qualifyWriteStrategy, ensureCapabilities, cleanupProbeResidue, writeStrategy: () => writeState?.strategy ?? null,
+    });
+  }
   return {
     vaultId,
     namespace,
     deviceId,
+    formatVersion,
     paths,
-    limits: { maxRevisionBytes, maxMetadataBytes, maxDiscoveryBytes, lockTimeoutSeconds, refreshLeadMs },
+    limits,
     get writeStrategy() {
       return writeState?.strategy ?? null;
     },
@@ -2811,10 +3229,10 @@ export function createVaultStore(options = {}) {
     readHead,
     listRevisions,
     listHistory,
-    listPeerIds,
     readRevision,
     readRevisionStatus,
     prepareHeadRepair,
+    listPeerIds,
     readPeer,
     putPeer,
     publish,

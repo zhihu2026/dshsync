@@ -227,7 +227,7 @@ Version names:
 Shared M2/M4 archives dropped into the folder under such a name are classified
 and opened when they belong to the current restore group.
 
-## Import preflight (no apply path)
+## File import validation and Desktop restore
 
 `validateBackupImport(bytes, {passphrase, dshVersion})` shares the same bounded
 authenticated inspection as the store. Preview counts and total file bytes are
@@ -247,9 +247,7 @@ row in list/Verify/cadence/retention with `CORRUPT_ARCHIVE` on export.
   `WRONG_PASSPHRASE`, `DSH_VERSION_MISMATCH`, `NOT_ENCRYPTED`,
   `MALFORMED_ARCHIVE`.
 
-`applyPlan` is always `null`; M11 has no import/apply method and writes nothing to
-a target profile. Desktop must show the bounded preview, obtain explicit
-confirmation and use the existing M5 transaction with `preview.snapshot`.
+The validator returns `applyPlan: null`. The owner-side file importer in `src/sync/import-file.mjs` builds the plan for the selected categories. It accepts `.seal` and `.dshbackup`, binds confirmation to the file digest and local capture, and applies the change through a Desktop transaction. Its undo receipt survives a restart. The file import leaves the online adoption baseline intact.
 
 Envelope bound: `SEAL_LIMITS.maxEnvelopeBytes` (536,870,981 bytes) for export and
 import; ZIP and snapshot limits from M2/M4 apply inside.
@@ -267,7 +265,7 @@ import; ZIP and snapshot limits from M2/M4 apply inside.
 5. Scheduled tick → surface `classification-inconclusive` with
    `cadence:{status,scanned,total,limit}` and a Verify/retry affordance; do not
    treat it as no-backup/due. `cadenceStatus()` may be polled for the same state.
-6. Export destination writing is Desktop's job; import is preview-only here.
+6. The owner writes the exported file. The file restore controls call `backupImportPreview`, `backupImportApply` and `backupImportUndo`.
 7. M7 owns one backup timer (separate from the WebDAV timer) and passes the real
    clock; M11 stays timer-free.
 

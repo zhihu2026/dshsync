@@ -42,6 +42,7 @@ export function confirmationTagOf(observation) {
     rejoinCategories: observation.rejoinCategories ?? [],
     releasedKeys: observation.releasedKeys ?? [],
     coverage: observation.coverage ?? null,
+    ...(observation.replicaProof ? { replicaProof: observation.replicaProof } : {}),
     peers: observation.peers,
   }).slice('sha256:'.length)}`;
 }
@@ -129,6 +130,10 @@ export function sanitizePlan(plan) {
     resolved: plan.resolved,
     excluded: plan.excluded,
     summary: plan.summary,
+    ...(plan.replicaChanges === undefined ? {} : {
+      replicaChanges: plan.replicaChanges,
+      omittedCategories: plan.omittedCategories,
+    }),
     revision: plan.revision,
   };
 }

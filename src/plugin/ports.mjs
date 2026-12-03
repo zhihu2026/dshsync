@@ -87,7 +87,7 @@ export async function loadDesktopPort({ ctx, profile, desktop, stateDir, approve
       profileContext: profile,
       dshVersion: desktop.version,
       hostProtocolVersion: desktop.hostProtocolVersion,
-      hmr: ctx.get('hmr') !== undefined,
+      hmr: () => ctx.get('hmr'),
       roots,
       bootId: hostBootId(),
       hostCwd: typeof hostCwd === 'string' ? hostCwd : undefined,

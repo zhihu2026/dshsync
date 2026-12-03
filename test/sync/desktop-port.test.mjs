@@ -24,6 +24,7 @@ function fakeSnapshot() {
       },
     ],
     omissions: [],
+    editTimes: { 'file:instruction/agents-home/AGENTS.md': 1720040101010 },
     blobs: new Map([[__v1Digest, __v1]]),
   };
 }
@@ -57,6 +58,7 @@ test('buildDesktopPort maps M4 projection into the M5 apply request', async () =
   const captured = await port.capture();
   assert.equal(captured.items.length, 4);
   assert.equal(captured.dshVersion, '0.2.2-rc.5');
+  assert.deepEqual(captured.editTimes, { 'file:instruction/agents-home/AGENTS.md': 1720040101010 });
   assert.ok(Buffer.from(port.readBlob(`blob:${__v1Digest}`)).equals(Buffer.from('v1\n')));
 
   const newFile = structruedCloneSafe(captured.items.find((item) => item.kind === 'file'));

@@ -2,13 +2,17 @@
 // Version and protocol are supplied by M7 from the validated Desktop bootstrap;
 // this adapter validates them but never invents or spoofs a release identity.
 import { execFile } from 'node:child_process'
-import { readFile, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { readFile, realpath, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
+import { isPackageName } from '../snapshot/policy.mjs'
 import { PINNED_RELEASE } from './constants.mjs'
 import { stagedPackageFingerprint } from './fingerprint.mjs'
-import { isPlainObject } from './util.mjs'
+import { profileOverlayIds, profileRowDeclarations } from './profile-rows.mjs'
+import { isPlainObject, optionalLstat, writeFileAtomic } from './util.mjs'
 
 const execFileAsync = promisify(execFile)
 const EXACT_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
@@ -39,10 +43,9 @@ function exactVersion(value) {
 export function sourceFromDependencySpec(rawSpec, name, { requiresContentVerification = false } = {}) {
   if (typeof rawSpec !== 'string' || textEmpty(rawSpec)) return null
   if (rawSpec !== rawSpec.trim() || /[\u0000-\u0020\u007f]/.test(rawSpec)) return null
-  // rc.5 `dependencySpec` prefixes a non-registry source with the dependency
-  // slot when the slot differs from the canonical package name: `slot@git+…`.
+  // rc.5 tags bundle sources with the installed dependency slot.
   let spec = rawSpec
-  const tagged = /^(@[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+|[A-Za-z0-9._~-]+)@(git\+https:\/\/.*|https:\/\/[^?#]+\.git(?:#.*)?)$/.exec(rawSpec)
+  const tagged = /^(@[A-Za-z0-9._~-]+\/[A-Za-z0-9._~-]+|[A-Za-z0-9._~-]+)@((?:git\+)?https:\/\/.*)$/.exec(rawSpec)
   if (tagged !== null) {
     if (typeof name !== 'string' || tagged[1] !== name) return null
     spec = tagged[2]
@@ -71,8 +74,12 @@ export function sourceFromDependencySpec(rawSpec, name, { requiresContentVerific
       ...(subdirectory === undefined ? {} : { subdirectory }),
     }
   }
-  if (/^https:\/\/.*\.(?:tgz|tar\.gz)$/i.test(spec)) {
-    return { kind: 'tarball', url: spec, requiresContentVerification: true }
+  if (spec.startsWith('https://')) {
+    if ((tagged !== null && !isPackageName(name)) || !/^https:\/\/[^/?#@\\]+\/[^?#\\]+$/.test(spec)) return null
+    let parsed
+    try { parsed = new URL(spec) } catch { return null }
+    if (!/\.(?:tgz|tar\.gz)$/i.test(parsed.pathname)) return null
+    return { kind: 'tarball', url: spec, requiresContentVerification: true, ...(tagged === null ? {} : { alias: name }) }
   }
   if (/^(?:link|file):.*\.(?:tgz|tar\.gz)(?:#.*)?$/i.test(spec)) {
     return { kind: 'tarball', url: spec, requiresContentVerification: true }
@@ -126,6 +133,63 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function loaderOrder(entries) {
+  const root = entries.find((entry) => entry.id === 'include')?.subtree?.root
+  if (!Array.isArray(root?.data)) return null
+  const order = []
+  const visit = (group) => {
+    for (const options of group.data) {
+      const entry = group.tree.store[options.id]
+      if (entry?.parent !== group) continue
+      order.push(entry.id)
+      if (entry.subgroup?.tree === group.tree) visit(entry.subgroup)
+    }
+  }
+  visit(root)
+  return order
+}
+
+function profilePatchPort(profile, hmr) {
+  const path = join(profile.dir, 'cordis.patch.yml')
+  if (profile.patchPath !== path || !isAbsolute(profile.installAnchor ?? '') || !isAbsolute(profile.home ?? '')
+    || typeof hmr?.runExclusive !== 'function' || typeof hmr.reconcileProfile !== 'function') return undefined
+  let atomicWrite
+  try {
+    atomicWrite = createRequire(profile.installAnchor).resolve('@deepseek-ai/dsh-atomic-write')
+  } catch { return undefined }
+  async function readPatch(filename) {
+    const info = await optionalLstat(filename)
+    if (info === undefined) return { text: null, mode: null }
+    if (!info.isFile()) throw new Error('the Profile patch is not a regular file')
+    return { text: await readFile(filename, 'utf8'), mode: info.mode & 0o777 }
+  }
+  async function read() {
+    const image = await readPatch(path)
+    const home = await readPatch(join(profile.home, 'cordis.patch.yml'))
+    const overlays = profile.overlays ?? []
+    const overlayDigest = createHash('sha256').update(JSON.stringify([home.text, overlays])).digest('hex')
+    return { text: image.text, image: { ...image, overlayDigest }, higherIds: profileOverlayIds(home.text, overlays) }
+  }
+  async function replace(expected, next, requiredIds = []) {
+    const { withFileLock } = await import(pathToFileURL(atomicWrite).href)
+    return hmr.runExclusive(() => withFileLock(join(profile.dir, 'package.json'), async () => {
+      const { image } = await read()
+      if (image.text !== expected.text || image.mode !== expected.mode || image.overlayDigest !== expected.overlayDigest) {
+        throw new HostAdapterError('profile-patch-changed', 'the saved Profile or a higher-priority overlay changed after approval')
+      }
+      if (next.text === null) await rm(path, { force: true })
+      else await writeFileAtomic(path, next.text, { mode: next.mode })
+      const result = await hmr.reconcileProfile(requiredIds)
+      const saved = (await read()).image
+      if (saved.text !== next.text || saved.mode !== next.mode || saved.overlayDigest !== next.overlayDigest) {
+        throw new HostAdapterError('profile-patch-changed', 'the running Host did not preserve the approved Profile image')
+      }
+      return { restartReason: result?.restartReason ?? result?.pending?.[0]?.reason }
+    }))
+  }
+  return { read, replace }
+}
+
 export function createDesktopHostAdapter(options = {}) {
   const { services, profileContext, roots, dshVersion, hostProtocolVersion, hmr, bootId } = options
   const fingerprintPackage = options.fingerprintPackage ?? stagedPackageFingerprint
@@ -139,7 +203,9 @@ export function createDesktopHostAdapter(options = {}) {
   if (hostProtocolVersion !== PINNED_RELEASE.hostProtocolVersion) {
     throw new HostAdapterError('invalid-facts', `hostProtocolVersion must be the validated ${String(PINNED_RELEASE.hostProtocolVersion)}`)
   }
-  if (typeof hmr !== 'boolean') throw new HostAdapterError('invalid-facts', 'hmr availability must be a validated boolean fact')
+  if (typeof hmr !== 'boolean' && typeof hmr !== 'function') {
+    throw new HostAdapterError('invalid-facts', 'hmr must be a validated boolean fact or a live service lookup')
+  }
   if (typeof bootId !== 'string' || bootId.length === 0) {
     throw new HostAdapterError('invalid-facts', 'the validated Host bootId is required for restart proof')
   }
@@ -160,6 +226,10 @@ export function createDesktopHostAdapter(options = {}) {
   }
   const exclusions = options.excludePackages ?? [/dshsync/i]
   const excluded = (name) => exclusions.some((pattern) => (pattern instanceof RegExp ? pattern.test(name) : pattern === name))
+  const readHmr = typeof hmr === 'function'
+    ? hmr
+    : () => hmr ? services.configEditor.ownerContext?.get?.('hmr') : undefined
+  const hmrAvailable = () => typeof hmr === 'boolean' ? hmr : typeof readHmr()?.runExclusive === 'function'
 
   async function readEntries() {
     if (Array.isArray(options.inventoryEntries)) return options.inventoryEntries
@@ -199,6 +269,22 @@ export function createDesktopHostAdapter(options = {}) {
     try { pathname = await realpath(fileURLToPath(url)) } catch { return false }
     const directory = packageDir.endsWith('/') ? packageDir.slice(0, -1) : packageDir
     return pathname === directory || pathname.startsWith(`${directory}/`)
+  }
+
+  async function provesProfileSlot(slot, plugin, entry, loaderEntry) {
+    if (!plugin?.source || plugin.source.kind === 'local' || !plugin.contentFingerprint) return false
+    const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
+    if (typeof baseUrl !== 'string') return false
+    const resolved = services.pluginPackages.packageOf(entry.moduleName, baseUrl)
+    if (resolved?.name !== plugin.name || resolved.version !== plugin.version || typeof resolved.dir !== 'string') return false
+    try {
+      const installed = await realpath(join(profileContext.dir, 'node_modules', slot))
+      if (await realpath(resolved.dir) !== installed) return false
+      if (entry.enabled === true && entry.fiberPhase === 'active') {
+        return await urlInsidePackage(namespaceUrl(services.loader, loaderEntry.moduleNamespace), installed)
+      }
+      return true
+    } catch { return false }
   }
 
   async function canonicalName(slot) {
@@ -255,7 +341,11 @@ export function createDesktopHostAdapter(options = {}) {
         bundleByEntry.set(row.entryId, { slot, row })
       }
     }
-    const loaderEntries = typeof services.loader?.entries === 'function' ? services.loader.entries() : []
+    const loaderEntries = typeof services.loader?.entries === 'function' ? [...services.loader.entries()] : []
+    const loaderById = new Map(loaderEntries.map((entry) => [entry.id, entry]))
+    const profilePatchPath = join(profileContext.dir, 'cordis.patch.yml')
+    const patchInfo = profileContext.patchPath === profilePatchPath ? await optionalLstat(profilePatchPath) : undefined
+    const declarations = patchInfo?.isFile() === true ? profileRowDeclarations(await readFile(profilePatchPath, 'utf8')) : new Map()
     const plugins = []
     for (const [slot, record] of bundleByName) {
       if (excluded(slot)) continue
@@ -283,7 +373,7 @@ export function createDesktopHostAdapter(options = {}) {
         try { installedDir = await realpath(join(profileContext.dir, 'node_modules', slot)) } catch { installedDir = undefined }
         if (installedDir === undefined) loadedEvidenceComplete = false
         for (const entry of requiredEntries) {
-          const loaderEntry = loaderEntries.find((candidate) => candidate.id === entry.entryId)
+          const loaderEntry = loaderById.get(entry.entryId)
           const baseUrl = loaderEntry?.parent?.tree?.ctx?.baseUrl
           const namespace = loaderEntry?.moduleNamespace
           const namespaceLocation = namespaceUrl(services.loader, namespace)
@@ -389,54 +479,76 @@ export function createDesktopHostAdapter(options = {}) {
       if (typeof id !== 'string') continue
       effectiveConfigs.set(id, isPlainObject(entry.options.config) ? clone(entry.options.config) : {})
     }
-    const rowIds = []
     const rows = []
     const rowOmissions = []
+    const installationEntryIds = []
     for (const entry of entries) {
       if (typeof entry?.entryId !== 'string') continue
-      const contribution = bundleByEntry.get(entry.entryId)
-      const slot = contribution?.slot
-      if (slot === undefined || excluded(slot) || builtInNames.has(slot)) continue
-      const declaredModule = contribution.row.moduleName
-      const rowModule = declaredModule === entry.moduleName && resolveDependency(declaredModule) !== slot
-        ? packageName(declaredModule) : undefined
-      const name = rowModule ?? await canonicalName(slot)
       const row = rowByEntry.get(entry.entryId)
+      const contribution = bundleByEntry.get(entry.entryId)
+      const moduleName = entry.moduleName
+      if (contribution && builtInNames.has(contribution.slot) && !ambiguousBundleEntries.has(entry.entryId)
+        && typeof moduleName === 'string' && contribution.row.moduleName === moduleName) {
+        installationEntryIds.push(entry.entryId)
+        continue
+      }
+      const profileOwned = contribution === undefined && row?.patchId !== undefined
+        && row.readOnlyReason === undefined && declarations.get(row.patchId) === moduleName
+        && loaderById.get(entry.entryId)?.options?.name === moduleName
+      const slot = contribution?.slot ?? (profileOwned ? resolveDependency(moduleName) : undefined)
+      if (slot === undefined || excluded(slot) || builtInNames.has(slot)) continue
+      const plugin = plugins.find((record) => record.slot === slot)
+      if (profileOwned && !(await provesProfileSlot(slot, plugin, entry, loaderById.get(entry.entryId)))) {
+        rowOmissions.push({ entryId: entry.entryId, slot, name: plugin?.name ?? slot, reason: 'row-slot-ambiguous' })
+        continue
+      }
+      const declaredModule = contribution?.row.moduleName
+      const rowModule = declaredModule === moduleName && resolveDependency(declaredModule) !== slot
+        ? packageName(declaredModule) : undefined
+      const name = rowModule ?? plugin?.name ?? await canonicalName(slot)
       if (row?.patchId === undefined || ambiguousBundleEntries.has(entry.entryId)) {
         rowOmissions.push({ entryId: entry.entryId, slot, name, reason: row?.patchId === undefined ? 'row-id-unresolved' : 'row-slot-ambiguous' })
         continue
       }
-      const bundleEnabled = bundleByName.get(slot)?.enabled === true
+      const bundleEnabled = profileOwned || bundleByName.get(slot)?.enabled === true
       const disabled = !(entry.enabled === true && bundleEnabled && entry.fiberPhase === 'active')
       const rawDisabled = rawDisabledByPatchId.get(row.patchId) ?? rawDisabledByEntryId.get(entry.entryId)
       rows.push({
         id: row.patchId, entryId: entry.entryId, slot, name, managed: true,
+        origin: profileOwned ? 'profile' : 'bundle', moduleName,
+        ...(row.readOnlyReason === undefined ? {} : { protected: true }),
         disabled,
         ...(effectiveConfigs.has(row.patchId) ? { config: clone(effectiveConfigs.get(row.patchId)) } : {}),
         ...(rawDisabled === undefined ? {} : { disabledRaw: rawDisabled }),
       })
-      if (entry.enabled === true && bundleEnabled && entry.fiberPhase === 'active') rowIds.push(row.patchId)
     }
+    const composedEntries = loaderOrder(loaderEntries)
+    const byEntry = new Map(rows.map((row) => [row.entryId, row]))
+    const arranged = (composedEntries ?? entries.map((entry) => entry?.entryId))
+      .map((entryId) => byEntry.get(entryId)).filter((row) => row !== undefined)
     return {
       dshVersion,
       plugins,
       bundleOrder,
-      rowOrder: rowIds,
+      rowOrder: arranged.filter((row) => row.disabled === false).map((row) => row.id),
+      rowSequence: arranged.map((row) => row.id),
+      ...(composedEntries === null ? {} : { profileRowIds: composedEntries.map((id) => loaderById.get(id)?.options?.id).filter((id) => typeof id === 'string') }),
       rows,
       rowOmissions,
+      installationEntryIds,
     }
   }
 
   async function pluginConfigs(inventory) {
     const entries = services.configEditor.entries()
-    const ownership = new Map(((inventory ?? await readInventory()).rows ?? []).map(row => [row.id, row]))
+    const { rows, installationEntryIds } = inventory ?? await readInventory()
+    const ownership = new Map((rows ?? []).map(row => [row.id, row]))
+    const installationEntries = new Set(installationEntryIds)
     const manifest = await readManifest(profileContext.dir)
     const dependencies = isPlainObject(manifest?.dependencies) ? Object.keys(manifest.dependencies) : []
-    const effective = typeof services.configEditor.configuration === 'function'
-      ? new Map(services.configEditor.configuration().map((entry) => [entry.entry, entry]))
-      : undefined
     const configs = []
     for (const entry of entries) {
+      if (installationEntries.has(entry?.id)) continue
       const id = entry?.options?.id
       const moduleName = packageName(entry?.options?.name)
       if (typeof id !== 'string' || moduleName === undefined) continue
@@ -446,10 +558,7 @@ export function createDesktopHostAdapter(options = {}) {
         ?? moduleName
       if (excluded(slot)) continue
       const name = owner?.name === moduleName ? moduleName : await canonicalName(slot)
-      const current = effective?.get(entry)
-      const config = isPlainObject(current?.override)
-        ? { ...(isPlainObject(current?.inherited) ? clone(current.inherited) : {}), ...clone(current.override) }
-        : isPlainObject(entry.options.config) ? clone(entry.options.config) : {}
+      const config = isPlainObject(entry.options.config) ? clone(entry.options.config) : {}
       configs.push({
         id, slot, name, config,
         ...(entry.options.disabled === undefined ? {} : { disabled: entry.options.disabled }),
@@ -461,10 +570,11 @@ export function createDesktopHostAdapter(options = {}) {
 
   const host = {
     inventory: readInventory,
-    hmr,
+    get hmr() { return hmrAvailable() },
     ...(bootId === undefined ? {} : { bootId }),
     pluginManager: services.pluginManager,
     configEditor: services.configEditor,
+    get profilePatch() { return profilePatchPort(profileContext, readHmr()) },
   }
 
   const hostCwd = typeof options.hostCwd === 'string' && isAbsolute(options.hostCwd) ? options.hostCwd
@@ -472,7 +582,8 @@ export function createDesktopHostAdapter(options = {}) {
   const hostHome = typeof options.hostHome === 'string' && isAbsolute(options.hostHome) ? options.hostHome
     : typeof process.env.HOME === 'string' && isAbsolute(process.env.HOME) ? process.env.HOME : undefined
   const facts = {
-    dshVersion, hostProtocolVersion, hmr,
+    dshVersion, hostProtocolVersion,
+    get hmr() { return hmrAvailable() },
     ...(bootId === undefined ? {} : { bootId }),
     ...(hostCwd === undefined ? {} : { hostCwd }),
     ...(hostHome === undefined ? {} : { hostHome }),
@@ -509,7 +620,7 @@ export function createDesktopHostAdapter(options = {}) {
   return {
     dshVersion,
     hostProtocolVersion,
-    hmr,
+    get hmr() { return hmrAvailable() },
     facts,
     readInventory,
     pluginConfigs,

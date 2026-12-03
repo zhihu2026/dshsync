@@ -103,7 +103,7 @@ function harness({ statusValue = status(), previewValue = preview() } = {}) {
     }
     if (method === 'restoreUndo') return { status: 'pending', pending: { kind: 'carrier', reason: 'network' } }
     if (method === 'resumeFollow') return { status: 'noop', code: 'resume-follow-queued', released: [args?.key] }
-    if (method === 'connect') return { status: 'pending', code: 'peer-registration-unknown', paired: false, deviceId: 'device-A', devices: [] }
+    if (method === 'connect') return { status: 'blocked', code: 'connection-refused', deviceId: 'device-A' }
     if (method === 'undo') return { status: 'undone' }
     return undefined
   }
@@ -135,16 +135,37 @@ test('approved skill source roots are visible, addable and removable as device-l
   assert.deepEqual(remove[1], { approvedSourceRoots: ['/tmp/another-library'] })
 })
 
-test('the shared vault default is visible/copyable and is sent with WebDAV saves', async () => {
+test('the fixed backup URL is shown and copied while saves keep the folder and vault identifier', async (t) => {
   const { controller, calls } = harness()
   await controller.load()
+  const copied = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { async writeText(text) { copied.push(text) } } })
+  t.after(() => {
+    if (clipboard === undefined) delete navigator.clipboard
+    else Object.defineProperty(navigator, 'clipboard', clipboard)
+  })
+  const fileUrl = 'https://dav.example.test/dav/dshsync.seal'
   const text = textOf(treeOf(controller))
-  assert.ok(text.includes('dshsync/v1/default/'))
+  assert.ok(text.includes(fileUrl))
+  assert.doesNotMatch(text, /dshsync\/v[12]\//u)
   assert.ok(text.includes('default'))
+  await controller.copyNamespace()
+  assert.deepEqual(copied, [fileUrl])
+
+  controller.setDraft('baseUrl', 'https://dav.example.test/another')
+  controller.setDraft('collection', '同步 2')
   controller.setDraft('vaultId', 'team-alpha')
+  const draftFolder = `https://dav.example.test/another/${encodeURIComponent('同步 2')}`
+  const draftText = textOf(treeOf(controller))
+  assert.ok(draftText.includes(`${draftFolder}/dshsync.seal`))
+  assert.ok(draftText.includes(fileUrl), 'the saved file remains visible until the draft is saved')
+  controller.setDraft('password', 'fixture password for the new folder')
   calls.length = 0
   await controller.saveConnection()
   const save = calls.find(([method]) => method === 'saveWebDav')
+  assert.equal(save[1].baseUrl, 'https://dav.example.test/another')
+  assert.equal(save[1].collection, '同步 2')
   assert.equal(save[1].vaultId, 'team-alpha')
   assert.equal(controller.getSnapshot().data.secrets.webdav.vaultId, 'default')
 })
@@ -171,35 +192,33 @@ test('a field-level re-follow calls the resumeFollow endpoint with the key', asy
   assert.deepEqual(calls.find(([method]) => method === 'resumeFollow'), ['resumeFollow', { key: 'plugin-config:alpha#theme' }])
 })
 
-test('the own device ID is visible and a blocked pairing result is not shown as saved', async () => {
-  const { controller } = harness()
+test('the background identity is visible and a blocked Connect does not request another device', async () => {
+  const { controller, calls } = harness()
   await controller.load()
   const text = textOf(treeOf(controller))
-  assert.ok(text.includes('device-A'), 'own device id is rendered')
-  assert.ok(text.includes('deviceId'), 'own id row is labelled')
-
-  const second = harness()
-  await second.controller.load()
-  second.controller.setDraft('pairWith', 'device-B')
-  await second.controller.pairDevice()
-  const snapshot = second.controller.getSnapshot()
-  assert.equal(snapshot.notice.kind, 'error', 'pending/blocked pairing is not a success')
-  assert.equal(String(snapshot.notice.message).toLowerCase().includes('saved'), false)
+  assert.ok(text.includes('device-A'), 'the local background identity is rendered')
+  assert.ok(text.includes('connectSync'), 'a saved destination and passphrase expose Connect')
+  assert.doesNotMatch(text, /pairWith|readinessPaired|devicesHeading/u)
+  calls.length = 0
+  await controller.connect()
+  assert.deepEqual(calls.find(([method]) => method === 'connect'), ['connect', {}])
+  assert.equal(controller.getSnapshot().notice.kind, 'error')
+  assert.equal(calls.some(([method]) => method === 'apply'), false)
 })
 
-test('first-use confirmation uses the pinned confirmation kind and seed requirement', async () => {
-  const initial = preview({ status: 'ready', firstJoin: true, firstJoinAuthority: 'server', summary: { total: 2, keep: 0, pull: 2, push: 0, conflicts: 0 } },
-    { required: ['seed'], seedRequired: true, kind: 'initialize-publish', needsInitialPublication: true })
-  const { controller, calls } = harness({ previewValue: initial })
+test('an ordinary Apply call cannot create an initial backup', async () => {
+  const initial = preview({ mode: 'bidirectional', status: 'ready', firstJoin: true, firstJoinAuthority: 'server',
+    digests: { base: null, local: 'l', remote: null }, summary: { total: 2, push: 2 } },
+  { required: true, seedRequired: true, kind: 'initialize-publish', requiredInput: 'seed' })
+  const data = status()
+  data.settings.mode = 'bidirectional'
+  const { controller, calls } = harness({ statusValue: data, previewValue: initial })
   await controller.load()
-  const text = textOf(treeOf(controller))
-  assert.ok(text.includes('initialize-publish'), 'initial publication prompt is visible')
+  assert.ok(textOf(treeOf(controller)).includes('seedHint'))
 
-  calls.length = 0
   await controller.apply()
   assert.equal(calls.some(([method]) => method === 'apply'), false, 'initial publication needs explicit confirmation')
-  controller.setSeed(true)
-  await controller.apply()
+  await controller.apply({ firstUse: 'seed' })
   const applyCall = calls.find(([method]) => method === 'apply')
   assert.equal(applyCall[1].seed, true)
 })
@@ -214,8 +233,7 @@ test('first server adoption sends confirmFirstPull, never seed', async () => {
   calls.length = 0
   await controller.apply()
   assert.equal(calls.some(([method]) => method === 'apply'), false, 'first pull needs explicit confirmation')
-  controller.setSeed(true)
-  await controller.apply()
+  await controller.apply({ firstUse: 'confirmFirstPull' })
   const applyCall = calls.find(([method]) => method === 'apply')
   assert.equal(applyCall[1].confirmFirstPull, true)
   assert.equal(applyCall[1].seed, false)

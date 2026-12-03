@@ -27,7 +27,9 @@ Methods:
   carries `rollback.previousUsable`.
 - `recover()` — call after relaunch; verifies inventory + control files and
   commits or rolls back the durable journal.
-- `undo()` — local-only inverse of the last committed transaction.
+- `undo({ expectedTransaction } = {})` restores the last committed local
+  transaction. Pass the original `id` and `planRevision` to bind the inverse.
+  A verified undo reports `undoOf` in `status().lastUndo`.
 - `status()` — read-only pending identity (`id`, `direction`, `state`,
   `planRevision`, `mode`, `reason`, `approvedSnapshotDigest`,
   `approvedLocalDigest`, `expectedAfterSnapshotDigest`, `envelopeDigest`,
@@ -137,8 +139,9 @@ fields are included in this receipt.
                          version, source, contentFingerprint, ... }], blocked },
   rows: { rows:[{ id, name, config, disabled? }], changes:[{ id, changed, patch }],
           applied:[{ rowId, field, value, changed }],
-          unset:[{ rowId, field }] },
-  order: { bundles:[package names], rows:[stable patchIds], managedSlots?:[slots] } | null,
+          unset:[{ rowId, field }], deletes?:[{ id, name, slot }] },
+  order: { bundles:[package names], rows:[stable patchIds], managedSlots?:[slots],
+           effectiveRows?:[stable patchIds] } | null,
   approvals: { builds:[exact allowBuilds keys] },
   files: { writes:[{ root, path, data|contentDigest, mode }],
            deletes:[{ key, category, root, path, expectedContentDigest? }],
@@ -158,7 +161,7 @@ const adapter = createDesktopHostAdapter({
   profileContext,                                            // ctx.profileContext
   dshVersion,                                                // exact validated runtime fact
   hostProtocolVersion,                                       // validated descriptor (4)
-  hmr: ctx.get('hmr') !== undefined,
+  hmr: () => ctx.get('hmr'),                                  // resolves the active provider when needed
   bootId,                                                    // required validated boot generation for restart proof
   hostCwd, hostHome,                                         // trusted absolute facts for M4 credentials-local
   roots: { 'dsh-home': dshHome, 'agents-home': agentsHome },
@@ -295,7 +298,17 @@ policy from the post-staging inventory; `target.protectedRowIds` and inventory
 `protectedRowIds` are enforced as well. A rejection after any effect runs the
 recorded rollback and is never reported as targetUntouched. Undo verifies approved typed leaves (nested siblings preserved),
 and its in-lock transform refuses a value that is newer than the committed
-after-image. Whole patch-row deletion is not a supported effect: `rows.deletes` or a
-`patch:'delete'|'remove'` change returns `row-deletion-unsupported` before any
-write. Removing approved config leaves with `rows.unset` is the supported
-row-content operation.
+after-image.
+
+On rc.5 with Host HMR, `rows.deletes` removes a unique Profile insertion whose
+stable ID, plugin and installed slot agree with the Host's inventory. It refuses
+rows with local-only, unknown or conditioned content. `order.effectiveRows`
+sets the full enabled-row sequence for supported Profile reorders. The
+transaction records the patch text and mode before the write, then verifies the
+loaded order and absence. Rollback and undo check the saved patch and its
+higher-priority overlays before restoring it.
+
+A bundle's declarations remain under that bundle's control. rc.5 supports
+changing their enablement and approved fields. Removing the bundle unloads
+its contributed rows. Independent deletion and moves within a bundle layer
+return a refusal during preflight.

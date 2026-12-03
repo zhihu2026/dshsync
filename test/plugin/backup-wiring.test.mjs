@@ -7,7 +7,9 @@ import { DshSyncService } from '../../src/plugin/service.mjs'
 import { createLocalSettings } from '../../src/plugin/settings.mjs'
 import { createSecretStore } from '../../src/plugin/secrets.mjs'
 import { createBackupScheduler } from '../../src/plugin/backup-scheduler.mjs'
-import { makeCaptureProfile, makeTemp, PASSPHRASE } from '../backup/helpers.mjs'
+import { makeCaptureProfile, makeSnapshot, makeTemp, PASSPHRASE } from '../backup/helpers.mjs'
+import { snapshotEntries } from '../../src/snapshot/index.mjs'
+import { packSnapshot } from '../../src/vault/snapshot.mjs'
 import { createDesktopFacts, createFakeCoordinator, createMemoryCredentials, tempDir } from './helpers.mjs'
 
 function fakeBackupModule({ directory, versions = [] } = {}) {
@@ -48,10 +50,6 @@ function fakeBackupModule({ directory, versions = [] } = {}) {
         if (row === undefined) throw Object.assign(new Error('unknown'), { code: 'UNKNOWN_VERSION' })
         row.status = 'ok'
         return { id: row.id, status: 'ok', sizeBytes: row.sizeBytes ?? 0 }
-      },
-      async validateImport(bytes) {
-        if (bytes.toString('utf8') !== 'sealed-envelope') return { ok: false, code: 'MALFORMED_ARCHIVE', issues: ['bad'], preview: null, applyPlan: null }
-        return { ok: true, code: 'ok', issues: [], preview: { source: 'dsh-desktop', schema: 'dshsync/1', itemCount: 3, fileCount: 1, entries: [{ private: true }], snapshot: { private: true } }, applyPlan: null }
       },
       planSchedule({ lastBackupAt }) {
         return { enabled: state.settings.enabled, frequency: state.settings.frequency, intervalMs: state.settings.frequency === 'off' ? null : 3_600_000, due: true, nextDueAt: lastBackupAt === null ? null : '2026-01-01T01:00:00.000Z', lastBackupAt }
@@ -109,7 +107,7 @@ test('directory, passphrase, settings, list, now, export and import preview stay
   assert.equal(chosen.directoryConfigured, true)
   assert.equal(chosen.directoryName, 'backing'.length > 0 ? chosen.directoryName : null)
   assert.equal(JSON.stringify(chosen).includes(backing), false, 'the owner status does not expose the absolute folder path')
-  await service.backupSavePassphrase({ passphrase: 'backup-passphrase-synthetic-1' })
+  await service.backupSavePassphrase({ passphrase: PASSPHRASE })
   const configured = await service.backupUpdateSettings({ enabled: true, frequency: '6h', retain: 14 })
   assert.deepEqual(configured.settings, { enabled: true, frequency: '6h', retain: 14 })
   const before = await service.backupNow()
@@ -124,13 +122,15 @@ test('directory, passphrase, settings, list, now, export and import preview stay
   const written = await readFile(join(exportDir, exported.filename))
   assert.equal(written.toString('utf8'), 'sealed-envelope')
   await assert.rejects(() => service.backupExport({ id: 'existing', destinationDir: exportDir }), (error) => error.code === 'DSHSYNC_BACKUP_EXPORT_INVALID' || error.code === 'DSHSYNC_BACKUP_EXPORT_EXISTS')
-  await writeFile(join(backing, 'sample.dshbackup'), 'sealed-envelope')
+  const bytes = packSnapshot(snapshotEntries(makeSnapshot({ agentsText: 'fixture content kept out of the summary' })), PASSPHRASE)
+  await writeFile(join(backing, 'sample.dshbackup'), bytes)
   const preview = await service.backupImportPreview({ path: join(backing, 'sample.dshbackup') })
   assert.equal(preview.ok, true)
-  assert.deepEqual(preview.preview, { source: 'dsh-desktop', schema: 'dshsync/1', itemCount: 3, fileCount: 1, entriesCount: 1 })
-  assert.equal(JSON.stringify(preview).includes('private'), false)
+  assert.deepEqual(preview.preview, { source: 'dsh-desktop', schema: 'dshsync/snapshot@1', itemCount: 1, fileCount: 1, entriesCount: 2 })
+  assert.equal(preview.code, 'desktop-unavailable')
+  assert.equal(JSON.stringify(preview).includes('fixture content'), false)
   assert.equal(Object.hasOwn(preview, 'applyPlan'), false, 'no apply plan is exposed')
-  await writeFile(join(backing, 'bad.dshbackup'), 'broken')
+  await writeFile(join(backing, 'bad.dshbackup'), bytes.subarray(0, bytes.length - 4))
   const bad = await service.backupImportPreview({ path: join(backing, 'bad.dshbackup') })
   assert.equal(bad.ok, false)
   assert.equal(bad.code, 'MALFORMED_ARCHIVE')
@@ -413,11 +413,9 @@ test('a tick reads the folder settings fresh so another service can enable backu
 test('import preview rejects wrong extension, symlinks, directories and oversized files without writing', async () => {
   const backing = await tempDir()
   const module = fakeBackupModule()
-  const { service } = await harness({ module, directory: backing, passphrase: 'import-ryxf-qwmhe-5' })
-  const target = join(backing, 'target.dshbackup')
+  const { service } = await harness({ module, directory: backing, passphrase: PASSPHRASE })
   const good = join(backing, 'good.dshbackup')
-  await writeFile(good, 'sealed-envelope')
-  await writeFile(target, 'sealed-envelope')
+  await writeFile(good, packSnapshot(snapshotEntries(makeSnapshot()), PASSPHRASE))
   const symlink = join(backing, 'link.dshbackup')
   const { symlink: link } = await import('node:fs/promises')
   await link(good, symlink)
@@ -466,4 +464,58 @@ test('folder-owned settings changed by another service are reflected without M7 
   module.state.settings = { enabled: false, frequency: 'off', retain: 30 }
   const second = await service.backupStatus()
   assert.deepEqual(second.settings, { enabled: false, frequency: 'off', retain: 30 })
+})
+
+test('backupScheduler.dispose waits for an in-flight tick and service serializes backup writes with coordinator work', async () => {
+  let releaseTick
+  const tickGate = new Promise(resolve => { releaseTick = resolve })
+  let tickDone = false
+  let scheduledCallback = null
+  const scheduler = createBackupScheduler({
+    tick: async () => { await tickGate; tickDone = true },
+    setIntervalImpl: (cb) => { scheduledCallback = cb; return { cleared: false } },
+    clearIntervalImpl: (h) => { h.cleared = true },
+  })
+  scheduler.configure({ enabled: true })
+  scheduledCallback()
+  let disposedResolved = false
+  const disposing = scheduler.dispose().then(() => { disposedResolved = true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(disposedResolved, false)
+  releaseTick()
+  await disposing
+  assert.equal(tickDone, true)
+  assert.equal(disposedResolved, true)
+
+  const order = []
+  let releasePreview
+  const previewGate = new Promise(resolve => { releasePreview = resolve })
+  const backing = await tempDir()
+  const module = fakeBackupModule()
+  const settings = createLocalSettings({ file: join(await tempDir(), 'settings.json') })
+  await settings.load()
+  await settings.update({ backupDirectory: backing })
+  const secrets = createSecretStore({ credentials: createMemoryCredentials() })
+  await secrets.saveBackupPassphrase({ passphrase: 'serialize-test-passphrase' })
+  const coordinator = {
+    ...createFakeCoordinator(),
+    async preview() {
+      order.push('preview:start')
+      await previewGate
+      order.push('preview:end')
+      return { status: 'noop', plan: { status: 'noop', items: [], conflicts: [] } }
+    },
+  }
+  const service = new DshSyncService({ invocation: undefined, get: () => undefined, logger: { info() {}, warn() {}, error() {} } }, {
+    settings, secrets, desktop: createDesktopFacts(), coordinator: { available: true, reason: null, coordinator },
+    backupModule: module, backupCaptureOptions: async () => ({ profileDir: '/tmp/profile' }), dshVersion: '0.2.2-rc.5',
+  })
+  const pPreview = service.preview({ silent: true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const pBackup = service.backupNow().then(res => { order.push('backup:done'); return res })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(order, ['preview:start'], 'backupNow waits behind serialized coordinator work')
+  releasePreview()
+  await Promise.all([pPreview, pBackup])
+  assert.deepEqual(order, ['preview:start', 'preview:end', 'backup:done'])
 })

@@ -52,7 +52,7 @@ export function buildBrokenFixturePackage({ directory, name, version, rowId = na
 
 /** Deterministic tarball name npm pack will produce for this package. */
 export function fixtureTarballName(name, version) {
-  return `${name.replace(/^@[^/]+\//u, '').replaceAll('/', '-')}-${version}.tgz`
+  return `${name.replace(/^@/u, '').replaceAll('/', '-')}-${version}.tgz`
 }
 
 /** Pack one fixture package into a disposable destination and return its tarball path. */

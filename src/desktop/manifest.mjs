@@ -82,7 +82,8 @@ export function applyManifestText(text, { installPlans, removePlans = [], manage
   const removedBundles = beforeBundles.filter((name) => !bundles.includes(name))
   return {
     ok: true,
-    text: serializeManifest(manifest),
+    text: dependencyEffects.length || JSON.stringify(bundles) !== JSON.stringify(beforeBundles)
+      ? serializeManifest(manifest) : text,
     manifest,
     before: parsed.manifest,
     effects: {

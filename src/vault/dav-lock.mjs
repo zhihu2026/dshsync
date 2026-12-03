@@ -1076,9 +1076,9 @@ export async function createIfAbsent(dav, path, bytes, options = {}) {
     const current = await readUnderLock(dav, target);
     if (current.status === 'read') {
       if (current.digest === newDigest) return { status: 'exists', digest: newDigest, etag: current.etag ?? null };
-      return { status: 'collision', digest: current.digest, etag: current.etag ?? null };
+      return { status: 'collision', digest: current.digest, etag: current.etag ?? null, httpStatus: 412 };
     }
-    return { status: 'unknown', reason: 'rejected-create-not-observable', httpStatus: 412 };
+    return { status: 'precondition-failed', reason: 'rejected-create-not-observable', httpStatus: 412 };
   }
   if (AMBIGUOUS_STATUSES.has(response.status) || response.status >= 500) {
     return verify(true);
@@ -1098,6 +1098,10 @@ export async function probeLockWrites(dav, options = {}) {
   const timeoutSeconds = normalizeTimeout(options.timeoutSeconds ?? DEFAULT_LOCK_TIMEOUT_SECONDS);
   const now = options.now ?? Date.now;
   const suffix = randomUUID().slice(0, 12);
+  const salt = typeof options.probeNonce === 'string' ? Buffer.from(`${options.probeNonce}:`) : null;
+  const [initial, untokenedWrite, tokened, staleWrite, releasedWrite, duplicateWrite] = [
+    PROBE_A, PROBE_B, PROBE_C, PROBE_D, PROBE_E, PROBE_DUPLICATE,
+  ].map(bytes => salt === null ? bytes : Buffer.concat([salt, bytes]));
   const lockPath = `${prefix}${suffix}-lock.dav`;
   const createPath = `${prefix}${suffix}-create.dav`;
   const missingPath = `${prefix}${suffix}-missing.dav`;
@@ -1125,7 +1129,7 @@ export async function probeLockWrites(dav, options = {}) {
   let lock = null;
 
   try {
-    const created = await createIfAbsent(dav, lockPath, PROBE_A);
+    const created = await createIfAbsent(dav, lockPath, initial);
     if (created.status !== 'created') {
       detail.reasons.push(`probe-create-${created.status}`);
       return detail;
@@ -1171,7 +1175,7 @@ export async function probeLockWrites(dav, options = {}) {
     try {
       untokened = await dav.request('PUT', lockPath, {
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: PROBE_B,
+        body: untokenedWrite,
       });
     } catch {
       untokened = null;
@@ -1194,7 +1198,7 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
-    const tokenWrite = await writeUnderLock(dav, lockPath, PROBE_C, {
+    const tokenWrite = await writeUnderLock(dav, lockPath, tokened, {
       lock,
       expectedDigest: baseline.digest,
       retryOnce: false,
@@ -1207,7 +1211,7 @@ export async function probeLockWrites(dav, options = {}) {
     }
 
     if (detail.tokenWrite) {
-      const stale = await writeUnderLock(dav, lockPath, PROBE_D, {
+      const stale = await writeUnderLock(dav, lockPath, staleWrite, {
         lock,
         expectedDigest: baseline.digest,
         refreshLeadMs: 0,
@@ -1233,7 +1237,7 @@ export async function probeLockWrites(dav, options = {}) {
         try {
           inactive = await dav.request('PUT', lockPath, {
             headers: { If: inactiveHeader, 'Content-Type': 'application/octet-stream' },
-            body: PROBE_E,
+            body: releasedWrite,
           });
         } catch {
           inactive = null;
@@ -1243,7 +1247,7 @@ export async function probeLockWrites(dav, options = {}) {
         } else if (inactive.status !== 412 && inactive.status !== 423) {
           detail.reasons.push(`inactive-token-accepted-${inactive.status}`);
         } else {
-          const unchanged = await readUnderLock(dav, lockPath, { expectedDigest: sha256Hex(PROBE_C) });
+          const unchanged = await readUnderLock(dav, lockPath, { expectedDigest: sha256Hex(tokened) });
           if (unchanged.status === 'read') {
             detail.inactiveTokenRejected = true;
             detail.inactiveTokenPreservesBytes = true;
@@ -1259,13 +1263,13 @@ export async function probeLockWrites(dav, options = {}) {
       try {
         afterRelease = await dav.request('PUT', lockPath, {
           headers: { 'Content-Type': 'application/octet-stream' },
-          body: PROBE_E,
+          body: releasedWrite,
         });
       } catch {
         afterRelease = null;
       }
       if (afterRelease !== null && isSuccess(afterRelease.status)) {
-        const observed = await readUnderLock(dav, lockPath, { expectedDigest: sha256Hex(PROBE_E) });
+        const observed = await readUnderLock(dav, lockPath, { expectedDigest: sha256Hex(releasedWrite) });
         detail.releaseWorks = observed.status === 'read';
         if (!detail.releaseWorks) detail.reasons.push('post-release-write-not-observable');
       } else {
@@ -1275,7 +1279,7 @@ export async function probeLockWrites(dav, options = {}) {
       detail.reasons.push(`unlock-${released.status}${released.reason ? `-${released.reason}` : ''}`);
     }
 
-    const create = await createIfAbsent(dav, createPath, PROBE_A);
+    const create = await createIfAbsent(dav, createPath, initial);
     if (create.status !== 'created') {
       detail.reasons.push(`immutable-create-${create.status}`);
     } else {
@@ -1283,7 +1287,7 @@ export async function probeLockWrites(dav, options = {}) {
       try {
         duplicate = await dav.request('PUT', createPath, {
           headers: { 'If-None-Match': '*', 'Content-Type': 'application/octet-stream' },
-          body: PROBE_DUPLICATE,
+          body: duplicateWrite,
         });
       } catch {
         duplicate = null;
@@ -1293,7 +1297,7 @@ export async function probeLockWrites(dav, options = {}) {
       } else if (duplicate.status !== 412) {
         detail.reasons.push(`immutable-create-not-enforced-${duplicate.status}`);
       } else {
-        const unchanged = await readUnderLock(dav, createPath, { expectedDigest: sha256Hex(PROBE_A) });
+        const unchanged = await readUnderLock(dav, createPath, { expectedDigest: sha256Hex(initial) });
         if (unchanged.status === 'read') {
           detail.immutableCreate = true;
         } else {
@@ -1302,7 +1306,7 @@ export async function probeLockWrites(dav, options = {}) {
       }
     }
 
-    const guardCreated = await createIfAbsent(dav, guardPath, PROBE_A);
+    const guardCreated = await createIfAbsent(dav, guardPath, initial);
     if (guardCreated.status !== 'created') {
       detail.reasons.push(`guard-create-${guardCreated.status}`);
     } else {
@@ -1335,9 +1339,9 @@ export async function probeLockWrites(dav, options = {}) {
         const leaseDeadline = freshLock.lock.expiresAt;
         const leaseLive = () => now() < leaseDeadline;
         const positiveA = leaseLive()
-          ? await writeUnderLock(dav, guardPath, PROBE_B, {
+          ? await writeUnderLock(dav, guardPath, untokenedWrite, {
             lock: freshLock.lock,
-            expectedDigest: sha256Hex(PROBE_A),
+            expectedDigest: sha256Hex(initial),
             refresh: false,
           })
           : { status: 'lock-lost', reason: 'guard-lease-exhausted' };
@@ -1350,7 +1354,7 @@ export async function probeLockWrites(dav, options = {}) {
           try {
             staleAttempt = await dav.request('PUT', guardPath, {
               headers: { If: oldHeader, 'Content-Type': 'application/octet-stream' },
-              body: PROBE_C,
+              body: tokened,
             });
           } catch {
             staleAttempt = null;
@@ -1360,7 +1364,7 @@ export async function probeLockWrites(dav, options = {}) {
           } else if (staleAttempt.status !== 412 && staleAttempt.status !== 423) {
             detail.reasons.push('stale-token-accepted');
           } else {
-            const after = await readUnderLock(dav, guardPath, { expectedDigest: sha256Hex(PROBE_B) });
+            const after = await readUnderLock(dav, guardPath, { expectedDigest: sha256Hex(untokenedWrite) });
             if (after.status === 'read') {
               detail.staleTokenRejected = true;
               detail.staleTokenPreservesBytes = true;
@@ -1376,9 +1380,9 @@ export async function probeLockWrites(dav, options = {}) {
         }
         const positiveB = !leaseLive()
           ? { status: 'lock-lost', reason: 'guard-lease-exhausted' }
-          : await writeUnderLock(dav, guardPath, PROBE_C, {
+          : await writeUnderLock(dav, guardPath, tokened, {
             lock: freshLock.lock,
-            expectedDigest: sha256Hex(PROBE_B),
+            expectedDigest: sha256Hex(untokenedWrite),
             refresh: false,
           });
         if (positiveB.status !== 'applied') {
@@ -1430,7 +1434,8 @@ export async function probeLockWrites(dav, options = {}) {
     return detail;
   } finally {
     if (lock !== null) await releaseLock(lock);
-    for (const path of [lockPath, createPath, guardPath]) {
+    const cleanupPaths = options.cleanup === false ? [] : [lockPath, createPath, guardPath];
+    for (const path of cleanupPaths) {
       try {
         const cleanup = await dav.request('DELETE', path, {});
         if (cleanup !== null && cleanup.status !== undefined

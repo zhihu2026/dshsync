@@ -55,7 +55,7 @@ function rowOf(inventory, id) {
   return (inventory?.rows ?? []).find((row) => row.id === id)
 }
 
-export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder, inventory, activationMode = 'advance' }) {
+export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets = [], expectedRelease, managedNames, expectedBundleOrder, inventory, profileRows, activationMode = 'advance' }) {
   const plugins = actionPlans
     .filter((plan) => plan.action === 'install' || plan.action === 'keep' || plan.action === 'keep-local')
     .filter((plan) => plan.family !== 'built-in')
@@ -81,7 +81,9 @@ export function buildExpectedProof({ actionPlans, order, rowChanges, rowUnsets =
     managedBundleOrder: order.bundles === null ? null
       : [...order.bundles].filter((name) => (order.managedSlots ?? [...managedNames]).includes(name)),
     bundleOrder: expectedBundleOrder ?? null,
-    rowOrder: [...order.rows],
+    rowOrder: [...(profileRows?.rowOrder ?? order.rows)],
+    ...(Array.isArray(profileRows?.rowOrder) ? { exactRowOrder: true } : {}),
+    ...(profileRows?.deleted?.size > 0 ? { rowsAbsent: [...profileRows.deleted].map((id) => ({ id })) } : {}),
     rowsDisabled: rowChanges
       .filter((entry) => typeof entry.disabled === 'boolean')
       .map((entry) => ({ id: entry.id, disabled: entry.disabled })),
@@ -215,7 +217,12 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
       mismatches.push({ code: 'order-mismatch', scope: 'bundles', expected: proof.managedBundleOrder, actual })
     }
   }
-  if (Array.isArray(proof.rowOrder) && proof.rowOrder.length > 0) {
+  if (proof.exactRowOrder === true) {
+    const actual = inventory.rowOrder
+    if (!Array.isArray(actual) || JSON.stringify(actual) !== JSON.stringify(proof.rowOrder)) {
+      mismatches.push({ code: 'row-order-mismatch', scope: 'rows', expected: proof.rowOrder, actual: actual ?? null })
+    }
+  } else if (Array.isArray(proof.rowOrder) && proof.rowOrder.length > 0) {
     const actual = Array.isArray(inventory.rowOrder) ? inventory.rowOrder : []
     let cursor = 0
     for (const id of actual) {
@@ -239,7 +246,7 @@ export function verifyInventoryProof(proof, inventory, options = {}) {
     }
   }
   for (const expected of proof.rowsAbsent ?? []) {
-    if (rowOf(inventory, expected.id) !== undefined) {
+    if (rowOf(inventory, expected.id) !== undefined || inventory.profileRowIds?.includes(expected.id)) {
       mismatches.push({ code: 'row-still-present', scope: 'rows', rowId: expected.id })
     }
   }

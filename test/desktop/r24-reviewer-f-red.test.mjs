@@ -68,6 +68,23 @@ test('ordinary offline checkpoint with malformed deferred residue stays pending'
   assert.equal((await readFile(journalPath, 'utf8')).length > 0, true)
 })
 
+test('first file import commits in a profile without a dependency map', async t => {
+  const fixture = await makeFixture()
+  t.after(() => rm(fixture.root, { recursive: true, force: true }))
+  const manifest = JSON.parse(await fixture.file('package.json'))
+  delete manifest.dependencies
+  const original = `${JSON.stringify(manifest, null, 2)}\n`
+  await fixture.write('package.json', original)
+  const tx = await createTransaction(fixture, { host: makeLiveHost(fixture) })
+  const data = '# From the server\n'
+  const applied = await tx.apply(requestWith({
+    files: { writes: [{ root: 'agents-home', path: 'AGENTS.md', data, contentDigest: digestFile(data), mode: 0o644 }] },
+  }))
+  assert.equal(applied.status, 'committed', JSON.stringify(applied))
+  assert.equal(await readFile(join(fixture.agentsHome, 'AGENTS.md'), 'utf8'), data)
+  assert.equal(await fixture.file('package.json'), original)
+})
+
 test('live file-only commit preserves absent optional controls', async () => {
   const fixture = await makeFixture()
   await rm(join(fixture.profileDir, 'cordis.patch.yml'))

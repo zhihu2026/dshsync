@@ -95,26 +95,27 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
   const managed = new Map();
   const builtIn = new Set();
   const excludedNames = new Set();
-  const slotById = new Map();
+  const rowFacts = [];
   const negativeRowIds = new Set();
   const attemptedSlots = new Set();
   const successfulSlots = new Set();
   for (const record of inventory.plugins ?? []) {
     if (record === null || typeof record !== 'object' || typeof record.name !== 'string') continue;
-    const slot = typeof record.slot === 'string' && record.slot.length > 0
+    const declaredSlot = typeof record.slot === 'string' && record.slot.length > 0
       ? record.slot
       : typeof record.dependencyName === 'string' && record.dependencyName.length > 0
         ? record.dependencyName
         : record.source?.kind === 'registry' && typeof record.source.alias === 'string' && record.source.alias.length > 0
           ? record.source.alias
-          : record.name;
+          : undefined;
+    const slot = declaredSlot ?? record.name;
     const canonicalName = record.source?.kind === 'registry'
       && typeof record.source.name === 'string' && record.source.name.length > 0
       ? record.source.name
       : record.name;
     const rowName = typeof record.rowName === 'string' && record.rowName.length > 0 ? record.rowName : canonicalName;
     if (typeof record.patchId === 'string' && record.patchId.length > 0) {
-      slotById.set(record.patchId, { slot, name: rowName });
+      rowFacts.push({ id: record.patchId, slot, name: rowName, explicit: declaredSlot !== undefined });
     }
     const nameExcluded = excluded(record.name) || excluded(canonicalName);
     const slotExcluded = excluded(slot);
@@ -247,7 +248,7 @@ async function trustedPluginItems({ profileDir, inventory, omissions, excluded }
     managed,
     builtIn,
     excludedNames,
-    slotById,
+    rowFacts,
     negativeRowIds,
     failedSlots: new Set([...attemptedSlots].filter((slot) => !successfulSlots.has(slot))),
   };
@@ -596,21 +597,22 @@ export async function captureSnapshot(options = {}) {
     excludedNames = new Set(trusted.excludedNames);
     const negativeReasons = new Map();
     const factsById = new Map();
-    const addFact = (id, slot, name) => {
+    const addFact = (id, slot, name, explicit = false) => {
       if (typeof id !== 'string' || id.length === 0) return;
-      const facts = factsById.get(id) ?? { slots: new Set(), names: new Set() };
+      const facts = factsById.get(id) ?? { slots: new Set(), names: new Set(), explicit: false };
       if (typeof slot === 'string' && slot.length > 0) facts.slots.add(slot);
       if (typeof name === 'string' && name.length > 0) facts.names.add(name);
+      if (explicit && isPackageName(slot)) facts.explicit = true;
       factsById.set(id, facts);
     };
-    for (const [id, meta] of trusted.slotById) addFact(id, meta.slot, meta.name);
+    for (const { id, slot, name, explicit } of trusted.rowFacts) addFact(id, slot, name, explicit);
     for (const record of Array.isArray(options.pluginConfigs) ? options.pluginConfigs : []) {
       if (record === null || typeof record !== 'object' || typeof record.id !== 'string') continue;
       addFact(record.id, record.slot, record.name);
     }
     for (const row of Array.isArray(inventory.rows) ? inventory.rows : []) {
       if (row === null || typeof row !== 'object' || typeof row.id !== 'string') continue;
-      addFact(row.id, row.slot, row.name);
+      addFact(row.id, row.slot, row.name, true);
     }
     const conflictRowIds = new Set();
     const negativeRowIds = new Set(trusted.negativeRowIds);
@@ -624,7 +626,7 @@ export async function captureSnapshot(options = {}) {
       }
       const slot = [...facts.slots][0];
       const name = [...facts.names][0];
-      if (slot !== undefined) slotById.set(id, { slot, name });
+      if (slot !== undefined) slotById.set(id, { slot, name, explicit: facts.explicit });
       const namesExcluded = [...facts.names].some((factName) => excluded(factName));
       for (const factSlot of facts.slots) {
         if (namesExcluded || excluded(factSlot)) {
@@ -690,6 +692,7 @@ export async function captureSnapshot(options = {}) {
         omissions.push(pluginOmission({
           subject: negativeReasons.get(row.id) === 'row-excluded' ? 'none' : 'row',
           name: row.name,
+          slot: slotById.get(row.id)?.slot,
           rowId: row.id,
           reason: negativeReasons.get(row.id) ?? 'row-not-managed',
         }));
@@ -772,14 +775,21 @@ export async function captureSnapshot(options = {}) {
     .filter((row) => typeof row.disabled === 'boolean' && row.conditional !== true && !excluded(row.name))
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
     .map((row) => {
-      const value = { name: row.name, disabled: row.disabled };
-      return {
+      const ownership = slotById.get(row.id);
+      const slot = ownership?.explicit === true ? ownership.slot : undefined;
+      const value = { name: row.name, disabled: row.disabled, ...(slot && slot !== row.name ? { slot } : {}) };
+      const item = {
         key: `plugin-row:${encodeRowId(row.id)}#${row.name}`,
         kind: 'setting',
         category: SNAPSHOT_CATEGORIES.PLUGIN,
         value,
         fingerprint: itemFingerprint('setting', value),
       };
+      if (slot === row.name) {
+        // The ledger needs the confirmed owner. M4 and M5 use the original portable value for a same-slot row.
+        Object.defineProperty(item, Symbol.for('dshsync.captured-row-slot'), { value: slot });
+      }
+      return item;
     });
 
   const discoveryLimit = typeof options.limits?.maxVisitedEntries === 'number'
@@ -828,6 +838,7 @@ export async function captureSnapshot(options = {}) {
     approvedSourceRoots: options.approvedSourceRoots,
     privateRoots,
     privateBoundaryIncomplete,
+    fileWatch: options.fileWatch,
   });
   omissions.push(...fileCapture.omissions);
 
@@ -846,6 +857,7 @@ export async function captureSnapshot(options = {}) {
     items,
     omissions,
     blobs: fileCapture.blobs,
+    editTimes: fileCapture.editTimes,
     stats: {
       itemCount: items.length,
       fileCount: items.filter((item) => item.kind === 'file').length,

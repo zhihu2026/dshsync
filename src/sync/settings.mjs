@@ -5,7 +5,7 @@ export const SYNC_CATEGORIES = Object.freeze(['plugin', 'instruction', 'skill'])
 export const AUTO_SYNC_INTERVALS = Object.freeze([0, 3, 15, 30, 60]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  mode: 'follow-server',
+  mode: 'bidirectional',
   follow: true,
   intervalMinutes: 3,
   categories: SYNC_CATEGORIES,

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
@@ -17,9 +17,11 @@ import {
   assertDesktopIsolation, launchIsolatedDesktops, stopIsolatedDesktops, clearSingletonResidue,
   launchInstance, waitReady, relaunchInstance, DEFAULT_APP,
 } from './lib/desktop.mjs'
-import { createOwnerClient, readPluginInventory } from './lib/owner.mjs'
+import { createOwnerClient, readPluginInventory, waitForProductStatus } from './lib/owner.mjs'
 import { readInstalledContract, contractComplete } from './lib/contract.mjs'
-import { installExactTarball } from './lib/install.mjs'
+import { installExactTarball, readPackageArtifact, verifyInstalledArtifact, waitForInstalledService } from './lib/install.mjs'
+import { REPLICA_ENDPOINTS, REPLICA_SCENARIO_DRIVERS } from './lib/scenarios-replica.mjs'
+import { readRemoteSeal, readRemoteSnapshot } from './lib/vault-remote.mjs'
 import { runTransactionFixtureDriver } from './lib/transaction-fixture.mjs'
 import { buildFixturePackage, packFixturePackage } from './lib/fixture-package.mjs'
 import { readFixtureLabel, writeFixtureLabelOverride } from './lib/fixture-field.mjs'
@@ -53,6 +55,7 @@ function parseArguments(argv) {
     else if (argument === '--external-provision') options.externalProvision = true
     else if (argument.startsWith('--tarball=')) options.tarball = argument.slice('--tarball='.length)
     else if (argument.startsWith('--lower-app=')) options.lowerApp = argument.slice('--lower-app='.length)
+    else if (argument.startsWith('--legacy-tarball=')) options.legacyTarball = argument.slice('--legacy-tarball='.length)
     else if (argument.startsWith('--follow-wait-ms=')) options.followWaitMs = Number(argument.slice('--follow-wait-ms='.length))
     else if (argument.startsWith('--drivers=')) options.drivers = argument.slice('--drivers='.length).split(',').filter(Boolean)
     else if (argument === '--abort-on-fail') options.abortOnFail = true
@@ -71,7 +74,7 @@ function parseArguments(argv) {
         throw new Error('external folder must be one safe path segment')
       }
     }
-    if (options.keep || options.preinitVault || options.layers.includes('apache') || !options.layers.includes('desktop')
+    if (options.keep || options.preinitVault || options.legacyTarball !== undefined || options.layers.includes('apache') || !options.layers.includes('desktop')
         || !options.layers.includes('product') || !options.tarball || !options.drivers?.length
         || options.drivers.some(id => !safeDrivers.has(id))) {
       throw new Error('external DAV requires disposable desktop/product execution with an explicit supported driver list and tarball')
@@ -175,7 +178,8 @@ async function startApacheLayer(report, run) {
   }
 }
 
-async function assertDesktopLayer(report, instances, run, before) {
+async function assertDesktopLayer(report, instances, run, before, mode = null) {
+  const reportId = id => mode === null ? id : `${id}/${mode}`
   const problems = assertDesktopIsolation(instances, { withinRoot: run.root })
   const observed = []
   for (const instance of instances) {
@@ -185,21 +189,23 @@ async function assertDesktopLayer(report, instances, run, before) {
     const unknown = await owner.call('notARealEndpoint/list', {})
     if (unknown.status !== 404) problems.push(`instance ${instance.id} answered an unknown endpoint`)
   }
-  if (Buffer.compare(instances[0].credentialsSecret, instances[1].credentialsSecret) === 0) problems.push('instances share the browser-session secret')
+  if (new Set(instances.map(instance => instance.credentialsSecret.toString('hex'))).size !== instances.length) {
+    problems.push('instances share the browser-session secret')
+  }
   if (problems.length > 0) throw new Error(problems.join('; '))
   recordScenario(report, {
-    id: 'S1',
-    title: 'Two packaged Desktop instances with disjoint roots, ports and credentials',
+    id: reportId('S1'),
+    title: `${instances.length} packaged Desktop instances with disjoint roots, ports and credentials`,
     status: 'pass',
     evidence: [
-      { source: 'observed', detail: `app ${String(instances[0].appVersion)} launched twice from Contents/MacOS/DeepSeek Harness` },
+      { source: 'observed', detail: `app ${String(instances[0].appVersion)} launched ${instances.length} times from Contents/MacOS/DeepSeek Harness` },
       { source: 'observed', detail: observed.join('; ') },
       { source: 'observed', detail: 'distinct DSH_HOME, DSH_AGENTS_HOME, --user-data-dir, workspace, SingletonLock and browser-session secrets per instance' },
     ],
   })
   const crashes = newWebBootCrashesFor({ before, after: snapshotUserSurfaces(), pids: instances.map(instance => instance.mainPid) })
   recordScenario(report, {
-    id: 'S8',
+    id: reportId('S8'),
     title: 'Desktop web UI booted without a crash for our shells',
     status: crashes.length === 0 ? 'pass' : 'fail',
     reason: crashes.length === 0 ? undefined : `product-failure: web boot crashed for shell pid(s) ${crashes.map(crash => String(crash.shellPid)).join(', ')}: ${crashes.map(crash => crash.errorLine).join(' | ')}`,
@@ -209,7 +215,7 @@ async function assertDesktopLayer(report, instances, run, before) {
   })
 
   recordScenario(report, {
-    id: 'S4',
+    id: reportId('S4'),
     title: 'Owner transport over the instance credential (real rc.5 RPC)',
     status: 'pass',
     evidence: [
@@ -272,6 +278,154 @@ function davTargets({ run, dav, apache }) {
   else if (dav !== undefined) targets.push({ mode: 'strong', origin: dav.origin, username: dav.username, password: dav.password, namespace: `${run.namespace}-strong` })
   if (apache !== undefined) targets.push({ mode: 'lock', origin: apache.origin, username: apache.username, password: apache.password, namespace: `${run.namespace}-lock` })
   return targets
+}
+
+function clearReplicaFixtures(host) {
+  for (const root of [host.home, host.agents]) {
+    rmSync(join(root, 'AGENTS.md'), { force: true })
+  }
+  const skills = join(host.agents, 'skills')
+  if (!existsSyncFs(skills)) return
+  if (!lstatSync(skills).isDirectory()) throw new Error(`${host.id} skill fixture root is not a directory`)
+  for (const name of readdirSync(skills)) {
+    if (/^(?:f1|p19|p23|p24|p25|p26|p27)-/u.test(name)) rmSync(join(skills, name), { recursive: true, force: true })
+  }
+}
+
+function recordReplicaOutcomes(report, mode, outcomes) {
+  for (const outcome of outcomes) {
+    const reason = outcome.status === 'fail'
+      ? `${/^(?:DSHSYNC_|dshsync\/|ERR_ASSERTION$)/u.test(outcome.code ?? '') ? 'product-failure' : 'harness-defect'}: ${String(outcome.message ?? outcome.error ?? outcome.code)}`
+      : outcome.reason
+    recordScenario(report, { ...outcome, id: `${outcome.id}/${mode}`, reason })
+  }
+}
+
+async function runReplicaProductTargets(report, run, { before, options, dav, apache, artifact, legacyArtifact, scenarios }) {
+  const targets = davTargets({ run, dav, apache })
+  const strongRequested = options.layers.includes('dav') || !options.layers.includes('apache')
+  const modes = [...(strongRequested ? ['strong'] : []), ...(options.layers.includes('apache') ? ['lock'] : [])]
+  report.install = { formatVersion: 2, version: artifact.version, packageSha256: artifact.packageSha256, installed: false, profiles: [], targets: {} }
+  for (const mode of modes) {
+    const target = targets.find(entry => entry.mode === mode)
+    if (!target) {
+      recordReplicaOutcomes(report, mode, scenarios.map(scenario => ({ ...scenario, status: 'blocked', reason: `${mode} loopback DAV failed to start` })))
+      continue
+    }
+    const hostRun = createRunRoot({ base: join(run.root, 'hosts', mode) })
+    let hosts
+    try {
+      hosts = await launchIsolatedDesktops({ run: hostRun, ids: ['A', 'B', 'C'] })
+      await assertDesktopLayer(report, hosts, hostRun, before, mode)
+      const contracts = new Map()
+      const rpc = (instance, timeoutMs = 180_000) => createProductRpc({ contract: contracts.get(instance.id), client: createOwnerClient({ instance }), timeoutMs })
+      const waitForInstalledProduct = async instance => {
+        const status = await waitForProductStatus({ hostId: instance.id, read: timeoutMs => rpc(instance, timeoutMs).status() })
+        if (status.coordinator?.available !== true) throw new Error(`installed coordinator unavailable on ${instance.id}: ${status.coordinator?.message ?? status.coordinator?.reason ?? 'unknown'}`)
+        return status
+      }
+      const install = async (instance, expected) => {
+        await stopIsolatedDesktops([instance])
+        clearSingletonResidue(instance)
+        await installExactTarball({ instance, tarball: expected.path, packageName: PRODUCT_PACKAGE })
+        const contract = await readInstalledContract({ profileDir: instance.profilePath, packageName: PRODUCT_PACKAGE })
+        const verified = verifyInstalledArtifact(contract, expected)
+        if (expected.formatVersion === 2) {
+          const required = scenarios.some(scenario => scenario.id === 'P25')
+            ? [...REPLICA_ENDPOINTS, 'forgetWebDav', 'forgetPassphrase', 'backupStatus', 'backupImportPreview', 'backupImportApply', 'backupImportUndo']
+            : REPLICA_ENDPOINTS
+          const completeness = contractComplete(contract, required)
+          if (!completeness.complete) throw new Error(`installed ${instance.id} is missing ${completeness.missing.join(', ')}`)
+        }
+        contracts.set(instance.id, contract)
+        launchInstance(instance)
+        await waitReady(instance)
+        await waitForInstalledService(timeoutMs => rpc(instance, timeoutMs), expected, instance.id)
+        return { id: instance.id, ...verified }
+      }
+      const profiles = []
+      for (const instance of hosts) profiles.push(await install(instance, artifact))
+      report.install.targets[mode] = profiles
+      report.install.profiles = profiles
+      report.install.installed = true
+      recordScenario(report, {
+        id: `S6/${mode}`, title: `Exact ${artifact.version} tarball verified on A, B and C`, status: 'pass',
+        evidence: [{ source: 'observed', detail: `SHA-256 ${artifact.packageSha256}; ${profiles.map(profile => `${profile.id}@${profile.version}`).join(', ')}; installed manifest, service, client, coordinator, replica module and native helper match the tarball bytes` }],
+      })
+      const bundleProof = await Promise.all(hosts.map(host => readClientBundle({ contract: contracts.get(host.id) })))
+      const nativeModes = hosts.map(host => statSync(join(contracts.get(host.id).packageDir, 'src', 'snapshot', 'native', 'anchor-read')).mode & 0o777)
+      const defaults = await rpc(hosts[0]).status()
+      const clientOk = bundleProof.every(bundle => bundle.ok) && defaults.mode === 'bidirectional' && defaults.settings?.autoIntervalMinutes === 3
+      recordScenario(report, {
+        id: `S9/${mode}`, title: 'Packaged Plugins tab and new connection defaults', status: clientOk ? 'pass' : 'fail',
+        reason: clientOk ? undefined : `client bundles ${bundleProof.map(bundle => String(bundle.ok)).join(', ')}; mode ${defaults.mode}; interval ${defaults.settings?.autoIntervalMinutes}`,
+        evidence: [{ source: 'observed', detail: `A/B/C client bundle digests ${bundleProof.map(bundle => bundle.digest).join(', ')}; new connection mode ${defaults.mode}, interval ${defaults.settings?.autoIntervalMinutes}` }],
+      })
+      const nativeOk = nativeModes.every(value => value === 0o755)
+      const nativeDetail = `A/B/C installed modes ${nativeModes.map(value => value.toString(8)).join(', ')}`
+      recordScenario(report, {
+        id: `S11/${mode}`, title: 'Packaged anchored-read helper retains executable mode', status: nativeOk ? 'pass' : 'fail',
+        reason: nativeOk ? undefined : nativeDetail, evidence: [{ source: 'observed', detail: `${nativeDetail}; bytes matched the exact packaged helper` }],
+      })
+      const fixture = mode === 'lock' ? apache : dav
+      const { request } = fixture
+      await mkcolIfNeeded(request, `/${target.namespace}`)
+      let halted = false
+      for (const scenario of scenarios) {
+        if (halted) {
+          recordReplicaOutcomes(report, mode, [{ ...scenario, status: 'blocked', reason: 'aborted after a failed or blocked scenario' }])
+          continue
+        }
+        for (const instance of hosts) {
+          if (instance.stopped) await relaunchInstance(instance)
+          clearReplicaFixtures(instance)
+        }
+        const prefix = `/${target.namespace}/${scenario.id.toLowerCase()}`
+        const provisioned = await request({ method: 'MKCOL', path: prefix })
+        if (provisioned.status !== 201) throw new Error(`new scenario collection ${prefix}: HTTP ${provisioned.status}`)
+        const directory = join(hostRun.root, scenario.id)
+        mkdirSync(directory, { mode: 0o700 })
+        const baseUrl = `${target.origin}${prefix}`
+        const session = {
+          mode, hosts, rpc, request, directory, artifact, legacyArtifact, install, lowerApp: options.lowerApp,
+          connection: { baseUrl, username: target.username, password: target.password },
+          passphrase: `acceptance-${randomBytes(16).toString('hex')}`,
+          inventory: instance => readPluginInventory(createOwnerClient({ instance })),
+          hostCall: (instance, endpoint) => createOwnerClient({ instance }).callValue(endpoint),
+          progress: line => console.error(`[${mode}] ${line}`),
+          remoteRevision: async timeoutMs => {
+            const remote = await readRemoteSeal({ dav: fixture, basePrefix: prefix, includeListing: false, timeoutMs })
+            if (remote.status !== 200) throw new Error(`dshsync.seal HTTP ${remote.status}`)
+            return remote.revision
+          },
+          stop: instance => stopIsolatedDesktops([instance]),
+          restart: async (instance, relaunchOptions) => {
+            const restarted = await relaunchInstance(instance, relaunchOptions)
+            await waitForInstalledProduct(instance)
+            return restarted
+          },
+          remote: () => readRemoteSeal({ dav: fixture, basePrefix: prefix }),
+          remoteLegacy: () => readRemoteSnapshot({ dav: fixture, basePrefix: prefix, vaultId: 'default' }),
+        }
+        const outcomes = await runProductDrivers({ session, scenarios: [scenario] })
+        recordReplicaOutcomes(report, mode, outcomes)
+        halted = options.abortOnFail && outcomes.some(outcome => outcome.status !== 'pass')
+      }
+    } catch (error) {
+      if (error?.cleanupUnconfirmed === true) throw error
+      recordScenario(report, { id: `H1/${mode}`, title: 'Local v2 product driver completed', status: 'fail', reason: failing(error) })
+      const reported = new Set(report.scenarios.map(scenario => scenario.id))
+      const remaining = scenarios.filter(scenario => !reported.has(`${scenario.id}/${mode}`))
+      recordReplicaOutcomes(report, mode, remaining.map(scenario => ({ ...scenario, status: 'blocked', reason: `${mode} product setup or fixture failed` })))
+    } finally {
+      if (hosts) {
+        try { await stopIsolatedDesktops(hosts) } catch (error) {
+          error.cleanupUnconfirmed = true
+          throw error
+        }
+      }
+    }
+  }
 }
 
 async function runProductLayer(report, run, instances, { tarball, lowerApp, dav, apache, followWaitMs, drivers = null, abortOnFail = false, preinitVault = false, disclosure = null, externalFolder = null, externalProvision = false }) {
@@ -696,6 +850,29 @@ async function runProductLayer(report, run, instances, { tarball, lowerApp, dav,
 
 async function main() {
   const options = parseArguments(process.argv.slice(2))
+  const artifact = options.tarball === null ? null : readPackageArtifact(options.tarball)
+  const modern = artifact?.formatVersion === 2
+  if (modern && options.externalDav) throw new Error('v2 product acceptance uses local loopback DAV only')
+  const available = modern ? REPLICA_SCENARIO_DRIVERS : PRODUCT_SCENARIO_DRIVERS
+  if (options.drivers && !options.externalDav) {
+    if (new Set(options.drivers).size !== options.drivers.length) throw new Error('duplicate product driver')
+    for (const id of options.drivers) {
+      if (!available.some(scenario => scenario.id === id)) throw new Error(`unknown driver ${id} for package ${artifact?.version ?? '(none)'}`)
+    }
+    if (!options.layers.includes('product') || !options.layers.includes('desktop')) throw new Error('--drivers requires the desktop and product layers')
+  }
+  const scenarios = !modern ? null : options.drivers === null
+    ? available.filter(scenario => scenario.id !== 'P7' || options.lowerApp !== null)
+    : options.drivers.map(id => available.find(scenario => scenario.id === id))
+  let legacyArtifact = null
+  if (scenarios?.some(scenario => scenario.id === 'P25')) {
+    const defaultLegacyPath = fileURLToPath(new URL('../../dshsync-0.1.3.tgz', import.meta.url))
+    const legacyPath = options.legacyTarball ?? defaultLegacyPath
+    if (options.legacyTarball !== undefined || existsSyncFs(legacyPath)) {
+      legacyArtifact = readPackageArtifact(legacyPath)
+      if (legacyArtifact.version !== '0.1.3') throw new Error('the migration needs the exact 0.1.3 package')
+    }
+  }
   const externalInput = options.externalDav ? consumeExternalInput(process.env) : null
   const run = createRunRoot({})
   const report = createReport({ runId: run.namespace, startedAt: Date.now() })
@@ -711,9 +888,13 @@ async function main() {
     if (options.externalDav) {
       if (createHash('sha256').update(readFileSync(options.tarball)).digest('hex') !== process.env.DSH_ACCEPTANCE_PACKAGE_SHA256) throw new Error('external DAV package SHA-256 mismatch')
       dav = await createExternalDav({ ...externalInput, deferAcquire: true })
-    } else if (options.layers.includes('dav') || options.layers.includes('product')) dav = await runDavLayer(report, run)
+    } else if (options.layers.includes('dav') || (options.layers.includes('product') && (!modern || !options.layers.includes('apache')))) {
+      dav = await runDavLayer(report, run)
+    }
     if (options.layers.includes('apache')) apache = await startApacheLayer(report, run)
-    if (options.layers.includes('desktop')) {
+    if (modern && options.layers.includes('desktop') && options.layers.includes('product')) {
+      await runReplicaProductTargets(report, run, { before, options, dav, apache, artifact, legacyArtifact, scenarios })
+    } else if (options.layers.includes('desktop')) {
       instances = await launchIsolatedDesktops({ run, appPaths: options.lowerApp === null ? [] : [undefined, options.lowerApp] })
       await assertDesktopLayer(report, instances, run, before)
       if (options.layers.includes('product')) {
@@ -764,15 +945,19 @@ async function main() {
     report.notes.push('Limitation: shared macOS bookkeeping may be touched (~/Library/Preferences/com.deepseek.dsh.plist metadata, a 0-byte crash log, one update check); no user values are read or replaced, no log is deleted, and no user process is stopped.')
     if (options.externalDav) {
       recordScenario(report, { id: 'S10', title: 'Full product acceptance', status: 'blocked', reason: 'External mode currently covers only an explicitly selected subset; final full matrix remains open' })
-    } else if (options.layers.includes('product') && options.drivers === null) {
-      const recorded = new Set(report.scenarios.map(scenario => scenario.id.split('/')[0]))
-      const omitted = PLANNED_SCENARIO_IDS.filter(id => !recorded.has(id))
+    } else if (options.layers.includes('product') && (modern || options.drivers === null)) {
+      const strongRequested = options.layers.includes('dav') || !options.layers.includes('apache')
+      const expected = modern
+        ? scenarios.flatMap(({ id }) => [...(strongRequested ? [`${id}/strong`] : []), ...(options.layers.includes('apache') ? [`${id}/lock`] : [])])
+        : PLANNED_SCENARIO_IDS
+      const recorded = new Set(report.scenarios.map(scenario => modern ? scenario.id : scenario.id.split('/')[0]))
+      const omitted = expected.filter(id => !recorded.has(id))
       recordScenario(report, {
         id: 'S10',
-        title: 'Every planned product case is present in the report',
+        title: 'Every selected product case is present in the report',
         status: omitted.length === 0 ? 'pass' : 'fail',
         reason: omitted.length === 0 ? undefined : `planned cases omitted: ${omitted.join(', ')}`,
-        evidence: [{ source: 'observed', detail: `planned ${String(PLANNED_SCENARIO_IDS.length)} product cases; recorded ${String(PLANNED_SCENARIO_IDS.length - omitted.length)}` }],
+        evidence: [{ source: 'observed', detail: `planned ${String(expected.length)} product cases; recorded ${String(expected.length - omitted.length)}` }],
       })
     }
     if (options.externalDav) {
@@ -795,6 +980,9 @@ async function main() {
     retainExternalReports(run.root)
     console.log(`sanitized reports retained in ${run.root}`)
   } else if (options.externalDav) {
+    console.error('Test desktop shutdown was not confirmed; isolated run root retained for safe inspection')
+    exitCode = 1
+  } else if (!desktopsStopped) {
     console.error('Test desktop shutdown was not confirmed; isolated run root retained for safe inspection')
     exitCode = 1
   } else if (options.keep) console.log(`kept ${run.root}`)
