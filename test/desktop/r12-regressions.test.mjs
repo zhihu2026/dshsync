@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { resolvePnpmRuntime } from './test-runtime.mjs'
 import {
   makeFixture, makeLiveHost, createTransaction, requestWith, installAction, digestFile, rowChange,
 } from './helpers.mjs'
@@ -144,17 +145,16 @@ test('R12-5 deferred replay keeps approved before-images and refuses a newer loc
   assert.equal(after.state, 'restart-pending')
 })
 
-test('R12-6b the staged lockfile rebases on real emitted locks and frozen-installs at target depth', async () => {
+test('R12-6b the staged lockfile rebases on real emitted locks and frozen-installs at target depth', async (t) => {
   const { execFileSync } = await import('node:child_process')
   const { mkdtemp, writeFile, readFile, mkdir, copyFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join, dirname } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
-  const APP = '/Applications/DeepSeek Harness.app'
-  const node = join(APP, 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node')
-  const pnpm = join(APP, 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
+  const { node, pnpm } = resolvePnpmRuntime(process.env)
   const { absolutizeStagedLockfile } = await import('../../src/desktop/stage.mjs')
   const holder = await mkdtemp(join(tmpdir(), 'r12-6-'))
+  t.after(() => rm(holder, { recursive: true, force: true }))
   const HERE = dirname(fileURLToPath(import.meta.url))
   const fixtureSource = join(HERE, 'host-fixture', 'fixture-packages', 'v1')
   const packed = execFileSync('npm', ['pack', fixtureSource, '--pack-destination', holder, '--silent'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()

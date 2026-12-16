@@ -1,6 +1,6 @@
 {
   "name": "dshsync",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "DSHSYNC: macOS Desktop-only DeepSeek Harness bundle for encrypted WebDAV sync and portable backups of plugins, instructions and skills.",
   "type": "module",
   "license": "MIT",

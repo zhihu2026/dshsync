@@ -1,6 +1,6 @@
 # DSHSYNC — macOS Desktop 同步插件
 
-DSHSYNC 0.1.4 是 DeepSeek Harness 的 macOS Desktop Cordis 插件，支持 `0.2.2-rc.4` 和 `0.2.2-rc.5`。它通过 WebDAV 同步可移植的插件与配置、指令和技能，也支持从加密文件离线恢复。
+DSHSYNC 0.1.5 是 DeepSeek Harness 的 macOS Desktop Cordis 插件，支持 `0.2.2-rc.4` 和 `0.2.2-rc.5`。它通过 WebDAV 同步可移植的插件与配置、指令和技能，也支持从加密文件离线恢复。
 
 - **首次接入已有空间**。预览后确认从服务器覆盖本机所选范围。服务器独有项下载，本机独有项移入可撤销副本。整个首次导入只读服务器，导入前的本机独有项不会上传。
 - **日常同步**。采用服务器修订后按项同步。新连接默认双向同步，每 3 分钟运行一次。可改为 15、30 或 60 分钟、关闭定时，或切换为「仅跟随服务器」。升级保留已保存的同步模式和间隔。
@@ -17,10 +17,10 @@ DSHSYNC 0.1.4 是 DeepSeek Harness 的 macOS Desktop Cordis 插件，支持 `0.2
 ```bash
 cd /path/to/dshsync
 npm pack
-# 生成 dshsync-0.1.4.tgz
+# 生成 dshsync-0.1.5.tgz
 
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
-  plugin --profile desktop add /path/to/dshsync-0.1.4.tgz
+  plugin --profile desktop add /path/to/dshsync-0.1.5.tgz
 ```
 
 `plugin add` 会把包安装进 Desktop profile 并自动把 `dshsync` 追加到 `dsh.profile.bundles`（包声明了 `dsh.bundle`）。**Desktop profile 必须已经由应用首次启动初始化**（`~/.dsh/profiles/desktop` 已存在）；否则先用应用打开一次，或让 CLI 初始化该 profile。随后重新打开 DeepSeek Harness，进入 **设置 → 插件 → DSHSYNC 同步** 页。
@@ -29,7 +29,7 @@ npm pack
 
 ## 连接 WebDAV 并首次同步
 
-在每台设备上安装 0.1.4，准备同一 WebDAV 空间的访问账号和密封口令。插件按服务器快照来源和本机 DSH 版本检查兼容性。若服务器快照来自 `0.2.2-rc.5`，请先将 `0.2.2-rc.4` 设备升级到相同版本。
+在每台设备上安装 0.1.5，准备同一 WebDAV 空间的访问账号和密封口令。插件按服务器快照来源和本机 DSH 版本检查兼容性。若服务器快照来自 `0.2.2-rc.5`，请先将 `0.2.2-rc.4` 设备升级到相同版本。
 
 **私有局域网明文 HTTP**。使用 `http://192.168.x.x:8080/` 一类私有 IPv4 地址时，须逐台点击「允许此局域网明文地址」。授权绑定本机、精确地址、子目录和端口。HTTPS 与 `127.0.0.1` 无需此项授权。公网 HTTP、明文 HTTP 主机名、重定向和包含凭据或查询参数的地址会被拒绝。撤销当前端点的授权前，先点击「移除连接」。
 
